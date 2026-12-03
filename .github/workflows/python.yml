@@ -1,0 +1,26 @@
+# managed by template-core: the python stack's gate (its required checks: .github/rulesets/ci-python.json).
+# The logic lives in Richard-Lynch/workflows-python, called by exact tag (OD-6).
+name: python
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  python:
+    uses: Richard-Lynch/workflows-python/.github/workflows/python.yml@v3.2.0
+    # The ceiling the called workflow declares (its image-cache job writes packages); with
+    # `image: false` that job never runs here, and every job that does keeps read-only tokens.
+    permissions:
+      contents: read
+      packages: write
+    with:
+      target: python-check
+      audit: python-audit
+      image: false # the core's caller pushes the devcontainer image
+      python-versions: '["3.13", "3.14", "3.15"]'
+      fetch-depth: 0 # the API-break check compares against the last release tag

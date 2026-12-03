@@ -1,0 +1,3 @@
+# This project's Pyrefly settings (seeded by template-core; yours). They extend the template's
+# pyrefly.base.toml; `[errors]` here merges with the base's key by key.
+extends = "pyrefly.base.toml"

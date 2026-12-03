@@ -1,0 +1,31 @@
+// managed by template-core: the dev service of compose.yaml, the same one CI runs every job in.
+// One compose project per checkout (worktrees included), named by `tools/dev.py env`, which also
+// rebuilds the container when its config changed (initializeCommand runs before every start).
+{
+  "name": "agent-sessions",
+  "dockerComposeFile": ["../compose.yaml"],
+  "service": "dev",
+  "workspaceFolder": "${localWorkspaceFolder}",
+  "initializeCommand": "python3 tools/dev.py env",
+  "shutdownAction": "stopCompose",
+  "remoteUser": "dev",
+  "postCreateCommand": "make setup",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "charliermarsh.ruff",
+        "meta.pyrefly",
+        "ms-python.python",
+        "tamasfe.even-better-toml"
+      ],
+      "settings": {
+        "python.defaultInterpreterPath": "/opt/venv/bin/python",
+        "python.testing.pytestEnabled": true,
+        "python.testing.cwd": "${workspaceFolder}/python",
+        "ruff.importStrategy": "fromEnvironment",
+        "[python]": { "editor.defaultFormatter": "charliermarsh.ruff" },
+        "editor.formatOnSave": true
+      }
+    }
+  }
+}

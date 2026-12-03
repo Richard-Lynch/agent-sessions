@@ -1,0 +1,8 @@
+# This project's typos config (seeded by template-core; yours). typos merges it over the template's
+# typos.base.toml. Add accepted project words, e.g.
+# [default.extend-words]
+# duckdb = "duckdb"
+
+# Identifiers from pydantic-core that typos reads as misspellings (friction #13).
+[default.extend-words]
+ser = "ser" # pydantic-core's `ser_json_*` settings, `SerializerFunctionWrapHandler`

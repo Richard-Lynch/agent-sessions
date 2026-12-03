@@ -1,0 +1,24 @@
+// managed by template-core
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: ["github>Richard-Lynch/config-renovate:project.json5"],
+  minimumReleaseAge: "7 days", // equals python/pyproject.toml [tool.uv] exclude-newer (D2)
+  // The template-owned files Renovate could update: they change only through the copier PR (AU1), never
+  // a Renovate PR the next update would conflict with. One entry per owned file of the stacks present,
+  // so the project's own files (workflows, Dockerfiles) still get their pins bumped; it replaces the
+  // preset's list (ignorePaths is not mergeable). Renovate also matches by substring: "[.]github/..."
+  // is never a substring of another path, which leaves only the exact match.
+  ignorePaths: [
+    "[.]devcontainer/Dockerfile",
+    "[.]devcontainer/devcontainer.json",
+    "[.]github/workflows/core.yml",
+    "[.]github/workflows/drift.yml",
+    "[.]pre-commit-config.yaml",
+    "[c]ompose.yaml",
+    "[.]github/workflows/docs.yml",
+    "[.]github/workflows/python.yml",
+    "[.]github/workflows/release.yml",
+    "[p]ython/.pre-commit-config.yaml",
+    "[p]ython/.python-version",
+  ],
+}

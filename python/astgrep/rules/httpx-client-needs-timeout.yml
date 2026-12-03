@@ -1,0 +1,14 @@
+id: httpx-client-needs-timeout
+language: python
+severity: error
+message: httpx2 clients must set an explicit timeout
+rule:
+  pattern: httpx2.$CLIENT($$$ARGS)
+  not:
+    has:
+      kind: keyword_argument
+      regex: ^timeout\s*=
+      stopBy: end
+constraints:
+  CLIENT:
+    regex: ^(Async)?Client$

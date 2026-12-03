@@ -1,0 +1,19 @@
+# managed by template-core: publish the `dev` docs from main (D13). Releases publish their own
+# version as `latest` from release.yml.
+name: docs
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: docs
+  cancel-in-progress: false
+jobs:
+  deploy:
+    uses: Richard-Lynch/workflows-python/.github/workflows/docs.yml@v3.2.0
+    permissions:
+      contents: write
+      packages: read
+    with:
+      version: dev

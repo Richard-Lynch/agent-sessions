@@ -1,0 +1,12 @@
+# managed by template-core: coverage's config (the floor is the template's coverage_floor).
+[run]
+source = ["src"]
+branch = true
+# An xdist worker whose tests only touch import-time code (models, settings) records nothing and warns;
+# the combined report's fail_under still fails a run that measured nothing.
+disable_warnings = ["no-data-collected"]
+
+[report]
+fail_under = 95
+skip_covered = true
+exclude_also = ["@overload", "if TYPE_CHECKING:", "raise NotImplementedError", "if __name__ == .__main__.:"]

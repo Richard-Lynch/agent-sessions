@@ -1,0 +1,7 @@
+id: suppression-needs-reason
+language: python
+severity: error
+message: Suppression comments must state a reason after the bracket
+rule:
+  kind: comment
+  regex: '#\s*(ruff:\s*(file-)?ignore\[[^\]]*\]|noqa(:[\sA-Z0-9,]*)?|type:\s*ignore(\[[^\]]*\])?|pyrefly:\s*ignore(\[[^\]]*\])?)\s*$'

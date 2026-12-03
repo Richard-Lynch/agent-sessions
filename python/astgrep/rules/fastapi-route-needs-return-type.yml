@@ -1,0 +1,15 @@
+id: fastapi-route-needs-return-type
+language: python
+severity: error
+message: FastAPI routes must declare a return type (it becomes the response model)
+rule:
+  kind: function_definition
+  not:
+    has:
+      field: return_type
+      kind: type
+  inside:
+    kind: decorated_definition
+    has:
+      kind: decorator
+      regex: ^@(app|router)\.(get|post|put|patch|delete)\(

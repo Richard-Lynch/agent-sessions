@@ -1,0 +1,15 @@
+# managed by template-core: the python stack's build and tool output
+.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+dist/
+build/
+site/
+*.egg-info/
+.import_linter_cache/

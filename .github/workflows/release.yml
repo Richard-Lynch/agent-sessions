@@ -1,0 +1,78 @@
+# managed by template-core: releasing is "merge a PR that bumps [project].version and adds its
+# CHANGELOG.md section". On every push to main this workflow asks whether v<version> is released; if
+# not, it builds in the devcontainer (no secrets), publishes to TestPyPI, then PyPI (Trusted
+# Publishing: OIDC, no tokens; PEP 740 attestations), then creates the tag and GitHub release.
+# Each write-capable job holds one permission, runs no repository code, and deploys only from main
+# (`make repo-apply` sets the environments' branch policy). PyPI setup: see the README.
+name: release
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: release
+  cancel-in-progress: false
+jobs:
+  build:
+    uses: Richard-Lynch/workflows-python/.github/workflows/build.yml@v3.2.0
+    permissions:
+      contents: read
+      packages: read
+
+  testpypi:
+    needs: build
+    if: needs.build.outputs.released == 'false'
+    runs-on: ubuntu-latest
+    environment: testpypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  pypi:
+    needs: [build, testpypi]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  github-release:
+    needs: [build, pypi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts/
+      - name: Tag and release v${{ needs.build.outputs.version }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: >-
+          gh release create "v${VERSION}" artifacts/dist/*
+          --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}"
+          --title "v${VERSION}" --notes-file artifacts/notes/dist-notes.md
+
+  docs:
+    needs: [build, github-release]
+    uses: Richard-Lynch/workflows-python/.github/workflows/docs.yml@v3.2.0
+    permissions:
+      contents: write
+      packages: read
+    with:
+      version: ${{ needs.build.outputs.version }}
+      alias: latest

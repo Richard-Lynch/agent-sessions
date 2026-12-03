@@ -1,0 +1,60 @@
+# managed by template-core: the core's hooks, over every file in the repo. prek runs in workspace mode:
+# each stack adds its own in <stack>/.pre-commit-config.yaml (run from that directory, on its files).
+# The tools are baked into the dev image at one version each (.devcontainer/Dockerfile).
+default_install_hook_types: [pre-commit, pre-push]
+repos:
+  - repo: builtin
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-toml
+      - id: check-json
+        exclude: ^\.devcontainer/devcontainer\.json$ # JSONC
+      - id: check-added-large-files
+      - id: check-merge-conflict
+      - id: detect-private-key
+  - repo: local
+    hooks:
+      - id: gitleaks
+        name: gitleaks (secrets in what is being committed)
+        entry: gitleaks git --pre-commit --staged --redact --no-banner
+        language: system
+        pass_filenames: false
+      - id: typos
+        name: typos
+        entry: typos --config typos.base.toml # merged with the project's _typos.toml
+        language: system
+        pass_filenames: false
+      - id: actionlint
+        name: actionlint
+        entry: actionlint
+        language: system
+        files: ^\.github/workflows/
+        pass_filenames: false
+      - id: zizmor
+        name: zizmor (workflow security)
+        entry: zizmor .github/workflows # online audits when GH_TOKEN is set (CI); offline otherwise
+        language: system
+        files: ^\.github/workflows/
+        pass_filenames: false
+      - id: hadolint
+        name: hadolint
+        entry: hadolint
+        language: system
+        files: (^|/)Dockerfile$
+      - id: check-jsonschema-workflows
+        name: check-jsonschema (GitHub workflows)
+        entry: check-jsonschema --builtin-schema vendor.github-workflows
+        language: system
+        files: ^\.github/workflows/.*\.ya?ml$
+      - id: check-jsonschema-renovate
+        name: check-jsonschema (Renovate)
+        entry: check-jsonschema --builtin-schema vendor.renovate
+        language: system
+        files: (^|/)renovate\.json5?$
+      - id: no-copier-rej
+        name: no leftover copier .rej files
+        entry: found copier rejection files; resolve and delete them
+        language: fail
+        files: \.rej$

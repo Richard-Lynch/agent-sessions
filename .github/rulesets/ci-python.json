@@ -1,0 +1,23 @@
+{
+  "name": "ci-python",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
+  "bypass_actors": [],
+  "rules": [
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "do_not_enforce_on_create": false,
+        "strict_required_status_checks_policy": false,
+        "required_status_checks": [
+          { "context": "python / make python-check (devcontainer)", "integration_id": 15368 },
+          { "context": "python / make python-audit (devcontainer)", "integration_id": 15368 },
+          { "context": "python / make test-on 3.13 (devcontainer)", "integration_id": 15368 },
+          { "context": "python / make test-on 3.14 (devcontainer)", "integration_id": 15368 },
+          { "context": "python / make test-on 3.15 (devcontainer)", "integration_id": 15368 }
+        ]
+      }
+    }
+  ]
+}

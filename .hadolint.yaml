@@ -1,0 +1,6 @@
+# managed by template-core (RULE-0079)
+failure-threshold: info
+ignored:
+  # Debian package versions change under a fixed release weekly, so exact apt pins break builds; the
+  # base image is pinned by digest instead (Renovate moves it), which fixes the package set.
+  - DL3008

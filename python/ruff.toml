@@ -1,0 +1,5 @@
+# This project's Ruff settings (seeded by template-core; yours). They extend the template's
+# ruff.base.toml. Add rules with `[lint] extend-select`, drop them with `ignore`, and add per-file
+# exceptions under `[lint.extend-per-file-ignores]`; never `select`, `per-file-ignores` or
+# `banned-api` here, which would replace the base's lists instead of adding to them.
+extend = "ruff.base.toml"

@@ -1,0 +1,32 @@
+# managed by template-core: the python stack's hooks. prek (workspace mode) runs them from python/,
+# on the files under it; tool versions come from python/uv.lock via `uv run`.
+repos:
+  - repo: local
+    hooks:
+      - id: uv-lock
+        name: uv lock --check
+        entry: uv lock --check
+        language: system
+        files: ^(pyproject\.toml|uv\.lock)$
+        pass_filenames: false
+      - id: ruff-format
+        name: ruff format
+        entry: uv run ruff format --force-exclude
+        language: system
+        types: [python]
+      - id: ruff-check
+        name: ruff check
+        entry: uv run ruff check --force-exclude --fix --exit-non-zero-on-fix
+        language: system
+        types: [python]
+      - id: ast-grep
+        name: ast-grep scan (incl. suppression-needs-reason)
+        entry: uv run ast-grep scan --error
+        language: system
+        types: [python] # prek passes the files, so the config's excludes apply
+      - id: pyrefly
+        name: pyrefly
+        entry: uv run pyrefly check
+        language: system
+        pass_filenames: false
+        stages: [pre-push]

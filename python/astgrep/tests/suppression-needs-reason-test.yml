@@ -1,0 +1,8 @@
+id: suppression-needs-reason
+valid:
+  - "import os  # ruff: ignore[unused-import] re-exported for public API"
+  - "x = f()  # type: ignore[no-any-return] upstream stub is wrong"
+invalid:
+  - "import os  # ruff: ignore[unused-import]"
+  - "import os  # noqa: F401"
+  - "x = f()  # type: ignore"

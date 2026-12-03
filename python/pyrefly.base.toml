@@ -1,0 +1,7 @@
+# managed by template-core: Pyrefly's base config. Tune it in pyrefly.toml (yours), which extends
+# this file: `[errors]` merges key by key; a top-level list there replaces this one.
+search-path = ["src", "."] # `tests` is importable, as under pytest
+project-includes = ["src", "tests"]
+
+[errors]
+deprecated = "error" # warnings do not fail a check, so promote the ones that matter

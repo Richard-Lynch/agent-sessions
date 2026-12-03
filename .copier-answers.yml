@@ -1,0 +1,11 @@
+# Changes here will be overwritten by Copier; NEVER EDIT MANUALLY
+_commit: v1.2.3-19-g2736bca
+_src_path: gh:Richard-Lynch/template-core
+description: Run, list, attach to and supervise Claude Code sessions
+features: []
+has_docs: true
+kind: library
+package_name: agent_sessions
+project_name: agent-sessions
+stacks:
+- python

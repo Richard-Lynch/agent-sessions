@@ -1,0 +1,35 @@
+# managed by template-core: pytest's base config. Add this project's markers and warning filters in
+# tests/conftest.py (`pytest_configure`, yours), not here.
+[pytest]
+minversion = "9.0"
+strict = true
+testpaths = ["tests"]
+# At most 8 workers: each is ~300 MB (FastAPI, Polars, DuckDB...), so one per core on a big machine
+# risks crashed workers when Docker's memory is short, and a suite this size gains nothing past 8.
+# A failure ends with pytest's short summary (`-ra`, short tracebacks), after a coverage table that
+# lists only what is missing (friction #18). No .pytest_cache: the checkout is bind-mounted, and CI
+# runs it as another uid.
+addopts = [
+  "-p",
+  "no:cacheprovider",
+  "-ra",
+  "--tb=short",
+  "-n",
+  "auto",
+  "--maxprocesses=8",
+  "--cov",
+  "--cov-report=term-missing:skip-covered",
+  # Live tests call real services: never in the gate (`make test-live` runs them).
+  "-m",
+  "not live",
+]
+filterwarnings = ["error"]
+# The standard markers (#23); add your own in tests/conftest.py. `make test ARGS="-m 'not slow'"`
+# skips the slow ones; `integration` tests need this checkout's services (the db stack's Postgres);
+# `live` tests call real external services and skip, naming the variable, without credentials
+# (tests/live.py `require_env`).
+markers = [
+  "integration: needs a service of this checkout's compose project (Postgres, say)",
+  "live: calls a real external service; deselected unless asked for (make test-live)",
+  "slow: takes seconds, not milliseconds",
+]

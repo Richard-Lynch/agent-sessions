@@ -1,0 +1,58 @@
+# managed by template-core: Ruff's base config for the python stack. Tune it in ruff.toml (yours),
+# which extends this file. There, use `extend-select`, `ignore` and `lint.extend-per-file-ignores`:
+# `select`, `per-file-ignores` or `banned-api` in ruff.toml would replace these wholesale (a contract
+# test in template-core keeps the seeded ruff.toml free of them).
+line-length = 100
+# Template source (`make module` renders it), checked through what it renders.
+extend-exclude = ["scaffold"]
+
+[lint]
+select = ["ALL"]
+ignore = [
+  "COM812", # formatter owns trailing commas
+  "CPY",    # no copyright headers
+  "D1",     # missing-docstring family: docstrings where they add something
+  "FIX",    # TODOs allowed when TD-compliant
+  "ISC001", # formatter owns implicit string concatenation
+  "TC",     # FastAPI, FastMCP and Pydantic read annotations at runtime; on 3.14 (lazy annotations)
+            # TC would move their imports under TYPE_CHECKING and break them (D25)
+]
+preview = true
+explicit-preview-rules = true
+extend-select = ["DOC", "RUF100", "RUF103", "RUF105", "RUF106"]
+
+[lint.pydocstyle]
+convention = "google"
+
+[lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[lint.flake8-tidy-imports.banned-api]
+"datetime.datetime.utcnow".msg = "Use datetime.now(UTC)"
+"httpx".msg = "Use httpx2 (httpx is unmaintained)"
+"os.environ".msg = "Read config via Settings (pydantic-settings)"
+"os.getenv".msg = "Read config via Settings (pydantic-settings)"
+"pandas".msg = "Use polars (pandas only at library boundaries)"
+"requests".msg = "Use httpx2"
+"typing.cast".msg = "No cast: narrow with isinstance or validate with a model"
+
+[lint.mccabe]
+max-complexity = 10
+
+[lint.pylint]
+max-args = 6
+max-branches = 12
+
+[lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Header", "fastapi.Path", "fastapi.Query"]
+
+[lint.pep8-naming]
+# Only decorators that make a classmethod: a `model_validator(mode="after")` takes `self` (#7).
+classmethod-decorators = ["pydantic.field_validator"]
+
+[lint.per-file-ignores]
+"tests/**" = ["ANN", "ARG", "D", "FBT", "PLR2004", "S101", "SLF001"]
+"**/cli.py" = ["T20"]
+
+[format]
+docstring-code-format = true

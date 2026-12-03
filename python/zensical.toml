@@ -1,0 +1,26 @@
+# managed by template-core
+[project]
+site_name = "agent-sessions"
+repo_url = "https://github.com/Richard-Lynch/agent-sessions"
+strict = true # broken links and anchors fail the build (`make docs-build`, part of the gate)
+
+[project.markdown_extensions.pymdownx.superfences]
+custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
+
+[project.plugins.mkdocstrings.handlers.python]
+paths = ["src"]
+inventories = ["https://docs.python.org/3/objects.inv", "https://docs.pydantic.dev/latest/objects.inv"]
+
+[project.plugins.mkdocstrings.handlers.python.options]
+docstring_style = "google"
+show_source = false
+show_signature_annotations = true
+
+# Versioned docs (mike fork): `make docs-deploy VERSION=<v> [ALIAS=latest]`; CI deploys `dev` from main and
+# each release as `latest`.
+[project.plugins.mike]
+alias_type = "redirect"
+canonical_version = "latest"
+version_selector = true

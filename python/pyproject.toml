@@ -1,0 +1,68 @@
+# managed by template-core, 3-way merged on `make update`: [project] (its dependencies and scripts)
+# and [tool.deptry] are this project's to edit; the dev/docs groups, [build-system] and [tool.uv]
+# are the template's. Tool settings live in their own files: ruff.base.toml + ruff.toml,
+# pyrefly.base.toml + pyrefly.toml, pytest.toml (+ tests/conftest.py), .coveragerc.toml.
+[project]
+name = "code-is-magic-agent-sessions"
+version = "0.1.0"
+description = "Run, list, attach to and supervise Claude Code sessions"
+readme = "README.md"
+requires-python = ">=3.13"
+classifiers = [
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
+  "Typing :: Typed",
+]
+dependencies = [
+    "fastmcp>=4.2.6",
+    "typer>=0.29.3",
+]
+
+[project.scripts]
+ccs = "agent_sessions.cli:app"
+
+[dependency-groups]
+dev = [
+  "ast-grep-cli>=0.51",
+  "deptry>=0.25",
+  "dirty-equals>=0.11",
+  "griffe>=2.4",
+  "hypothesis>=6.170",
+  "inline-snapshot>=0.37",
+  "pyrefly>=1.5",
+  "pytest>=9.2",
+  "pytest-cov>=7.1",
+  "pytest-randomly>=5.1",
+  "pytest-xdist>=3.8",
+  "ruff>=0.17",
+  "time-machine>=3.6",
+]
+docs = [
+  # Zensical's mike-compatible fork (not on PyPI); uv.lock pins the commit (D13)
+  "mike @ git+https://github.com/squidfunk/mike.git@2d4ad799442f4592db8ad53b179bfb33db8c69ac",
+  "mkdocstrings-python>=2.0",
+  "zensical>=0.1",
+]
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv]
+required-version = ">=0.13"
+exclude-newer = "7 days" # cooldown; equals renovate minimumReleaseAge (D2)
+preview-features = ["audit-command"] # `make audit`: uv marks `uv audit` experimental
+default-groups = ["dev", "docs"]
+
+[tool.uv.build-backend]
+module-name = "agent_sessions"
+
+[tool.inline-snapshot]
+# `--inline-snapshot=fix|create` writes code Ruff already accepts.
+format-command = "ruff format --stdin-filename {filename}"
+
+# Yours (seeded content): what deptry may treat as first-party or ignore.
+[tool.deptry]
+known_first_party = ["agent_sessions"]

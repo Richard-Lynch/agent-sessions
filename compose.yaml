@@ -1,0 +1,38 @@
+# managed by template-core: this checkout's devcontainer services (OD-3), one project per checkout.
+# `tools/dev.py env` (the devcontainer's initializeCommand) writes .env: COMPOSE_PROJECT_NAME
+# (<dir>-<hash of the path>), CONFIG_HASH, DEV_WORKSPACE and DEV_GIT_COMMON. Start the dev service only
+# through the devcontainer (`make up`, the editor, CI), never `docker compose up` (S1).
+# A stack's own services go in <stack>/services.yaml, included below.
+# No defaults: every `devcontainer up` (CLI, editor, CI's devcontainer-run, which runs `dev.py env`
+# before devcontainers/ci reads the config) writes .env first.
+name: ${COMPOSE_PROJECT_NAME:?run python3 tools/dev.py env}
+services:
+  dev:
+    build:
+      context: .devcontainer
+      args:
+        PYTHON_VERSION: "3.14"
+    command: ["sleep", "infinity"]
+    labels:
+      # Rebuilt when .devcontainer/**, compose.yaml or a stack's services.yaml changes (dev.py env).
+      config_hash: ${CONFIG_HASH:?run python3 tools/dev.py env}
+    environment:
+      CHECKOUT_ID: ${COMPOSE_PROJECT_NAME:?run python3 tools/dev.py env}
+      # Only this checkout and the common git dir are mounted, so every other worktree looks
+      # missing: git's own gc must never prune their records (#59). Pruning is a host lifecycle.
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: gc.worktreePruneExpire
+      GIT_CONFIG_VALUE_0: never
+    volumes:
+      # The checkout at its host path, and for a worktree its main checkout's git directory.
+      - ${DEV_WORKSPACE:?run python3 tools/dev.py env}:${DEV_WORKSPACE}
+      - ${DEV_GIT_COMMON:?run python3 tools/dev.py env}:${DEV_GIT_COMMON}
+      - venv:/opt/venv
+      - uv-cache:/cache/uv
+    # Loopback only, the host side assigned by Docker: parallel checkouts never collide (`make urls`).
+    ports:
+      - "127.0.0.1::8001"
+volumes:
+  venv: # this checkout's; `make clean` removes it
+  uv-cache:
+    external: true # shared by every checkout; dev.py env creates it, `make clean` keeps it

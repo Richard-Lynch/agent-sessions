@@ -1,0 +1,7 @@
+id: httpx-client-needs-timeout
+valid:
+  - httpx2.Client(timeout=10)
+  - httpx2.AsyncClient(base_url="x", timeout=httpx2.Timeout(5))
+invalid:
+  - httpx2.Client()
+  - httpx2.AsyncClient(base_url="x")

@@ -1,0 +1,9 @@
+id: no-any-param
+language: python
+severity: warning
+message: Parameter annotated as Any; use a precise type or a TypeVar
+rule:
+  kind: typed_parameter
+  has:
+    field: type
+    regex: ^(typing\.)?Any$
