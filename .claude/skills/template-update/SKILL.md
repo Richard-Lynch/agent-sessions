@@ -24,6 +24,10 @@ Renovate opens a PR for every template-core tag; its CI decides. To do it locall
    take the template's side unless the user says otherwise, since owned files are not yours to edit.
    Seeded files (`Seeded by template-core: yours`) are never touched by an update.
 4. `make check` green, then commit: `chore: template-core vX.Y.Z`.
+5. If the diff touches `.github/rulesets/` (a major release renames or adds required checks), the
+   PR cannot merge while GitHub still requires the old checks: from the PR's branch, run
+   `make repo-apply` (on the host, as a repo admin; ask the user first: it changes GitHub), then
+   `make repo-check`.
 
 An option turned on later (a new interface, `has_docs`) brings its seeded files only with
 `make update ARGS="-d reseed=[<stack>]"`. To turn an example off use `make example-off`, never a
@@ -35,4 +39,5 @@ When the repo has drifted far from the template (owned files edited by hand, an 
 release that breaks pre-stable, D67), on a clean tree: `make regenerate` (or
 `make regenerate VERSION=vX.Y.Z`) re-applies the template with the stored answers. Owned files
 become the template's again; seeded files and project code are kept (a seed you deleted comes
-back: delete it again). Review `git diff` with the user before committing.
+back: delete it again). Review `git diff` with the user before committing. Rulesets follow as
+in step 5: a regeneration across a major always changes them.
