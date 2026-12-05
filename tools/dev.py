@@ -334,7 +334,7 @@ def host_dk(args: list[str]) -> None:
     if not shutil.which("uvx"):
         msg = "needs uv (uvx) on the host"
         raise DevError(msg)
-    source = f"git+{DEVKIT_CORE}@{devkit_ref()}"
+    source = f"git+{DEVKIT_CORE}@{devkit_ref()}#subdirectory=python"
     os.execvp("uvx", ["uvx", "--from", source, "--python", "3.14", "dk", *args])
 
 

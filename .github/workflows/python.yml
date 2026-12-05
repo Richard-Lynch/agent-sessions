@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   python:
-    uses: Richard-Lynch/workflows-python/.github/workflows/python.yml@v3.2.0
+    uses: Richard-Lynch/workflows-python/.github/workflows/python.yml@v3.2.1
     # The ceiling the called workflow declares (its image-cache job writes packages); with
     # `image: false` that job never runs here, and every job that does keeps read-only tokens.
     permissions:
