@@ -111,13 +111,14 @@ def new_session(  # ruff: ignore[too-many-arguments] one argument per `cc new` f
 
 @server.tool
 @_guarded
-def resume_session(session: str) -> dict[str, object]:
+def resume_session(session: str, *, trust: bool = False) -> dict[str, object]:
     """Bring a stopped session back under the same id with its saved options (never a fork).
 
     A running session is reported as `already running`. Stopped sessions sharing a name are
-    listed with their ids in the error; resume one by id.
+    listed with their ids in the error; resume one by id. Its folder must be trusted or listed in
+    trusted-dirs; pass `trust` when the user asked for this session (that is the approval).
     """
-    return _started(core.resume_session(core.Context.load(), session, detach=True))
+    return _started(core.resume_session(core.Context.load(), session, detach=True, trust=trust))
 
 
 @server.tool

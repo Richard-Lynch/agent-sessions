@@ -124,6 +124,7 @@ def test_started_by_cc_reads_started_json(home: Path) -> None:
     assert core.started_by_cc(ctx_paths, session)
 
 
+@pytest.mark.usefixtures("trusted_tmp")
 def test_resume_session_is_bare_and_detached(
     fake_claude: FakeClaude, tmp_path: Path, fast: None
 ) -> None:

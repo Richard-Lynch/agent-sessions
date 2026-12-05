@@ -13,7 +13,8 @@ ccs mcp                                        # the MCP server, over stdio
 Status: early. Built so far: `ccs new` (a background session with Remote Control on, then
 attach; `-d` to leave it detached), `ccs attach`, `ccs stop`, `ccs resume` (bare, same id;
 `--fork` for a copy), `ccs adopt` (move a session running in VS Code, a plain tab or a legacy tmux
-pane into a background session; `--all-legacy --manifest` drains them), `ccs list` (an fzf
+pane into a background session; `--all-legacy --manifest` drains them; like `resume`, it refuses a
+folder that is not trusted before stopping anything, and `--trust` approves it), `ccs list` (an fzf
 picker on a terminal; `--plain`/`--json`/`--all`, with interactive sessions placed by process
 ancestry and stopped transcripts joined in), `ccs doctor`, `ccs peek` (the screen from `claude logs`, rendered), `ccs send` (a message typed
 through a private `claude attach` pty into an EMPTY input box, confirmed, then detached; refused on

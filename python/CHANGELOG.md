@@ -5,6 +5,23 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.1.1] - 2026-12-05
+
+### Fixed
+
+- `ccs adopt` (and the `--all-legacy` drain) stopped a session and only THEN found that `claude
+  --bg --resume` refused its folder ("Workspace not trusted"), leaving the conversation stopped.
+  `adopt` and `resume` now check workspace trust before they stop or start anything: a folder
+  listed in `~/.config/cc/trusted-dirs` is granted first, and an unapproved one is refused with the
+  session still running. The drain records that refusal as `pending: …` in the manifest, so
+  `--retry` takes it once the folder is approved.
+
+### Added
+
+- `--trust` on `ccs adopt` and `ccs resume` (and `trust` on the MCP `resume_session` tool): approve
+  the folder in trusted-dirs and pre-accept workspace trust, as `ccs new --trust` does. Off by
+  default: unlike `new`, these act on a session someone already started.
+
 ## [0.1.0] - 2026-12-04
 
 ### Added

@@ -57,8 +57,8 @@ def fast_resume(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         core,
         "resume_session",
-        lambda ctx, ref, *, detach, fork=None, pacing=pacing: original(
-            ctx, ref, detach=detach, fork=fork, pacing=pacing
+        lambda ctx, ref, *, detach, fork=None, trust=False, pacing=pacing: original(
+            ctx, ref, detach=detach, fork=fork, trust=trust, pacing=pacing
         ),
     )
 
@@ -70,8 +70,8 @@ def fast_adopt(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         core,
         "adopt_session",
-        lambda ctx, target, request, *, force=False, grace=0.2, pacing=pacing: original(
-            ctx, target, request, force=force, grace=grace, pacing=pacing
+        lambda ctx, target, request, *, force=False, trust=False, grace=0.2, pacing=pacing: (
+            original(ctx, target, request, force=force, trust=trust, grace=grace, pacing=pacing)
         ),
     )
 
@@ -400,6 +400,7 @@ def stopped_record(cwd: Path) -> dict[str, object]:
     }
 
 
+@pytest.mark.usefixtures("trusted_tmp")
 def test_resume_bare_then_attach(
     fake_claude: FakeClaude,
     tmp_path: Path,
@@ -424,6 +425,7 @@ def test_resume_bare_then_attach(
     assert ["--bg", "--resume", "00000000-0000-4000-8000-00000000000a"] in fake_claude.argvs()
 
 
+@pytest.mark.usefixtures("trusted_tmp")
 def test_resume_fork_detached(fake_claude: FakeClaude, tmp_path: Path, fast_resume: None) -> None:
     del fast_resume
     live = {**fixture_json("agents_live.json")[0], "name": "copy", "cwd": str(tmp_path)}
@@ -437,6 +439,34 @@ def test_resume_fork_detached(fake_claude: FakeClaude, tmp_path: Path, fast_resu
     bg = next(argv for argv in fake_claude.argvs() if argv[0] == "--bg")
     assert "--remote-control=copy" in bg
     assert "copy" in result.output
+
+
+def test_resume_refuses_an_untrusted_folder(
+    fake_claude: FakeClaude, tmp_path: Path, fast_resume: None
+) -> None:
+    del fast_resume
+    fake_claude.agents([])
+    fake_claude.agents([stopped_record(tmp_path)], include_all=True)
+    result = runner.invoke(app, ["resume", "-d", "t1"])
+    assert result.exit_code == 1, result.output
+    assert "isn't a trusted folder" in result.output
+    assert not any(argv[0] == "--bg" for argv in fake_claude.argvs())
+
+
+def test_resume_trust_approves_the_folder(
+    fake_claude: FakeClaude, tmp_path: Path, fast_resume: None
+) -> None:
+    del fast_resume
+    live = {**fixture_json("agents_live.json")[0], "name": "t1", "cwd": str(tmp_path)}
+    fake_claude.agents([])
+    fake_claude.agents([stopped_record(tmp_path)], include_all=True, call=1)
+    fake_claude.agents([live], include_all=True)
+    fake_claude.set("bg", stdout=bg_line(), debug_lines=CONNECTED)
+    fake_claude.logs(ID, "")
+    result = runner.invoke(app, ["resume", "-d", "--trust", "t1"])
+    assert result.exit_code == 0, result.output
+    assert f"trusted {tmp_path.resolve()} for Claude Code" in result.output
+    assert any(argv[0] == "--bg" for argv in fake_claude.argvs())
 
 
 def test_resume_needs_a_terminal_unless_detached(fake_claude: FakeClaude) -> None:
@@ -453,6 +483,7 @@ def test_resume_unknown(fake_claude: FakeClaude) -> None:
     assert "error: no session named 'nothing'" in result.output
 
 
+@pytest.mark.usefixtures("trusted_tmp")
 def test_adopt_asks_then_stops_and_resumes(
     fake_claude: FakeClaude, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fast_adopt: None
 ) -> None:
@@ -565,6 +596,7 @@ def test_picker_stops_on_ctrl_x_and_cancel_does_nothing(
     assert execs == []
 
 
+@pytest.mark.usefixtures("trusted_tmp")
 def test_picker_resumes_a_stopped_pick(
     fake_claude: FakeClaude, tmp_path: Path, tty: None, execs: list[list[str]], fast_resume: None
 ) -> None:

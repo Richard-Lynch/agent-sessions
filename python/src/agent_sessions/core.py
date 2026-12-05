@@ -46,6 +46,7 @@ from agent_sessions.errors import (
     ClaudeFailedError,
     NotConfirmedError,
     SourceUnreadableError,
+    UntrustedError,
 )
 
 # `claude --bg` prints `backgrounded · <id> · <name> (<status>)` first (after a possible
@@ -586,20 +587,23 @@ def resume_session(
     *,
     detach: bool,
     fork: NewRequest | None = None,
+    trust: bool = False,
     pacing: Pacing = Pacing(),
 ) -> NewResult:
     """Bring a session back: a bare `claude --bg --resume <uuid>` reuses its saved options.
 
     A `fork` request starts a copy on purpose, with new options; a transcript (a session cc never
     started, so nothing is saved for it) always gets the full set of flags. A session that is
-    already running is attached to, not started twice.
+    already running is attached to, not started twice. The directory must be trusted, or approved
+    in trusted-dirs (`trust` approves it now), before claude is run: `claude --bg` refuses an
+    untrusted one.
     """
     with keepalive.creation_lock(ctx.paths):
-        return _resume_locked(ctx, ref, detach=detach, fork=fork, pacing=pacing)
+        return _resume_locked(ctx, ref, detach=detach, fork=fork, trust=trust, pacing=pacing)
 
 
 def _resume_locked(
-    ctx: Context, ref: str, *, detach: bool, fork: NewRequest | None, pacing: Pacing
+    ctx: Context, ref: str, *, detach: bool, fork: NewRequest | None, trust: bool, pacing: Pacing
 ) -> NewResult:
     reg = ctx.read(include_all=True, with_transcripts=True)
     target = resolve_resumable(ref, reg)
@@ -621,6 +625,9 @@ def _resume_locked(
         msg = f"cannot resume {target.name or target.ref}: its directory {work_dir} is gone"
         raise CcError(msg)
     notes: list[str] = []
+    trust_note = ensure_trusted(work_dir, ctx.paths, approve_now=trust)
+    if trust_note:
+        notes.append(trust_note)
     if fork is None and target.background:
         argv: tuple[str, ...] = ("--resume", target.session_id)
         return _start(
@@ -741,20 +748,24 @@ def stop_process(
     return "exited after SIGTERM"
 
 
-def adopt_session(
+def adopt_session(  # ruff: ignore[too-many-arguments] one keyword per CLI flag
     ctx: Context,
     target: AdoptTarget,
     request: NewRequest,
     *,
     force: bool = False,
+    trust: bool = False,
     grace: float = STOP_GRACE,
     pacing: Pacing = Pacing(),
 ) -> NewResult:
     """Move an external session into a background one: stop it, then `--bg --resume` its uuid.
 
-    Refused mid-turn (status busy) unless `force`. The directory must still exist before anything
-    is stopped. For a legacy tmux pane only the claude process is signalled; the pane, its shell
-    and the tmux session are left alone (spec §6).
+    Refused mid-turn (status busy) unless `force`. Before anything is stopped the directory must
+    still exist and be trusted, or approved in trusted-dirs (`trust` approves it now): `claude
+    --bg` refuses an untrusted folder, and finding that out after the stop would leave the
+    conversation stopped. `request.trust` is not consulted; it defaults on for `new`. For a legacy
+    tmux pane only the claude process is signalled; the pane, its shell and the tmux session are
+    left alone (spec §6).
     """
     s = target.session
     if s.state is State.BUSY and not force:
@@ -767,6 +778,7 @@ def adopt_session(
     if not work_dir.is_dir():
         msg = f"cannot adopt {s.name or s.pid}: its directory {work_dir} is gone"
         raise CcError(msg)
+    trust_note = ensure_trusted(work_dir, ctx.paths, approve_now=trust)
     live_now = read_sessions(ctx, include_all=False)
     others = {x.name for x in live_now if x.live and x.session_id != s.session_id}
     name = unique_name(request.name or s.name or default_name(work_dir), others)
@@ -778,7 +790,10 @@ def adopt_session(
         raise CcError(msg)
     with keepalive.session_lock(ctx.paths, s.session_id):
         ended = stop_process(s.pid or 0, target.start_time, grace=grace, sleep=pacing.sleep)
-    notes = [f"stopped pid {s.pid} ({target.where}): {ended}"]
+    notes = [
+        *([trust_note] if trust_note else []),
+        f"stopped pid {s.pid} ({target.where}): {ended}",
+    ]
     pending = _pending_debug_file(ctx)
     argv = ("--resume", s.session_id, *_session_argv(ctx, request, name, pending))
     return _start(
@@ -817,19 +832,22 @@ def manifest_entry(target: AdoptTarget) -> dict[str, object]:
     }
 
 
-def drain_legacy(
+def drain_legacy(  # ruff: ignore[too-many-arguments] one keyword per `adopt --all-legacy` flag
     ctx: Context,
     manifest: Path,
     *,
     retry: bool = False,
     force: bool = False,
+    trust: bool = False,
     grace: float = STOP_GRACE,
     pacing: Pacing = Pacing(),
 ) -> list[dict[str, object]]:
     """Adopt every legacy-pane session, one at a time, recording each in the manifest FIRST.
 
     Mid-turn sessions are skipped (`--retry` later re-reads the manifest and takes the ones still
-    pending). Nothing that is not Claude is touched; the tmux sessions are left to close by hand.
+    pending). A session in a folder that is not approved is left running and recorded as
+    `pending: …` with the reason, so `--retry` (after approving it, or with `--trust`) takes it.
+    Nothing that is not Claude is touched; the tmux sessions are left to close by hand.
     """
     reg = ctx.read()
     targets = {t.session.session_id: t for t in legacy_targets(reg)}
@@ -851,8 +869,16 @@ def drain_legacy(
         else:
             try:
                 done = adopt_session(
-                    ctx, target, NewRequest(detach=True), force=force, grace=grace, pacing=pacing
+                    ctx,
+                    target,
+                    NewRequest(detach=True),
+                    force=force,
+                    trust=trust,
+                    grace=grace,
+                    pacing=pacing,
                 )
+            except UntrustedError as error:
+                entry["result"] = f"pending: {error}"
             except CcError as error:
                 entry["result"] = f"error: {error}"
             else:

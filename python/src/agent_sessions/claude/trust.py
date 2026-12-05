@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from agent_sessions.config import Paths, expand
-from agent_sessions.errors import CcError
+from agent_sessions.errors import CcError, UntrustedError
 
 GIT_TIMEOUT = 10.0
 GRANT_ATTEMPTS = 3
@@ -178,7 +178,7 @@ def ensure_trusted(work_dir: Path, paths: Paths, *, approve_now: bool) -> str | 
             f"session would wait at the trust prompt). Re-run with --trust, or add it to "
             f"{paths.trusted_dirs}"
         )
-        raise CcError(msg)
+        raise UntrustedError(msg)
     grant(key, paths)
     notes.append(f"trusted {key} for Claude Code")
     return "; ".join(notes)

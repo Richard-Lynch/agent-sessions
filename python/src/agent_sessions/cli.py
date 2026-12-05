@@ -242,17 +242,27 @@ def _resume(
     perm: Annotated[
         str | None, typer.Option("--perm", help="With --fork: permission mode.")
     ] = None,
+    trust: Annotated[
+        bool,
+        typer.Option(
+            "--trust",
+            help="Approve the session's folder in trusted-dirs and pre-accept workspace trust.",
+        ),
+    ] = False,
 ) -> None:
     """Bring a stopped session back under the same id (`claude --bg --resume <uuid>`), then attach.
 
     A bare resume reuses the options claude saved; `--fork` passes new ones, which makes a copy.
+    The folder must be trusted or listed in trusted-dirs; `--trust` approves it.
     """
     if not detach and not _has_tty():
         msg = "attaching needs a terminal; pass -d/--detach"
         raise typer.BadParameter(msg)
     request = core.NewRequest(name=name, detach=detach, permission=perm) if fork else None
     with _reporting():
-        result = core.resume_session(core.Context.load(), session, detach=detach, fork=request)
+        result = core.resume_session(
+            core.Context.load(), session, detach=detach, fork=request, trust=trust
+        )
     _report_started(result)
 
 
@@ -280,12 +290,21 @@ def adopt(  # ruff: ignore[too-many-arguments] one keyword per flag
     retry: Annotated[
         bool, typer.Option("--retry", help="With --manifest: take the entries still pending.")
     ] = False,
+    trust: Annotated[
+        bool,
+        typer.Option(
+            "--trust",
+            help="Approve the session's folder in trusted-dirs and pre-accept workspace trust.",
+        ),
+    ] = False,
 ) -> None:
     """Move a session running outside cc into a background session (it is stopped and resumed).
 
     The session's process is sent SIGTERM (then SIGKILL after 10 s) and `claude --bg --resume` is
     run in its directory with Remote Control on. Only that one process is touched; a tmux pane,
-    its shell and its session are left alone.
+    its shell and its session are left alone. A folder that is not trusted or listed in
+    trusted-dirs is refused before anything is stopped; `--trust` approves it (the drain records
+    such a session as pending, for `--retry`).
     """
     del ctx
     if all_legacy or retry:
@@ -293,7 +312,9 @@ def adopt(  # ruff: ignore[too-many-arguments] one keyword per flag
             msg = "--all-legacy and --retry need --manifest FILE"
             raise typer.BadParameter(msg)
         with _reporting():
-            entries = core.drain_legacy(core.Context.load(), manifest, retry=retry, force=force)
+            entries = core.drain_legacy(
+                core.Context.load(), manifest, retry=retry, force=force, trust=trust
+            )
         for entry in entries:
             typer.echo(f"{entry.get('name') or entry.get('pid')}: {entry.get('result')}")
         typer.echo(f"manifest: {manifest}")
@@ -316,7 +337,7 @@ def adopt(  # ruff: ignore[too-many-arguments] one keyword per flag
         raise typer.Exit(EXIT_ERROR)
     request = core.NewRequest(name=name, detach=detach)
     with _reporting():
-        result = core.adopt_session(context, found, request, force=force)
+        result = core.adopt_session(context, found, request, force=force, trust=trust)
     _report_started(result)
 
 

@@ -19,6 +19,9 @@ from tests.test_core_new import record as bg_record
 from tests.test_transcripts import SID as TRANSCRIPT_SID
 from tests.test_transcripts import write_transcript
 
+# Resume and adopt refuse an untrusted folder; trust itself is tested in test_core_trust_gate.py.
+pytestmark = pytest.mark.usefixtures("trusted_tmp")
+
 LIVE = fixture_json("agents_live.json")
 ALL = fixture_json("agents_all.json")
 BG_LINE = f"backgrounded · {ID} · t1 (idle — send a prompt to start)\n"

@@ -215,6 +215,20 @@ def ctx(fake_claude: FakeClaude, home: Path) -> core.Context:
     return core.Context.load(home, tmux_dir=fake_claude.tools.tmux_dir)
 
 
+@pytest.fixture
+def trusted_tmp(tmp_path: Path, home: Path) -> Path:
+    """Claude trusts `tmp_path`, and every folder under it (not a git repo, so trust inherits).
+
+    For tests about something other than trust that resume or adopt a session living there:
+    `resume` and `adopt` refuse an untrusted folder before claude runs.
+    """
+    (home / ".claude.json").write_text(
+        json.dumps({"projects": {str(tmp_path.resolve()): {"hasTrustDialogAccepted": True}}}),
+        encoding="utf-8",
+    )
+    return tmp_path
+
+
 def screen_fixture(name: str) -> Path:
     """`fixtures/screens/<name>.bin` (a recording) or `.txt` (synthetic)."""
     for suffix in (".bin", ".txt"):

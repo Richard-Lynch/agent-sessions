@@ -13,6 +13,10 @@ class SourceUnreadableError(CcError):
     """A source cc reads (claude's CLI, a file) did not answer: reported, never an empty set."""
 
 
+class UntrustedError(CcError):
+    """A folder is not approved in trusted-dirs: refused before anything is stopped or started."""
+
+
 class ClaudeFailedError(CcError):
     """A `claude` call exited non-zero; its output is in the message."""
 
