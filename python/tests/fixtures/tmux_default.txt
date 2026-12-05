@@ -1,0 +1,3 @@
+501	deck	0.0	/home/user/app-any-deck
+999	other	1.0	/home/user/other
+not a pane line

@@ -6,26 +6,39 @@ it at a fake `claude` and a scratch home, and returns data the wrappers print.
 
 import fcntl
 import json
+import os
 import re
 import secrets
+import shutil
+import signal
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from agent_sessions.claude.argv import NewArgv
+from agent_sessions import __version__, registry
+from agent_sessions.claude import jobs, process_tree
+from agent_sessions.claude.argv import NewArgv, permission_args
 from agent_sessions.claude.debug_log import CONNECTED, Bridge, phone_link, read_bridge
 from agent_sessions.claude.process import Claude, Output
-from agent_sessions.claude.state import SHORT_ID, UUID, Session, State, parse_agents, sort_key
+from agent_sessions.claude.state import (
+    SHORT_ID,
+    TRANSCRIPT_KIND,
+    UUID,
+    Session,
+    State,
+    parse_agents,
+    sort_key,
+)
 from agent_sessions.claude.trust import ensure_trusted
 from agent_sessions.config import Config, Paths, expand, load_config
 from agent_sessions.dirs import resolve_dir
 from agent_sessions.errors import CcError, ClaudeFailedError, SourceUnreadableError
 
-AGENTS_SOURCE = "claude agents --json"
 # `claude --bg` prints `backgrounded · <id> · <name> (<status>)` first (after a possible
 # `Starting background service…`), then hints such as `claude attach <id>` (spike, 2.1.311).
+AGENTS_SOURCE = registry.AGENTS_SOURCE
 BACKGROUNDED_RE = re.compile(r"^backgrounded · (?P<id>[0-9a-f]{8}) ·", re.MULTILINE)
 FIND_WAIT = 5.0  # seconds for the new record to appear in `claude agents --json`
 NOT_APPLICABLE = "—"  # an em dash: the RC column for a session with no bridge to read
@@ -38,13 +51,31 @@ class Context:
     claude: Claude
     config: Config
     paths: Paths
+    tmux_dir: Path | None = None  # None: tmux's own socket directory for this uid
 
     @classmethod
-    def load(cls, home: Path | None = None) -> "Context":
+    def load(cls, home: Path | None = None, tmux_dir: Path | None = None) -> "Context":
         """The real thing: `claude` on PATH, `~/.config/cc/config.toml`, paths under `home`."""
         home = home or Path.home()
         config = load_config(home)
-        return cls(claude=Claude.on_path(), config=config, paths=Paths.build(home, config))
+        return cls(
+            claude=Claude.on_path(),
+            config=config,
+            paths=Paths.build(home, config),
+            tmux_dir=tmux_dir,
+        )
+
+    def read(
+        self, *, include_all: bool = False, with_transcripts: bool | None = None
+    ) -> registry.Registry:
+        """Every source read once (spec §6)."""
+        return registry.read_registry(
+            self.claude,
+            self.paths,
+            include_all=include_all,
+            with_transcripts=with_transcripts,
+            tmux_dir=self.tmux_dir,
+        )
 
 
 # --- listing --------------------------------------------------------------------------------------
@@ -57,6 +88,7 @@ class Row:
     session: Session
     rc: str
     where: str
+    last: str = ""
 
     def as_dict(self) -> dict[str, object]:
         data: dict[str, object] = {}
@@ -64,6 +96,7 @@ class Row:
         data["state"] = self.session.state.value
         data["rc"] = self.rc
         data["where"] = self.where
+        data["last"] = self.last
         return data
 
 
@@ -104,17 +137,19 @@ def list_sessions(ctx: Context, *, include_all: bool = False, now: float | None 
     reason, never a bare empty table.
     """
     now = time.time() if now is None else now
-    try:
-        sessions = read_sessions(ctx, include_all=include_all)
-    except (SourceUnreadableError, ClaudeFailedError) as error:
-        return Listing(rows=(), sources={AGENTS_SOURCE: f"cannot read: {error}"})
+    reg = ctx.read(include_all=include_all)
     days = ctx.config.list.show_stopped_days
     rows = tuple(
-        Row(session=s, rc=_rc(ctx, s, now), where="background" if s.background else "external")
-        for s in sorted(sessions, key=sort_key)
+        Row(
+            session=s,
+            rc=_rc(ctx, s, now),
+            where=reg.placements.get(s.ref, registry.UNPLACED),
+            last=reg.last.get(s.ref, ""),
+        )
+        for s in sorted(reg.sessions, key=sort_key)
         if _recent_enough(s, now, days)
     )
-    return Listing(rows=rows, sources={AGENTS_SOURCE: "ok"})
+    return Listing(rows=rows, sources=reg.sources)
 
 
 def age(started_at_ms: int | None, now: float) -> str:
@@ -131,7 +166,7 @@ def age(started_at_ms: int | None, now: float) -> str:
 def format_plain(listing: Listing, now: float | None = None) -> str:
     """The `--plain` table, followed by one line per source that is not `ok`."""
     now = time.time() if now is None else now
-    header = ("NAME", "STATE", "RC", "WHERE", "REPO", "AGE", "ID")
+    header = ("NAME", "STATE", "RC", "WHERE", "REPO", "AGE", "ID", "LAST")
     table = [
         (
             row.session.name or "(unnamed)",
@@ -141,6 +176,7 @@ def format_plain(listing: Listing, now: float | None = None) -> str:
             Path(row.session.cwd).name or row.session.cwd or "?",
             age(row.session.started_at_ms, now),
             row.session.ref,
+            row.last[:40],
         )
         for row in listing.rows
     ]
@@ -317,25 +353,36 @@ def _settle_debug_log(pending: Path, final: Path) -> None:
     pending.symlink_to(final.name)
 
 
-def _find_started(ctx: Context, output: Output, name: str, pacing: Pacing) -> Session:
-    """The record of the session `--bg` just started, by the id it printed or by name."""
+def _find_started(
+    ctx: Context, output: Output, name: str, pacing: Pacing, session_id: str = ""
+) -> Session:
+    """The record of the session `--bg` just started: by the id it printed, by uuid, or by name."""
     match = BACKGROUNDED_RE.search(output.stdout)
     short_id = match["id"] if match else None
     deadline = time.monotonic() + pacing.find_wait
+    ended: Session | None = None
     while True:
         for s in read_sessions(ctx, include_all=True):
-            # By the id claude printed; the name (unique among live sessions before the start)
-            # only when none was printed, so a concurrent launch's record is never taken.
-            matched = s.id == short_id if short_id else (s.name == name and s.live)
+            # By the id claude printed; else by the uuid being resumed; else by the name (unique
+            # among live sessions before the start), so a concurrent launch's record is never
+            # taken. A live match wins; an ended one is remembered.
+            if short_id:
+                matched = s.id == short_id
+            elif session_id:
+                matched = s.session_id == session_id
+            else:
+                matched = s.name == name
             if s.background and matched:
-                if s.state in {State.FAILED, State.DEAD, State.STOPPED}:
-                    tail = ctx.claude.run("logs", s.id, timeout=10.0).stdout.strip()[-1500:]
-                    msg = f"session {s.id} ({name}) is {s.state.value} right after starting\n{tail}"
-                    raise CcError(msg)
-                return s
+                if s.live:
+                    return s
+                ended = s
         if time.monotonic() >= deadline:
             break
         pacing.sleep(pacing.poll)
+    if ended is not None:
+        tail = ctx.claude.run("logs", ended.id, timeout=10.0).stdout.strip()[-1500:]
+        msg = f"session {ended.id} ({name}) is {ended.state.value} right after starting\n{tail}"
+        raise CcError(msg)
     printed = output.stdout.strip() or "(nothing)"
     who = short_id or repr(name)
     msg = f"`claude --bg` exited 0 but no session {who} appeared; it printed: {printed}"
@@ -372,6 +419,10 @@ def _wait_for_rc(
     return "RC pending", link, notes
 
 
+def _live_names(ctx: Context) -> set[str]:
+    return {s.name for s in read_sessions(ctx, include_all=False) if s.live}
+
+
 def new_session(ctx: Context, request: NewRequest, pacing: Pacing = Pacing()) -> NewResult:
     """Start a background session (`claude --bg --remote-control --name …`) and say how it went.
 
@@ -386,11 +437,56 @@ def new_session(ctx: Context, request: NewRequest, pacing: Pacing = Pacing()) ->
     trust_note = ensure_trusted(work_dir, ctx.paths, approve_now=request.trust)
     if trust_note:
         notes.append(trust_note)
-    live = read_sessions(ctx, include_all=False)
-    name = unique_name(request.name or default_name(work_dir), {s.name for s in live if s.live})
+    name = unique_name(request.name or default_name(work_dir), _live_names(ctx))
+    pending = _pending_debug_file(ctx)
+    argv = _session_argv(ctx, request, name, pending)
+    return _start(ctx, argv, work_dir, name, pending, notes, detach=request.detach, pacing=pacing)
+
+
+def _start(  # ruff: ignore[too-many-arguments] the one place every start goes through
+    ctx: Context,
+    argv: tuple[str, ...],
+    work_dir: Path,
+    name: str,
+    pending: Path | None,
+    notes: list[str],
+    *,
+    detach: bool,
+    pacing: Pacing,
+    session_id: str = "",
+) -> NewResult:
+    """`claude --bg <argv>` in `work_dir`, then the record, the debug file and the RC evidence."""
+    since = time.time()
+    output = ctx.claude.start_background(argv, work_dir)
+    if "started a copy" in output.stdout + output.stderr:
+        notes.append("claude started a COPY under a new id (it kept the original's saved options)")
+    session = _find_started(ctx, output, name, pacing, session_id)
+    debug_log = ctx.paths.debug_log(session.id)
+    if pending is not None:
+        _settle_debug_log(pending, debug_log)
+    _record_started(ctx.paths, session)
+    outcome, link, rc_notes = _wait_for_rc(ctx, session, debug_log, since, pacing)
+    return NewResult(
+        session=session,
+        work_dir=work_dir,
+        debug_log=debug_log,
+        outcome=outcome,
+        link=link,
+        notes=tuple(notes + rc_notes),
+        attach=None if detach else ctx.claude.attach_argv(session.id),
+    )
+
+
+def _pending_debug_file(ctx: Context) -> Path:
     pending = ctx.paths.log_dir / f"pending-{secrets.token_hex(6)}.debug.log"
     pending.parent.mkdir(parents=True, exist_ok=True)
-    argv = NewArgv(
+    return pending
+
+
+def _session_argv(ctx: Context, request: NewRequest, name: str, pending: Path) -> tuple[str, ...]:
+    """The flags `new`, a flagged `resume` and `adopt` share: config defaults, request overrides."""
+    cfg = ctx.config.new
+    return NewArgv(
         name=name,
         permission=cfg.permission if request.permission is None else request.permission,
         debug_file=pending,
@@ -401,19 +497,400 @@ def new_session(ctx: Context, request: NewRequest, pacing: Pacing = Pacing()) ->
         prompt=request.prompt,
         extra=request.extra,
     ).build()
-    since = time.time()
-    output = ctx.claude.start_background(argv, work_dir)
-    session = _find_started(ctx, output, name, pacing)
-    debug_log = ctx.paths.debug_log(session.id)
-    _settle_debug_log(pending, debug_log)
-    _record_started(ctx.paths, session)
-    outcome, link, rc_notes = _wait_for_rc(ctx, session, debug_log, since, pacing)
-    return NewResult(
-        session=session,
-        work_dir=work_dir,
-        debug_log=debug_log,
-        outcome=outcome,
-        link=link,
-        notes=tuple(notes + rc_notes),
-        attach=None if request.detach else ctx.claude.attach_argv(session.id),
+
+
+# --- resume ---------------------------------------------------------------------------------------
+
+
+def resolve_resumable(ref: str, reg: registry.Registry) -> Session:
+    """A session to resume: live or stopped background, or a transcript, by id, uuid or name.
+
+    Raises:
+        CcError: nothing matches, or several stopped sessions share the name (they are listed, with
+            their ids and directories, so the caller can pick one; spec §6).
+    """
+    candidates = [s for s in reg.sessions if s.background or s.kind == TRANSCRIPT_KIND]
+    exact = [s for s in candidates if ref in {s.id, s.session_id} and ref]
+    if exact:
+        return exact[0]
+    by_name = [s for s in candidates if s.name == ref]
+    live = [s for s in by_name if s.live]
+    if len(live) == 1:
+        return live[0]
+    if len(by_name) == 1:
+        return by_name[0]
+    if by_name:
+        lines = "\n".join(
+            f"  {s.ref}  {s.state.value:8}  {s.cwd}" for s in sorted(by_name, key=sort_key)
+        )
+        msg = f"{ref!r} names {len(by_name)} sessions; resume one by id:\n{lines}"
+        raise CcError(msg)
+    msg = (
+        f"no session {ref}"
+        if SHORT_ID.match(ref) or UUID.match(ref)
+        else f"no session named {ref!r}"
     )
+    raise CcError(msg)
+
+
+def resume_session(
+    ctx: Context,
+    ref: str,
+    *,
+    detach: bool,
+    fork: NewRequest | None = None,
+    pacing: Pacing = Pacing(),
+) -> NewResult:
+    """Bring a session back: a bare `claude --bg --resume <uuid>` reuses its saved options.
+
+    A `fork` request starts a copy on purpose, with new options; a transcript (a session cc never
+    started, so nothing is saved for it) always gets the full set of flags. A session that is
+    already running is attached to, not started twice.
+    """
+    reg = ctx.read(include_all=True, with_transcripts=True)
+    target = resolve_resumable(ref, reg)
+    if target.live and fork is None:
+        return NewResult(
+            session=target,
+            work_dir=Path(target.cwd),
+            debug_log=ctx.paths.debug_log(target.id),
+            outcome="already running",
+            link=None,
+            notes=(f"{target.name or target.ref} is running; attaching instead",),
+            attach=None if detach else ctx.claude.attach_argv(target.id),
+        )
+    if not target.cwd:
+        msg = f"cannot resume {target.name or target.ref}: its directory is not recorded"
+        raise CcError(msg)
+    work_dir = Path(target.cwd)
+    if not work_dir.is_dir():
+        msg = f"cannot resume {target.name or target.ref}: its directory {work_dir} is gone"
+        raise CcError(msg)
+    notes: list[str] = []
+    if fork is None and target.background:
+        argv: tuple[str, ...] = ("--resume", target.session_id)
+        return _start(
+            ctx,
+            argv,
+            work_dir,
+            target.name,
+            None,
+            notes,
+            detach=detach,
+            pacing=pacing,
+            session_id=target.session_id,
+        )
+    request = fork or NewRequest()
+    base = request.name or (f"{target.name}-fork" if fork and target.name else target.name)
+    name = unique_name(base or default_name(work_dir), _live_names(ctx))
+    pending = _pending_debug_file(ctx)
+    # `--fork-session` says "a new conversation id" explicitly: a transcript has no saved options
+    # whose override would make claude start a copy on its own.
+    forked: tuple[str, ...] = ("--fork-session",) if fork else ()
+    argv = ("--resume", target.session_id, *forked, *_session_argv(ctx, request, name, pending))
+    notes.append("copy" if fork else "resuming a transcript with cc's options (nothing was saved)")
+    return _start(
+        ctx,
+        argv,
+        work_dir,
+        name,
+        pending,
+        notes,
+        detach=detach,
+        pacing=pacing,
+        session_id="" if fork else target.session_id,
+    )
+
+
+# --- adopt ----------------------------------------------------------------------------------------
+
+STOP_GRACE = 10.0  # seconds for a SIGTERMed session to archive its web session
+LEGACY_PREFIX = "tmux:"
+
+
+@dataclass(frozen=True)
+class AdoptTarget:
+    """An interactive session running outside cc, and where it runs."""
+
+    session: Session
+    where: str
+    start_time: str  # as `ps` prints it: the identity check before every signal
+
+    @property
+    def legacy(self) -> bool:
+        return self.where.startswith(LEGACY_PREFIX)
+
+
+def adopt_targets(reg: registry.Registry) -> list[AdoptTarget]:
+    """Every interactive session with a pid, with its placement and current start time."""
+    targets: list[AdoptTarget] = []
+    for s in reg.sessions:
+        if s.kind != "interactive" or s.pid is None:
+            continue
+        started = process_tree.start_time(s.pid)
+        if started is None:
+            continue
+        targets.append(AdoptTarget(s, reg.placements.get(s.ref, registry.UNPLACED), started))
+    return targets
+
+
+def resolve_adoptable(ref: str, reg: registry.Registry) -> AdoptTarget:
+    """The one interactive session `ref` names (a name, a pid or a uuid)."""
+    targets = adopt_targets(reg)
+    matches = [
+        t
+        for t in targets
+        if ref in {t.session.name, t.session.session_id}
+        or (ref.isdigit() and t.session.pid == int(ref))
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        ids = ", ".join(f"pid {t.session.pid} ({t.where})" for t in matches)
+        msg = f"{ref!r} names {len(matches)} interactive sessions ({ids}); use the pid"
+        raise CcError(msg)
+    if any(ref in {s.name, s.id} for s in reg.sessions if s.background):
+        msg = f"{ref!r} is already a background session; nothing to adopt"
+        raise CcError(msg)
+    msg = f"no interactive session {ref!r} (names, pids and uuids are accepted)"
+    raise CcError(msg)
+
+
+def _still_same(pid: int, start_time: str) -> bool:
+    return process_tree.start_time(pid) == start_time
+
+
+def stop_process(
+    pid: int,
+    start_time: str,
+    *,
+    grace: float = STOP_GRACE,
+    sleep: Callable[[float], None] = time.sleep,
+) -> str:
+    """SIGCONT + SIGTERM, `grace` seconds, then SIGKILL: exactly the pid whose start time matches.
+
+    Returns how it ended. Never touches a parent (a tmux session), only this pid.
+    """
+    if not _still_same(pid, start_time):
+        msg = f"pid {pid} is not the process read earlier (it exited or the pid was reused)"
+        raise CcError(msg)
+    os.kill(pid, signal.SIGCONT)
+    os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        if not _still_same(pid, start_time):
+            return "exited after SIGTERM"
+        sleep(0.2)
+    if _still_same(pid, start_time):
+        os.kill(pid, signal.SIGKILL)
+        return f"killed after {grace:g} s"
+    return "exited after SIGTERM"
+
+
+def adopt_session(
+    ctx: Context,
+    target: AdoptTarget,
+    request: NewRequest,
+    *,
+    force: bool = False,
+    grace: float = STOP_GRACE,
+    pacing: Pacing = Pacing(),
+) -> NewResult:
+    """Move an external session into a background one: stop it, then `--bg --resume` its uuid.
+
+    Refused mid-turn (status busy) unless `force`. The directory must still exist before anything
+    is stopped. For a legacy tmux pane only the claude process is signalled; the pane, its shell
+    and the tmux session are left alone (spec §6).
+    """
+    s = target.session
+    if s.state is State.BUSY and not force:
+        msg = f"{s.name or s.pid} is mid-turn (busy); wait, or pass --force to interrupt it"
+        raise CcError(msg)
+    if not s.session_id:
+        msg = f"pid {s.pid} has no session id in `claude agents --json`; cannot resume it"
+        raise CcError(msg)
+    work_dir = Path(s.cwd)
+    if not work_dir.is_dir():
+        msg = f"cannot adopt {s.name or s.pid}: its directory {work_dir} is gone"
+        raise CcError(msg)
+    live_now = read_sessions(ctx, include_all=False)
+    others = {x.name for x in live_now if x.live and x.session_id != s.session_id}
+    name = unique_name(request.name or s.name or default_name(work_dir), others)
+    # The registry snapshot may be minutes old (a confirmation prompt, an earlier adoption): the
+    # turn state is re-read right before anything is signalled.
+    current = next((x for x in live_now if x.session_id == s.session_id), None)
+    if current is not None and current.state is State.BUSY and not force:
+        msg = f"{s.name or s.pid} went mid-turn (busy) meanwhile; wait, or pass --force"
+        raise CcError(msg)
+    ended = stop_process(s.pid or 0, target.start_time, grace=grace, sleep=pacing.sleep)
+    notes = [f"stopped pid {s.pid} ({target.where}): {ended}"]
+    pending = _pending_debug_file(ctx)
+    argv = ("--resume", s.session_id, *_session_argv(ctx, request, name, pending))
+    return _start(
+        ctx,
+        argv,
+        work_dir,
+        name,
+        pending,
+        notes,
+        detach=request.detach,
+        pacing=pacing,
+        session_id=s.session_id,
+    )
+
+
+def legacy_targets(reg: registry.Registry) -> list[AdoptTarget]:
+    """The interactive sessions still in a legacy tmux pane (spec §10 step 5)."""
+    return [t for t in adopt_targets(reg) if t.legacy]
+
+
+def write_manifest(path: Path, entries: list[dict[str, object]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(entries, indent=2) + "\n", encoding="utf-8")
+
+
+def manifest_entry(target: AdoptTarget) -> dict[str, object]:
+    s = target.session
+    return {
+        "where": target.where,
+        "pid": s.pid,
+        "uuid": s.session_id,
+        "name": s.name,
+        "cwd": s.cwd,
+        "busy": s.state is State.BUSY,
+        "result": "pending",
+    }
+
+
+def drain_legacy(
+    ctx: Context,
+    manifest: Path,
+    *,
+    retry: bool = False,
+    force: bool = False,
+    grace: float = STOP_GRACE,
+    pacing: Pacing = Pacing(),
+) -> list[dict[str, object]]:
+    """Adopt every legacy-pane session, one at a time, recording each in the manifest FIRST.
+
+    Mid-turn sessions are skipped (`--retry` later re-reads the manifest and takes the ones still
+    pending). Nothing that is not Claude is touched; the tmux sessions are left to close by hand.
+    """
+    reg = ctx.read()
+    targets = {t.session.session_id: t for t in legacy_targets(reg)}
+    if retry:
+        loaded = json.loads(manifest.read_text(encoding="utf-8"))
+        entries = [e for e in loaded if isinstance(e, dict)] if isinstance(loaded, list) else []
+    else:
+        entries = [manifest_entry(t) for t in targets.values()]
+        write_manifest(manifest, entries)
+    for entry in entries:
+        result = entry.get("result")
+        if isinstance(result, str) and result.startswith("adopted"):
+            continue
+        target = targets.get(str(entry.get("uuid", "")))
+        if target is None:
+            entry["result"] = "skipped: no longer in a legacy pane"
+        elif target.session.state is State.BUSY and not force:
+            entry["result"] = "skipped: busy"
+        else:
+            try:
+                done = adopt_session(
+                    ctx, target, NewRequest(detach=True), force=force, grace=grace, pacing=pacing
+                )
+            except CcError as error:
+                entry["result"] = f"error: {error}"
+            else:
+                entry["result"] = f"adopted {done.session.id} ({done.outcome})"
+        write_manifest(manifest, entries)
+    return entries
+
+
+# --- doctor ---------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Report:
+    """`cc doctor`'s findings: every line, and the ones that are problems."""
+
+    lines: tuple[str, ...]
+    problems: tuple[str, ...]
+
+
+def _claude_version(ctx: Context) -> str:
+    try:
+        return ctx.claude.run("--version", timeout=10.0).stdout.strip() or "(no output)"
+    except SourceUnreadableError as error:
+        return str(error)
+
+
+def _daemon_line() -> tuple[str, bool]:
+    try:
+        lines = process_tree.command_lines()
+    except SourceUnreadableError as error:
+        return f"daemon: {error}", True
+    daemons = [pid for pid, args in lines.items() if "claude" in args and " daemon" in args]
+    if daemons:
+        return f"daemon: running (pid {', '.join(map(str, daemons))})", False
+    return "daemon: not running (it starts with the first `--bg` session)", False
+
+
+def _keepalive_lines(
+    ctx: Context, reg: registry.Registry, read: jobs.JobsRead
+) -> list[tuple[str, bool]]:
+    out: list[tuple[str, bool]] = []
+    for entry in ctx.config.keepalive:
+        live = [s for s in reg.sessions if s.background and s.live and s.name == entry.name]
+        if not live:
+            out.append((f"keepalive {entry.key}: no live session named {entry.name!r}", True))
+            continue
+        s = live[0]
+        pinned = s.id in read.pins or s.session_id in read.pins
+        flags = read.jobs[s.id].respawn_flags if s.id in read.jobs else ()
+        wanted = ("--remote-control", *permission_args(entry.permission))
+        missing = [f for f in wanted if not any(flag.startswith(f) for flag in flags)]
+        line = f"keepalive {entry.key}: {s.id} {s.state.value}, pinned={'yes' if pinned else 'NO'}"
+        if missing:
+            line += f", saved flags lack {' '.join(missing)}"
+        out.append((line, not pinned or bool(missing)))
+    out.append(("supervisor: not built yet (ccs supervise arrives in a later release)", False))
+    return out
+
+
+def _unknown_label(s: Session) -> str:
+    if s.kind not in {"background", "interactive"}:
+        return f"kind={s.kind or '?'}"
+    return s.status or "no status"
+
+
+def doctor(ctx: Context) -> Report:
+    """Versions, the daemon, every source's status, keepalive pins and flags, shadowing, legacy."""
+    lines: list[str] = [f"ccs: {__version__}", f"claude: {_claude_version(ctx)}"]
+    problems: list[str] = []
+
+    def add(line: str, *, problem: bool = False) -> None:
+        lines.append(line)
+        if problem:
+            problems.append(line)
+
+    line, bad = _daemon_line()
+    add(line, problem=bad)
+    reg = ctx.read(include_all=True, with_transcripts=True)
+    for name, status in reg.sources.items():
+        add(f"source {name}: {status}", problem=status.startswith("cannot read"))
+    unknown = sorted({_unknown_label(s) for s in reg.sessions if s.state is State.UNKNOWN})
+    if unknown:
+        add(f"unknown status values seen: {', '.join(unknown)} (mapped to `unknown`)", problem=True)
+    read = jobs.read_jobs(ctx.paths.home)
+    add(
+        f"claude jobs: {read.status}; pins: {', '.join(read.pins) or 'none'}",
+        problem=read.status.startswith("cannot"),
+    )
+    for line, bad in _keepalive_lines(ctx, reg, read):
+        add(line, problem=bad)
+    found = shutil.which("cc")
+    add(f"cc on PATH: {found or 'none'}", problem=bool(found) and found != "/usr/bin/cc")
+    legacy = legacy_targets(reg)
+    add(f"legacy tmux: {len(legacy)} Claude session(s) left in panes", problem=bool(legacy))
+    add(f"config: {ctx.config.path or 'defaults (no file)'}")
+    return Report(lines=tuple(lines), problems=tuple(problems))

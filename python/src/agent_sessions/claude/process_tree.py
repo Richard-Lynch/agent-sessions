@@ -1,0 +1,127 @@
+"""Where an interactive session runs, from the process tree alone (spec §6, D6 amended).
+
+Never from environment variables: VS Code passes `TMUX` and `ITERM_SESSION_ID` down to its
+terminals when it was started from a tmux shell, which is what misled an earlier design. `ps -o
+pid=,ppid=,comm=` exists on macOS and Linux alike; macOS prints `comm` as a full path, so the base
+name decides. A pid's start time (`lstart`) is what lets a destructive action prove it is still
+talking to the process it read.
+"""
+
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+
+from agent_sessions.errors import SourceUnreadableError
+
+PS_TIMEOUT = 5.0
+_PS_COLUMNS = 3  # pid, ppid, comm
+BACKGROUND = "background"
+UNKNOWN_EXTERNAL = "Unknown (external)"
+# Terminal programs, by the base name of their `comm`, in the order the spec names them.
+TERMINALS: tuple[tuple[str, str], ...] = (
+    ("Code Helper", "VS Code (external)"),
+    ("Code", "VS Code (external)"),
+    ("iTerm2", "iTerm (external)"),
+    ("Terminal", "Terminal (external)"),
+    ("ghostty", "ghostty (external)"),
+    ("wezterm-gui", "wezterm (external)"),
+)
+
+
+@dataclass(frozen=True)
+class Process:
+    pid: int
+    ppid: int
+    comm: str  # base name
+
+
+@dataclass(frozen=True)
+class ProcessTable:
+    """A snapshot of every process: pid → (ppid, comm)."""
+
+    processes: dict[int, Process]
+
+    def ancestors(self, pid: int) -> list[Process]:
+        """The pid's parent, grandparent… up to init (never the pid itself; cycles stop it)."""
+        chain: list[Process] = []
+        seen = {pid}
+        current = self.processes.get(pid)
+        while current is not None and current.ppid not in seen and current.ppid in self.processes:
+            seen.add(current.ppid)
+            current = self.processes[current.ppid]
+            chain.append(current)
+        return chain
+
+    def place(self, pid: int, pane_pids: dict[int, str]) -> str:
+        """Spec §6 placement: a legacy tmux pane, a known terminal, or `Unknown (external)`.
+
+        `pane_pids` maps a tmux pane's pid to its server name.
+        """
+        chain = self.ancestors(pid)
+        # The pane's own pid counts too: `exec claude` makes the session the pane's program.
+        for candidate in (pid, *(process.pid for process in chain)):
+            if candidate in pane_pids:
+                return f"tmux:{pane_pids[candidate]} (legacy)"
+        for process in chain:
+            for comm, label in TERMINALS:
+                if process.comm == comm or process.comm.startswith(f"{comm} "):
+                    return label
+        return UNKNOWN_EXTERNAL
+
+
+def parse_ps(text: str) -> ProcessTable:
+    """`ps -ax -o pid=,ppid=,comm=` output; `comm` may hold spaces: it is the rest of the line."""
+    processes: dict[int, Process] = {}
+    for line in text.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) < _PS_COLUMNS or not (parts[0].isdigit() and parts[1].isdigit()):
+            continue
+        pid, ppid, comm = int(parts[0]), int(parts[1]), parts[2].strip()
+        processes[pid] = Process(pid=pid, ppid=ppid, comm=PurePosixPath(comm).name or comm)
+    return ProcessTable(processes)
+
+
+def _ps(*args: str) -> str:
+    exe = shutil.which("ps")
+    if exe is None:
+        msg = "cannot read: no `ps` on PATH"
+        raise SourceUnreadableError(msg)
+    try:
+        done = subprocess.run(
+            [exe, *args], capture_output=True, text=True, timeout=PS_TIMEOUT, check=False
+        )
+    except subprocess.TimeoutExpired as error:
+        msg = f"cannot read: `ps {' '.join(args)}` did not answer in {PS_TIMEOUT:g} s"
+        raise SourceUnreadableError(msg) from error
+    except OSError as error:
+        msg = f"cannot read: `{exe}` could not be run: {error}"
+        raise SourceUnreadableError(msg) from error
+    if done.returncode != 0:
+        msg = f"cannot read: `ps {' '.join(args)}` exited {done.returncode}: {done.stderr.strip()}"
+        raise SourceUnreadableError(msg)
+    return done.stdout
+
+
+def read_process_table() -> ProcessTable:
+    """The live process table."""
+    return parse_ps(_ps("-ax", "-o", "pid=,ppid=,comm="))
+
+
+def start_time(pid: int) -> str | None:
+    """The process's start time as `ps` prints it, or None when there is no such process."""
+    try:
+        text = _ps("-o", "lstart=", "-p", str(pid)).strip()
+    except SourceUnreadableError:
+        return None
+    return text or None
+
+
+def command_lines() -> dict[int, str]:
+    """Each pid's full command line (`ps -o args=`), for `doctor`'s daemon check."""
+    lines: dict[int, str] = {}
+    for line in _ps("-ax", "-o", "pid=,args=").splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == _PS_COLUMNS - 1 and parts[0].isdigit():
+            lines[int(parts[0])] = parts[1].strip()
+    return lines

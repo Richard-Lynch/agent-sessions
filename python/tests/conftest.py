@@ -9,6 +9,8 @@ test calls the real `claude`.
 """
 
 import json
+import os
+import socket
 import stat
 import sys
 from dataclasses import dataclass
@@ -32,6 +34,7 @@ settings.load_profile("standard")
 
 FIXTURES = Path(__file__).parent / "fixtures"
 FAKE_CLAUDE = Path(__file__).parent / "fake_claude.py"
+FAKES = Path(__file__).parent / "fakes"
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -58,20 +61,82 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return path
 
 
+def install_fake(source: Path, bin_dir: Path, name: str) -> Path:
+    """Copy a fake onto `bin_dir` with a shebang naming this interpreter (PATH has no python3)."""
+    exe = bin_dir / name
+    body = source.read_text(encoding="utf-8").split("\n", 1)[1]
+    exe.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return exe
+
+
+@dataclass
+class FakeTools:
+    """Drives the fake `ps`, `tmux` and `fzf` (`tests/fakes/`), all reading `root`."""
+
+    root: Path
+    bin_dir: Path
+    tmux_dir: Path
+
+    def ps_table(self, text: str) -> None:
+        (self.root / "ps_table.txt").write_text(text, encoding="utf-8")
+
+    def ps_args(self, text: str) -> None:
+        (self.root / "ps_args.txt").write_text(text, encoding="utf-8")
+
+    def lstart(self, pid: int, text: str = "Mon  5 Jan 09:00:00 2026\n") -> None:
+        """A fixed start time for a pid (also when CCS_FAKE_PS_REAL=1)."""
+        (self.root / f"lstart-{pid}.txt").write_text(text, encoding="utf-8")
+
+    def gone(self, pid: int) -> None:
+        """`ps -o lstart= -p pid` now says there is no such process."""
+        (self.root / f"gone-{pid}").touch()
+
+    def tmux_server(self, name: str, panes: str = "") -> Path:
+        """A socket named `name` in the tmux directory, answering with `panes`."""
+        self.tmux_dir.mkdir(parents=True, exist_ok=True)
+        path = self.tmux_dir / name
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.bind(str(path))
+        if panes:
+            (self.root / f"tmux_{name}.txt").write_text(panes, encoding="utf-8")
+        return path
+
+    def fzf_picks(self, key: str, line: str) -> None:
+        (self.root / "fzf_out.txt").write_text(f"{key}\n{line}\n", encoding="utf-8")
+
+    def fzf_input(self) -> str:
+        return (self.root / "fzf_in.txt").read_text(encoding="utf-8")
+
+    def remove(self, name: str) -> None:
+        (self.bin_dir / name).unlink()
+
+
 @dataclass
 class FakeClaude:
     """Drives `tests/fake_claude.py`: what it prints, and what it was asked."""
 
     root: Path
     bin_dir: Path
+    tools: FakeTools
 
     def set(self, command: str, **spec: object) -> None:
         """`stdout`, `stderr`, `rc`, `sleep` (and `debug_lines` for `bg`) for one command."""
         (self.root / f"{command}.json").write_text(json.dumps(spec), encoding="utf-8")
 
-    def agents(self, records: list[dict[str, object]] | str, *, include_all: bool = False) -> None:
-        """What `agents --json` (or `--all`) prints: records, or raw text."""
-        name = "agents_all.json" if include_all else "agents.json"
+    def agents(
+        self,
+        records: list[dict[str, object]] | str,
+        *,
+        include_all: bool = False,
+        call: int | None = None,
+    ) -> None:
+        """What `agents --json` (or `--all`) prints: records, or raw text.
+
+        With `call=n` only the n-th call answers this way (the state after a `--bg --resume`).
+        """
+        base = "agents_all" if include_all else "agents"
+        name = f"{base}.{call}.json" if call else f"{base}.json"
         text = records if isinstance(records, str) else json.dumps(records)
         (self.root / name).write_text(text, encoding="utf-8")
 
@@ -110,21 +175,29 @@ def fake_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, home: Path) -> 
     root.mkdir()
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    exe = bin_dir / "claude"
-    # The fake's shebang names this interpreter: the test's PATH has no python3 of its own.
-    body = FAKE_CLAUDE.read_text(encoding="utf-8").split("\n", 1)[1]
-    exe.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
-    exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    install_fake(FAKE_CLAUDE, bin_dir, "claude")
+    tools_dir = tmp_path / "fake-tools"
+    tools_dir.mkdir()
+    for tool in ("ps", "tmux", "fzf"):
+        install_fake(FAKES / f"{tool}.py", bin_dir, tool)
+    (tools_dir / "ps_table.txt").write_text((FIXTURES / "ps_table.txt").read_text())
+    (tools_dir / "ps_args.txt").write_text((FIXTURES / "ps_args.txt").read_text())
     monkeypatch.setenv("CCS_FAKE_CLAUDE_DIR", str(root))
-    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
-    return FakeClaude(root=root, bin_dir=bin_dir)
+    monkeypatch.setenv("CCS_FAKE_TOOLS_DIR", str(tools_dir))
+    # tmux (and cc) resolve the socket directory under TMUX_TMPDIR: the fake servers live there.
+    monkeypatch.setenv("TMUX_TMPDIR", str(tmp_path / "tmux-tmp"))
+    # Only the fakes: the real ps/tmux/fzf must never answer, whatever the host has.
+    monkeypatch.setenv("PATH", str(bin_dir))
+    tools = FakeTools(
+        root=tools_dir, bin_dir=bin_dir, tmux_dir=tmp_path / "tmux-tmp" / f"tmux-{os.getuid()}"
+    )
+    return FakeClaude(root=root, bin_dir=bin_dir, tools=tools)
 
 
 @pytest.fixture
 def ctx(fake_claude: FakeClaude, home: Path) -> core.Context:
     """A core Context over the fake claude and the scratch home."""
-    del fake_claude
-    return core.Context.load(home)
+    return core.Context.load(home, tmux_dir=fake_claude.tools.tmux_dir)
 
 
 def fixture_json(name: str) -> list[dict[str, object]]:
