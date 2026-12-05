@@ -1,0 +1,309 @@
+"""`cc new`: the `claude --bg` call, the debug file, and started / RC pending / RC connected."""
+
+import json
+import threading
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from agent_sessions import core
+from agent_sessions.claude import process
+from agent_sessions.config import config_path
+from agent_sessions.errors import CcError, ClaudeFailedError
+from tests.conftest import FIXTURES, FakeClaude
+
+ID = "0a0a0a0a"
+SID = "00000000-0000-4000-8000-00000000000a"
+LINK = "https://claude.ai/code/session_0000000000000000"
+CONNECTED = [
+    "{ts} [DEBUG] [bridge:repl] handleStateChange state=ready",
+    "{ts} [DEBUG] [bridge:repl] handleStateChange state=connected",
+    "{ts} [DEBUG] CCRClient: Heartbeat sent",
+]
+FAST = core.Pacing(rc_wait=0.3, find_wait=0.3, poll=0.01, sleep=lambda _: None)
+
+
+def record(name: str, **extra: object) -> dict[str, object]:
+    base: dict[str, object] = {
+        "kind": "background",
+        "id": ID,
+        "sessionId": SID,
+        "name": name,
+        "cwd": "/home/user/project",
+        "pid": 1001,
+        "status": "idle",
+        "state": "blocked",
+        "startedAt": 1_700_000_000_000,
+    }
+    return {**base, **extra}
+
+
+@pytest.fixture
+def work(tmp_path: Path) -> Path:
+    path = tmp_path / "work"
+    path.mkdir()
+    return path
+
+
+def arm(fake: FakeClaude, name: str = "t1", *, link: bool = True, connected: bool = True) -> None:
+    """A fake whose `--bg` starts `name` (in `--all` afterwards); RC connected with a link."""
+    fake.set(
+        "bg",
+        stdout=f"backgrounded · {ID} · t1 (idle — send a prompt to start)\nclaude attach {ID}\n",
+        debug_lines=CONNECTED if connected else CONNECTED[:1],
+    )
+    fake.agents([])
+    fake.agents([record(name)], include_all=True)
+    fake.logs(ID, (FIXTURES / "logs_with_link.txt").read_text() if link else "idle\n")
+
+
+def test_detached_session_rc_connected(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    arm(fake_claude)
+    result = core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
+    assert result.outcome == "RC connected"
+    assert result.link == LINK
+    assert result.session.id == ID
+    assert result.attach is None
+    assert result.work_dir == work.resolve()
+    key = work.resolve()
+    assert result.notes == (
+        f"approved {key} in {ctx.paths.trusted_dirs}; trusted {key} for Claude Code",
+    )
+    bg = next(argv for argv in fake_claude.argvs() if argv[0] == "--bg")
+    pending = Path(bg[bg.index("--debug-file") + 1])
+    assert bg[:4] == ["--bg", "--remote-control=t1", "--name", "t1"]
+    assert pending.parent == ctx.paths.log_dir
+    assert pending.name.startswith("pending-")
+    # The debug file is renamed to <id>.debug.log and the saved path keeps pointing at it.
+    assert result.debug_log == ctx.paths.debug_log(ID)
+    assert result.debug_log.is_file()
+    assert pending.is_symlink()
+    assert pending.resolve() == result.debug_log
+    started = json.loads(ctx.paths.started_file.read_text())
+    assert started[0]["id"] == ID
+    assert started[0]["session_id"] == SID
+    bg_call = fake_claude.bg_call()
+    assert bg_call["cwd"] == str(work.resolve())
+
+
+def test_child_environment_drops_the_callers_session_identity(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "parent")
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/home/user/.claude")  # not an identity: kept
+    arm(fake_claude)
+    core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
+    bg_call = fake_claude.bg_call()
+    assert bg_call["claude_env"] == ["CLAUDE_CONFIG_DIR"]
+
+
+def test_attached_session_returns_the_attach_argv(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    arm(fake_claude)
+    result = core.new_session(ctx, core.NewRequest(dir=str(work), name="t1"), FAST)
+    assert result.attach == [str(ctx.claude.exe), "attach", ID]
+
+
+def test_rc_pending_without_a_connected_line(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    arm(fake_claude, connected=False)
+    result = core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
+    assert result.outcome == "RC pending"
+    assert result.link == LINK
+    assert result.notes[-1] == "link printed, no `state=connected` in the debug log yet"
+
+
+def test_rc_pending_without_a_link(ctx: core.Context, fake_claude: FakeClaude, work: Path) -> None:
+    arm(fake_claude, link=False)
+    result = core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
+    assert result.outcome == "RC pending"
+    assert result.link is None
+    assert result.notes[-1] == "bridge connected, no link in `claude logs` yet"
+
+
+def test_rc_pending_when_logs_cannot_be_read(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    arm(fake_claude)
+    fake_claude.set("logs_cmd", rc=1, stderr="gone")
+    result = core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
+    assert result.outcome == "RC pending"
+    assert any(note.startswith("claude logs: `claude logs") for note in result.notes)
+
+
+def test_claude_refusing_to_start_is_loud(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    fake_claude.set("bg", rc=1, stderr="Workspace not trusted. Run `claude` in it once.")
+    with pytest.raises(ClaudeFailedError, match="exited 1: Workspace not trusted"):
+        core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
+    assert not ctx.paths.started_file.exists()
+
+
+def test_no_id_printed_and_no_record_by_name(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    fake_claude.set("bg", stdout="ok\n")
+    fake_claude.agents([], include_all=True)
+    with pytest.raises(CcError, match="no session 't1' appeared; it printed: ok"):
+        core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
+
+
+def test_a_printed_id_is_never_overridden_by_a_namesake(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    arm(fake_claude)
+    # A concurrent launch picked the same name and shows up live first; ours is the printed id.
+    other = record("t1", id="0b0b0b0b", sessionId="00000000-0000-4000-8000-00000000000b")
+    fake_claude.agents([other, record("t1")], include_all=True)
+    result = core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
+    assert result.session.id == ID
+
+
+def test_connected_then_torn_down_is_pending(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    arm(fake_claude)
+    fake_claude.set(
+        "bg",
+        stdout=f"backgrounded · {ID} · t1 (idle)\n",
+        debug_lines=[*CONNECTED, "{ts} [DEBUG] [remote-bridge] Torn down"],
+    )
+    result = core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
+    assert result.outcome == "RC pending"
+    assert result.notes[-1] == "bridge connected then went torn_down; not reporting connected"
+
+
+def test_started_file_survives_concurrent_appends(ctx: core.Context) -> None:
+    session = core.parse_agents(json.dumps([record("t1")]))[0]
+    threads = [
+        threading.Thread(target=core._record_started, args=(ctx.paths, session)) for _ in range(8)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(json.loads(ctx.paths.started_file.read_text())) == 8
+    assert not ctx.paths.started_file.with_suffix(".tmp").exists()
+
+
+def test_record_found_by_name_when_no_id_is_printed(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    arm(fake_claude)
+    fake_claude.set("bg", stdout=f"started {ID}\n", debug_lines=CONNECTED)  # no backgrounded line
+    result = core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
+    assert result.session.id == ID
+
+
+def test_a_session_that_dies_at_once_is_an_error_with_its_output(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    fake_claude.set(
+        "bg",
+        stdout="Starting background service\u2026\n"
+        f"backgrounded · {ID} · t1 (idle — send a prompt to start)\nclaude attach {ID}\n",
+    )
+    fake_claude.agents([record("t1", state="failed", pid=None, status=None)], include_all=True)
+    fake_claude.logs(ID, "Error: no API key\n")
+    with pytest.raises(CcError, match=r"is failed right after starting\nError: no API key"):
+        core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
+
+
+def test_untrusted_dir_without_trust_is_refused_before_claude_runs(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    with pytest.raises(CcError, match="isn't a trusted folder"):
+        core.new_session(ctx, core.NewRequest(dir=str(work), detach=True, trust=False), FAST)
+    assert fake_claude.argvs() == []
+
+
+def test_reserved_passthrough_is_refused_before_claude_runs(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    request = core.NewRequest(dir=str(work), detach=True, extra=("--resume", "x"))
+    with pytest.raises(CcError, match="--resume is set by cc itself"):
+        core.new_session(ctx, request, FAST)
+    assert [argv[0] for argv in fake_claude.argvs()] == ["agents"]  # only the name check ran
+
+
+def test_name_collides_with_a_live_session(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    arm(fake_claude, "t1-2")
+    fake_claude.agents([record("t1", id="0b0b0b0b")])
+    result = core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
+    assert result.session.name == "t1-2"
+    bg = next(argv for argv in fake_claude.argvs() if argv[0] == "--bg")
+    assert bg[1:4] == ["--remote-control=t1-2", "--name", "t1-2"]
+
+
+def test_config_defaults_apply_and_flags_override(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path, home: Path
+) -> None:
+    config_path(home).parent.mkdir(parents=True)
+    config_path(home).write_text('[new]\npermission = "danger"\nmodel = "opus"\neffort = "high"\n')
+    ctx = core.Context.load(home)
+    arm(fake_claude)
+    request = core.NewRequest(dir=str(work), name="t1", detach=True, model="sonnet", prompt="hi")
+    core.new_session(ctx, request, FAST)
+    bg = next(argv for argv in fake_claude.argvs() if argv[0] == "--bg")
+    assert "--dangerously-skip-permissions" in bg
+    assert bg[bg.index("--model") + 1] == "sonnet"
+    assert bg[bg.index("--effort") + 1] == "high"
+    assert bg[-2:] == ["--", "hi"]
+
+
+def test_detached_default_dir_and_default_name(
+    ctx: core.Context, fake_claude: FakeClaude, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    arm(fake_claude, home.name + "-0000")
+    monkeypatch.setattr(core, "default_name", lambda work_dir: f"{work_dir.name}-0000")
+    result = core.new_session(ctx, core.NewRequest(detach=True), FAST)
+    assert result.work_dir == home.resolve()
+    assert result.session.name == f"{home.name}-0000"
+
+
+def test_default_name_and_unique_name() -> None:
+    at = datetime(2026, 1, 2, 9, 7, tzinfo=UTC)
+    assert core.default_name(Path("/home/user/widgets"), at) == "widgets-0907"
+    assert core.default_name(Path("/"), at) == "session-0907"
+    assert core.unique_name("t1", set()) == "t1"
+    assert core.unique_name("t1", {"t1", "t1-2"}) == "t1-3"
+
+
+def test_settle_debug_log_when_claude_has_not_written_yet(tmp_path: Path) -> None:
+    pending, final = tmp_path / "pending-x.debug.log", tmp_path / "0a0a0a0a.debug.log"
+    core._settle_debug_log(pending, final)
+    assert final.is_file()
+    assert pending.is_symlink()
+    assert pending.resolve() == final
+    # Running it again (a retry) leaves the same shape.
+    core._settle_debug_log(pending, final)
+    assert pending.resolve() == final
+
+
+def test_started_file_accumulates_and_tolerates_junk(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    ctx.paths.started_file.parent.mkdir(parents=True)
+    ctx.paths.started_file.write_text("{}")
+    arm(fake_claude)
+    core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
+    core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
+    assert len(json.loads(ctx.paths.started_file.read_text())) == 2
+
+
+def test_start_timeout_is_unreadable(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude.set("bg", sleep=5)
+    monkeypatch.setattr(process, "START_TIMEOUT", 0.2)
+    with pytest.raises(CcError, match=r"did not answer in 0\.2 s"):
+        core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)

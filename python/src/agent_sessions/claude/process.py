@@ -1,0 +1,128 @@
+"""Running the `claude` CLI: one place for the executable, the environment and the timeouts.
+
+Every call has a timeout (spec §3 rule 4): a `claude` that does not answer is reported as
+unreadable, never waited on forever and never shown as "no sessions". Nothing here parses output;
+that is `state.py` and `debug_log.py`.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from agent_sessions.errors import ClaudeFailedError, SourceUnreadableError
+
+# Timeouts in seconds. `--bg` returns in under a second once the daemon is up; starting the daemon
+# itself is what the margin is for.
+AGENTS_TIMEOUT = 10.0
+LOGS_TIMEOUT = 10.0
+STOP_TIMEOUT = 30.0
+START_TIMEOUT = 60.0
+
+# Variables that identify the *calling* Claude Code session. A child that inherits them believes it
+# is nested inside the parent and can attach to the wrong Remote Control bridge or messaging socket
+# (ported from new_session.py).
+_SESSION_ENV = re.compile(
+    r"^(CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT"
+    r"|CLAUDE_CODE_(ENTRYPOINT|EXECPATH|SESSION_\w+|SESSION|BRIDGE_\w+|MESSAGING_\w+|CHILD_SESSION))$"
+)
+
+
+def clean_env() -> dict[str, str]:
+    """This process's environment without the variables that name a Claude session."""
+    environ = os.environ  # ruff: ignore[banned-api] the child's environment is this one, filtered
+    return {key: value for key, value in environ.items() if not _SESSION_ENV.match(key)}
+
+
+@dataclass(frozen=True)
+class Output:
+    """What a finished `claude` call left behind."""
+
+    argv: tuple[str, ...]
+    returncode: int
+    stdout: str
+    stderr: str
+
+    def detail(self) -> str:
+        """stderr, else stdout, trimmed, for an error message."""
+        return (self.stderr.strip() or self.stdout.strip())[-2000:]
+
+
+def find_claude() -> Path:
+    """The `claude` executable on PATH."""
+    found = shutil.which("claude")
+    if found is None:
+        msg = "cannot read: no `claude` executable on PATH"
+        raise SourceUnreadableError(msg)
+    return Path(found)
+
+
+@dataclass(frozen=True)
+class Claude:
+    """The `claude` CLI at one path. Methods map one-to-one onto its subcommands."""
+
+    exe: Path
+
+    @classmethod
+    def on_path(cls) -> "Claude":
+        return cls(find_claude())
+
+    def run(self, *args: str, timeout: float, cwd: Path | None = None) -> Output:
+        """Run `claude <args>` to completion; a timeout or an unrunnable binary is unreadable."""
+        argv = (str(self.exe), *args)
+        try:
+            done = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                cwd=cwd,
+                env=clean_env(),
+                check=False,
+                stdin=subprocess.DEVNULL,
+            )
+        except subprocess.TimeoutExpired as error:
+            msg = f"cannot read: `claude {' '.join(args[:2])}` did not answer in {timeout:g} s"
+            raise SourceUnreadableError(msg) from error
+        except OSError as error:
+            msg = f"cannot read: `{self.exe}` could not be run: {error}"
+            raise SourceUnreadableError(msg) from error
+        return Output(argv, done.returncode, done.stdout, done.stderr)
+
+    def checked(self, *args: str, timeout: float, cwd: Path | None = None) -> Output:
+        """`run`, and a non-zero exit is `ClaudeFailed` with claude's own words."""
+        output = self.run(*args, timeout=timeout, cwd=cwd)
+        if output.returncode != 0:
+            msg = (
+                f"`claude {' '.join(args)}` exited {output.returncode}: "
+                f"{output.detail() or '(no output)'}"
+            )
+            raise ClaudeFailedError(msg)
+        return output
+
+    def agents_json(self, *, include_all: bool) -> str:
+        """The raw text of `claude agents --json [--all]`."""
+        args = ("agents", "--json", "--all") if include_all else ("agents", "--json")
+        return self.checked(*args, timeout=AGENTS_TIMEOUT).stdout
+
+    def logs(self, session_id: str) -> str:
+        """A background session's recent terminal output (`claude logs <id>`)."""
+        return self.checked("logs", session_id, timeout=LOGS_TIMEOUT).stdout
+
+    def stop(self, session_id: str) -> Output:
+        """`claude stop <id>`: the conversation is kept."""
+        return self.checked("stop", session_id, timeout=STOP_TIMEOUT)
+
+    def start_background(self, args: tuple[str, ...], cwd: Path) -> Output:
+        """`claude --bg <args>` in `cwd`; claude prints the new session's id."""
+        return self.checked("--bg", *args, timeout=START_TIMEOUT, cwd=cwd)
+
+    def attach_argv(self, session_id: str) -> list[str]:
+        """What to exec for `claude attach <id>` (interactive: the caller execs it)."""
+        return [str(self.exe), "attach", session_id]
+
+    def passthrough_argv(self, args: tuple[str, ...]) -> list[str]:
+        """What to exec for `cc claude ARGS…`."""
+        return [str(self.exe), *args]

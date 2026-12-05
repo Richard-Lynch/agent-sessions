@@ -3,3 +3,12 @@
 # exceptions under `[lint.extend-per-file-ignores]`; never `select`, `per-file-ignores` or
 # `banned-api` here, which would replace the base's lists instead of adding to them.
 extend = "ruff.base.toml"
+
+[lint]
+ignore = [
+  # cc exists to run the `claude` CLI (and `git`/`gh` to fetch a repo): every subprocess call is
+  # built here from a resolved executable and the user's own arguments, with a timeout. The rule
+  # would need a suppression on each of them, saying the same thing.
+  "S603", # subprocess-without-shell-equals-true
+  "S606", # start-process-with-no-shell: `cc attach` / `cc claude` exec claude by design
+]

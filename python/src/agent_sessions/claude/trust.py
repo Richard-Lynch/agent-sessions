@@ -1,0 +1,184 @@
+"""Workspace trust: a background session refuses an untrusted directory, so cc grants it first.
+
+Ported from the session launcher's `trust.py`. Approval is a file outside every repo,
+`~/.config/cc/trusted-dirs` (one absolute path or glob per line, `~` expanded, `#` comments): a
+marker inside a repo would let any cloned repo approve itself. `cc new --trust` appends the folder
+(asking for a session there is the approval). For an approved folder cc sets the documented
+`projects["<path>"].hasTrustDialogAccepted = true` in `~/.claude.json`, where `<path>` is the repo
+root, or the folder itself outside a repo.
+"""
+
+import fnmatch
+import json
+import os
+import subprocess
+import tempfile
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+from agent_sessions.config import Paths, expand
+from agent_sessions.errors import CcError
+
+GIT_TIMEOUT = 10.0
+GRANT_ATTEMPTS = 3
+GRANT_SETTLE = 0.5  # seconds: a running session may rewrite ~/.claude.json concurrently
+
+
+def _git(path: Path, *args: str) -> str | None:
+    """Stdout of `git -C path args`, `None` when git says no (or is absent)."""
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(path), *args],  # ruff: ignore[start-process-with-partial-path] git's own PATH lookup is what we want
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def trust_key(path: Path) -> Path:
+    """The path Claude records trust under: the git repo root, else the folder."""
+    top = _git(path, "rev-parse", "--show-toplevel")
+    return Path(top).resolve() if top else path.resolve()
+
+
+def is_repo(path: Path) -> bool:
+    return _git(path, "rev-parse", "--git-dir") is not None
+
+
+def approved_patterns(paths: Paths) -> list[str]:
+    """The trusted-dirs file's patterns, `~` expanded against the same home."""
+    try:
+        lines = paths.trusted_dirs.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+    patterns: list[str] = []
+    for raw in lines:
+        line = raw.split("#", 1)[0].strip()
+        if line:
+            patterns.append(str(expand(line, paths.home)).rstrip("/") or "/")
+    return patterns
+
+
+def _matches(key: Path, pattern: str) -> bool:
+    # Segment by segment, like a shell glob: fnmatch alone lets "*" cross "/", so "~/code/*" would
+    # also approve "~/code/a/vendor/b".
+    k, p = key.parts, Path(pattern).parts
+    return len(k) == len(p) and all(fnmatch.fnmatchcase(a, b) for a, b in zip(k, p, strict=True))
+
+
+def is_approved(key: Path, paths: Paths) -> bool:
+    return any(_matches(key, pattern) for pattern in approved_patterns(paths))
+
+
+def approve(key: Path, paths: Paths) -> bool:
+    """Record `key` in the approvals file. False when it was already covered."""
+    if is_approved(key, paths):
+        return False
+    file = paths.trusted_dirs
+    file.parent.mkdir(parents=True, exist_ok=True)
+    header = (
+        ""
+        if file.exists()
+        else "# Folders cc may trust for Claude Code (one path or glob per line).\n"
+    )
+    today = datetime.now(tz=UTC).date()
+    with file.open("a", encoding="utf-8") as out:
+        out.write(f"{header}{key}  # approved {today} via cc new --trust\n")
+    return True
+
+
+def _projects(paths: Paths) -> dict[str, object]:
+    try:
+        data = json.loads(paths.claude_json.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return {}
+    projects = data.get("projects", {}) if isinstance(data, dict) else {}
+    return projects if isinstance(projects, dict) else {}
+
+
+def _accepted(entry: object) -> bool:
+    return isinstance(entry, dict) and bool(entry.get("hasTrustDialogAccepted"))
+
+
+def is_trusted(key: Path, paths: Paths, *, in_repo: bool = True) -> bool:
+    """Would Claude open `key` without the trust prompt?
+
+    An explicit entry decides (an explicit false overrides a trusted parent). Outside a repo, trust
+    also inherits from the nearest ancestor with an entry; a git repo needs its own.
+    """
+    projects = _projects(paths)
+    if str(key) in projects:
+        return _accepted(projects[str(key)])
+    if in_repo:
+        return False
+    for parent in key.parents:
+        if str(parent) in projects:
+            return _accepted(projects[str(parent)])
+    return False
+
+
+def grant(key: Path, paths: Paths, *, attempts: int = GRANT_ATTEMPTS) -> None:
+    """Set hasTrustDialogAccepted for `key`, preserving everything else in ~/.claude.json.
+
+    Running sessions rewrite the file too, so write atomically from a fresh read and re-check
+    afterwards; retry if a concurrent write dropped it.
+    """
+    path = paths.claude_json
+    for _ in range(attempts):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            data = {}
+        if not isinstance(data, dict):
+            msg = f"{path} is not a JSON object; not touching it"
+            raise CcError(msg)
+        projects = data.setdefault("projects", {})
+        if not isinstance(projects, dict):
+            msg = f"{path}: 'projects' is not an object; not touching it"
+            raise CcError(msg)
+        entry = projects.setdefault(str(key), {})
+        if not isinstance(entry, dict):
+            msg = f"{path}: projects[{str(key)!r}] is not an object; not touching it"
+            raise CcError(msg)
+        entry["hasTrustDialogAccepted"] = True
+        mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".claude.json.")
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump(data, out, indent=2)
+        Path(tmp).chmod(mode)
+        Path(tmp).replace(path)
+        time.sleep(GRANT_SETTLE)
+        if is_trusted(key, paths):
+            return
+    msg = f"couldn't record trust for {key} in {path} (concurrent writes?)"
+    raise CcError(msg)
+
+
+def ensure_trusted(work_dir: Path, paths: Paths, *, approve_now: bool) -> str | None:
+    """Make sure Claude will open `work_dir` without its trust prompt, or stop here.
+
+    Returns a one-line note of what was done (approved and/or trusted), or None when nothing was
+    needed. With `approve_now` (the user asked for this session, which is the approval) the folder
+    is recorded in the trusted-dirs file first; otherwise it must already be listed there.
+    """
+    key = trust_key(work_dir)
+    if is_trusted(key, paths, in_repo=is_repo(work_dir)):
+        return None
+    notes: list[str] = []
+    if approve_now and approve(key, paths):
+        notes.append(f"approved {key} in {paths.trusted_dirs}")
+    if not is_approved(key, paths):
+        msg = (
+            f"{key} isn't a trusted folder, so `claude --bg` would refuse it (and an interactive "
+            f"session would wait at the trust prompt). Re-run with --trust, or add it to "
+            f"{paths.trusted_dirs}"
+        )
+        raise CcError(msg)
+    grant(key, paths)
+    notes.append(f"trusted {key} for Claude Code")
+    return "; ".join(notes)
