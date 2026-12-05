@@ -9,6 +9,12 @@
   "initializeCommand": "python3 tools/dev.py env",
   "shutdownAction": "stopCompose",
   "remoteUser": "dev",
+  // The host's docker daemon (socket + CLI), for `make smoke`, in every repo (D139): the
+  // devcontainer CLI builds a featureless image from a Dockerfile under /tmp with no build context
+  // for it, which compose's bake refuses on GitHub's runners (an fs.read entitlement).
+  "features": {
+    "ghcr.io/devcontainers/features/docker-outside-of-docker:1": { "moby": false }
+  },
   "postCreateCommand": "make setup",
   "customizations": {
     "vscode": {

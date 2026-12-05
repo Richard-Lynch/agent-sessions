@@ -40,12 +40,17 @@ ROOT = Path(__file__).resolve().parents[1]
 DEVCONTAINER_CLI_VERSION = "0.91.0"
 # What the dev container is built from: a change to any of these rebuilds it (S1).
 HASHED = (".devcontainer/**/*", "compose.yaml", "*/services.yaml")
-# Container ports the dev servers listen on; Docker assigns the host side (no fixed host ports).
-DEV_PORTS = {"8000": "app (REST /api, /docs, MCP /mcp)", "8001": "docs"}
+# Container ports the dev servers listen on, in any of this checkout's services; Docker assigns
+# the host side (no fixed host ports).
+DEV_PORTS = {
+    "8000": "app (REST /api, /docs, MCP /mcp)",
+    "8001": "docs",
+    "5173": "web (Vite; /api and /mcp proxied to the app)",
+}
 # Images built for a checkout outside compose (the smoke test's) carry this label, valued with the
 # checkout's path, so `clean` finds them.
 CHECKOUT_LABEL = "template-core.checkout"
-SHARED_VOLUMES = ("uv-cache",)
+SHARED_VOLUMES = ("uv-cache", "pnpm-store")
 # `dev.py mcp`: the app's dev server, started in the devcontainer if it is not answering.
 APP_URL = "http://127.0.0.1:8000"
 # `dk` on the host (`make repo-check|apply`: an admin gh token never enters the container, OD-9),
@@ -235,7 +240,7 @@ def clean() -> None:
 
     Its compose project (containers, network, its volumes, the images it built) and the images
     the devcontainer CLI layered on them, plus images labelled for this checkout. Shared caches (the
-    uv-cache volume, the build cache) stay.
+    uv-cache and pnpm-store volumes, the build cache) stay.
     """
     env()
     images: set[str] = set()
@@ -266,15 +271,18 @@ def clean() -> None:
 
 
 def urls() -> None:
-    """Print where each published dev port is reachable on the host."""
-    cid = os.environ.get("HOSTNAME") if in_devcontainer() else container_id()
-    if not cid:
+    """Print where each published dev port of this checkout's services is reachable on the host."""
+    project = os.environ.get("CHECKOUT_ID", "") if in_devcontainer() else project_name()
+    label = f"label=com.docker.compose.project={project}"
+    ids = capture("docker", "ps", "--quiet", "--filter", label).split()
+    if not ids:
         msg = "the devcontainer is not running: `make up`"
         raise DevError(msg)
-    published = json.loads(capture("docker", "inspect", cid))[0]["NetworkSettings"]["Ports"] or {}
+    services = json.loads(capture("docker", "inspect", *ids))
     for port, what in DEV_PORTS.items():
-        for binding in published.get(f"{port}/tcp") or []:
-            print(f"{what}: http://{binding['HostIp'] or '127.0.0.1'}:{binding['HostPort']}")
+        for service in services:
+            for binding in (service["NetworkSettings"]["Ports"] or {}).get(f"{port}/tcp") or []:
+                print(f"{what}: http://{binding['HostIp'] or '127.0.0.1'}:{binding['HostPort']}")
 
 
 def quietly(*command: str) -> bool:

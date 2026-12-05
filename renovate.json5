@@ -10,6 +10,7 @@
   // is never a substring of another path, which leaves only the exact match.
   ignorePaths: [
     "[.]devcontainer/Dockerfile",
+    "[.]devcontainer/devcontainer-lock.json",
     "[.]devcontainer/devcontainer.json",
     "[.]github/workflows/core.yml",
     "[.]github/workflows/drift.yml",
