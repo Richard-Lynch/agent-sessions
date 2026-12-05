@@ -1,5 +1,5 @@
 # Changes here will be overwritten by Copier; NEVER EDIT MANUALLY
-_commit: v2.0.3
+_commit: v2.0.4
 _src_path: gh:Richard-Lynch/template-core
 description: Run, list, attach to and supervise Claude Code sessions
 features: []
