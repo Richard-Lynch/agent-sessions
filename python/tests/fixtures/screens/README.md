@@ -1,0 +1,11 @@
+# Screen fixtures
+
+`real_*.bin` are raw pty recordings of Claude Code 2.1.311 (`claude attach` on a 120x40 pty, taken
+2026-12-04 from throwaway background sessions that were stopped and removed afterwards), with the
+session name, the project directory and the Remote Control link's token replaced
+(`demo-recording`, `proj`, zeros). Play them through `agent_sessions.claude.screen` to get the rows
+the view parser reads. Placeholder and suggestion text is drawn faint (SGR 2), which is what tells
+it from typed text; a permission prompt replaces the prompt line entirely.
+
+The `.txt` files are synthetic: `queued.txt` guesses the shape of a mid-turn screen with a queued
+message (not recorded yet), `garbage.txt` is a screen with no prompt at all.

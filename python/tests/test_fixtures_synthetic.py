@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 TESTS = Path(__file__).parent
-SYNTHETIC_LINK_TOKEN = "session_0000000000000000"  # ruff: ignore[hardcoded-password-string] a placeholder, not a secret
+SYNTHETIC_TOKEN = re.compile(r"\Asession_0+\Z")  # all zeros: a placeholder, never a real token
 SYNTHETIC_UUID = re.compile(r"\A00000000-0000-4000-8000-[0-9a-f]{12}\Z")
 UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
@@ -27,7 +27,7 @@ def files() -> list[Path]:
 @pytest.mark.parametrize("path", files(), ids=lambda p: str(p.relative_to(TESTS)))
 def test_fixture_holds_nothing_real(path: Path) -> None:
     text = path.read_text(encoding="utf-8", errors="replace")
-    real_tokens = {t for t in SESSION_TOKEN.findall(text) if t != SYNTHETIC_LINK_TOKEN}
+    real_tokens = {t for t in SESSION_TOKEN.findall(text) if not SYNTHETIC_TOKEN.match(t)}
     assert not real_tokens, f"{path}: Remote Control tokens {sorted(real_tokens)}"
     assert not CSE.findall(text), f"{path}: cse_ ids"
     assert MAC_HOME not in text, f"{path}: a macOS home path"

@@ -38,3 +38,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [Sem
   `claude logs`); `--plain` keeps the table.
 - `ccs doctor`: versions, the daemon, each source's status, unknown status values, keepalive
   pins and saved flags, a `cc` shadowing `/usr/bin/cc`, Claude sessions left in legacy panes.
+- `ccs peek NAME [-n 40] [--raw] [--json]`: the session's screen from `claude logs`, rendered
+  through pyte, with the parsed view. A `Couldn't read logs …` answer (claude exits 0 for it) is
+  an error, never a blank screen.
+- The view parser v1 (`agent_sessions/claude/view.py`): the input box and whether it is empty,
+  an idle prompt, a turn in progress, a permission prompt, shell mode; anything else is
+  `unrecognised` and refuses every action that types.
+- `ccs send NAME [MSG] [--wait-idle SECS] [--as LABEL] [--no-enter] [--force]`: the gate (idle or
+  busy only; waiting, shell, stopped and unknown refused with the reason; keepalive sessions and
+  sessions with another terminal attached refused unless `--force`), then a private `claude
+  attach` pty: wait for a recognised prompt, require an EMPTY input box (never cleared), type as
+  a bracketed paste, Enter, confirm (input empty again and the status busy, or the text shown as
+  queued), Ctrl+Z. Exit 3 when typed but not confirmed.
+- `ccs rename NAME NEW`: `/rename NEW` through the send gate; refused for keepalive sessions.
+- MCP: `peek` and `send_message` (no wait, no force).

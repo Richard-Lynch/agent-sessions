@@ -15,11 +15,14 @@ attach; `-d` to leave it detached), `ccs attach`, `ccs stop`, `ccs resume` (bare
 `--fork` for a copy), `ccs adopt` (move a session running in VS Code, a plain tab or a legacy tmux
 pane into a background session; `--all-legacy --manifest` drains them), `ccs list` (an fzf
 picker on a terminal; `--plain`/`--json`/`--all`, with interactive sessions placed by process
-ancestry and stopped transcripts joined in), `ccs doctor`, `ccs claude …` (passthrough), shell
-completion of live session names, and `ccs mcp` with `version` and `list_sessions`. Preferences
-live in `~/.config/cc/config.toml` (the package's own defaults are generic: the cwd, `~`, claude's
-permission mode). Still to come: `peek`, `send`, `rename`, the keepalive supervisor and the
-remaining MCP tools. macOS first; it needs Claude Code 2.1.311 or later.
+ancestry and stopped transcripts joined in), `ccs doctor`, `ccs peek` (the screen from `claude logs`, rendered), `ccs send` (a message typed
+through a private `claude attach` pty into an EMPTY input box, confirmed, then detached; refused on
+a permission prompt, in shell mode, on a stopped or unknown session, on a keepalive session or when
+another terminal is attached), `ccs rename`, `ccs claude …` (passthrough), shell completion of live
+session names, and `ccs mcp` with `version`, `list_sessions`, `peek` and `send_message`.
+Preferences live in `~/.config/cc/config.toml` (the package's own defaults are generic: the cwd,
+`~`, claude's permission mode). Still to come: the keepalive supervisor (`heal`, `restart`,
+`keep`) and the remaining MCP tools. macOS first; it needs Claude Code 2.1.311 or later.
 
 Generated from [template-core](https://github.com/Richard-Lynch/template-core):
 `.copier-answers.yml` records the version and answers; Renovate opens a PR for each template release

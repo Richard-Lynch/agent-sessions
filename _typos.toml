@@ -6,3 +6,7 @@
 # Identifiers from pydantic-core that typos reads as misspellings (friction #13).
 [default.extend-words]
 ser = "ser" # pydantic-core's `ser_json_*` settings, `SerializerFunctionWrapHandler`
+
+# Raw pty recordings of Claude Code screens: escape sequences butt against words there.
+[files]
+extend-exclude = ["python/tests/fixtures/screens/*.bin"]

@@ -16,7 +16,7 @@ from agent_sessions import cli, core
 from agent_sessions.cli import app, rewrite_argv
 from agent_sessions.config import config_path
 from agent_sessions.mcp_server import server
-from tests.conftest import FIXTURES, FakeClaude, fixture_json
+from tests.conftest import FIXTURES, FakeClaude, fixture_json, screen_fixture
 
 runner = CliRunner()
 ID = "0a0a0a0a"
@@ -605,3 +605,115 @@ def test_picker_reports_unreadable_sources_first(
     result = runner.invoke(app, ["list"])
     assert "(tmux:hung) cannot read" in result.output
     assert f"stopped demo ({ID})" in result.output
+
+
+# --- peek, send, rename (PR 3) --------------------------------------------------------------------
+
+
+@pytest.fixture
+def fast_send(monkeypatch: pytest.MonkeyPatch) -> None:
+    pacing = core.Pacing(poll=0.01, sleep=lambda _: None, attach_wait=5.0, confirm_wait=3.0)
+    original_send, original_rename = core.send_message, core.rename_session
+    monkeypatch.setattr(
+        core,
+        "send_message",
+        lambda ctx, ref, request, _p=None, expect=None: original_send(
+            ctx, ref, request, pacing, expect=expect
+        ),
+    )
+    monkeypatch.setattr(
+        core,
+        "rename_session",
+        lambda ctx, ref, new, _p=None: original_rename(ctx, ref, new, pacing),
+    )
+
+
+def test_peek_plain_raw_and_json(fake_claude: FakeClaude) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.logs(
+        ID, "\x1b[1mhello\x1b[0m\r\n" + screen_fixture("real_idle").read_bytes().decode()
+    )
+    plain = runner.invoke(app, ["peek", "demo", "-n", "2"])
+    assert plain.exit_code == 0, plain.output
+    assert plain.output.splitlines()[-1].strip().startswith("--")  # the status line (vim mode)
+    assert len(plain.output.splitlines()) == 2
+    raw = runner.invoke(app, ["peek", "demo", "--raw"])
+    assert raw.output.startswith("\x1b[1mhello")
+    data = json.loads(runner.invoke(app, ["peek", "demo", "--json"]).output)
+    assert data["view"]["kind"] == "idle prompt"
+    assert data["view"]["input_empty"] is True
+
+
+def test_peek_unreadable_is_exit_1(fake_claude: FakeClaude) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.logs(ID, f"Couldn't read logs for {ID} — connect ENOENT control.sock\n")
+    result = runner.invoke(app, ["peek", "demo"])
+    assert result.exit_code == 1
+    assert "error: `claude logs 0a0a0a0a`: Couldn't read logs" in result.output
+
+
+def test_send_from_argument_and_stdin(fake_claude: FakeClaude, fast_send: None) -> None:
+    del fast_send
+    fake_claude.agents([{**fixture_json("agents_live.json")[0]}], call=1)
+    fake_claude.agents([{**fixture_json("agents_live.json")[0], "status": "busy"}])
+    fake_claude.screen(ID, "real_idle", after="real_midturn_bash")
+    result = runner.invoke(app, ["send", "demo", "run the tests", "--as", "ops"])
+    assert result.exit_code == 0, result.output
+    assert result.output == f"delivered to demo ({ID}): input empty + busy\n"
+    assert b"[ops] run the tests" in fake_claude.typed()
+    fake_claude.agents([{**fixture_json("agents_live.json")[0]}], call=3)
+    piped = runner.invoke(app, ["send", "demo"], input="from a pipe\n")
+    assert piped.exit_code == 0, piped.output
+    assert b"\x1b[200~from a pipe\x1b[201~" in fake_claude.typed()
+
+
+def test_send_nothing_is_a_usage_error(fake_claude: FakeClaude) -> None:
+    del fake_claude
+    result = runner.invoke(app, ["send", "demo"], input="   \n")
+    assert result.exit_code == 2
+    assert "nothing to send" in result.output
+
+
+def test_send_refused_and_not_confirmed_exit_codes(
+    fake_claude: FakeClaude, fast_send: None
+) -> None:
+    del fast_send
+    fake_claude.agents(fixture_json("agents_live.json"))
+    refused = runner.invoke(app, ["send", "shell-one", "x"])
+    assert refused.exit_code == 1
+    assert "error: not sending to shell-one: it is in shell (!) mode" in refused.output
+    fake_claude.screen(ID, "real_idle")  # Enter changes nothing and the status stays idle
+    unconfirmed = runner.invoke(app, ["send", "demo", "x"])
+    assert unconfirmed.exit_code == 3
+    assert unconfirmed.output.startswith("not confirmed: typed into demo")
+
+
+def test_rename_command(fake_claude: FakeClaude, fast_send: None) -> None:
+    del fast_send
+    fake_claude.agents([{**fixture_json("agents_live.json")[0]}], call=1)
+    fake_claude.agents([{**fixture_json("agents_live.json")[0]}], call=2)
+    fake_claude.agents([{**fixture_json("agents_live.json")[0], "name": "widgets-fix"}])
+    fake_claude.screen(ID, "real_idle", after="real_done")
+    result = runner.invoke(app, ["rename", "demo", "widgets-fix"])
+    assert result.exit_code == 0, result.output
+    assert result.output == f"renamed demo ({ID}) -> widgets-fix: effect observed\n"
+    assert b"/rename widgets-fix" in fake_claude.typed()
+
+
+def test_mcp_peek_and_send(fake_claude: FakeClaude, fast_send: None) -> None:
+    del fast_send
+    fake_claude.agents([{**fixture_json("agents_live.json")[0]}], call=1)
+    fake_claude.agents([{**fixture_json("agents_live.json")[0], "status": "busy"}])
+    fake_claude.logs(ID, screen_fixture("real_idle").read_bytes().decode())
+    fake_claude.screen(ID, "real_idle", after="real_midturn_bash")
+
+    async def call() -> tuple[dict[str, object], dict[str, object]]:
+        async with Client(server) as client:
+            peeked = await client.call_tool("peek", {"session": "demo", "lines": 3})
+            sent = await client.call_tool("send_message", {"session": "demo", "text": "hi"})
+            return peeked.data, sent.data
+
+    peeked, sent = asyncio.run(call())
+    assert peeked["view"]["kind"] == "idle prompt"  # pyrefly: ignore[bad-index] our own dict
+    assert sent["confirmed_by"] == "input empty + busy"
+    assert sent["id"] == ID

@@ -12,3 +12,8 @@ ignore = [
   "S603", # subprocess-without-shell-equals-true
   "S606", # start-process-with-no-shell: `cc attach` / `cc claude` exec claude by design
 ]
+
+[lint.extend-per-file-ignores]
+# The view parser is about Claude Code's prompt glyph U+276F (❯): naming it is the point.
+"src/agent_sessions/claude/view.py" = ["RUF001", "RUF002", "RUF003"]
+"tests/test_view.py" = ["RUF001", "RUF002", "RUF003"]

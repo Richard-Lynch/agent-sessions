@@ -15,3 +15,7 @@ class SourceUnreadableError(CcError):
 
 class ClaudeFailedError(CcError):
     """A `claude` call exited non-zero; its output is in the message."""
+
+
+class NotConfirmedError(CcError):
+    """An action was taken but its effect could not be verified (the CLI exits 3)."""

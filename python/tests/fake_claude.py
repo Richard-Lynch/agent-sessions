@@ -38,6 +38,76 @@ def _answer(spec: dict[str, object], default_stdout: str = "") -> None:
     sys.exit(rc if isinstance(rc, int) else 0)
 
 
+# The prompts typed while recording `fixtures/screens/real_*.bin`; an after-screen shows the
+# text the test typed in their place.
+RECORDED_PROMPTS = (
+    (
+        b"Use the Write tool to create the file /tmp/demo-recording/hello.txt containing the single"
+        b" word hi. Do nothing else."
+    ),
+    b"Use the Bash tool to run exactly this command and nothing else: echo view-spike",
+)
+
+
+def _screen_file(screens: Path, stem: str) -> Path | None:
+    for suffix in (".bin", ".txt"):
+        path = screens / f"{stem}{suffix}"
+        if path.exists():
+            return path
+    return None
+
+
+def _show(data: bytes) -> None:
+    sys.stdout.buffer.write(b"\x1b[2J\x1b[H" + data)
+    sys.stdout.flush()
+
+
+def _attach(root: Path, session_id: str) -> None:
+    """A TUI on the pty: shows `screens/<id>.txt`, records what is typed, swaps screens on Enter.
+
+    Screens are `.bin` recordings or `.txt`; `screens/<id>.after.*` is shown after Enter, with
+    `{text}` or a recorded prompt replaced by the typed text. Ctrl+Z exits 0. A missing screen file
+    means the client shows nothing (a hung attach). `attach.json` may set `sleep` first.
+    """
+    import termios  # ruff: ignore[import-outside-top-level] only the fake TUI needs it
+    import tty  # ruff: ignore[import-outside-top-level] same
+
+    spec = _spec(root, "attach")
+    delay = spec.get("sleep", 0)
+    if isinstance(delay, int | float) and delay:
+        time.sleep(delay)
+    screens = root / "screens"
+    first = _screen_file(screens, session_id)
+    after = _screen_file(screens, f"{session_id}.after")
+    if first is not None:
+        _show(first.read_bytes())
+    typed = bytearray()
+    attrs = termios.tcgetattr(0)
+    tty.setraw(0)
+    try:
+        while True:
+            chunk = os.read(0, 4096)
+            if not chunk:
+                break
+            typed.extend(chunk)
+            (root / "attach_input.bin").write_bytes(bytes(typed))
+            if b"\x1a" in chunk:
+                break
+            if b"\r" in chunk and after is not None:
+                text = bytes(typed).replace(b"\x1b[200~", b"").replace(b"\x1b[201~", b"")
+                text = text.replace(b"\r", b"").strip()
+                shown = text[
+                    :60
+                ]  # a long paste is recorded in full but shown short, as a TUI would
+                data = after.read_bytes().replace(b"{text}", shown)
+                for recorded in RECORDED_PROMPTS:
+                    data = data.replace(recorded, shown)
+                _show(data)
+    finally:
+        termios.tcsetattr(0, termios.TCSADRAIN, attrs)
+    sys.exit(0)
+
+
 def main(argv: list[str]) -> None:
     root = Path(os.environ["CCS_FAKE_CLAUDE_DIR"])  # ruff: ignore[banned-api] this is the fake, not the app
     seen = sorted(k for k in os.environ if k.startswith("CLAUDE"))  # ruff: ignore[banned-api] same
@@ -71,7 +141,11 @@ def main(argv: list[str]) -> None:
         _answer(_spec(root, "agents_cmd"), text)
     if argv[:1] == ["logs"] and len(argv) > 1:
         text = root / "logs" / f"{argv[1]}.txt"
-        _answer(_spec(root, "logs_cmd"), text.read_text(encoding="utf-8") if text.exists() else "")
+        # Bytes, not read_text(): universal newlines would turn a recording's "\r" into "\n".
+        recorded = text.read_bytes().decode("utf-8") if text.exists() else ""
+        _answer(_spec(root, "logs_cmd"), recorded)
+    if argv[:1] == ["attach"] and len(argv) > 1:
+        _attach(root, argv[1])
     if argv[:1] == ["stop"] and len(argv) > 1:
         _answer(_spec(root, "stop"), f"stopped {argv[1]}\n")
     _answer(_spec(root, "other"), f"fake claude: {' '.join(argv)}\n")
