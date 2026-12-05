@@ -18,14 +18,15 @@ NOW = 1_700_000_000.0  # the fixtures' startedAt values are relative to this
 def test_list_normalises_sorts_and_places(ctx: core.Context, fake_claude: FakeClaude) -> None:
     fake_claude.agents(fixture_json("agents_live.json"))
     listing = core.list_sessions(ctx, now=NOW)
-    assert listing.sources == {core.AGENTS_SOURCE: "ok"}
+    assert listing.sources[core.AGENTS_SOURCE] == "ok"
+    assert not [s for s in listing.sources.values() if s.startswith("cannot")]
     refs = [row.session.ref for row in listing.rows]
     assert refs[0] == "0c0c0c0c"  # waiting-one
     assert refs.index("0b0b0b0b") < refs.index("0a0a0a0a")  # busy before idle
     assert [row.session.state.value for row in listing.rows[:2]] == ["waiting", "busy"]
-    where = {row.session.name: row.where for row in listing.rows}
-    assert where["demo"] == "background"
-    assert where["editor-one"] == "external"
+    where = {row.session.ref: row.where for row in listing.rows}
+    assert where["0a0a0a0a"] == "background"
+    assert where["00000000-0000-4000-8000-000000000101"] == "VS Code (external)"
     assert fake_claude.argvs() == [["agents", "--json"]]
 
 
@@ -102,7 +103,7 @@ def test_format_plain(ctx: core.Context, fake_claude: FakeClaude) -> None:
     fake_claude.agents(fixture_json("agents_live.json"))
     text = core.format_plain(core.list_sessions(ctx, now=NOW), now=NOW)
     lines = text.splitlines()
-    assert lines[0].split() == ["NAME", "STATE", "RC", "WHERE", "REPO", "AGE", "ID"]
+    assert lines[0].split() == ["NAME", "STATE", "RC", "WHERE", "REPO", "AGE", "ID", "LAST"]
     assert lines[1].split() == [
         "waiting-one",
         "waiting",
@@ -145,7 +146,8 @@ def test_listing_as_dict_round_trips_through_json(
     assert first["state"] == "waiting"
     assert first["raw_state"] == "working"
     assert first["where"] == "background"
-    assert data["sources"] == {core.AGENTS_SOURCE: "ok"}
+    assert first["last"] == ""
+    assert data["sources"][core.AGENTS_SOURCE] == "ok"
 
 
 # --- naming a session -----------------------------------------------------------------------------

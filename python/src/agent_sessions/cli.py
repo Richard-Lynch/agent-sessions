@@ -6,6 +6,8 @@
 
 import json
 import os
+import shutil
+import subprocess
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -20,6 +22,7 @@ from agent_sessions.mcp_server import server
 
 EXIT_ERROR = 1
 EXIT_UNREADABLE = 2
+EXIT_PROBLEMS = 3
 
 
 def _looks_like_dir(word: str) -> bool:
@@ -208,16 +211,124 @@ def new(  # ruff: ignore[too-many-arguments] one keyword per flag, packed into a
     )
     with _reporting():
         result = core.new_session(core.Context.load(), request)
+    _report_started(result)
+
+
+def _report_started(result: core.NewResult) -> None:
+    """What `new`, `resume` and `adopt` print, then the attach exec unless detached."""
     for note in result.notes:
         typer.echo(note)
     typer.echo(
         f"{result.outcome}: {result.session.name} ({result.session.id}) in {result.work_dir}"
     )
     typer.echo(f"  phone:  {result.link or 'not seen yet; `ccs list` shows RC once it connects'}")
-    typer.echo(f"  attach: ccs attach {result.session.name}")
+    typer.echo(f"  attach: ccs attach {result.session.name or result.session.id}")
     typer.echo(f"  debug:  {result.debug_log}")
     if result.attach:
         _exec(result.attach)
+
+
+def _resume(
+    session: SessionRef,
+    *,
+    detach: Annotated[bool, typer.Option("--detach", "-d", help="Do not attach.")] = False,
+    fork: Annotated[
+        bool, typer.Option("--fork", help="Start a COPY with new options (a new id).")
+    ] = False,
+    name: Annotated[str, typer.Option("--name", "-n", help="With --fork: the copy's name.")] = "",
+    perm: Annotated[
+        str | None, typer.Option("--perm", help="With --fork: permission mode.")
+    ] = None,
+) -> None:
+    """Bring a stopped session back under the same id (`claude --bg --resume <uuid>`), then attach.
+
+    A bare resume reuses the options claude saved; `--fork` passes new ones, which makes a copy.
+    """
+    if not detach and not _has_tty():
+        msg = "attaching needs a terminal; pass -d/--detach"
+        raise typer.BadParameter(msg)
+    request = core.NewRequest(name=name, detach=detach, permission=perm) if fork else None
+    with _reporting():
+        result = core.resume_session(core.Context.load(), session, detach=detach, fork=request)
+    _report_started(result)
+
+
+app.command("resume")(_resume)
+app.command("r", hidden=True)(_resume)
+
+
+@app.command()
+def adopt(  # ruff: ignore[too-many-arguments] one keyword per flag
+    ctx: typer.Context,
+    target: Annotated[
+        str | None, typer.Argument(metavar="[NAME|PID]", help="An interactive session.")
+    ] = None,
+    *,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip the confirmation.")] = False,
+    force: Annotated[bool, typer.Option("--force", help="Even mid-turn (busy).")] = False,
+    detach: Annotated[bool, typer.Option("--detach", "-d", help="Do not attach after.")] = False,
+    name: Annotated[str, typer.Option("--name", "-n", help="The background session's name.")] = "",
+    all_legacy: Annotated[
+        bool, typer.Option("--all-legacy", help="Every session left in a legacy tmux pane.")
+    ] = False,
+    manifest: Annotated[
+        Path | None, typer.Option("--manifest", help="Where the drain records its plan/results.")
+    ] = None,
+    retry: Annotated[
+        bool, typer.Option("--retry", help="With --manifest: take the entries still pending.")
+    ] = False,
+) -> None:
+    """Move a session running outside cc into a background session (it is stopped and resumed).
+
+    The session's process is sent SIGTERM (then SIGKILL after 10 s) and `claude --bg --resume` is
+    run in its directory with Remote Control on. Only that one process is touched; a tmux pane,
+    its shell and its session are left alone.
+    """
+    del ctx
+    if all_legacy or retry:
+        if manifest is None:
+            msg = "--all-legacy and --retry need --manifest FILE"
+            raise typer.BadParameter(msg)
+        with _reporting():
+            entries = core.drain_legacy(core.Context.load(), manifest, retry=retry, force=force)
+        for entry in entries:
+            typer.echo(f"{entry.get('name') or entry.get('pid')}: {entry.get('result')}")
+        typer.echo(f"manifest: {manifest}")
+        return
+    if target is None:
+        msg = "name a session (NAME or PID), or pass --all-legacy --manifest FILE"
+        raise typer.BadParameter(msg)
+    if not detach and not _has_tty():
+        msg = "attaching needs a terminal; pass -d/--detach"
+        raise typer.BadParameter(msg)
+    context = core.Context.load()
+    with _reporting():
+        found = core.resolve_adoptable(target, context.read())
+    s = found.session
+    typer.echo(
+        f"adopt {s.name or s.pid}: pid {s.pid} in {found.where}, {s.state.value}, cwd {s.cwd}"
+    )
+    typer.echo("  it will be STOPPED (SIGTERM) and resumed as a background session, same id")
+    if not yes and not typer.confirm("Continue?", default=False):
+        raise typer.Exit(EXIT_ERROR)
+    request = core.NewRequest(name=name, detach=detach)
+    with _reporting():
+        result = core.adopt_session(context, found, request, force=force)
+    _report_started(result)
+
+
+@app.command()
+def doctor() -> None:
+    """Versions, the daemon, every source's status, keepalive pins, shadowing, legacy sessions."""
+    with _reporting():
+        report = core.doctor(core.Context.load())
+    for line in report.lines:
+        marker = "!! " if line in report.problems else "   "
+        typer.echo(f"{marker}{line}")
+    if report.problems:
+        typer.echo(f"{len(report.problems)} problem(s)")
+        raise typer.Exit(EXIT_PROBLEMS)
+    typer.echo("ok")
 
 
 def _attach(session: SessionRef) -> None:
@@ -242,20 +353,87 @@ def stop(session: SessionRef) -> None:
     typer.echo(f"stopped {stopped.name} ({stopped.id})")
 
 
+def _fzf() -> str | None:
+    return shutil.which("fzf")
+
+
+def picker_lines(listing: core.Listing) -> list[str]:
+    """One fzf line per session: name, state, where, repo, then the id (the key) last."""
+    return [
+        f"{row.session.name or '(unnamed)'}\t{row.session.state.value}\t{row.where}\t"
+        f"{Path(row.session.cwd).name}\t{row.session.ref}"
+        for row in listing.rows
+    ]
+
+
+def run_picker(listing: core.Listing, fzf: str, claude_exe: str) -> tuple[str, str] | None:
+    """The fzf picker over the listing: (key, session ref), or None when cancelled."""
+    lines = picker_lines(listing)
+    if not lines:
+        return None
+    done = subprocess.run(
+        [
+            fzf,
+            "--delimiter=\t",
+            "--with-nth=1,2,3,4",
+            "--expect=ctrl-x",
+            "--header=enter: attach (resume if stopped)   ctrl-x: stop",
+            f"--preview={claude_exe} logs {{5}}",
+        ],
+        input="\n".join(lines),
+        capture_output=True,
+        text=True,
+        timeout=3600,
+        check=False,
+    )
+    if done.returncode != 0 or not done.stdout.strip():
+        return None
+    key, _, chosen = done.stdout.partition("\n")
+    return key.strip() or "enter", chosen.strip().split("\t")[-1]
+
+
+def _picked(ctx: core.Context, listing: core.Listing, fzf: str) -> None:
+    picked = run_picker(listing, fzf, str(ctx.claude.exe))
+    if picked is None:
+        return
+    key, ref = picked
+    row = next((r for r in listing.rows if r.session.ref == ref), None)
+    if key == "ctrl-x":
+        with _reporting():
+            stopped = core.stop_session(ctx, ref)
+        typer.echo(f"stopped {stopped.name} ({stopped.id})")
+    elif row is not None and row.session.live and row.session.background:
+        with _reporting():
+            _exec(core.attach_argv(ctx, ref))
+    else:
+        with _reporting():
+            _report_started(core.resume_session(ctx, ref, detach=False))
+
+
 def _list(
     *,
-    plain: Annotated[bool, typer.Option("--plain", help="A table (the default for now).")] = False,
+    plain: Annotated[bool, typer.Option("--plain", help="A table, never the picker.")] = False,
     as_json: Annotated[
         bool, typer.Option("--json", help="JSON: sessions and source statuses.")
     ] = False,
     include_all: Annotated[bool, typer.Option("--all", help="Include stopped sessions.")] = False,
 ) -> None:
-    """Every session `claude agents --json` knows, with cc's normalised STATE and RC."""
-    del plain
+    """Every session `claude agents --json` knows, with cc's normalised STATE and RC.
+
+    On a terminal with fzf installed this is a picker: enter attaches, ctrl-x stops.
+    """
     with _reporting():
-        listing = core.list_sessions(core.Context.load(), include_all=include_all)
+        context = core.Context.load()
+        listing = core.list_sessions(context, include_all=include_all)
+    fzf = _fzf()
     if as_json:
         typer.echo(json.dumps(listing.as_dict(), indent=2))
+    elif not plain and fzf and _has_tty() and listing.rows:
+        for name, status in listing.sources.items():
+            if status != "ok":
+                typer.echo(f"({name}) {status}")
+        _picked(context, listing, fzf)
+        return
     else:
         typer.echo(core.format_plain(listing))
     if any(status != "ok" for status in listing.sources.values()):
@@ -285,7 +463,9 @@ def mcp() -> None:
 
 
 # Every command name, hidden aliases included (a test keeps this equal to what is registered).
-COMMANDS = frozenset({"new", "attach", "a", "stop", "list", "ls", "claude", "mcp"})
+COMMANDS = frozenset(
+    {"new", "attach", "a", "stop", "list", "ls", "claude", "mcp", "resume", "r", "adopt", "doctor"}
+)
 
 
 def entry() -> None:

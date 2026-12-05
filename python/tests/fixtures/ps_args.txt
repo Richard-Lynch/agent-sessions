@@ -1,0 +1,4 @@
+    1 /sbin/launchd
+  310 claude daemon run --origin transient
+ 1001 claude --bg --name demo
+ 2001 claude

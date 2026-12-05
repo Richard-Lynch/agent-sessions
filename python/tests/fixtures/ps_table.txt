@@ -1,0 +1,16 @@
+    1     0 /sbin/launchd
+  300     1 /Applications/iTerm.app/Contents/MacOS/iTerm2
+  301   300 -zsh
+  400     1 /Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)
+  401   400 /bin/zsh
+ 2001   401 claude
+  500     1 tmux
+  501   500 -zsh
+ 2002   501 claude
+  600     1 someprog
+ 2003   600 claude
+  310     1 claude
+  311   310 bg-pty-host
+ 1001   311 claude
+ 7000  7001 loop-a
+ 7001  7000 loop-b

@@ -232,6 +232,15 @@ class Paths:
         """The ids of sessions cc started (what MCP `stop_session` may act on, spec §5)."""
         return self.state_dir / "started.json"
 
+    @property
+    def projects_dir(self) -> Path:
+        """Claude's transcripts: `~/.claude/projects/<encoded cwd>/<uuid>.jsonl` (read-only)."""
+        return self.home / ".claude" / "projects"
+
+    @property
+    def transcript_cache(self) -> Path:
+        return self.home / ".cache" / "cc" / "transcripts.json"
+
     def debug_log(self, session_id: str) -> Path:
         """A session's debug file: `<logdir>/<id>.debug.log`."""
         return self.log_dir / f"{session_id}.debug.log"

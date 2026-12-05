@@ -21,3 +21,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [Sem
 - `~/.config/cc/config.toml`: `[new]`, `[list]`, `[logs]`, `[supervise]` and `[[keepalive]]`
   entries, each of which must name `key` and `permission`.
 - MCP: `list_sessions`, read-only.
+- The registry (spec §6): interactive sessions placed by process ancestry only (`VS Code
+  (external)`, `iTerm (external)`, `tmux:<server> (legacy)`, `Unknown (external)`), never by
+  environment variables; legacy tmux servers read from `$TMUX_TMPDIR`/`/private/tmp/tmux-<uid>`
+  with a 2 s timeout each and `cannot read` as a state of its own; transcripts of sessions cc did
+  not start (head and tail bytes only, cached on path/mtime/size) listed as `stopped` with
+  `--all`; every source's read status in `list --json` and `doctor`.
+- `ccs resume [NAME|ID]`: bare `claude --bg --resume <uuid>` keeps the id and the saved options;
+  `--fork` starts a copy with new ones; a transcript gets cc's full flags. Several stopped
+  sessions sharing a name are listed with their ids; a removed directory is refused.
+- `ccs adopt NAME|PID`: warns, confirms (`--yes`), stops exactly that pid (its start time is
+  checked before every signal: SIGCONT, SIGTERM, SIGKILL after 10 s) and resumes its uuid with
+  Remote Control on. Refused mid-turn unless `--force`. `--all-legacy --manifest FILE` writes the
+  manifest first, skips busy sessions, and `--retry` takes them later. tmux is never touched.
+- `ccs list` on a terminal is an fzf picker (enter attaches or resumes, ctrl-x stops, preview =
+  `claude logs`); `--plain` keeps the table.
+- `ccs doctor`: versions, the daemon, each source's status, unknown status values, keepalive
+  pins and saved flags, a `cc` shadowing `/usr/bin/cc`, Claude sessions left in legacy panes.

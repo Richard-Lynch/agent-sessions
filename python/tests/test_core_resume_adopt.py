@@ -1,0 +1,495 @@
+"""`resume` (bare, fork, transcript), `adopt` (one pid, start time checked), the drain, `doctor`."""
+
+import json
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from agent_sessions import core, registry
+from agent_sessions.config import config_path
+from agent_sessions.errors import CcError
+from tests.conftest import FIXTURES, FakeClaude, fixture_json
+from tests.test_core_new import CONNECTED, FAST, ID, SID
+from tests.test_core_new import record as bg_record
+from tests.test_transcripts import SID as TRANSCRIPT_SID
+from tests.test_transcripts import write_transcript
+
+LIVE = fixture_json("agents_live.json")
+ALL = fixture_json("agents_all.json")
+BG_LINE = f"backgrounded · {ID} · t1 (idle — send a prompt to start)\n"
+
+
+def woke(
+    fake: FakeClaude, name: str = "t1", *, live_before: list[dict[str, object]] | None = None
+) -> None:
+    """After `--bg --resume`, the session is live again under its id."""
+    fake.set("bg", stdout="Starting background service…\n" + BG_LINE, debug_lines=CONNECTED)
+    fake.agents(live_before or [])
+    fake.agents([bg_record(name)], include_all=True)
+    fake.logs(ID, (FIXTURES / "logs_with_link.txt").read_text())
+
+
+# --- resume ---------------------------------------------------------------------------------------
+
+
+def test_bare_resume_keeps_the_id_and_passes_no_flags(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # claude writes to the debug file it saved for this session (the one `new` renamed to <id>).
+    monkeypatch.setenv("CCS_FAKE_RESUME_DEBUG_FILE", str(ctx.paths.debug_log(ID)))
+    stopped = bg_record("t1", state="stopped", pid=None, status=None, cwd=str(tmp_path))
+    fake_claude.agents([])
+    fake_claude.agents([stopped], include_all=True, call=1)
+    # The resumed record shows up live in --all from the next read on.
+    fake_claude.agents([bg_record("t1", cwd=str(tmp_path))], include_all=True)
+    fake_claude.set("bg", stdout=BG_LINE, debug_lines=CONNECTED)
+    fake_claude.logs(ID, (FIXTURES / "logs_with_link.txt").read_text())
+    result = core.resume_session(ctx, "t1", detach=True, pacing=FAST)
+    assert result.session.id == ID
+    assert result.session.live
+    assert result.outcome == "RC connected"
+    bg = next(argv for argv in fake_claude.argvs() if argv[0] == "--bg")
+    assert bg == ["--bg", "--resume", SID]  # bare: the saved options do the rest
+    assert fake_claude.bg_call()["cwd"] == str(tmp_path.resolve())
+    assert result.debug_log == ctx.paths.debug_log(ID)
+    assert not list(ctx.paths.log_dir.glob("pending-*"))
+
+
+def test_resume_by_id_after_stop_continues_the_same_id(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    fake_claude.agents([bg_record("t1", cwd=str(tmp_path))], call=1)
+    core.stop_session(ctx, "t1")
+    assert fake_claude.argvs()[-1] == ["stop", ID]
+    stopped = bg_record("t1", state="stopped", pid=None, status=None, cwd=str(tmp_path))
+    fake_claude.agents([])
+    fake_claude.agents([stopped], include_all=True, call=1)
+    fake_claude.agents([bg_record("t1", cwd=str(tmp_path))], include_all=True)
+    fake_claude.set("bg", stdout=BG_LINE, debug_lines=CONNECTED)
+    fake_claude.logs(ID, "")
+    result = core.resume_session(ctx, ID, detach=False, pacing=FAST)
+    assert result.session.session_id == SID
+    assert result.attach == [str(ctx.claude.exe), "attach", ID]
+    assert result.outcome == "RC pending"
+
+
+def test_resume_of_a_running_session_attaches_instead(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    fake_claude.agents(LIVE)
+    fake_claude.agents(LIVE, include_all=True)
+    result = core.resume_session(ctx, "busy-one", detach=False, pacing=FAST)
+    assert result.outcome == "already running"
+    assert result.attach == [str(ctx.claude.exe), "attach", "0b0b0b0b"]
+    assert not any(argv[0] == "--bg" for argv in fake_claude.argvs())
+
+
+def test_resume_refuses_when_the_directory_is_gone(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    gone = tmp_path / "removed-worktree"
+    fake_claude.agents([])
+    fake_claude.agents(
+        [bg_record("t1", state="stopped", pid=None, status=None, cwd=str(gone))], include_all=True
+    )
+    with pytest.raises(CcError, match=f"its directory {gone} is gone"):
+        core.resume_session(ctx, "t1", detach=True, pacing=FAST)
+
+
+def test_resume_refuses_a_transcript_without_a_recorded_directory(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    folder = ctx.paths.projects_dir / "-home-user-x"
+    folder.mkdir(parents=True)
+    (folder / f"{TRANSCRIPT_SID}.jsonl").write_text(
+        '{"type": "user", "message": {"content": "hi"}}\n'
+    )
+    fake_claude.agents([])
+    fake_claude.agents([], include_all=True)
+    with pytest.raises(CcError, match="its directory is not recorded"):
+        core.resume_session(ctx, TRANSCRIPT_SID, detach=True, pacing=FAST)
+    assert not any(a[0] == "--bg" for a in fake_claude.argvs())
+
+
+def test_adopt_rechecks_busy_right_before_stopping(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    arm_adopt(fake_claude, 2002, tmp_path)
+    target = core.resolve_adoptable("ext", ctx.read())  # idle when read
+    fake_claude.agents(
+        [interactive(2002, cwd=str(tmp_path), status="busy")]
+    )  # busy by the time we act
+    with pytest.raises(CcError, match="went mid-turn"):
+        core.adopt_session(ctx, target, core.NewRequest(detach=True), pacing=FAST)
+    assert not any(a[0] == "--bg" for a in fake_claude.argvs())
+
+
+def test_resume_lists_stopped_sessions_sharing_a_name(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    fake_claude.agents([])
+    twins = [
+        bg_record("t1", state="stopped", pid=None, status=None, cwd=str(tmp_path)),
+        bg_record("t1", id="0b0b0b0b", state="stopped", pid=None, status=None, cwd="/home/user/x"),
+    ]
+    fake_claude.agents(twins, include_all=True)
+    with pytest.raises(
+        CcError, match=r"(?s)'t1' names 2 sessions; resume one by id:.*0b0b0b0b.*stopped"
+    ):
+        core.resume_session(ctx, "t1", detach=True, pacing=FAST)
+    with pytest.raises(CcError, match="no session named 'zzz'"):
+        core.resume_session(ctx, "zzz", detach=True, pacing=FAST)
+    with pytest.raises(CcError, match="no session 1f1f1f1f"):
+        core.resume_session(ctx, "1f1f1f1f", detach=True, pacing=FAST)
+
+
+def test_a_live_namesake_wins_over_stopped_ones(ctx: core.Context, fake_claude: FakeClaude) -> None:
+    fake_claude.agents(LIVE)
+    fake_claude.agents(
+        [*ALL, bg_record("demo", id="1a1a1a1b", state="stopped", pid=None, status=None)],
+        include_all=True,
+    )
+    assert core.resolve_resumable("demo", ctx.read(include_all=True)).id == "0a0a0a0a"
+
+
+def test_fork_passes_new_options_and_names_the_copy(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    original = bg_record(
+        "t1", id="0b0b0b0b", sessionId="00000000-0000-4000-8000-00000000000b", cwd=str(tmp_path)
+    )
+    woke(fake_claude, "t1-fork", live_before=[original])
+    fake_claude.agents([original, bg_record("t1-fork", cwd=str(tmp_path))], include_all=True)
+    fork = core.NewRequest(detach=True, permission="plan")
+    result = core.resume_session(ctx, "0b0b0b0b", detach=True, fork=fork, pacing=FAST)
+    assert result.session.name == "t1-fork"
+    bg = fake_claude.bg_call()["argv"]
+    assert isinstance(bg, list)
+    assert bg[:4] == ["--bg", "--resume", "00000000-0000-4000-8000-00000000000b", "--fork-session"]
+    assert "--remote-control=t1-fork" in bg
+    assert bg[bg.index("--permission-mode") + 1] == "plan"
+    assert "copy" in result.notes
+
+
+def test_resume_of_a_transcript_passes_the_full_flags(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    (tmp_path / "project").mkdir()
+    path = write_transcript(ctx.paths.projects_dir)
+    path.write_text(path.read_text().replace("/home/user/project", str(tmp_path / "project")))
+    fake_claude.agents([])
+    fake_claude.agents([], include_all=True, call=1)
+    fake_claude.set("bg", stdout=BG_LINE, debug_lines=CONNECTED)
+    fake_claude.logs(ID, (FIXTURES / "logs_with_link.txt").read_text())
+    woken = bg_record(
+        "fix the gallery grid", sessionId=TRANSCRIPT_SID, cwd=str(tmp_path / "project")
+    )
+    fake_claude.agents([woken], include_all=True)
+    result = core.resume_session(ctx, TRANSCRIPT_SID, detach=True, pacing=FAST)
+    assert result.session.session_id == TRANSCRIPT_SID
+    bg = fake_claude.bg_call()["argv"]
+    assert isinstance(bg, list)
+    assert bg[:3] == ["--bg", "--resume", TRANSCRIPT_SID]
+    assert "--remote-control=fix the gallery grid" in bg
+    assert "--debug-file" in bg
+    assert result.notes[0].startswith("resuming a transcript")
+
+
+def test_a_copy_started_by_claude_is_called_out(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    fake_claude.agents([])
+    original = bg_record(
+        "t1",
+        id="0b0b0b0b",
+        sessionId="00000000-0000-4000-8000-00000000000b",
+        state="stopped",
+        pid=None,
+        status=None,
+        cwd=str(tmp_path),
+    )
+    fake_claude.agents([original], include_all=True, call=1)
+    fake_claude.agents([original, bg_record("t1", cwd=str(tmp_path))], include_all=True)
+    copy_line = (
+        f"0b0b0b0b keeps its own saved options, so the flags you passed started a copy as {ID}"
+    )
+    fake_claude.set("bg", stdout=f"{copy_line}\n{BG_LINE}", debug_lines=CONNECTED)
+    fake_claude.logs(ID, "")
+    result = core.resume_session(ctx, "0b0b0b0b", detach=True, pacing=FAST)
+    assert result.session.id == ID
+    assert any(note.startswith("claude started a COPY") for note in result.notes)
+
+
+# --- adopt ----------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def victim(monkeypatch: pytest.MonkeyPatch) -> Iterator[subprocess.Popen[bytes]]:
+    """A real process to stop, with the fake ps reporting its real start time."""
+    monkeypatch.setenv("CCS_FAKE_PS_REAL", "1")
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    time.sleep(0.2)
+    yield proc
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait()
+
+
+def interactive(
+    pid: int, *, name: str = "ext", status: str = "idle", cwd: str
+) -> dict[str, object]:
+    return {
+        "kind": "interactive",
+        "sessionId": "00000000-0000-4000-8000-000000000201",
+        "name": name,
+        "cwd": cwd,
+        "pid": pid,
+        "status": status,
+        "startedAt": 1_700_000_000_000,
+    }
+
+
+def arm_adopt(fake: FakeClaude, pid: int, work: Path, *, status: str = "idle") -> None:
+    fake.tools.ps_table(f"    1     0 /sbin/launchd\n  501     1 -zsh\n {pid}   501 claude\n")
+    fake.tools.tmux_server("default", f"501\tdeck\t0.0\t{work}\n")
+    fake.agents([interactive(pid, cwd=str(work), status=status)])
+    fake.set("bg", stdout=BG_LINE, debug_lines=CONNECTED)
+    fake.logs(ID, (FIXTURES / "logs_with_link.txt").read_text())
+    fake.agents(
+        [bg_record("ext", sessionId="00000000-0000-4000-8000-000000000201", cwd=str(work))],
+        include_all=True,
+    )
+
+
+def test_adopt_stops_exactly_that_pid_and_resumes_its_uuid(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path, victim: subprocess.Popen[bytes]
+) -> None:
+    arm_adopt(fake_claude, victim.pid, tmp_path)
+    target = core.resolve_adoptable("ext", ctx.read())
+    assert target.legacy
+    assert target.where == "tmux:default (legacy)"
+    result = core.adopt_session(ctx, target, core.NewRequest(detach=True), pacing=FAST)
+    assert victim.wait(timeout=5) == -signal.SIGTERM
+    assert (
+        result.notes[0] == f"stopped pid {victim.pid} (tmux:default (legacy)): exited after SIGTERM"
+    )
+    bg = fake_claude.bg_call()["argv"]
+    assert isinstance(bg, list)
+    assert bg[:3] == ["--bg", "--resume", "00000000-0000-4000-8000-000000000201"]
+    assert "--remote-control=ext" in bg
+    assert result.outcome == "RC connected"
+    # tmux was only ever asked to list panes: never a kill.
+    calls = (fake_claude.tools.root / "tmux_calls.txt").read_text()
+    assert "kill" not in calls
+    assert all("list-panes" in line for line in calls.splitlines())
+
+
+def test_adopt_refuses_mid_turn_unless_forced(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path, victim: subprocess.Popen[bytes]
+) -> None:
+    arm_adopt(fake_claude, victim.pid, tmp_path, status="busy")
+    target = core.resolve_adoptable(str(victim.pid), ctx.read())
+    with pytest.raises(CcError, match="mid-turn"):
+        core.adopt_session(ctx, target, core.NewRequest(detach=True), pacing=FAST)
+    assert victim.poll() is None
+    core.adopt_session(ctx, target, core.NewRequest(detach=True), force=True, pacing=FAST)
+    assert victim.wait(timeout=5) == -signal.SIGTERM
+
+
+def test_adopt_kills_after_the_grace_when_sigterm_is_ignored(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CCS_FAKE_PS_REAL", "1")
+    stubborn = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
+        ]
+    )
+    time.sleep(0.3)
+    try:
+        arm_adopt(fake_claude, stubborn.pid, tmp_path)
+        target = core.resolve_adoptable("ext", ctx.read())
+        result = core.adopt_session(
+            ctx,
+            target,
+            core.NewRequest(detach=True),
+            grace=0.5,
+            pacing=core.Pacing(rc_wait=0.2, find_wait=0.2, poll=0.01),
+        )
+        assert stubborn.wait(timeout=5) == -signal.SIGKILL
+        assert result.notes[0].endswith("killed after 0.5 s")
+    finally:
+        if stubborn.poll() is None:
+            stubborn.kill()
+            stubborn.wait()
+
+
+def test_adopt_refuses_a_reused_pid(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    arm_adopt(fake_claude, 2002, tmp_path)
+    target = core.resolve_adoptable("ext", ctx.read())
+    fake_claude.tools.gone(2002)
+    with pytest.raises(CcError, match="not the process read earlier"):
+        core.adopt_session(ctx, target, core.NewRequest(detach=True), pacing=FAST)
+
+
+def test_adopt_refusals(ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path) -> None:
+    gone = tmp_path / "gone"
+    arm_adopt(fake_claude, 2002, gone)
+    reg = ctx.read()
+    target = core.resolve_adoptable("ext", reg)
+    with pytest.raises(CcError, match=f"its directory {gone} is gone"):
+        core.adopt_session(ctx, target, core.NewRequest(detach=True), pacing=FAST)
+    with pytest.raises(CcError, match="no interactive session 'nobody'"):
+        core.resolve_adoptable("nobody", reg)
+    fake_claude.agents([*LIVE, interactive(2002, name="demo", cwd=str(tmp_path))])
+    reg = ctx.read()
+    with pytest.raises(CcError, match="already a background session"):
+        core.resolve_adoptable("0a0a0a0a", reg)
+    with pytest.raises(CcError, match=r"'demo' names 2 interactive sessions"):
+        core.resolve_adoptable("demo", reg)
+    fake_claude.agents([{**interactive(2002, cwd=str(tmp_path)), "sessionId": ""}])
+    with pytest.raises(CcError, match="has no session id"):
+        core.adopt_session(
+            ctx, core.resolve_adoptable("ext", ctx.read()), core.NewRequest(), pacing=FAST
+        )
+
+
+def test_adopt_targets_skip_pids_that_are_gone(ctx: core.Context, fake_claude: FakeClaude) -> None:
+    fake_claude.agents(LIVE)
+    fake_claude.tools.gone(2003)
+    pids = {t.session.pid for t in core.adopt_targets(ctx.read())}
+    assert pids == {2001, 2002}
+
+
+def test_drain_writes_the_manifest_first_then_adopts_and_retries(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path, victim: subprocess.Popen[bytes]
+) -> None:
+    busy_pid = 2003
+    fake_claude.tools.ps_table(
+        f"    1     0 /sbin/launchd\n  501     1 -zsh\n {victim.pid}   501 claude\n"
+        f"  502     1 -zsh\n {busy_pid}   502 claude\n 2001     1 claude\n"
+    )
+    fake_claude.tools.tmux_server(
+        "default", f"501\tdeck\t0.0\t{tmp_path}\n502\tother\t0.0\t{tmp_path}\n"
+    )
+    busy = {
+        **interactive(busy_pid, name="busy-ext", status="busy", cwd=str(tmp_path)),
+        "sessionId": "00000000-0000-4000-8000-000000000202",
+    }
+    outside = {
+        **interactive(2001, name="vscode-one", cwd=str(tmp_path)),
+        "sessionId": "00000000-0000-4000-8000-000000000203",
+    }
+    fake_claude.agents([interactive(victim.pid, cwd=str(tmp_path)), busy, outside])
+    fake_claude.tools.lstart(busy_pid)
+    fake_claude.tools.lstart(2001)
+    fake_claude.set("bg", stdout=BG_LINE, debug_lines=CONNECTED)
+    fake_claude.logs(ID, "")
+    fake_claude.agents(
+        [bg_record("ext", sessionId="00000000-0000-4000-8000-000000000201", cwd=str(tmp_path))],
+        include_all=True,
+    )
+    manifest = tmp_path / "state" / "drain.json"
+    entries = core.drain_legacy(ctx, manifest, pacing=FAST)
+    assert [e["name"] for e in entries] == ["ext", "busy-ext"]  # vscode-one is not in a pane
+    assert entries[0]["result"] == f"adopted {ID} (RC pending)"
+    assert entries[1]["result"] == "skipped: busy"
+    assert json.loads(manifest.read_text()) == entries
+    assert victim.wait(timeout=5) == -signal.SIGTERM
+    # Retry: the busy one is gone from the panes now; nothing else is touched.
+    fake_claude.agents([outside])
+    again = core.drain_legacy(ctx, manifest, retry=True, pacing=FAST)
+    assert str(again[0]["result"]).startswith("adopted")
+    assert again[1]["result"] == "skipped: no longer in a legacy pane"
+
+
+def test_drain_records_an_adopt_error(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    gone = tmp_path / "gone"
+    arm_adopt(fake_claude, 2002, gone)
+    manifest = tmp_path / "drain.json"
+    [entry] = core.drain_legacy(ctx, manifest, pacing=FAST)
+    assert str(entry["result"]).startswith("error: cannot adopt ext")
+    assert json.loads(manifest.read_text())[0]["result"] == entry["result"]
+
+
+# --- doctor ---------------------------------------------------------------------------------------
+
+
+def test_doctor_reports_each_check(ctx: core.Context, fake_claude: FakeClaude, home: Path) -> None:
+    fake_claude.agents(LIVE)
+    fake_claude.agents(ALL, include_all=True)
+    fake_claude.set("other", stdout="0.0.0-fake (Claude Code)\n")
+    fake_claude.tools.tmux_server("default", (FIXTURES / "tmux_default.txt").read_text())
+    fake_claude.tools.tmux_server("hung")
+    config_path(home).parent.mkdir(parents=True)
+    config_path(home).write_text(
+        '[[keepalive]]\nkey = "k"\nname = "demo"\npermission = "plan"\n'
+        '[[keepalive]]\nkey = "x"\nname = "nobody"\npermission = "settings"\n'
+    )
+    report = core.doctor(core.Context.load(home, tmux_dir=fake_claude.tools.tmux_dir))
+    text = "\n".join(report.lines)
+    assert "ccs: " in text
+    assert "claude: 0.0.0-fake (Claude Code)" in text
+    assert "daemon: running (pid 310)" in text
+    assert "source tmux:hung: cannot read" in text
+    assert "unknown status values seen: dreaming, kind=cloud, no status" in text
+    assert (
+        "keepalive k: 0a0a0a0a idle, pinned=NO, saved flags lack --remote-control --permission-mode"
+        in text
+    )
+    assert "keepalive x: no live session named 'nobody'" in text
+    assert "supervisor: not built yet" in text
+    assert "legacy tmux: 1 Claude session(s) left in panes" in text
+    assert "claude jobs: not present" in text
+    assert any(line.startswith("cc on PATH: ") for line in report.lines)
+    problems = "\n".join(report.problems)
+    assert "tmux:hung" in problems
+    assert "keepalive k" in problems
+    assert "legacy tmux" in problems
+
+
+def test_doctor_clean(
+    ctx: core.Context, fake_claude: FakeClaude, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude.agents([bg_record("demo")])
+    fake_claude.agents([bg_record("demo")], include_all=True)
+    fake_claude.tools.ps_args("  1 /sbin/launchd\n")
+    fake_claude.tools.remove("ps")
+    monkeypatch.setattr(
+        registry.process_tree, "read_process_table", lambda: registry.process_tree.parse_ps("")
+    )
+    (fake_claude.bin_dir / "ps").write_text("#!/bin/sh\necho '  1 /sbin/launchd'\n")
+    (fake_claude.bin_dir / "ps").chmod(0o755)
+    jobs_dir = home / ".claude" / "jobs" / ID
+    jobs_dir.mkdir(parents=True)
+    (jobs_dir / "state.json").write_text(
+        json.dumps({"respawnFlags": ["--remote-control", "demo", "--permission-mode", "plan"]})
+    )
+    (home / ".claude" / "jobs" / "pins.json").write_text(json.dumps([ID]))
+    config_path(home).parent.mkdir(parents=True)
+    config_path(home).write_text('[[keepalive]]\nkey = "k"\nname = "demo"\npermission = "plan"\n')
+    report = core.doctor(core.Context.load(home, tmux_dir=fake_claude.tools.tmux_dir))
+    assert report.problems == (), report.lines
+    assert "daemon: not running" in "\n".join(report.lines)
+    assert "keepalive k: 0a0a0a0a idle, pinned=yes" in "\n".join(report.lines)
+
+
+def test_doctor_without_claude_or_ps(fake_claude: FakeClaude, home: Path) -> None:
+    fake_claude.set("other", rc=0, sleep=0)
+    fake_claude.tools.remove("ps")
+    report = core.doctor(core.Context.load(home, tmux_dir=fake_claude.tools.tmux_dir))
+    text = "\n".join(report.lines)
+    assert "daemon: cannot read: no `ps` on PATH" in text
+    assert "source process table: cannot read" in text
+    assert len(report.problems) >= 2

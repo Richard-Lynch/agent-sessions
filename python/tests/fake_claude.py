@@ -4,7 +4,8 @@
 No test may call the real `claude`; the `fake_claude` fixture copies this file onto PATH. Each call
 appends a line to `calls.jsonl` (argv, cwd, the CLAUDE* variables it saw). An optional
 `<command>.json` sets `stdout`, `stderr`, `rc` and `sleep` for a command; the data files are
-`agents.json` / `agents_all.json` (printed by `agents --json [--all]`) and `logs/<id>.txt`.
+`agents.json` / `agents_all.json` (printed by `agents --json [--all]`; `agents_all.<n>.json`
+answers the n-th call instead, when present) and `logs/<id>.txt`.
 `--bg` also writes `bg.json`'s `debug_lines` into the `--debug-file` it was given, as claude would
 (`{ts}` in a line becomes the current timestamp, so the lines belong to this generation).
 """
@@ -45,17 +46,29 @@ def main(argv: list[str]) -> None:
     if argv[:1] == ["--bg"]:
         spec = _spec(root, "bg")
         lines = spec.get("debug_lines")
-        if "--debug-file" in argv and isinstance(lines, list):
-            debug = Path(argv[argv.index("--debug-file") + 1])
+        # A bare `--resume` passes no --debug-file: claude writes to the path it saved, which the
+        # test names in CCS_FAKE_RESUME_DEBUG_FILE.
+        saved = os.environ.get("CCS_FAKE_RESUME_DEBUG_FILE")  # ruff: ignore[banned-api] the fake's seam
+        target = argv[argv.index("--debug-file") + 1] if "--debug-file" in argv else saved
+        if target and isinstance(lines, list):
+            debug = Path(target)
+            debug.parent.mkdir(parents=True, exist_ok=True)
             now = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
             text = "".join(f"{str(line).replace('{ts}', now)}\n" for line in lines)
             debug.write_text(text, encoding="utf-8")
         _answer(spec)
     if argv[:2] == ["agents", "--json"]:
-        data = root / ("agents_all.json" if "--all" in argv else "agents.json")
-        _answer(
-            _spec(root, "agents_cmd"), data.read_text(encoding="utf-8") if data.exists() else "[]"
-        )
+        base = "agents_all" if "--all" in argv else "agents"
+        counter = root / f"{base}.calls"
+        n = int(counter.read_text()) + 1 if counter.exists() else 1
+        counter.write_text(str(n))
+        # The n-th call answers from `<base>.<n>.json` when a test staged one (state changes
+        # between reads, as after `--bg --resume`), else from `<base>.json`.
+        data = root / f"{base}.{n}.json"
+        if not data.exists():
+            data = root / f"{base}.json"
+        text = data.read_text(encoding="utf-8") if data.exists() else "[]"
+        _answer(_spec(root, "agents_cmd"), text)
     if argv[:1] == ["logs"] and len(argv) > 1:
         text = root / "logs" / f"{argv[1]}.txt"
         _answer(_spec(root, "logs_cmd"), text.read_text(encoding="utf-8") if text.exists() else "")

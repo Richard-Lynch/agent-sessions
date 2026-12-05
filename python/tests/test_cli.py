@@ -49,6 +49,32 @@ def fast(monkeypatch: pytest.MonkeyPatch) -> None:
 CONNECTED = ["{ts} [DEBUG] [bridge:repl] handleStateChange state=connected"]
 
 
+@pytest.fixture
+def fast_resume(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = core.resume_session
+    pacing = core.Pacing(rc_wait=0.2, find_wait=0.2, poll=0.01, sleep=lambda _: None)
+    monkeypatch.setattr(
+        core,
+        "resume_session",
+        lambda ctx, ref, *, detach, fork=None, pacing=pacing: original(
+            ctx, ref, detach=detach, fork=fork, pacing=pacing
+        ),
+    )
+
+
+@pytest.fixture
+def fast_adopt(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = core.adopt_session
+    pacing = core.Pacing(rc_wait=0.2, find_wait=0.2, poll=0.01, sleep=lambda _: None)
+    monkeypatch.setattr(
+        core,
+        "adopt_session",
+        lambda ctx, target, request, *, force=False, grace=0.2, pacing=pacing: original(
+            ctx, target, request, force=force, grace=grace, pacing=pacing
+        ),
+    )
+
+
 def armed(fake: FakeClaude, work: Path, name: str = "t1") -> None:
     """A fake whose `--bg` starts `name` (visible in `--all` afterwards) and connects RC."""
     fake.set(
@@ -230,12 +256,13 @@ def test_list_plain_and_json(fake_claude: FakeClaude, home: Path) -> None:
         "REPO",
         "AGE",
         "ID",
+        "LAST",
     ]
     assert plain.output.splitlines()[1].startswith("waiting-one")
     as_json = runner.invoke(app, ["ls", "--json"])
     assert as_json.exit_code == 0, as_json.output
     data = json.loads(as_json.output)
-    assert data["sources"] == {core.AGENTS_SOURCE: "ok"}
+    assert data["sources"][core.AGENTS_SOURCE] == "ok"
     assert data["sessions"][0]["name"] == "waiting-one"
     fake_claude.agents(fixture_json("agents_all.json"), include_all=True)
     config_path(home).parent.mkdir(parents=True)
@@ -336,10 +363,14 @@ def test_mcp_list_sessions_tool(fake_claude: FakeClaude) -> None:
             return result.data
 
     data = asyncio.run(call())
-    assert data["sources"] == {core.AGENTS_SOURCE: "ok"}
+    sources = data["sources"]
+    assert isinstance(sources, dict)
+    assert sources[core.AGENTS_SOURCE] == "ok"
     sessions = data["sessions"]
     assert isinstance(sessions, list)
-    assert sessions[0]["name"] == "waiting-one"
+    first = sessions[0]
+    assert isinstance(first, dict)
+    assert first["name"] == "waiting-one"
 
 
 def test_mcp_command_runs_the_server(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -348,3 +379,229 @@ def test_mcp_command_runs_the_server(monkeypatch: pytest.MonkeyPatch) -> None:
     result = runner.invoke(app, ["mcp"])
     assert result.exit_code == 0
     assert calls == ["run"]
+
+
+# --- resume, adopt, doctor, the picker (PR 2) -----------------------------------------------------
+
+
+def bg_line() -> str:
+    return f"backgrounded · {ID} · t1 (idle — send a prompt to start)\n"
+
+
+def stopped_record(cwd: Path) -> dict[str, object]:
+    return {
+        **fixture_json("agents_live.json")[0],
+        "name": "t1",
+        "cwd": str(cwd),
+        "state": "stopped",
+        "pid": None,
+        "status": None,
+    }
+
+
+def test_resume_bare_then_attach(
+    fake_claude: FakeClaude,
+    tmp_path: Path,
+    execs: list[list[str]],
+    tty: None,
+    fast_resume: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del tty, fast_resume
+    debug_log = Path.home() / ".local" / "state" / "cc" / "logs" / f"{ID}.debug.log"
+    monkeypatch.setenv("CCS_FAKE_RESUME_DEBUG_FILE", str(debug_log))
+    live = {**fixture_json("agents_live.json")[0], "name": "t1", "cwd": str(tmp_path)}
+    fake_claude.agents([])
+    fake_claude.agents([stopped_record(tmp_path)], include_all=True, call=1)
+    fake_claude.agents([live], include_all=True)
+    fake_claude.set("bg", stdout=bg_line(), debug_lines=CONNECTED)
+    fake_claude.logs(ID, (FIXTURES / "logs_with_link.txt").read_text())
+    result = runner.invoke(app, ["r", "t1"])
+    assert result.exit_code == 0, result.output
+    assert f"RC connected: t1 ({ID})" in result.output
+    assert execs == [[str(fake_claude.bin_dir / "claude"), "attach", ID]]
+    assert ["--bg", "--resume", "00000000-0000-4000-8000-00000000000a"] in fake_claude.argvs()
+
+
+def test_resume_fork_detached(fake_claude: FakeClaude, tmp_path: Path, fast_resume: None) -> None:
+    del fast_resume
+    live = {**fixture_json("agents_live.json")[0], "name": "copy", "cwd": str(tmp_path)}
+    fake_claude.agents([])
+    fake_claude.agents([stopped_record(tmp_path)], include_all=True, call=1)
+    fake_claude.agents([live], include_all=True)
+    fake_claude.set("bg", stdout=bg_line().replace("t1", "copy"), debug_lines=CONNECTED)
+    fake_claude.logs(ID, "")
+    result = runner.invoke(app, ["resume", "-d", "--fork", "-n", "copy", "--perm", "plan", "t1"])
+    assert result.exit_code == 0, result.output
+    bg = next(argv for argv in fake_claude.argvs() if argv[0] == "--bg")
+    assert "--remote-control=copy" in bg
+    assert "copy" in result.output
+
+
+def test_resume_needs_a_terminal_unless_detached(fake_claude: FakeClaude) -> None:
+    del fake_claude
+    result = runner.invoke(app, ["resume", "t1"])
+    assert result.exit_code == 2
+    assert "attaching needs a terminal" in result.output
+
+
+def test_resume_unknown(fake_claude: FakeClaude) -> None:
+    fake_claude.agents([], include_all=True)
+    result = runner.invoke(app, ["resume", "-d", "nothing"])
+    assert result.exit_code == 1
+    assert "error: no session named 'nothing'" in result.output
+
+
+def test_adopt_asks_then_stops_and_resumes(
+    fake_claude: FakeClaude, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fast_adopt: None
+) -> None:
+    del fast_adopt
+    pid = 2003
+    fake_claude.tools.ps_table(
+        f"    1     0 /sbin/launchd\n  600     1 someprog\n {pid}   600 claude\n"
+    )
+    fake_claude.agents(
+        [
+            {
+                "kind": "interactive",
+                "sessionId": "00000000-0000-4000-8000-000000000201",
+                "name": "ext",
+                "cwd": str(tmp_path),
+                "pid": pid,
+                "status": "idle",
+                "startedAt": 1,
+            }
+        ]
+    )
+    rec = {
+        **fixture_json("agents_live.json")[0],
+        "name": "ext",
+        "cwd": str(tmp_path),
+        "sessionId": "00000000-0000-4000-8000-000000000201",
+    }
+    fake_claude.agents([rec], include_all=True)
+    fake_claude.set("bg", stdout=bg_line().replace("t1", "ext"), debug_lines=CONNECTED)
+    fake_claude.logs(ID, "")
+    signalled: list[tuple[int, int]] = []
+    monkeypatch.setattr(core.os, "kill", lambda p, sig: signalled.append((p, sig)))
+    declined = runner.invoke(app, ["adopt", "-d", "ext"], input="n\n")
+    assert declined.exit_code == 1
+    assert "it will be STOPPED" in declined.output
+    assert signalled == []
+    fake_claude.tools.gone(pid)  # the fake process "exits" on the first check after SIGTERM
+    # The first start_time read happens in resolve; mark it gone only after. Re-arm the fake.
+    (fake_claude.tools.root / f"gone-{pid}").unlink()
+    monkeypatch.setattr(core, "_still_same", lambda p, s: len(signalled) < 2)
+    accepted = runner.invoke(app, ["adopt", "-d", "-y", "ext"])
+    assert accepted.exit_code == 0, accepted.output
+    assert signalled[:2] == [(pid, core.signal.SIGCONT), (pid, core.signal.SIGTERM)]
+    assert "Unknown (external)" in accepted.output
+    assert f"RC pending: ext ({ID})" in accepted.output
+
+
+def test_adopt_argument_errors(fake_claude: FakeClaude) -> None:
+    del fake_claude
+    assert runner.invoke(app, ["adopt", "--all-legacy"]).exit_code == 2
+    assert runner.invoke(app, ["adopt"]).exit_code == 2
+    assert runner.invoke(app, ["adopt", "ext"]).exit_code == 2  # no terminal, not detached
+
+
+def test_adopt_drain_prints_the_manifest(fake_claude: FakeClaude, tmp_path: Path) -> None:
+    fake_claude.agents([])
+    manifest = tmp_path / "drain.json"
+    result = runner.invoke(app, ["adopt", "--all-legacy", "--manifest", str(manifest)])
+    assert result.exit_code == 0, result.output
+    assert result.output == f"manifest: {manifest}\n"
+    assert json.loads(manifest.read_text()) == []
+
+
+def test_doctor_exit_status(fake_claude: FakeClaude) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.agents(fixture_json("agents_all.json"), include_all=True)
+    result = runner.invoke(app, ["doctor"])
+    assert result.exit_code == 3
+    assert "!! unknown status values seen: dreaming" in result.output
+    assert result.output.rstrip().endswith("problem(s)")
+    fake_claude.agents([])
+    fake_claude.agents([], include_all=True)
+    fake_claude.tools.ps_args("")
+    clean = runner.invoke(app, ["doctor"])
+    assert clean.exit_code == 0, clean.output
+    assert clean.output.rstrip().endswith("ok")
+
+
+def test_picker_attaches_on_enter(
+    fake_claude: FakeClaude, execs: list[list[str]], tty: None
+) -> None:
+    del tty
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.tools.fzf_picks("", "busy-one\tbusy\tbackground\tbusy\t0b0b0b0b")
+    result = runner.invoke(app, ["list"])
+    assert result.exit_code == 0, result.output
+    assert execs == [[str(fake_claude.bin_dir / "claude"), "attach", "0b0b0b0b"]]
+    assert (
+        fake_claude.tools.fzf_input().splitlines()[0].startswith("waiting-one\twaiting\tbackground")
+    )
+    argv = (fake_claude.tools.root / "fzf_argv.txt").read_text()
+    assert "--expect=ctrl-x" in argv
+    assert f"--preview={fake_claude.bin_dir / 'claude'} logs {{5}}" in argv
+
+
+def test_picker_stops_on_ctrl_x_and_cancel_does_nothing(
+    fake_claude: FakeClaude, execs: list[list[str]], tty: None
+) -> None:
+    del tty
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.tools.fzf_picks("ctrl-x", "demo\tidle\tbackground\tproject\t0a0a0a0a")
+    result = runner.invoke(app, ["ls"])
+    assert result.exit_code == 0, result.output
+    assert result.output == f"stopped demo ({ID})\n"
+    assert fake_claude.argvs()[-1] == ["stop", ID]
+    (fake_claude.tools.root / "fzf_out.txt").unlink()
+    cancelled = runner.invoke(app, ["list"])
+    assert cancelled.exit_code == 0
+    assert cancelled.output == ""
+    assert execs == []
+
+
+def test_picker_resumes_a_stopped_pick(
+    fake_claude: FakeClaude, tmp_path: Path, tty: None, execs: list[list[str]], fast_resume: None
+) -> None:
+    del tty, fast_resume
+    live = {**fixture_json("agents_live.json")[0], "name": "t1", "cwd": str(tmp_path)}
+    fake_claude.agents([])
+    # The listing (call 1) and the resume's own read (call 2) see it stopped; then it is live.
+    fake_claude.agents([stopped_record(tmp_path)], include_all=True, call=1)
+    fake_claude.agents([stopped_record(tmp_path)], include_all=True, call=2)
+    fake_claude.agents([live], include_all=True)
+    fake_claude.set("bg", stdout=bg_line(), debug_lines=CONNECTED)
+    fake_claude.logs(ID, "")
+    fake_claude.tools.fzf_picks("", f"t1\tstopped\t—\t{tmp_path.name}\t{ID}")
+    config_path(Path.home()).parent.mkdir(parents=True)
+    config_path(Path.home()).write_text("[list]\nshow_stopped_days = 100000\n")
+    result = runner.invoke(app, ["list", "--all"])
+    assert result.exit_code == 0, result.output
+    assert "RC pending: t1" in result.output
+    assert execs == [[str(fake_claude.bin_dir / "claude"), "attach", ID]]
+
+
+def test_picker_is_skipped_without_fzf_or_a_terminal(fake_claude: FakeClaude, tty: None) -> None:
+    del tty
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.tools.remove("fzf")
+    result = runner.invoke(app, ["list"])
+    assert result.output.startswith("NAME")
+    plain = runner.invoke(app, ["list", "--plain"])
+    assert plain.output.startswith("NAME")
+
+
+def test_picker_reports_unreadable_sources_first(
+    fake_claude: FakeClaude, tty: None, execs: list[list[str]]
+) -> None:
+    del tty, execs
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.tools.tmux_server("hung")
+    fake_claude.tools.fzf_picks("ctrl-x", "demo\tidle\tbackground\tproject\t0a0a0a0a")
+    result = runner.invoke(app, ["list"])
+    assert "(tmux:hung) cannot read" in result.output
+    assert f"stopped demo ({ID})" in result.output
