@@ -365,6 +365,25 @@ def _record_started(paths: Paths, session: Session) -> None:
         tmp.replace(file)
 
 
+def started_by_cc(paths: Paths, session: Session) -> bool:
+    """Did cc start (or resume, or adopt) this session? From `started.json` (spec §5)."""
+    file = paths.started_file
+    try:
+        loaded = json.loads(file.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return False
+    if not isinstance(loaded, list):
+        return False
+    for entry in loaded:
+        if not isinstance(entry, dict):
+            continue
+        if session.id and entry.get("id") == session.id:
+            return True
+        if session.session_id and entry.get("session_id") == session.session_id:
+            return True
+    return False
+
+
 def _settle_debug_log(pending: Path, final: Path) -> None:
     """Give the debug file its id-keyed name, keeping the path claude saved pointing at it.
 
@@ -1393,3 +1412,25 @@ def keep(ctx: Context, ref: str, *, on: bool | None = None) -> KeepStatus:
         supervised=not keepalive.is_paused(ctx.paths, entry.key),
         bound_to=binding.id if binding else "",
     )
+
+
+# --- mcp install ----------------------------------------------------------------------------------
+
+MCP_SERVER_NAME = "cc"
+
+
+def ccs_executable() -> Path:
+    """The absolute path of the `ccs` command, for a registration that outlives this shell."""
+    found = shutil.which("ccs")
+    if found is None:
+        msg = "cannot find `ccs` on PATH to register; install the package (uv tool install) first"
+        raise CcError(msg)
+    return Path(found).resolve()
+
+
+def mcp_install(ctx: Context, executable: Path | None = None) -> list[str]:
+    """`claude mcp add -s user cc -- <abs path>/ccs mcp` (spec §4.2). Returns the command run."""
+    exe = executable or ccs_executable()
+    command = [str(exe), "mcp"]
+    ctx.claude.mcp_add(MCP_SERVER_NAME, command)
+    return ["claude", "mcp", "add", "-s", "user", MCP_SERVER_NAME, "--", *command]

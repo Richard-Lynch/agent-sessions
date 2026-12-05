@@ -590,10 +590,27 @@ def rename(session: SessionRef, new_name: Annotated[str, typer.Argument(metavar=
     )
 
 
-@app.command()
-def mcp() -> None:
-    """Serve the same operations as MCP tools over stdio."""
-    server.run()
+mcp_app = typer.Typer(
+    name="mcp",
+    help="Serve the same operations as MCP tools over stdio; `install` registers it with claude.",
+    invoke_without_command=True,
+)
+app.add_typer(mcp_app, name="mcp")
+
+
+@mcp_app.callback()
+def mcp(ctx: typer.Context) -> None:
+    """Serve the same operations as MCP tools over stdio (`ccs mcp install` registers it)."""
+    if ctx.invoked_subcommand is None:
+        server.run()
+
+
+@mcp_app.command("install")
+def mcp_install() -> None:
+    """Register this server with claude: `claude mcp add -s user cc -- <abs path>/ccs mcp`."""
+    with _reporting():
+        command = core.mcp_install(core.Context.load())
+    typer.echo(" ".join(command))
 
 
 # Every command name, hidden aliases included (a test keeps this equal to what is registered).

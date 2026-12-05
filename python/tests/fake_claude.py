@@ -79,6 +79,7 @@ def _attach(root: Path, session_id: str) -> None:
     screens = root / "screens"
     first = _screen_file(screens, session_id)
     after = _screen_file(screens, f"{session_id}.after")
+    typing = _screen_file(screens, f"{session_id}.typing")  # shown once a paste has landed
     if first is not None:
         _show(first.read_bytes())
     typed = bytearray()
@@ -93,6 +94,9 @@ def _attach(root: Path, session_id: str) -> None:
             (root / "attach_input.bin").write_bytes(bytes(typed))
             if b"\x1a" in chunk:
                 break
+            if b"\x1b[201~" in chunk and typing is not None:
+                pasted = bytes(typed).split(b"\x1b[200~")[-1].split(b"\x1b[201~")[0]
+                _show(typing.read_bytes().replace(b"{text}", pasted))
             if b"\r" in chunk and after is not None:
                 text = bytes(typed).replace(b"\x1b[200~", b"").replace(b"\x1b[201~", b"")
                 text = text.replace(b"\r", b"").strip()
@@ -148,6 +152,8 @@ def main(argv: list[str]) -> None:
         _attach(root, argv[1])
     if argv[:1] == ["stop"] and len(argv) > 1:
         _answer(_spec(root, "stop"), f"stopped {argv[1]}\n")
+    if argv[:2] == ["mcp", "add"]:
+        _answer(_spec(root, "mcp_add"), f"Added stdio MCP server {argv[5]} to user config\n")
     if argv[:1] == ["respawn"] and len(argv) > 1:
         _answer(_spec(root, "respawn"), f"respawned {argv[1]}\n")
     _answer(_spec(root, "other"), f"fake claude: {' '.join(argv)}\n")

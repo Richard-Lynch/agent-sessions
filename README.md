@@ -20,11 +20,12 @@ through a private `claude attach` pty into an EMPTY input box, confirmed, then d
 a permission prompt, in shell mode, on a stopped or unknown session, on a keepalive session or when
 another terminal is attached), `ccs rename`, `ccs heal` / `ccs restart` / `ccs keep` and the hidden `ccs supervise` loop
 (keeps every `[[keepalive]]` entry alive and reachable, bound to its session id by key), `ccs
-claude …` (passthrough), shell completion of live session names, and `ccs mcp` with `version`,
-`list_sessions`, `peek` and `send_message`. Preferences live in `~/.config/cc/config.toml` (the
-package's own defaults are generic: the cwd, `~`, claude's permission mode). Still to come:
-`cc mcp install` and the remaining MCP tools with their guards. macOS first; it needs Claude Code
-2.1.311 or later.
+claude …` (passthrough), shell completion of live session names, and `ccs mcp` (`ccs mcp install`
+registers it with claude) with `list_sessions`, `new_session`, `resume_session`, `stop_session`
+(only sessions cc started, never a keepalive one), `peek`, `send_message`, `heal_session`,
+`keepalive_status` and `version`. Preferences live in `~/.config/cc/config.toml` (the package's
+own defaults are generic: the cwd, `~`, claude's permission mode). macOS first; it needs Claude
+Code 2.1.311 or later.
 
 Generated from [template-core](https://github.com/Richard-Lynch/template-core):
 `.copier-answers.yml` records the version and answers; Renovate opens a PR for each template release

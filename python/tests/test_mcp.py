@@ -1,0 +1,204 @@
+"""The MCP tools: thin layers over core, with the guards of spec §5."""
+
+import asyncio
+import json
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+from fastmcp import Client
+from fastmcp.exceptions import ToolError
+
+from agent_sessions import core, keepalive
+from agent_sessions.config import config_path
+from agent_sessions.mcp_server import server
+from tests.conftest import FakeClaude, fixture_json
+from tests.test_core_new import CONNECTED, ID, SID, record
+
+
+def call(tool: str, **arguments: object) -> object:
+    async def run() -> object:
+        async with Client(server) as client:
+            return (await client.call_tool(tool, arguments)).data
+
+    return asyncio.run(run())
+
+
+def refused(tool: str, **arguments: object) -> str:
+    with pytest.raises(ToolError) as caught:
+        call(tool, **arguments)
+    return str(caught.value)
+
+
+@pytest.fixture
+def fast(monkeypatch: pytest.MonkeyPatch) -> None:
+    pacing = core.Pacing(rc_wait=0.3, find_wait=0.3, poll=0.01, sleep=lambda _: None)
+    for name in ("new_session", "resume_session"):
+        original = getattr(core, name)
+
+        def wrapped(
+            ctx: core.Context, *args: object, _o: Callable[..., object] = original, **kwargs: object
+        ) -> object:
+            kwargs["pacing"] = pacing
+            return _o(ctx, *args, **kwargs)
+
+        monkeypatch.setattr(core, name, wrapped)
+
+
+def test_tool_list_is_the_agent_facing_set() -> None:
+    async def names() -> list[str]:
+        async with Client(server) as client:
+            return sorted(tool.name for tool in await client.list_tools())
+
+    assert asyncio.run(names()) == [
+        "heal_session",
+        "keepalive_status",
+        "list_sessions",
+        "new_session",
+        "peek",
+        "resume_session",
+        "send_message",
+        "stop_session",
+        "version",
+    ]
+
+
+def test_new_session_returns_the_link_and_never_attaches(
+    fake_claude: FakeClaude, tmp_path: Path, fast: None, home: Path
+) -> None:
+    del fast
+    work = tmp_path / "work"
+    work.mkdir()
+    fake_claude.set("bg", stdout=f"backgrounded · {ID} · t1 (idle)\n", debug_lines=CONNECTED)
+    fake_claude.agents([])
+    fake_claude.agents([record("t1", cwd=str(work))], include_all=True)
+    fake_claude.logs(
+        ID, "/remote-control is active https://claude.ai/code/session_0000000000000000\n"
+    )
+    # An untrusted directory without trust=true is refused before claude runs.
+    assert "isn't a trusted folder" in refused("new_session", directory=str(work), name="t1")
+    assert not any(a[0] == "--bg" for a in fake_claude.argvs())
+    data = call("new_session", directory=str(work), name="t1", trust=True, permission="plan")
+    assert isinstance(data, dict)
+    assert data["outcome"] == "RC connected"
+    assert data["phone_link"] == "https://claude.ai/code/session_0000000000000000"
+    assert data["id"] == ID
+    bg = next(a for a in fake_claude.argvs() if a[0] == "--bg")
+    assert bg[bg.index("--permission-mode") + 1] == "plan"
+    assert core.started_by_cc(
+        core.Context.load(home).paths, core.parse_agents(json.dumps([record("t1")]))[0]
+    )
+
+
+def test_stop_session_guards(fake_claude: FakeClaude, home: Path) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    config_path(home).parent.mkdir(parents=True)
+    config_path(home).write_text(
+        '[[keepalive]]\nkey = "launcher"\nname = "demo"\npermission = "settings"\n'
+    )
+    ctx = core.Context.load(home)
+    sessions = core.read_sessions(ctx, include_all=False)
+    keepalive.bind(ctx.paths, "launcher", core.resolve("demo", sessions))
+    assert "is the keepalive session 'launcher'; MCP never stops it" in refused(
+        "stop_session", session="demo"
+    )
+    assert "busy-one was not started by cc; MCP only stops sessions cc started" in refused(
+        "stop_session", session="busy-one"
+    )
+    assert not any(a[0] == "stop" for a in fake_claude.argvs())
+    core._record_started(ctx.paths, core.resolve("busy-one", sessions))
+    data = call("stop_session", session="busy-one")
+    assert data == {"id": "0b0b0b0b", "name": "busy-one", "stopped": True}
+    assert fake_claude.argvs()[-1] == ["stop", "0b0b0b0b"]
+    assert "no session named 'nothing'" in refused("stop_session", session="nothing")
+
+
+def test_started_by_cc_reads_started_json(home: Path) -> None:
+    ctx_paths = core.Paths.build(home, core.Config())
+    session = core.parse_agents(json.dumps([record("t1")]))[0]
+    assert not core.started_by_cc(ctx_paths, session)
+    ctx_paths.started_file.parent.mkdir(parents=True)
+    ctx_paths.started_file.write_text("{bad")
+    assert not core.started_by_cc(ctx_paths, session)
+    ctx_paths.started_file.write_text(json.dumps([3, {"id": "zzzzzzzz"}, {"session_id": SID}]))
+    assert core.started_by_cc(ctx_paths, session)
+
+
+def test_resume_session_is_bare_and_detached(
+    fake_claude: FakeClaude, tmp_path: Path, fast: None
+) -> None:
+    del fast
+    stopped = record("t1", state="stopped", pid=None, status=None, cwd=str(tmp_path))
+    fake_claude.agents([])
+    fake_claude.agents([stopped], include_all=True, call=1)
+    fake_claude.agents([record("t1", cwd=str(tmp_path))], include_all=True)
+    fake_claude.set("bg", stdout=f"backgrounded · {ID} · t1 (idle)\n", debug_lines=CONNECTED)
+    fake_claude.logs(ID, "")
+    data = call("resume_session", session="t1")
+    assert isinstance(data, dict)
+    assert data["outcome"] == "RC pending"
+    assert [a for a in fake_claude.argvs() if a[0] == "--bg"] == [["--bg", "--resume", SID]]
+
+
+def test_heal_session_and_keepalive_status(
+    fake_claude: FakeClaude, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = core.heal_session
+    quick = core.Pacing(poll=0.01, sleep=lambda _: None)
+    monkeypatch.setattr(
+        core,
+        "heal_session",
+        lambda ctx, ref, *, wait=0.2, pacing=quick: original(ctx, ref, wait=0.2, pacing=quick),
+    )
+    fake_claude.agents(fixture_json("agents_live.json"))
+    config_path(home).parent.mkdir(parents=True)
+    config_path(home).write_text(
+        '[[keepalive]]\nkey = "launcher"\nname = "demo"\npermission = "settings"\n'
+    )
+    ctx = core.Context.load(home)
+    assert call("keepalive_status") == {
+        "entries": [{"key": "launcher", "name": "demo", "bound_to": None, "paused": False}]
+    }
+    keepalive.bind(
+        ctx.paths, "launcher", core.resolve("demo", core.read_sessions(ctx, include_all=False))
+    )
+    keepalive.set_paused(ctx.paths, "launcher", paused=True)
+    status = call("keepalive_status")
+    assert isinstance(status, dict)
+    assert status["entries"][0]["bound_to"] == ID  # pyrefly: ignore[index-error] our own dict
+    assert status["entries"][0]["paused"] is True  # pyrefly: ignore[index-error] our own dict
+    assert "no heartbeat followed" in refused(
+        "heal_session", session="demo"
+    ) or "cannot verify" in refused("heal_session", session="demo")
+
+
+def test_core_errors_reach_the_agent_with_their_reason(fake_claude: FakeClaude) -> None:
+    fake_claude.set("agents_cmd", rc=1, stderr="daemon says no")
+    listing = call("list_sessions")
+    assert isinstance(listing, dict)
+    assert "daemon says no" in str(listing["sources"])
+    assert "exited 1" in refused("peek", session="demo")
+
+
+def test_mcp_install_registers_the_absolute_ccs_path(
+    fake_claude: FakeClaude, home: Path, tmp_path: Path
+) -> None:
+    ctx = core.Context.load(home)
+    with pytest.raises(core.CcError, match="cannot find `ccs` on PATH"):
+        core.mcp_install(ctx)
+    ccs = fake_claude.bin_dir / "ccs"
+    ccs.write_text("#!/bin/sh\n")
+    ccs.chmod(0o755)
+    command = core.mcp_install(ctx)
+    assert command == ["claude", "mcp", "add", "-s", "user", "cc", "--", str(ccs.resolve()), "mcp"]
+    assert fake_claude.argvs()[-1] == [
+        "mcp",
+        "add",
+        "-s",
+        "user",
+        "cc",
+        "--",
+        str(ccs.resolve()),
+        "mcp",
+    ]
+    del tmp_path
