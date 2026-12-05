@@ -15,6 +15,9 @@ from tests.conftest import FakeClaude
 from tests.test_core_new import CONNECTED, FAST, ID, SID
 from tests.test_core_new import record as bg_record
 
+# Resume and adopt refuse an untrusted folder; trust itself is tested in test_core_trust_gate.py.
+pytestmark = pytest.mark.usefixtures("trusted_tmp")
+
 NOW = 1_800_000_000.0
 HEALTHY = Bridge(state="connected", heartbeat=NOW - 20, connected=True, lines=3)
 STALE = Bridge(state="connected", heartbeat=NOW - HEARTBEAT_STALE - 1, connected=True, lines=3)
