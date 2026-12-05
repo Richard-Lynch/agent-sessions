@@ -129,6 +129,10 @@ class Claude:
         """`claude stop <id>`: the conversation is kept."""
         return self.checked("stop", session_id, timeout=STOP_TIMEOUT)
 
+    def respawn(self, session_id: str) -> Output:
+        """`claude respawn <id>`: same conversation, new process, Remote Control reconnects."""
+        return self.checked("respawn", session_id, timeout=STOP_TIMEOUT)
+
     def start_background(self, args: tuple[str, ...], cwd: Path) -> Output:
         """`claude --bg <args>` in `cwd`; claude prints the new session's id."""
         return self.checked("--bg", *args, timeout=START_TIMEOUT, cwd=cwd)

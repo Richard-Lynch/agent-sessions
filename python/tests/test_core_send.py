@@ -1,8 +1,10 @@
 """`peek`, `send` (the gate, the pty, the confirmation) and `rename`, over the fake claude."""
 
+from pathlib import Path
+
 import pytest
 
-from agent_sessions import core
+from agent_sessions import core, keepalive
 from agent_sessions.claude import view
 from agent_sessions.config import config_path
 from agent_sessions.errors import CcError, ClaudeFailedError, NotConfirmedError
@@ -178,16 +180,22 @@ def test_stopped_session_is_refused(ctx: core.Context, fake_claude: FakeClaude) 
 
 
 def test_keepalive_is_refused_unless_forced(
-    ctx: core.Context, fake_claude: FakeClaude, home
+    ctx: core.Context, fake_claude: FakeClaude, home: Path
 ) -> None:
     config_path(home).parent.mkdir(parents=True)
     config_path(home).write_text('[[keepalive]]\nkey = "k"\nname = "demo"\npermission = "plan"\n')
     ctx = core.Context.load(home, tmux_dir=ctx.tmux_dir)
-    idle_then_busy(fake_claude)
+    fake_claude.agents([record("demo")])
     fake_claude.screen(ID, "real_idle", after="real_midturn_bash")
-    with pytest.raises(CcError, match="demo is a keepalive session; pass --force"):
+    # The entry protects nothing until its key is BOUND to a session id (names do not count).
+    core.send_message(ctx, "demo", core.SendRequest(text="x"), FAST)
+    assert fake_claude.typed().startswith(b"\x1b[200~x")
+    keepalive.bind(ctx.paths, "k", core.resolve("demo", core.read_sessions(ctx, include_all=False)))
+    (fake_claude.root / "attach_input.bin").unlink()
+    with pytest.raises(CcError, match="demo is the keepalive session 'k'; --force sends anyway"):
         core.send_message(ctx, "demo", core.SendRequest(text="x"), FAST)
     assert fake_claude.typed() == b""
+    fake_claude.agents([record("demo", status="busy", state="working")], call=4)
     result = core.send_message(ctx, "demo", core.SendRequest(text="x", force=True), FAST)
     assert result.confirmed_by == "input empty + busy"
 
@@ -283,13 +291,14 @@ def test_rename_is_confirmed_by_the_new_name_not_a_turn(
     assert result.confirmed_by == "effect observed"
 
 
-def test_rename_refusals(ctx: core.Context, fake_claude: FakeClaude, home) -> None:
+def test_rename_refusals(ctx: core.Context, fake_claude: FakeClaude, home: Path) -> None:
     fake_claude.agents([record("demo")])
     with pytest.raises(CcError, match="must not be empty"):
         core.rename_session(ctx, "demo", "   ", FAST)
     config_path(home).parent.mkdir(parents=True)
     config_path(home).write_text('[[keepalive]]\nkey = "k"\nname = "demo"\npermission = "plan"\n')
     ctx = core.Context.load(home, tmux_dir=ctx.tmux_dir)
-    with pytest.raises(CcError, match="keepalive session: its name is its supervisor's key"):
+    keepalive.bind(ctx.paths, "k", core.resolve("demo", core.read_sessions(ctx, include_all=False)))
+    with pytest.raises(CcError, match="demo is the keepalive session 'k'; not renaming"):
         core.rename_session(ctx, "demo", "other", FAST)
     assert fake_claude.typed() == b""

@@ -349,11 +349,78 @@ app.command("a", hidden=True)(_attach)
 
 
 @app.command()
-def stop(session: SessionRef) -> None:
+def stop(
+    session: SessionRef,
+    *,
+    force: Annotated[
+        bool, typer.Option("--force", help="A keepalive session too: pauses its supervision first.")
+    ] = False,
+) -> None:
     """Stop a background session (`claude stop <id>`); its conversation is kept."""
     with _reporting():
-        stopped = core.stop_session(core.Context.load(), session)
+        stopped = core.stop_session(core.Context.load(), session, force=force)
     typer.echo(f"stopped {stopped.name} ({stopped.id})")
+
+
+@app.command()
+def heal(session: SessionRef) -> None:
+    """Reconnect Remote Control: respawn when idle and unattached, else type /remote-control.
+
+    Reports healed only on a fresh heartbeat; otherwise "cannot verify" and exit 3.
+    """
+    with _reporting():
+        result = core.heal_session(core.Context.load(), session)
+    typer.echo(
+        f"healed {result.session.name} ({result.session.id}): {result.step}, {result.evidence}"
+    )
+
+
+@app.command()
+def restart(
+    session: SessionRef,
+    *,
+    force: Annotated[bool, typer.Option("--force", help="Even mid-turn or attached.")] = False,
+    fresh: Annotated[
+        bool,
+        typer.Option("--fresh", help="Stop, then a NEW session with the same name and options."),
+    ] = False,
+) -> None:
+    """`claude respawn <id>`: same conversation, current binary, Remote Control reconnects."""
+    with _reporting():
+        result = core.restart_session(core.Context.load(), session, force=force, fresh=fresh)
+    if isinstance(result, core.NewResult):
+        _report_started(result)
+    else:
+        typer.echo(f"respawned {result.name} ({result.id})")
+
+
+@app.command()
+def keep(
+    entry: Annotated[str, typer.Argument(metavar="NAME", help="A keepalive key or name.")],
+    state: Annotated[str | None, typer.Argument(metavar="[on|off]")] = None,
+) -> None:
+    """Show or change whether `ccs supervise` keeps a keepalive entry alive."""
+    if state not in {None, "on", "off"}:
+        msg = "state must be `on` or `off`"
+        raise typer.BadParameter(msg)
+    with _reporting():
+        status = core.keep(core.Context.load(), entry, on=None if state is None else state == "on")
+    bound = status.bound_to or "unbound"
+    mode = "supervised" if status.supervised else "paused"
+    typer.echo(f"{status.key} ({status.name or 'unnamed'}): {mode}, {bound}")
+
+
+@app.command(hidden=True)
+def supervise(
+    *,
+    once: Annotated[bool, typer.Option("--once", help="One tick, then exit.")] = False,
+) -> None:
+    """The supervisor loop (run by launchd): keeps every keepalive entry alive and reachable."""
+    with _reporting():
+        context = core.Context.load()
+    from agent_sessions import supervise as loop  # ruff: ignore[import-outside-top-level] only this command needs the loop
+
+    raise typer.Exit(loop.run(context, once=once, tick=float(context.config.supervise.tick)))
 
 
 def _fzf() -> str | None:
@@ -547,6 +614,10 @@ COMMANDS = frozenset(
         "peek",
         "send",
         "rename",
+        "heal",
+        "restart",
+        "keep",
+        "supervise",
     }
 )
 

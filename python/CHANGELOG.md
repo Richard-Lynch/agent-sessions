@@ -52,3 +52,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [Sem
   queued), Ctrl+Z. Exit 3 when typed but not confirmed.
 - `ccs rename NAME NEW`: `/rename NEW` through the send gate; refused for keepalive sessions.
 - MCP: `peek` and `send_message` (no wait, no force).
+- `ccs supervise` (hidden; launchd runs it): one instance (`supervise.lock`), a 15 s tick over every
+  `[[keepalive]]` entry, each bound by `key` to a session id in `~/.local/state/cc/keepalive.json`
+  (an unbound entry is bound once to the live session of its name; afterwards only the id counts).
+  Health from the entry's own debug log, this generation only. The heal ladder: respawn when idle
+  and unattached; wait while busy (up to 10 min); type `/remote-control` through the send gate
+  when a terminal is attached; after two failed respawns, restart per the entry's mode. Stopped,
+  retired or dead sessions are resumed with the ported backoff (30 s to 15 min); the first tick
+  after a boot resumes every entry. Timings ported unchanged (60 s after a start, 90 s after
+  wake, offline waits). `supervise.log`, `supervise-state.json`.
+- Locks: a lifecycle lock per session (`locks/<id>.lock`) around every stop, restart, respawn,
+  resume, heal and adopt; a creation lock so two resumes make one session; `stop --force` writes
+  the pause flag before stopping a keepalive session, and the supervisor re-reads the flag after
+  taking the lock.
+- `ccs heal NAME` (healed only on a fresh heartbeat, else exit 3), `ccs restart NAME [--force]
+  [--fresh]`, `ccs keep NAME [on|off]`, `ccs stop --force`. `send`, `rename` and `doctor` now
+  judge keepalive sessions by their binding, never their name; `doctor` reports the supervisor's
+  last tick.

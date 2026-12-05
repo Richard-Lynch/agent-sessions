@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -12,7 +13,7 @@ from typer.core import TyperGroup
 from typer.testing import CliRunner
 
 import agent_sessions
-from agent_sessions import cli, core
+from agent_sessions import cli, core, keepalive
 from agent_sessions.cli import app, rewrite_argv
 from agent_sessions.config import config_path
 from agent_sessions.mcp_server import server
@@ -717,3 +718,79 @@ def test_mcp_peek_and_send(fake_claude: FakeClaude, fast_send: None) -> None:
     assert peeked["view"]["kind"] == "idle prompt"  # pyrefly: ignore[bad-index] our own dict
     assert sent["confirmed_by"] == "input empty + busy"
     assert sent["id"] == ID
+
+
+# --- heal, restart, keep, stop --force, supervise (PR 4) ------------------------------------------
+
+
+def test_stop_force_and_keepalive_refusal(fake_claude: FakeClaude, home: Path) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    config_path(home).parent.mkdir(parents=True)
+    config_path(home).write_text('[[keepalive]]\nkey = "k1"\nname = "demo"\npermission = "plan"\n')
+    ctx = core.Context.load(home)
+    keepalive.bind(
+        ctx.paths, "k1", core.resolve("demo", core.read_sessions(ctx, include_all=False))
+    )
+    refused = runner.invoke(app, ["stop", "demo"])
+    assert refused.exit_code == 1
+    assert "`cc stop --force` pauses its supervision" in refused.output
+    forced = runner.invoke(app, ["stop", "demo", "--force"])
+    assert forced.exit_code == 0, forced.output
+    assert keepalive.is_paused(ctx.paths, "k1")
+    shown = runner.invoke(app, ["keep", "k1"])
+    assert shown.output == "k1 (demo): paused, 0a0a0a0a\n"
+    assert runner.invoke(app, ["keep", "k1", "on"]).output == "k1 (demo): supervised, 0a0a0a0a\n"
+    assert runner.invoke(app, ["keep", "k1", "sideways"]).exit_code == 2
+
+
+def test_heal_exit_codes(
+    fake_claude: FakeClaude, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    ctx = core.Context.load(home)
+    ctx.paths.log_dir.mkdir(parents=True)
+    now = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    ctx.paths.debug_log(ID).write_text(
+        f"{now} [DEBUG] [bridge:repl] handleStateChange state=connected\n"
+        f"{now} [DEBUG] CCRClient: Heartbeat sent\n"
+    )
+    fresh = runner.invoke(app, ["heal", "demo"])
+    assert fresh.exit_code == 0, fresh.output
+    assert fresh.output.startswith("healed demo (0a0a0a0a): none needed")
+    ctx.paths.debug_log(ID).unlink()
+    monkeypatch.setattr(core, "HEAL_WAIT", 0.2)
+    original = core.heal_session
+    monkeypatch.setattr(
+        core,
+        "heal_session",
+        lambda ctx, ref, *, wait=0.2, pacing=None: original(
+            ctx, ref, wait=0.2, pacing=core.Pacing(poll=0.01, sleep=lambda _: None)
+        ),
+    )
+    unverified = runner.invoke(app, ["heal", "demo"])
+    assert unverified.exit_code == 3
+    assert unverified.output.startswith("not confirmed: respawn done, but no heartbeat")
+
+
+def test_restart_command(fake_claude: FakeClaude) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    result = runner.invoke(app, ["restart", "demo"])
+    assert result.exit_code == 0, result.output
+    assert result.output == f"respawned demo ({ID})\n"
+    busy = runner.invoke(app, ["restart", "busy-one"])
+    assert busy.exit_code == 1
+    assert "mid-turn" in busy.output
+
+
+def test_supervise_once_uses_the_configured_tick(fake_claude: FakeClaude, home: Path) -> None:
+    fake_claude.agents([])
+    fake_claude.agents([], include_all=True)
+    config_path(home).parent.mkdir(parents=True)
+    config_path(home).write_text("[supervise]\ntick = 7\n")
+    result = runner.invoke(app, ["supervise", "--once"])
+    assert result.exit_code == 0, result.output
+    ctx = core.Context.load(home)
+    assert (
+        "supervising 0 keepalive entries every 7s"
+        in (ctx.paths.log_dir / "supervise.log").read_text()
+    )
