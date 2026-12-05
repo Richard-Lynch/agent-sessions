@@ -1,0 +1,29 @@
+[new]
+permission = "danger"
+model = "opus"
+detached_default_dir = "~/work"
+code_dir = "~/work"
+rc_wait = 5
+
+[list]
+show_stopped_days = 7
+
+[logs]
+dir = "~/logs/cc"
+keep_days = 3
+
+[supervise]
+tick = 20
+
+[[keepalive]]
+key = "launcher"
+name = "demo-launcher"
+dir = "~/work"
+agent = "example:agent"
+permission = "settings"
+restart = "resume"
+debug_file = "~/logs/legacy.log"
+
+[[keepalive]]
+key = "second"
+permission = "plan"

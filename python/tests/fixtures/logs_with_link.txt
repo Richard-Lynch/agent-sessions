@@ -1,0 +1,5 @@
+╭──────────────────────────────────────────╮
+│ demo                                       │
+╰──────────────────────────────────────────╯
+/remote-control is active. Open https://claude.ai/code/session_0000000000000000 on your phone.
+>

@@ -21,7 +21,7 @@ dependencies = [
 ]
 
 [project.scripts]
-ccs = "agent_sessions.cli:app"
+ccs = "agent_sessions.cli:entry"
 
 [dependency-groups]
 dev = [

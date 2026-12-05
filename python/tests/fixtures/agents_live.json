@@ -1,0 +1,83 @@
+[
+  {
+    "kind": "background",
+    "id": "0a0a0a0a",
+    "sessionId": "00000000-0000-4000-8000-00000000000a",
+    "name": "demo",
+    "cwd": "/home/user/project",
+    "startedAt": 1699967600000,
+    "pid": 1001,
+    "status": "idle",
+    "state": "blocked"
+  },
+  {
+    "kind": "background",
+    "id": "0b0b0b0b",
+    "sessionId": "00000000-0000-4000-8000-00000000000b",
+    "name": "busy-one",
+    "cwd": "/home/user/busy",
+    "startedAt": 1699989200000,
+    "pid": 1002,
+    "status": "busy",
+    "state": "working"
+  },
+  {
+    "kind": "background",
+    "id": "0c0c0c0c",
+    "sessionId": "00000000-0000-4000-8000-00000000000c",
+    "name": "waiting-one",
+    "cwd": "/home/user/widgets",
+    "startedAt": 1699982000000,
+    "pid": 1003,
+    "status": "waiting",
+    "state": "working"
+  },
+  {
+    "kind": "background",
+    "id": "0d0d0d0d",
+    "sessionId": "00000000-0000-4000-8000-00000000000d",
+    "name": "shell-one",
+    "cwd": "/home/user/project",
+    "startedAt": 1699999400000,
+    "pid": 1004,
+    "status": "shell",
+    "state": "working"
+  },
+  {
+    "kind": "background",
+    "id": "0e0e0e0e",
+    "sessionId": "00000000-0000-4000-8000-00000000000e",
+    "name": "odd-one",
+    "cwd": "/home/user/project",
+    "startedAt": 1699999940000,
+    "pid": 1005,
+    "status": "dreaming",
+    "state": "working"
+  },
+  {
+    "kind": "interactive",
+    "sessionId": "00000000-0000-4000-8000-000000000101",
+    "name": "editor-one",
+    "cwd": "/home/user/dotfiles",
+    "startedAt": 1699996400000,
+    "pid": 2001,
+    "status": "idle"
+  },
+  {
+    "kind": "interactive",
+    "sessionId": "00000000-0000-4000-8000-000000000102",
+    "name": "demo",
+    "cwd": "/home/user/project",
+    "startedAt": 1699992800000,
+    "pid": 2002,
+    "status": "busy"
+  },
+  {
+    "kind": "interactive",
+    "sessionId": "00000000-0000-4000-8000-000000000103",
+    "name": "no-status",
+    "cwd": "/home/user/project",
+    "startedAt": 1699999970000,
+    "pid": 2003
+  }
+]

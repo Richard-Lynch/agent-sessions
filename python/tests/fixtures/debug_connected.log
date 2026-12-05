@@ -1,0 +1,5 @@
+2026-01-02T10:00:00.000Z [DEBUG] [bridge:repl] handleStateChange state=ready
+2026-01-02T10:00:01.000Z [DEBUG] [bridge:repl] handleStateChange state=connected
+2026-01-02T10:00:20.000Z [DEBUG] CCRClient: Heartbeat sent
+2026-01-02T10:00:40.000Z [DEBUG] CCRClient: Heartbeat sent
+some unrelated line without a timestamp

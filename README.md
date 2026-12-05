@@ -10,8 +10,13 @@ ccs --version
 ccs mcp                                        # the MCP server, over stdio
 ```
 
-Status: early. The session commands (`new`, `list`, `attach`, `send`, `stop`, the keepalive
-supervisor) land over the next releases. macOS first; it needs Claude Code 2.1.311 or later.
+Status: early. Built so far: `ccs new` (a background session with Remote Control on, then
+attach; `-d` to leave it detached), `ccs attach`, `ccs stop`, `ccs list --plain/--json`,
+`ccs claude …` (passthrough), shell completion of live session names, and `ccs mcp` with
+`version` and `list_sessions`. Preferences live in `~/.config/cc/config.toml` (the package's own
+defaults are generic: the cwd, `~`, claude's permission mode). Still to come: resume, adopt, the
+picker, `peek`, `send`, the keepalive supervisor and the remaining MCP tools. macOS first; it
+needs Claude Code 2.1.311 or later.
 
 Generated from [template-core](https://github.com/Richard-Lynch/template-core):
 `.copier-answers.yml` records the version and answers; Renovate opens a PR for each template release
