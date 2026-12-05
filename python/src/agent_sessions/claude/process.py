@@ -73,10 +73,11 @@ class Claude:
         """Run `claude <args>` to completion; a timeout or an unrunnable binary is unreadable."""
         argv = (str(self.exe), *args)
         try:
+            # Bytes, decoded by hand: text mode would turn every "\r" of a terminal recording
+            # (`claude logs`) into "\n" and shift the whole screen.
             done = subprocess.run(
                 argv,
                 capture_output=True,
-                text=True,
                 timeout=timeout,
                 cwd=cwd,
                 env=clean_env(),
@@ -89,7 +90,12 @@ class Claude:
         except OSError as error:
             msg = f"cannot read: `{self.exe}` could not be run: {error}"
             raise SourceUnreadableError(msg) from error
-        return Output(argv, done.returncode, done.stdout, done.stderr)
+        return Output(
+            argv,
+            done.returncode,
+            done.stdout.decode("utf-8", errors="replace"),
+            done.stderr.decode("utf-8", errors="replace"),
+        )
 
     def checked(self, *args: str, timeout: float, cwd: Path | None = None) -> Output:
         """`run`, and a non-zero exit is `ClaudeFailed` with claude's own words."""
@@ -108,8 +114,16 @@ class Claude:
         return self.checked(*args, timeout=AGENTS_TIMEOUT).stdout
 
     def logs(self, session_id: str) -> str:
-        """A background session's recent terminal output (`claude logs <id>`)."""
-        return self.checked("logs", session_id, timeout=LOGS_TIMEOUT).stdout
+        """A background session's recent terminal output (`claude logs <id>`).
+
+        claude prints `Couldn't read logs for <id> — <why>` on stdout and exits 0 when the daemon's
+        control socket is gone (seen 2026-12-04); that is a failure here, never a blank screen.
+        """
+        output = self.checked("logs", session_id, timeout=LOGS_TIMEOUT).stdout
+        if output.lstrip().startswith("Couldn't read logs"):
+            msg = f"`claude logs {session_id}`: {output.strip()}"
+            raise ClaudeFailedError(msg)
+        return output
 
     def stop(self, session_id: str) -> Output:
         """`claude stop <id>`: the conversation is kept."""

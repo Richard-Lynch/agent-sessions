@@ -140,9 +140,24 @@ class FakeClaude:
         text = records if isinstance(records, str) else json.dumps(records)
         (self.root / name).write_text(text, encoding="utf-8")
 
+    def screen(self, session_id: str, name: str, after: str | None = None) -> None:
+        """What the fake's `attach <id>` draws: `fixtures/screens/<name>.*`, then `after`."""
+        screens = self.root / "screens"
+        screens.mkdir(exist_ok=True)
+        for stem, fixture in ((session_id, name), (f"{session_id}.after", after)):
+            if fixture is None:
+                continue
+            source = screen_fixture(fixture)
+            (screens / f"{stem}{source.suffix}").write_bytes(source.read_bytes())
+
+    def typed(self) -> bytes:
+        """Everything the fake attach client received on its pty."""
+        path = self.root / "attach_input.bin"
+        return path.read_bytes() if path.exists() else b""
+
     def logs(self, session_id: str, text: str) -> None:
         (self.root / "logs").mkdir(exist_ok=True)
-        (self.root / "logs" / f"{session_id}.txt").write_text(text, encoding="utf-8")
+        (self.root / "logs" / f"{session_id}.txt").write_bytes(text.encode("utf-8"))
 
     def calls(self) -> list[dict[str, object]]:
         path = self.root / "calls.jsonl"
@@ -198,6 +213,16 @@ def fake_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, home: Path) -> 
 def ctx(fake_claude: FakeClaude, home: Path) -> core.Context:
     """A core Context over the fake claude and the scratch home."""
     return core.Context.load(home, tmux_dir=fake_claude.tools.tmux_dir)
+
+
+def screen_fixture(name: str) -> Path:
+    """`fixtures/screens/<name>.bin` (a recording) or `.txt` (synthetic)."""
+    for suffix in (".bin", ".txt"):
+        path = FIXTURES / "screens" / f"{name}{suffix}"
+        if path.exists():
+            return path
+    msg = f"no screen fixture named {name!r}"
+    raise FileNotFoundError(msg)
 
 
 def fixture_json(name: str) -> list[dict[str, object]]:

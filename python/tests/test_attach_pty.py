@@ -1,0 +1,128 @@
+"""A private pty running the (fake) `claude attach`: draw, type, submit, detach."""
+
+import os
+import time
+
+import pytest
+
+from agent_sessions.claude import attach_pty, view
+from agent_sessions.errors import CcError
+from tests.conftest import FakeClaude
+
+ID = "0a0a0a0a"
+
+
+def open_attach(fake: FakeClaude) -> attach_pty.Attachment:
+    return attach_pty.Attachment.open(
+        [str(fake.bin_dir / "claude"), "attach", ID], columns=120, lines=40
+    )
+
+
+def test_type_submit_and_detach(fake_claude: FakeClaude) -> None:
+    fake_claude.screen(ID, "real_idle", after="real_midturn_bash")
+    att = open_attach(fake_claude)
+    try:
+        assert att.wait_for(lambda rows: view.parse_view(rows).recognised, 10.0)
+        assert view.parse_view(att.rows(), att.screen.faint()).kind == view.IDLE
+        att.paste("hello\nworld")
+        att.enter()
+        assert att.wait_for(lambda rows: view.parse_view(rows).kind == view.BUSY, 10.0)
+        assert view.contains(att.rows(), "hello world")
+    finally:
+        code = att.detach()
+    assert code == 0
+    typed = fake_claude.typed()
+    assert (
+        typed == attach_pty.PASTE_START + b"hello\nworld" + attach_pty.PASTE_END + b"\r" + b"\x1a"
+    )
+    assert not att.alive
+
+
+def test_drain_stops_at_its_deadline_when_the_client_never_pauses(fake_claude: FakeClaude) -> None:
+    (fake_claude.bin_dir / "claude").write_text("#!/bin/sh\nwhile :; do echo busy; done\n")
+    att = open_attach(fake_claude)
+    try:
+        started = time.monotonic()
+        att.drain(quiet=0.5, deadline=time.monotonic() + 0.6)
+        assert time.monotonic() - started < 2.0
+        started = time.monotonic()
+        assert att.wait_for(lambda rows: "never" in rows, 0.6) is False
+        assert time.monotonic() - started < 3.0
+    finally:
+        att.detach(timeout=0.5)
+
+
+def test_the_client_gets_the_filtered_environment(
+    fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "parent")
+    fake_claude.screen(ID, "real_idle")
+    att = open_attach(fake_claude)
+    try:
+        att.wait_for(lambda rows: view.parse_view(rows).recognised, 10.0)
+    finally:
+        att.detach()
+    attach_call = next(c for c in fake_claude.calls() if c["argv"] == ["attach", ID])
+    assert attach_call["claude_env"] == []
+
+
+def test_a_large_paste_reaches_a_reading_client(fake_claude: FakeClaude) -> None:
+    fake_claude.screen(ID, "real_idle", after="real_midturn_bash")
+    att = open_attach(fake_claude)
+    try:
+        assert att.wait_for(lambda rows: view.parse_view(rows).recognised, 10.0)
+        big = "x" * 20_000
+        att.paste(big)
+        att.enter()
+        assert att.wait_for(lambda rows: view.parse_view(rows).kind == view.BUSY, 10.0)
+    finally:
+        att.detach()
+    assert big.encode() in fake_claude.typed()
+
+
+def test_a_write_the_client_never_accepts_times_out(
+    fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude.screen(ID, "real_idle")
+    att = open_attach(fake_claude)
+
+    def full(fd: int, data: bytes) -> int:  # the pty buffer stays full: every write would block
+        del fd, data
+        raise BlockingIOError
+
+    monkeypatch.setattr(attach_pty.os, "write", full)
+    try:
+        with pytest.raises(CcError, match=r"did not accept 20 bytes within 0\.5 s"):
+            att.write(b"y" * 20, timeout=0.5)
+    finally:
+        monkeypatch.undo()
+        att.detach(timeout=0.5)
+
+
+def test_a_client_that_draws_nothing_times_out(fake_claude: FakeClaude) -> None:
+    att = open_attach(fake_claude)  # no screen file: the fake stays silent
+    try:
+        assert not att.wait_for(lambda rows: view.parse_view(rows).recognised, 0.5)
+        assert att.rows() == []
+    finally:
+        assert att.detach() == 0
+
+
+def test_detach_kills_a_client_that_ignores_ctrl_z(fake_claude: FakeClaude) -> None:
+    (fake_claude.bin_dir / "claude").write_text("#!/bin/sh\nwhile :; do sleep 1; done\n")
+    att = open_attach(fake_claude)
+    assert att.alive
+    code = att.detach(timeout=0.5)
+    assert code is not None
+    assert code != 0
+
+
+def test_write_after_exit_is_an_error(fake_claude: FakeClaude) -> None:
+    (fake_claude.bin_dir / "claude").write_text("#!/bin/sh\nexit 0\n")
+    att = open_attach(fake_claude)
+    att.process.wait(timeout=5)
+    while att.pump(0.05):
+        pass
+    os.close(att.fd)
+    with pytest.raises(CcError, match="went away"):
+        att.write(b"x")

@@ -1,0 +1,9 @@
+⏺ Running 1 shell command…
+  ⎿  $ make check
+
+✶ Thinking… (14s · ↓ 120 tokens)
+  {text}  (queued, sends when the turn ends)
+──────────────────────────────────────────────────────────────────── demo-recording ─
+❯
+────────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on

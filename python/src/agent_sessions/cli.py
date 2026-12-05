@@ -17,7 +17,7 @@ from typing import Annotated
 import typer
 
 from agent_sessions import __version__, core
-from agent_sessions.errors import CcError, SourceUnreadableError
+from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 from agent_sessions.mcp_server import server
 
 EXIT_ERROR = 1
@@ -78,6 +78,9 @@ def _reporting() -> Generator[None]:
     except SourceUnreadableError as error:
         typer.echo(f"error: {error}", err=True)
         raise typer.Exit(EXIT_UNREADABLE) from error
+    except NotConfirmedError as error:
+        typer.echo(f"not confirmed: {error}", err=True)
+        raise typer.Exit(EXIT_PROBLEMS) from error
     except CcError as error:
         typer.echo(f"error: {error}", err=True)
         raise typer.Exit(EXIT_ERROR) from error
@@ -456,6 +459,70 @@ def claude_passthrough(ctx: typer.Context) -> None:
     _exec(argv)
 
 
+@app.command(name="peek")
+def peek_command(
+    session: SessionRef,
+    *,
+    lines: Annotated[int, typer.Option("-n", "--lines", help="Rows from the bottom.")] = 40,
+    raw: Annotated[bool, typer.Option("--raw", help="The bytes `claude logs` printed.")] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Rows plus the parsed view.")] = False,
+) -> None:
+    """The session's screen without attaching: `claude logs`, rendered."""
+    with _reporting():
+        result = core.peek(core.Context.load(), session, lines=lines)
+    if raw:
+        sys.stdout.write(result.raw)
+    elif as_json:
+        typer.echo(json.dumps(result.as_dict(), indent=2))
+    else:
+        typer.echo("\n".join(result.rows))
+
+
+@app.command()
+def send(
+    session: SessionRef,
+    message: Annotated[
+        str | None, typer.Argument(metavar="[MSG]", help="The text; stdin when omitted.")
+    ] = None,
+    *,
+    wait_idle: Annotated[
+        float | None,
+        typer.Option("--wait-idle", help="Wait up to SECS (max 600) for idle before sending."),
+    ] = None,
+    label: Annotated[str, typer.Option("--as", help="Prefix the text with [LABEL].")] = "",
+    no_enter: Annotated[bool, typer.Option("--no-enter", help="Type it, do not submit.")] = False,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Also a keepalive session, or one with a terminal attached."),
+    ] = False,
+) -> None:
+    """Deliver a message: attach privately, type it into an EMPTY input box, confirm, detach.
+
+    Idle and busy sessions take it (claude queues mid-turn input); waiting, shell-mode, stopped
+    and unknown ones are refused with the reason. Exit 3 means typed but not confirmed.
+    """
+    text = message if message is not None else sys.stdin.read()
+    if not text.strip():
+        msg = "nothing to send (pass MSG or pipe it in)"
+        raise typer.BadParameter(msg)
+    request = core.SendRequest(
+        text=text.rstrip("\n"), enter=not no_enter, force=force, wait_idle=wait_idle, label=label
+    )
+    with _reporting():
+        result = core.send_message(core.Context.load(), session, request)
+    typer.echo(f"delivered to {result.session.name} ({result.session.id}): {result.confirmed_by}")
+
+
+@app.command()
+def rename(session: SessionRef, new_name: Annotated[str, typer.Argument(metavar="NEW")]) -> None:
+    """Rename a session by typing `/rename NEW` through the send gate (never a keepalive one)."""
+    with _reporting():
+        result = core.rename_session(core.Context.load(), session, new_name)
+    typer.echo(
+        f"renamed {result.session.name} ({result.session.id}) -> {new_name}: {result.confirmed_by}"
+    )
+
+
 @app.command()
 def mcp() -> None:
     """Serve the same operations as MCP tools over stdio."""
@@ -464,7 +531,23 @@ def mcp() -> None:
 
 # Every command name, hidden aliases included (a test keeps this equal to what is registered).
 COMMANDS = frozenset(
-    {"new", "attach", "a", "stop", "list", "ls", "claude", "mcp", "resume", "r", "adopt", "doctor"}
+    {
+        "new",
+        "attach",
+        "a",
+        "stop",
+        "list",
+        "ls",
+        "claude",
+        "mcp",
+        "resume",
+        "r",
+        "adopt",
+        "doctor",
+        "peek",
+        "send",
+        "rename",
+    }
 )
 
 

@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from agent_sessions import __version__, registry
-from agent_sessions.claude import jobs, process_tree
+from agent_sessions.claude import attach_pty, jobs, process_tree, screen, view
 from agent_sessions.claude.argv import NewArgv, permission_args
 from agent_sessions.claude.debug_log import CONNECTED, Bridge, phone_link, read_bridge
 from agent_sessions.claude.process import Claude, Output
@@ -34,7 +34,12 @@ from agent_sessions.claude.state import (
 from agent_sessions.claude.trust import ensure_trusted
 from agent_sessions.config import Config, Paths, expand, load_config
 from agent_sessions.dirs import resolve_dir
-from agent_sessions.errors import CcError, ClaudeFailedError, SourceUnreadableError
+from agent_sessions.errors import (
+    CcError,
+    ClaudeFailedError,
+    NotConfirmedError,
+    SourceUnreadableError,
+)
 
 # `claude --bg` prints `backgrounded · <id> · <name> (<status>)` first (after a possible
 # `Starting background service…`), then hints such as `claude attach <id>` (spike, 2.1.311).
@@ -261,6 +266,8 @@ class Pacing:
     find_wait: float = FIND_WAIT
     poll: float = 1.0
     sleep: Callable[[float], None] = time.sleep
+    attach_wait: float = 15.0  # seconds for `claude attach` to draw a recognisable prompt
+    confirm_wait: float = 10.0  # seconds for typed text to be accepted or queued
 
 
 @dataclass(frozen=True)
@@ -894,3 +901,248 @@ def doctor(ctx: Context) -> Report:
     add(f"legacy tmux: {len(legacy)} Claude session(s) left in panes", problem=bool(legacy))
     add(f"config: {ctx.config.path or 'defaults (no file)'}")
     return Report(lines=tuple(lines), problems=tuple(problems))
+
+
+# --- peek, send, rename (spec §9) -----------------------------------------------------------------
+
+WAIT_IDLE_CAP = 600.0
+ATTACH_WAIT = 15.0  # seconds for `claude attach` to draw a prompt the parser recognises
+CONFIRM_WAIT = 10.0  # seconds for the typed text to be accepted or queued
+
+
+@dataclass(frozen=True)
+class Peek:
+    """A session's screen, from `claude logs`, rendered."""
+
+    session: Session
+    rows: tuple[str, ...]
+    raw: str
+    view: view.View
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "id": self.session.id,
+            "name": self.session.name,
+            "state": self.session.state.value,
+            "rows": list(self.rows),
+            "view": self.view.as_dict(),
+        }
+
+
+def peek(ctx: Context, ref: str, *, lines: int = 40) -> Peek:
+    """`cc peek`: the screen without attaching (`claude logs` rendered through pyte)."""
+    session = resolve(ref, read_sessions(ctx, include_all=False))
+    raw = ctx.claude.logs(session.id)
+    rendered = screen.render(raw.encode("utf-8", errors="replace"))
+    rows = rendered.rows()
+    parsed = view.parse_view(rows, rendered.faint())
+    return Peek(session=session, rows=tuple(rows[-lines:]), raw=raw, view=parsed)
+
+
+def is_keepalive(ctx: Context, session: Session) -> bool:
+    """Is this one of the config's keepalive sessions? By name until PR 4 binds key → id."""
+    return any(entry.name and entry.name == session.name for entry in ctx.config.keepalive)
+
+
+def attached_clients(session: Session) -> list[int]:
+    """The pids of `claude attach <id|name>` clients for this session (spec S4: argv, via ps)."""
+    try:
+        lines = process_tree.command_lines()
+    except SourceUnreadableError:
+        return []
+    targets = {session.id, session.name} - {""}
+    found: list[int] = []
+    for pid, args in lines.items():
+        words = args.split()
+        if "attach" in words and words[0].endswith("claude"):
+            tail = " ".join(words[words.index("attach") + 1 :]).strip("'\"")
+            if tail in targets:
+                found.append(pid)
+    return found
+
+
+@dataclass(frozen=True)
+class SendRequest:
+    """`cc send`'s inputs."""
+
+    text: str
+    enter: bool = True
+    force: bool = False
+    wait_idle: float | None = None  # seconds to wait for `idle` before the gate (CLI only)
+    label: str = ""
+
+
+@dataclass(frozen=True)
+class SendResult:
+    session: Session
+    text: str
+    before: view.View
+    after: view.View
+    confirmed_by: str  # "input empty + busy" | "queued" | "typed, not submitted"
+
+
+def _gate_state(session: Session) -> None:
+    """Spec §6/§9: idle and busy go ahead; waiting, shell, stopped, unknown are refused."""
+    state = session.state
+    if state in {State.IDLE, State.BUSY}:
+        return
+    reasons = {
+        State.WAITING: "it is waiting on a permission prompt or a question; `cc peek` shows which",
+        State.SHELL: "it is in shell (!) mode, where the text would run as a command",
+    }
+    reason = reasons.get(
+        state,
+        f"its state is {state.value}; resume it first"
+        if not session.live
+        else f"its state is {state.value}",
+    )
+    msg = f"not sending to {session.name or session.id}: {reason}"
+    raise CcError(msg)
+
+
+def _wait_idle(ctx: Context, session: Session, seconds: float, pacing: Pacing) -> Session:
+    deadline = time.monotonic() + min(seconds, WAIT_IDLE_CAP)
+    current = session
+    while current.state is not State.IDLE and time.monotonic() < deadline:
+        pacing.sleep(pacing.poll)
+        current = resolve(session.id, read_sessions(ctx, include_all=False))
+    return current
+
+
+def _view_of(attachment: attach_pty.Attachment) -> view.View:
+    return view.parse_view(attachment.rows(), attachment.screen.faint())
+
+
+def _confirmed(  # ruff: ignore[too-many-arguments] the evidence a confirmation may rest on
+    ctx: Context,
+    session: Session,
+    text: str,
+    attachment: attach_pty.Attachment,
+    *,
+    before: view.View,
+    pacing: Pacing,
+    expect: Callable[[], bool] | None = None,
+) -> tuple[view.View, str]:
+    """Spec §9 step 5: evidence attributable to THIS submission, never the unchanged screen.
+
+    The text shown as queued; or the input empty again and a turn that started now (the session
+    was idle before and is busy after); or, for a command, the effect `expect` checks for (a
+    rename's new name). A session that was already busy with an empty box proves nothing by
+    staying that way.
+    """
+    deadline = time.monotonic() + pacing.confirm_wait
+    while True:
+        attachment.drain(deadline=deadline)
+        after = _view_of(attachment)
+        if expect is not None:
+            # A command's proof is its effect and nothing else: a queue or a turn says nothing
+            # about whether `/rename` (or any slash command) took.
+            if expect():
+                return after, "effect observed"
+        elif after.recognised and after.input_empty:
+            newly_queued = [q for q in after.queued if q not in before.queued]
+            if newly_queued and view.contains(newly_queued, text):
+                return after, "queued"
+            if before.kind is view.IDLE and (after.kind is view.BUSY or _is_busy(ctx, session)):
+                return after, "input empty + busy"
+        if time.monotonic() >= deadline:
+            msg = (
+                f"typed into {session.name or session.id} but could not confirm it was accepted "
+                f"(view: {after.kind}, input empty: {after.input_empty})"
+            )
+            raise NotConfirmedError(msg)
+        pacing.sleep(pacing.poll)
+
+
+def _is_busy(ctx: Context, session: Session) -> bool:
+    try:
+        return resolve(session.id, read_sessions(ctx, include_all=False)).state is State.BUSY
+    except CcError:
+        return False
+
+
+def send_message(
+    ctx: Context,
+    ref: str,
+    request: SendRequest,
+    pacing: Pacing = Pacing(),
+    expect: Callable[[], bool] | None = None,
+) -> SendResult:
+    """Deliver a message through a private `claude attach` pty, and confirm it (spec §9).
+
+    Raises:
+        CcError: the gate refused (keepalive, state, another terminal attached, the view not
+            recognised, a non-empty input box), or the client went away.
+        NotConfirmedError: the text was typed but its acceptance could not be verified.
+    """
+    session = resolve(ref, read_sessions(ctx, include_all=False))
+    if is_keepalive(ctx, session) and not request.force:
+        msg = f"{session.name} is a keepalive session; pass --force to send to it anyway"
+        raise CcError(msg)
+    if request.wait_idle:
+        session = _wait_idle(ctx, session, request.wait_idle, pacing)
+    _gate_state(session)
+    others = attached_clients(session)
+    if others and not request.force:
+        msg = (
+            f"another terminal is attached to {session.name or session.id} (pid "
+            f"{', '.join(map(str, others))}); the text would land in its view. --force overrides"
+        )
+        raise CcError(msg)
+    text = f"[{request.label}] {request.text}" if request.label else request.text
+    attachment = attach_pty.Attachment.open(ctx.claude.attach_argv(session.id))
+    try:
+        if not attachment.wait_for(lambda _: _view_of(attachment).recognised, pacing.attach_wait):
+            msg = (
+                f"`claude attach {session.id}` showed no prompt the parser recognises "
+                f"within {pacing.attach_wait:g} s"
+            )
+            raise CcError(msg)
+        before = _view_of(attachment)
+        if before.kind not in {view.IDLE, view.BUSY}:
+            msg = f"not sending: the session shows a {before.kind}"
+            raise CcError(msg)
+        if not before.input_empty:
+            msg = f"not sending: the input box holds text ({before.input_text!r}); never cleared"
+            raise CcError(msg)
+        attachment.paste(text)
+        if not request.enter:
+            wanted = " ".join(text.split())
+            attachment.wait_for(
+                lambda _: " ".join(_view_of(attachment).input_text.split()) == wanted,
+                pacing.confirm_wait,
+            )
+            after = _view_of(attachment)
+            if " ".join(after.input_text.split()) != wanted:
+                msg = "typed without Enter, but the input box does not show the text"
+                raise NotConfirmedError(msg)
+            return SendResult(session, text, before, after, "typed, not submitted")
+        attachment.enter()
+        after, how = _confirmed(
+            ctx, session, text, attachment, before=before, pacing=pacing, expect=expect
+        )
+        return SendResult(session, text, before, after, how)
+    finally:
+        attachment.detach()
+
+
+def rename_session(ctx: Context, ref: str, new_name: str, pacing: Pacing = Pacing()) -> SendResult:
+    """`cc rename`: types `/rename NEW` through the send gate; refused for keepalive sessions."""
+    session = resolve(ref, read_sessions(ctx, include_all=False))
+    if is_keepalive(ctx, session):
+        msg = (
+            f"{session.name} is a keepalive session: its name is its supervisor's key; not renaming"
+        )
+        raise CcError(msg)
+    if not new_name.strip():
+        msg = "the new name must not be empty"
+        raise CcError(msg)
+    wanted = new_name.strip()
+
+    def renamed() -> bool:  # `/rename` is a local command: the proof is the record's new name
+        try:
+            return resolve(session.id, read_sessions(ctx, include_all=False)).name == wanted
+        except CcError:
+            return False
+
+    return send_message(ctx, ref, SendRequest(text=f"/rename {wanted}"), pacing, expect=renamed)
