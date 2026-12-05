@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_sessions import core, registry
+from agent_sessions import core, keepalive, registry
 from agent_sessions.config import config_path
 from agent_sessions.errors import CcError
 from tests.conftest import FIXTURES, FakeClaude, fixture_json
@@ -437,7 +437,11 @@ def test_doctor_reports_each_check(ctx: core.Context, fake_claude: FakeClaude, h
         '[[keepalive]]\nkey = "k"\nname = "demo"\npermission = "plan"\n'
         '[[keepalive]]\nkey = "x"\nname = "nobody"\npermission = "settings"\n'
     )
-    report = core.doctor(core.Context.load(home, tmux_dir=fake_claude.tools.tmux_dir))
+    bound = core.Context.load(home, tmux_dir=fake_claude.tools.tmux_dir)
+    keepalive.bind(
+        bound.paths, "k", core.resolve("demo", core.read_sessions(bound, include_all=False))
+    )
+    report = core.doctor(bound)
     text = "\n".join(report.lines)
     assert "ccs: " in text
     assert "claude: 0.0.0-fake (Claude Code)" in text
@@ -448,8 +452,8 @@ def test_doctor_reports_each_check(ctx: core.Context, fake_claude: FakeClaude, h
         "keepalive k: 0a0a0a0a idle, pinned=NO, saved flags lack --remote-control --permission-mode"
         in text
     )
-    assert "keepalive x: no live session named 'nobody'" in text
-    assert "supervisor: not built yet" in text
+    assert "keepalive x: not bound to a session yet" in text
+    assert "supervisor: never ran (no state file)" in text
     assert "legacy tmux: 1 Claude session(s) left in panes" in text
     assert "claude jobs: not present" in text
     assert any(line.startswith("cc on PATH: ") for line in report.lines)
@@ -479,8 +483,17 @@ def test_doctor_clean(
     (home / ".claude" / "jobs" / "pins.json").write_text(json.dumps([ID]))
     config_path(home).parent.mkdir(parents=True)
     config_path(home).write_text('[[keepalive]]\nkey = "k"\nname = "demo"\npermission = "plan"\n')
-    report = core.doctor(core.Context.load(home, tmux_dir=fake_claude.tools.tmux_dir))
+    bound = core.Context.load(home, tmux_dir=fake_claude.tools.tmux_dir)
+    keepalive.bind(
+        bound.paths, "k", core.resolve("demo", core.read_sessions(bound, include_all=False))
+    )
+    bound.paths.log_dir.mkdir(parents=True, exist_ok=True)
+    (bound.paths.log_dir / "supervise-state.json").write_text(
+        json.dumps({"at": time.time(), "decisions": {"k": {"action": "ok", "reason": "connected"}}})
+    )
+    report = core.doctor(bound)
     assert report.problems == (), report.lines
+    assert any(line.startswith("supervisor: last tick 0s ago (k=ok)") for line in report.lines)
     assert "daemon: not running" in "\n".join(report.lines)
     assert "keepalive k: 0a0a0a0a idle, pinned=yes" in "\n".join(report.lines)
 

@@ -4,6 +4,7 @@ Each one takes a `Context` (the `claude` executable, the preferences, the paths)
 it at a fake `claude` and a scratch home, and returns data the wrappers print.
 """
 
+import contextlib
 import fcntl
 import json
 import os
@@ -17,10 +18,16 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from agent_sessions import __version__, registry
+from agent_sessions import __version__, keepalive, registry
 from agent_sessions.claude import attach_pty, jobs, process_tree, screen, view
 from agent_sessions.claude.argv import NewArgv, permission_args
-from agent_sessions.claude.debug_log import CONNECTED, Bridge, phone_link, read_bridge
+from agent_sessions.claude.debug_log import (
+    CONNECTED,
+    HEARTBEAT_STALE,
+    Bridge,
+    phone_link,
+    read_bridge,
+)
 from agent_sessions.claude.process import Claude, Output
 from agent_sessions.claude.state import (
     SHORT_ID,
@@ -32,7 +39,7 @@ from agent_sessions.claude.state import (
     sort_key,
 )
 from agent_sessions.claude.trust import ensure_trusted
-from agent_sessions.config import Config, Paths, expand, load_config
+from agent_sessions.config import Config, Keepalive, Paths, expand, load_config
 from agent_sessions.dirs import resolve_dir
 from agent_sessions.errors import (
     CcError,
@@ -235,10 +242,24 @@ def attach_argv(ctx: Context, ref: str) -> list[str]:
     return ctx.claude.attach_argv(session.id)
 
 
-def stop_session(ctx: Context, ref: str) -> Session:
-    """`claude stop <id>`: the conversation is kept. Returns the session it stopped."""
+def stop_session(ctx: Context, ref: str, *, force: bool = False) -> Session:
+    """`claude stop <id>`: the conversation is kept. Returns the session it stopped.
+
+    A keepalive session needs `force`, which writes its pause flag BEFORE the stop so the
+    supervisor cannot resume it in between (spec §5); the lifecycle lock is taken after the flag.
+    """
     session = resolve(ref, read_sessions(ctx, include_all=False))
-    ctx.claude.stop(session.id)
+    entry = keepalive_entry(ctx, session)
+    if entry is not None:
+        if not force:
+            msg = (
+                f"{session.name or session.id} is the keepalive session {entry.key!r}; "
+                f"`cc stop --force` pauses its supervision and stops it"
+            )
+            raise CcError(msg)
+        keepalive.set_paused(ctx.paths, entry.key, paused=True)
+    with keepalive.session_lock(ctx.paths, session.id):
+        ctx.claude.stop(session.id)
     return session
 
 
@@ -554,6 +575,13 @@ def resume_session(
     started, so nothing is saved for it) always gets the full set of flags. A session that is
     already running is attached to, not started twice.
     """
+    with keepalive.creation_lock(ctx.paths):
+        return _resume_locked(ctx, ref, detach=detach, fork=fork, pacing=pacing)
+
+
+def _resume_locked(
+    ctx: Context, ref: str, *, detach: bool, fork: NewRequest | None, pacing: Pacing
+) -> NewResult:
     reg = ctx.read(include_all=True, with_transcripts=True)
     target = resolve_resumable(ref, reg)
     if target.live and fork is None:
@@ -729,7 +757,8 @@ def adopt_session(
     if current is not None and current.state is State.BUSY and not force:
         msg = f"{s.name or s.pid} went mid-turn (busy) meanwhile; wait, or pass --force"
         raise CcError(msg)
-    ended = stop_process(s.pid or 0, target.start_time, grace=grace, sleep=pacing.sleep)
+    with keepalive.session_lock(ctx.paths, s.session_id):
+        ended = stop_process(s.pid or 0, target.start_time, grace=grace, sleep=pacing.sleep)
     notes = [f"stopped pid {s.pid} ({target.where}): {ended}"]
     pending = _pending_debug_file(ctx)
     argv = ("--resume", s.session_id, *_session_argv(ctx, request, name, pending))
@@ -846,10 +875,23 @@ def _keepalive_lines(
     ctx: Context, reg: registry.Registry, read: jobs.JobsRead
 ) -> list[tuple[str, bool]]:
     out: list[tuple[str, bool]] = []
+    bindings = keepalive.read_bindings(ctx.paths)
     for entry in ctx.config.keepalive:
-        live = [s for s in reg.sessions if s.background and s.live and s.name == entry.name]
+        binding = bindings.get(entry.key)
+        paused = keepalive.is_paused(ctx.paths, entry.key)
+        if binding is None:
+            out.append(
+                (f"keepalive {entry.key}: not bound to a session yet (supervise binds it)", True)
+            )
+            continue
+        live = [
+            s
+            for s in reg.sessions
+            if s.background and s.live and s.session_id == binding.session_id
+        ]
         if not live:
-            out.append((f"keepalive {entry.key}: no live session named {entry.name!r}", True))
+            state = "paused" if paused else "no live session"
+            out.append((f"keepalive {entry.key}: bound to {binding.id}, {state}", not paused))
             continue
         s = live[0]
         pinned = s.id in read.pins or s.session_id in read.pins
@@ -857,11 +899,34 @@ def _keepalive_lines(
         wanted = ("--remote-control", *permission_args(entry.permission))
         missing = [f for f in wanted if not any(flag.startswith(f) for flag in flags)]
         line = f"keepalive {entry.key}: {s.id} {s.state.value}, pinned={'yes' if pinned else 'NO'}"
+        if paused:
+            line += ", PAUSED"
         if missing:
             line += f", saved flags lack {' '.join(missing)}"
         out.append((line, not pinned or bool(missing)))
-    out.append(("supervisor: not built yet (ccs supervise arrives in a later release)", False))
+    out.append(_supervisor_line(ctx))
     return out
+
+
+def _supervisor_line(ctx: Context) -> tuple[str, bool]:
+    """What the supervisor last decided, from its state file; a stale file is a problem."""
+    state = ctx.paths.log_dir / "supervise-state.json"
+    try:
+        data = json.loads(state.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "supervisor: never ran (no state file)", bool(ctx.config.keepalive)
+    except ValueError:
+        return f"supervisor: {state} is not JSON", True
+    at = data.get("at") if isinstance(data, dict) else None
+    decisions = data.get("decisions", {}) if isinstance(data, dict) else {}
+    age = time.time() - at if isinstance(at, int | float) else None
+    summary = (
+        ", ".join(f"{k}={v.get('action')}" for k, v in decisions.items() if isinstance(v, dict))
+        or "no decisions"
+    )
+    if age is None:
+        return "supervisor: state file has no timestamp", True
+    return f"supervisor: last tick {age:.0f}s ago ({summary})", age > 4 * 15
 
 
 def _unknown_label(s: Session) -> str:
@@ -939,9 +1004,13 @@ def peek(ctx: Context, ref: str, *, lines: int = 40) -> Peek:
     return Peek(session=session, rows=tuple(rows[-lines:]), raw=raw, view=parsed)
 
 
+def keepalive_entry(ctx: Context, session: Session) -> Keepalive | None:
+    """The `[[keepalive]]` entry this session is bound to (spec §5: by key → id, never by name)."""
+    return keepalive.entry_for(ctx.config.keepalive, keepalive.read_bindings(ctx.paths), session)
+
+
 def is_keepalive(ctx: Context, session: Session) -> bool:
-    """Is this one of the config's keepalive sessions? By name until PR 4 binds key → id."""
-    return any(entry.name and entry.name == session.name for entry in ctx.config.keepalive)
+    return keepalive_entry(ctx, session) is not None
 
 
 def attached_clients(session: Session) -> list[int]:
@@ -1076,8 +1145,10 @@ def send_message(
         NotConfirmedError: the text was typed but its acceptance could not be verified.
     """
     session = resolve(ref, read_sessions(ctx, include_all=False))
-    if is_keepalive(ctx, session) and not request.force:
-        msg = f"{session.name} is a keepalive session; pass --force to send to it anyway"
+    entry = keepalive_entry(ctx, session)
+    if entry is not None and not request.force:
+        who = session.name or session.id
+        msg = f"{who} is the keepalive session {entry.key!r}; --force sends anyway"
         raise CcError(msg)
     if request.wait_idle:
         session = _wait_idle(ctx, session, request.wait_idle, pacing)
@@ -1129,10 +1200,9 @@ def send_message(
 def rename_session(ctx: Context, ref: str, new_name: str, pacing: Pacing = Pacing()) -> SendResult:
     """`cc rename`: types `/rename NEW` through the send gate; refused for keepalive sessions."""
     session = resolve(ref, read_sessions(ctx, include_all=False))
-    if is_keepalive(ctx, session):
-        msg = (
-            f"{session.name} is a keepalive session: its name is its supervisor's key; not renaming"
-        )
+    entry = keepalive_entry(ctx, session)
+    if entry is not None:
+        msg = f"{session.name or session.id} is the keepalive session {entry.key!r}; not renaming"
         raise CcError(msg)
     if not new_name.strip():
         msg = "the new name must not be empty"
@@ -1146,3 +1216,180 @@ def rename_session(ctx: Context, ref: str, new_name: str, pacing: Pacing = Pacin
             return False
 
     return send_message(ctx, ref, SendRequest(text=f"/rename {wanted}"), pacing, expect=renamed)
+
+
+# --- heal, restart, keep (spec §4.2, §5) ----------------------------------------------------------
+
+HEAL_WAIT = 45.0  # seconds to see a fresh heartbeat after a step (HEAL_GRACE)
+
+
+@dataclass(frozen=True)
+class HealResult:
+    session: Session
+    step: str  # "respawn" | "type_rc" | "none needed"
+    healed: bool
+    evidence: str
+
+
+def _fresh_heartbeat(
+    ctx: Context, session: Session, since: float, wait: float, pacing: Pacing
+) -> str | None:
+    """A heartbeat newer than `since` in the session's debug log, within `wait` seconds."""
+    deadline = time.monotonic() + wait
+    while True:
+        bridge = read_bridge(ctx.paths.debug_log(session.id), since)
+        if bridge is not None and bridge.heartbeat is not None and bridge.heartbeat >= since:
+            return f"heartbeat at {bridge.heartbeat:.0f}"
+        if time.monotonic() >= deadline:
+            return None
+        pacing.sleep(pacing.poll)
+
+
+def heal_session(
+    ctx: Context, ref: str, *, wait: float = HEAL_WAIT, pacing: Pacing = Pacing()
+) -> HealResult:
+    """One rung of the heal ladder (spec §5, D11).
+
+    Respawn when idle and unattached, else type `/remote-control` through the send gate. Healed
+    only on a fresh heartbeat; otherwise "cannot verify" (NotConfirmedError, exit 3).
+    """
+    session = resolve(ref, read_sessions(ctx, include_all=False))
+    since = (session.started_at_ms or 0) / 1000
+    bridge = read_bridge(ctx.paths.debug_log(session.id), since)
+    now = time.time()
+    if (
+        bridge is not None
+        and bridge.state == "connected"
+        and bridge.heartbeat is not None
+        and now - bridge.heartbeat <= HEARTBEAT_STALE
+    ):
+        return HealResult(
+            session,
+            "none needed",
+            healed=True,
+            evidence=f"heartbeat {now - bridge.heartbeat:.0f}s ago",
+        )
+    attached = attached_clients(session)
+    with keepalive.session_lock(ctx.paths, session.id):
+        if attached or session.state is State.BUSY:
+            step = "type_rc"
+            if session.state is State.BUSY:
+                msg = f"{session.name or session.id} is mid-turn; a heal waits for the turn to end"
+                raise CcError(msg)
+            # `/remote-control` starts no turn and queues nothing, so the message confirmation
+            # proves nothing either way: the heartbeat below is the evidence that counts.
+            with contextlib.suppress(NotConfirmedError):
+                send_message(
+                    ctx, session.id, SendRequest(text="/remote-control", force=True), pacing
+                )
+        else:
+            step = "respawn"
+            ctx.claude.respawn(session.id)
+    evidence = _fresh_heartbeat(ctx, session, now, wait, pacing)
+    if evidence is None:
+        msg = f"{step} done, but no heartbeat followed within {wait:g}s: cannot verify"
+        raise NotConfirmedError(msg)
+    return HealResult(session, step, healed=True, evidence=evidence)
+
+
+def restart_session(
+    ctx: Context, ref: str, *, force: bool = False, fresh: bool = False, pacing: Pacing = Pacing()
+) -> NewResult | Session:
+    """`claude respawn <id>`, or with `fresh` a stop and a new session with the same name/options.
+
+    Refused while busy or attached unless `force`.
+    """
+    session = resolve(ref, read_sessions(ctx, include_all=False))
+    if not force:
+        if session.state is State.BUSY:
+            msg = f"{session.name or session.id} is mid-turn; --force restarts it anyway"
+            raise CcError(msg)
+        clients = attached_clients(session)
+        if clients:
+            msg = (
+                f"a terminal is attached to {session.name or session.id} (pid "
+                f"{', '.join(map(str, clients))}); a respawn disconnects it. --force overrides"
+            )
+            raise CcError(msg)
+    entry = keepalive_entry(ctx, session)
+    with keepalive.session_lock(ctx.paths, session.id):
+        if not fresh:
+            ctx.claude.respawn(session.id)
+            return session
+        # Stop, replace and rebind under the one lock: a supervisor tick must not resume the old
+        # conversation while the replacement is starting.
+        saved = saved_options(ctx, session)
+        ctx.claude.stop(session.id)
+        request = NewRequest(
+            dir=entry.dir if entry else session.cwd,
+            name=session.name,
+            detach=True,
+            permission=entry.permission if entry else saved.permission,
+            agent=(entry.agent or None) if entry else saved.agent,
+            model=saved.model,
+            effort=saved.effort,
+        )
+        result = new_session(ctx, request, pacing)
+        if entry is not None:
+            keepalive.bind(ctx.paths, entry.key, result.session)
+    return result
+
+
+@dataclass(frozen=True)
+class SavedOptions:
+    """The launch options claude saved for a background session (`respawnFlags`)."""
+
+    permission: str | None = None
+    model: str | None = None
+    agent: str | None = None
+    effort: str | None = None
+
+
+def saved_options(ctx: Context, session: Session) -> SavedOptions:
+    """What `restart --fresh` carries over, from `~/.claude/jobs/<id>/state.json` (read-only).
+
+    The replacement is the same session minus the conversation; with no saved record the config
+    decides, as for a new session.
+    """
+    job = jobs.read_jobs(ctx.paths.home).jobs.get(session.id)
+    if job is None:
+        return SavedOptions()
+    flags = list(job.respawn_flags)
+    values: dict[str, str | None] = {}
+    for key, flag in (
+        ("permission", "--permission-mode"),
+        ("model", "--model"),
+        ("agent", "--agent"),
+        ("effort", "--effort"),
+    ):
+        if flag in flags and flags.index(flag) + 1 < len(flags):
+            values[key] = flags[flags.index(flag) + 1]
+    if "--dangerously-skip-permissions" in flags:
+        values["permission"] = "danger"
+    return SavedOptions(**values)
+
+
+@dataclass(frozen=True)
+class KeepStatus:
+    key: str
+    name: str
+    supervised: bool
+    bound_to: str
+
+
+def keep(ctx: Context, ref: str, *, on: bool | None = None) -> KeepStatus:
+    """Show or change whether `ccs supervise` keeps an entry alive (its pause flag)."""
+    entry = keepalive.find_entry(ctx.config.keepalive, ref)
+    if entry is None:
+        keys = ", ".join(e.key for e in ctx.config.keepalive) or "none configured"
+        msg = f"no keepalive entry {ref!r} (keys: {keys})"
+        raise CcError(msg)
+    if on is not None:
+        keepalive.set_paused(ctx.paths, entry.key, paused=not on)
+    binding = keepalive.read_bindings(ctx.paths).get(entry.key)
+    return KeepStatus(
+        key=entry.key,
+        name=entry.name,
+        supervised=not keepalive.is_paused(ctx.paths, entry.key),
+        bound_to=binding.id if binding else "",
+    )

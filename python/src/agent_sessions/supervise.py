@@ -1,0 +1,400 @@
+"""`ccs supervise`: keep every `[[keepalive]]` session alive and reachable (spec §5).
+
+The decision is a pure function of an observation and a memory (`decide`), ported from the
+launcher watchdog with its timings unchanged; the side effects go through `agent_sessions.core`.
+The heal ladder, one step per tick, re-checking identity and the pause flag before each step:
+
+1. not busy, nothing attached      -> `claude respawn <id>` (same conversation, RC reconnects)
+2. busy                            -> wait, up to BUSY_CAP
+3. attached                        -> never respawn; type `/remote-control` through the send gate
+                                      (only into a recognised, EMPTY, idle prompt), else wait
+4. still unhealthy HEAL_GRACE after a step -> escalate; after two failed respawns, restart per
+                                      the entry's mode (`resume` keeps the conversation)
+
+Backstop: an entry whose session is stopped, retired or dead is resumed (bare `--resume`), with the
+restart backoff. The supervisor never keeps the Mac awake.
+"""
+
+import json
+import socket
+import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+
+from agent_sessions import core, keepalive
+from agent_sessions.claude.debug_log import HEARTBEAT_STALE, TORN_DOWN, Bridge, read_bridge
+from agent_sessions.claude.state import Session, State
+from agent_sessions.config import Keepalive
+from agent_sessions.errors import CcError
+
+TICK = 15.0
+STARTUP_GRACE = 60.0  # the bridge needs a few seconds to come up after a (re)start
+WAKE_GRACE = 90.0  # after sleep the bridge reconnects by itself; give it room
+HEAL_GRACE = 45.0  # time for a step to take before escalating
+BUSY_CAP = 600.0  # do not interrupt a turn, but do not wait forever either
+BACKOFF_BASE = 30.0
+BACKOFF_MAX = 900.0
+RESPAWN_ATTEMPTS = 2  # failed respawns before a restart
+ONLINE_HOST = ("api.anthropic.com", 443)
+
+OK = "ok"
+WAIT = "wait"
+RESPAWN = "respawn"
+TYPE_RC = "type_rc"
+RESTART = "restart"
+RESUME = "resume"
+PAUSED_MEANWHILE = "paused while waiting for the lock; nothing done"
+
+
+@dataclass
+class Observation:
+    """What one tick saw for one entry."""
+
+    now: float
+    alive: bool
+    online: bool
+    busy: bool
+    attached: bool
+    bridge: Bridge | None
+
+
+@dataclass
+class Memory:
+    """What the supervisor remembers about one entry between ticks."""
+
+    started_at: float = 0.0
+    woke_at: float = 0.0
+    healed_at: float = 0.0  # when the last ladder step was taken; 0 = none this episode
+    unhealthy_since: float = 0.0
+    respawns: int = 0  # ladder steps taken this episode
+    restarts: int = 0  # consecutive restarts/resumes without a healthy check in between
+    next_restart_at: float = 0.0
+    last_ok_at: float = 0.0
+
+
+def bridge_problem(obs: Observation) -> str | None:
+    """Why the bridge is unhealthy, or None."""
+    bridge = obs.bridge
+    if bridge is None:
+        return "no debug log for this generation"
+    if bridge.state == TORN_DOWN:
+        return "bridge torn down"
+    if bridge.state != "connected":
+        return f"bridge state is {bridge.state or 'unknown'}"
+    if bridge.heartbeat is None or obs.now - bridge.heartbeat > HEARTBEAT_STALE:
+        age = "never" if bridge.heartbeat is None else f"{obs.now - bridge.heartbeat:.0f}s ago"
+        return f"last bridge heartbeat {age}"
+    return None
+
+
+def decide(obs: Observation, mem: Memory) -> tuple[str, str]:
+    """(action, reason): one of ok, wait, respawn, type_rc, restart, resume."""
+    if not obs.alive:
+        if obs.now < mem.next_restart_at:
+            return WAIT, f"not running; backing off {mem.next_restart_at - obs.now:.0f}s"
+        return RESUME, "not running"
+    problem = bridge_problem(obs)
+    if problem is None:
+        return OK, "connected"
+    return _decide_unhealthy(obs, mem, problem)
+
+
+def _grace(obs: Observation, mem: Memory) -> str | None:
+    """Why the supervisor waits instead of acting on an unhealthy bridge, or None."""
+    now = obs.now
+    if not obs.online:
+        return "the network is down"
+    for since, grace, why in (
+        (mem.started_at, STARTUP_GRACE, "just started"),
+        (mem.woke_at, WAKE_GRACE, "just woke from sleep"),
+        (mem.healed_at, HEAL_GRACE, "heal in progress"),
+    ):
+        if since and now - since < grace:
+            return why
+    if obs.busy and mem.unhealthy_since and now - mem.unhealthy_since < BUSY_CAP:
+        return "mid-turn"
+    if mem.respawns >= RESPAWN_ATTEMPTS and now < mem.next_restart_at:
+        return f"respawns failed, backing off {mem.next_restart_at - now:.0f}s"
+    return None
+
+
+def _decide_unhealthy(obs: Observation, mem: Memory, problem: str) -> tuple[str, str]:
+    why_wait = _grace(obs, mem)
+    if why_wait is not None:
+        return WAIT, f"{problem}; {why_wait}"
+    if obs.attached:  # never a respawn or a restart under someone's terminal (spec §5 rung 3)
+        return TYPE_RC, f"{problem}; a terminal is attached, so no respawn"
+    if mem.respawns >= RESPAWN_ATTEMPTS:
+        return RESTART, f"{problem}; {mem.respawns} respawns did not fix it"
+    return RESPAWN, problem
+
+
+def is_online(timeout: float = 5.0) -> bool:
+    """Can the bridge's host be reached at all? Any TCP answer counts."""
+    try:
+        with socket.create_connection(ONLINE_HOST, timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def backoff(restarts: int) -> float:
+    return min(BACKOFF_MAX, BACKOFF_BASE * 2 ** max(0, restarts - 1))
+
+
+@dataclass
+class Supervisor:
+    """The loop's state over every entry, and its side effects (all through core)."""
+
+    ctx: core.Context
+    memories: dict[str, Memory] = field(default_factory=dict)
+    online: Callable[[], bool] = is_online
+    pacing: core.Pacing = field(default_factory=core.Pacing)
+    log_lines: list[str] = field(default_factory=list)
+    _last_line: dict[str, str] = field(default_factory=dict)
+    _wall: float = field(default_factory=time.time)
+    _mono: float = field(default_factory=time.monotonic)
+
+    # --- logging ---------------------------------------------------------------------------------
+
+    def log(self, message: str) -> None:
+        line = f"{datetime.now(tz=UTC):%Y-%m-%dT%H:%M:%SZ} {message}"
+        self.log_lines.append(line)
+        path = self.ctx.paths.log_dir / "supervise.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as out:
+            out.write(line + "\n")
+
+    def write_state(self, now: float, decisions: dict[str, tuple[str, str]]) -> None:
+        path = self.ctx.paths.log_dir / "supervise-state.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "at": now,
+            "decisions": {k: {"action": a, "reason": r} for k, (a, r) in decisions.items()},
+            "memory": {k: asdict(m) for k, m in self.memories.items()},
+        }
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=1) + "\n", encoding="utf-8")
+        tmp.replace(path)
+
+    # --- observing -------------------------------------------------------------------------------
+
+    def memory(self, key: str) -> Memory:
+        return self.memories.setdefault(key, Memory())
+
+    def session_of(self, entry: Keepalive, sessions: list[Session]) -> Session | None:
+        """The entry's live session by its binding, binding it first when it never was.
+
+        An unbound entry is bound to the live session of its configured name once (the migration
+        case); afterwards only the id counts.
+        """
+        bindings = keepalive.read_bindings(self.ctx.paths)
+        binding = bindings.get(entry.key)
+        if binding is not None:
+            matches = [
+                s
+                for s in sessions
+                if s.background and (s.session_id == binding.session_id or s.id == binding.id)
+            ]
+            live = [s for s in matches if s.live]
+            return live[0] if live else (matches[0] if matches else None)
+        candidates = [s for s in sessions if s.background and s.live and s.name == entry.name]
+        if len(candidates) == 1:
+            keepalive.bind(self.ctx.paths, entry.key, candidates[0])
+            self.log(
+                f"{entry.key}: bound to {candidates[0].id} (live session named {entry.name!r})"
+            )
+            return candidates[0]
+        return None
+
+    def observe(self, entry: Keepalive, session: Session | None, now: float) -> Observation:
+        if session is None or not session.live:
+            return Observation(
+                now, alive=False, online=True, busy=False, attached=False, bridge=None
+            )
+        since = (session.started_at_ms or 0) / 1000
+        log_path = self.ctx.paths.debug_log(session.id)
+        if not log_path.exists() and entry.debug_file:
+            log_path = Path(entry.debug_file).expanduser()
+        bridge = read_bridge(log_path, since)
+        obs = Observation(now, alive=True, online=True, busy=False, attached=False, bridge=bridge)
+        if bridge_problem(obs):
+            obs.online = self.online()
+            obs.busy = session.state is State.BUSY
+            obs.attached = bool(core.attached_clients(session))
+        return obs
+
+    # --- acting ----------------------------------------------------------------------------------
+
+    def act(self, entry: Keepalive, session: Session | None, action: str, now: float) -> str:
+        """Perform one ladder step under the session's lock; returns a note for the log."""
+        mem = self.memory(entry.key)
+        if action == RESUME:
+            mem.restarts += 1
+            mem.next_restart_at = now + backoff(mem.restarts)
+            binding = keepalive.read_bindings(self.ctx.paths).get(entry.key)
+            with keepalive.session_lock(self.ctx.paths, binding.id if binding else entry.key):
+                if keepalive.is_paused(self.ctx.paths, entry.key):
+                    return PAUSED_MEANWHILE
+                return self._resume(entry, session, now)
+        if session is None:
+            return "no session to act on"
+        with keepalive.session_lock(self.ctx.paths, session.id):
+            if keepalive.is_paused(self.ctx.paths, entry.key):
+                return PAUSED_MEANWHILE
+            if action in {RESPAWN, TYPE_RC}:
+                step = self._respawn if action == RESPAWN else self._type_rc
+                return step(mem, session, now)
+            return self._restart(entry, session, mem, now)
+
+    def _restart(self, entry: Keepalive, session: Session, mem: Memory, now: float) -> str:
+        """Stop, replace and rebind as ONE transaction under the caller's lifecycle lock.
+
+        So no tick resumes the old conversation while the replacement is still starting.
+        """
+        mem.restarts += 1
+        mem.next_restart_at = now + backoff(mem.restarts)
+        mem.respawns = 0
+        mem.healed_at = 0.0
+        self.ctx.claude.stop(session.id)
+        if entry.restart == "fresh":
+            return self._fresh(entry, session)
+        return self._resume(entry, session, now)
+
+    def _respawn(self, mem: Memory, session: Session, now: float) -> str:
+        mem.respawns += 1
+        mem.healed_at = now
+        self.ctx.claude.respawn(session.id)
+        return f"respawned {session.id}"
+
+    def _type_rc(self, mem: Memory, session: Session, now: float) -> str:
+        mem.healed_at = now
+        request = core.SendRequest(text="/remote-control", force=True)
+        try:
+            core.send_message(self.ctx, session.id, request, self.pacing)
+        except CcError as error:
+            return f"could not type /remote-control: {error}"
+        return "typed /remote-control"
+
+    def _resume(self, entry: Keepalive, session: Session | None, now: float) -> str:
+        mem = self.memory(entry.key)
+        binding = keepalive.read_bindings(self.ctx.paths).get(entry.key)
+        if binding is None:
+            return self._fresh(entry, session)
+        try:
+            result = core.resume_session(
+                self.ctx, binding.session_id, detach=True, pacing=self.pacing
+            )
+        except CcError as error:
+            return f"resume of {binding.session_id} failed: {error}"
+        mem.started_at = now
+        mem.healed_at = mem.unhealthy_since = 0.0
+        mem.respawns = 0
+        keepalive.bind(self.ctx.paths, entry.key, result.session)
+        return f"resumed {result.session.id} ({result.outcome})"
+
+    def _fresh(self, entry: Keepalive, session: Session | None) -> str:
+        request = core.NewRequest(
+            dir=entry.dir,
+            name=entry.name or (session.name if session else entry.key),
+            detach=True,
+            permission=entry.permission,
+            agent=entry.agent or None,
+        )
+        try:
+            result = core.new_session(self.ctx, request, self.pacing)
+        except CcError as error:
+            return f"fresh start failed: {error}"
+        mem = self.memory(entry.key)
+        mem.started_at = time.time()
+        mem.healed_at = mem.unhealthy_since = 0.0
+        mem.respawns = 0
+        keepalive.bind(self.ctx.paths, entry.key, result.session)
+        return f"started {result.session.id} ({result.outcome})"
+
+    # --- the tick --------------------------------------------------------------------------------
+
+    def tick(self, now: float | None = None) -> dict[str, tuple[str, str]]:
+        """One pass over every entry; returns each entry's (action, reason)."""
+        now = time.time() if now is None else now
+        now_mono = time.monotonic()
+        asleep = (now - self._wall) - (now_mono - self._mono)
+        if asleep > 2 * TICK:
+            self.log(f"woke from ~{asleep:.0f}s of sleep")
+            for mem in self.memories.values():
+                mem.woke_at = now
+        self._wall, self._mono = now, now_mono
+        try:
+            sessions = core.read_sessions(self.ctx, include_all=True)
+        except CcError as error:
+            self.log(f"cannot read sessions: {error}")
+            return {}
+        decisions: dict[str, tuple[str, str]] = {}
+        for entry in self.ctx.config.keepalive:
+            decisions[entry.key] = self._tick_entry(entry, sessions, now)
+        self.write_state(now, decisions)
+        return decisions
+
+    def _tick_entry(self, entry: Keepalive, sessions: list[Session], now: float) -> tuple[str, str]:
+        mem = self.memory(entry.key)
+        if keepalive.is_paused(self.ctx.paths, entry.key):
+            return self._record(entry.key, WAIT, "paused (cc keep off)")
+        session = self.session_of(entry, sessions)
+        if session is not None and session.live and session.started_at_ms:
+            mem.started_at = max(mem.started_at, session.started_at_ms / 1000)
+        obs = self.observe(entry, session, now)
+        # The unhealthy episode starts NOW, before deciding: the busy grace must cover the first
+        # unhealthy tick too, or a mid-turn session is respawned at once.
+        if obs.alive and bridge_problem(obs) is not None and not mem.unhealthy_since:
+            mem.unhealthy_since = now
+        action, reason = decide(obs, mem)
+        if action == OK:
+            mem.healed_at = mem.unhealthy_since = 0.0
+            mem.respawns = 0
+            mem.last_ok_at = now
+            if now - mem.started_at > BUSY_CAP:
+                mem.restarts = 0
+        elif not mem.unhealthy_since:
+            mem.unhealthy_since = now
+        if action in {RESPAWN, TYPE_RC, RESTART, RESUME}:
+            try:
+                note = self.act(entry, session, action, now)
+            except CcError as error:  # one entry's failure never ends the others' supervision
+                note = f"FAILED: {error}"
+            reason = f"{reason} -> {note}"
+        return self._record(entry.key, action, reason)
+
+    def _record(self, key: str, action: str, reason: str) -> tuple[str, str]:
+        line = f"{key}: {action}: {reason}"
+        head = line.split(";", maxsplit=1)[0]
+        if action not in {WAIT, OK} or head != self._last_line.get(key, ""):
+            self.log(line)
+        self._last_line[key] = head
+        return action, reason
+
+
+def run(
+    ctx: core.Context,
+    *,
+    once: bool = False,
+    sleep: Callable[[float], None] = time.sleep,
+    tick: float = TICK,
+    online: Callable[[], bool] = is_online,
+) -> int:
+    """The loop. A second instance exits 0 with a log line (spec §5, one supervisor)."""
+    lock = keepalive.try_supervisor_lock(ctx.paths)
+    supervisor = Supervisor(ctx, online=online)
+    if lock is None:
+        supervisor.log("another supervisor holds the lock; exiting")
+        return 0
+    try:
+        supervisor.log(f"supervising {len(ctx.config.keepalive)} keepalive entries every {tick:g}s")
+        while True:
+            supervisor.tick()
+            if once:
+                return 0
+            sleep(tick)
+    finally:
+        lock.release()

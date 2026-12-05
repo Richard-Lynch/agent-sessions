@@ -148,6 +148,8 @@ def main(argv: list[str]) -> None:
         _attach(root, argv[1])
     if argv[:1] == ["stop"] and len(argv) > 1:
         _answer(_spec(root, "stop"), f"stopped {argv[1]}\n")
+    if argv[:1] == ["respawn"] and len(argv) > 1:
+        _answer(_spec(root, "respawn"), f"respawned {argv[1]}\n")
     _answer(_spec(root, "other"), f"fake claude: {' '.join(argv)}\n")
 
 
