@@ -15,13 +15,29 @@ from agent_sessions.mcp_server import server
 from tests.conftest import FakeClaude, fixture_json
 from tests.test_core_new import CONNECTED, ID, SID, record
 
+RAW_CLAUDE_KEYS = {"raw_state", "status"}
+
+
+def raw_keys(value: object) -> set[str]:
+    """Every key in `value` (nested) that carries Claude's own status words."""
+    if isinstance(value, dict):
+        found = {k for k in value if k in RAW_CLAUDE_KEYS}
+        return found.union(*(raw_keys(v) for v in value.values()))
+    if isinstance(value, list):
+        return set().union(*(raw_keys(v) for v in value))
+    return set()
+
 
 def call(tool: str, **arguments: object) -> object:
+    """Call a tool; every output is also checked for Claude's raw status words."""
+
     async def run() -> object:
         async with Client(server) as client:
             return (await client.call_tool(tool, arguments)).data
 
-    return asyncio.run(run())
+    data = asyncio.run(run())
+    assert raw_keys(data) == set(), f"{tool} exposes {raw_keys(data)}"
+    return data
 
 
 def refused(tool: str, **arguments: object) -> str:
@@ -61,6 +77,45 @@ def test_tool_list_is_the_agent_facing_set() -> None:
         "stop_session",
         "version",
     ]
+
+
+def test_no_tool_exposes_claudes_raw_state(fake_claude: FakeClaude, home: Path) -> None:
+    """`blocked` is Claude's word for an idle session waiting for a message; agents read it as
+    stuck. They get cc's normalised `state` only (the raw words stay in `ccs list --json`)."""
+    live = fixture_json("agents_live.json")
+    assert live[0]["state"] == "blocked"  # the record the launcher misread
+    fake_claude.agents(live)
+    fake_claude.agents(live, include_all=True)
+    fake_claude.logs(ID, "idle\n")
+    config_path(home).parent.mkdir(parents=True)
+    config_path(home).write_text('[[keepalive]]\nkey = "k"\nname = "demo"\npermission = "plan"\n')
+    for include_all in (False, True):
+        listing = call("list_sessions", include_all=include_all)
+        assert isinstance(listing, dict)
+        sessions = listing["sessions"]
+        assert isinstance(sessions, list)
+        assert sessions, "the fixture lists sessions"
+        demo = next(s for s in sessions if isinstance(s, dict) and s.get("id") == ID)
+        assert demo["state"] == "idle"
+    call("peek", session="demo")
+    call("keepalive_status")
+    # And the CLI's JSON keeps them, for debugging.
+    full = core.list_sessions(core.Context.load(home)).as_dict()
+    rows = full["sessions"]
+    assert isinstance(rows, list)
+    assert {"raw_state", "status"} <= set(rows[0])
+
+
+def test_list_sessions_docstring_explains_each_state() -> None:
+    async def doc() -> str:
+        async with Client(server) as client:
+            tools = {tool.name: tool for tool in await client.list_tools()}
+            return tools["list_sessions"].description or ""
+
+    text = asyncio.run(doc())
+    for state in core.State:
+        assert f"`{state.value}`" in text, state
+    assert "waiting for its next message" in text
 
 
 def test_new_session_returns_the_link_and_never_attaches(

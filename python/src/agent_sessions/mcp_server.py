@@ -62,12 +62,25 @@ def version() -> str:
 @server.tool
 @_guarded
 def list_sessions(*, include_all: bool = False) -> dict[str, object]:
-    """Every Claude Code session `claude agents --json` knows, with cc's normalised state.
+    """Every Claude Code session `claude agents --json` knows, with cc's normalised `state`.
 
-    `sources` says whether each source answered; an unreadable one gives an empty `sessions` list
-    with the reason, never a silent empty list.
+    `state` is one of:
+
+    - `idle`: healthy and waiting for its next message. Nothing is wrong; send it work.
+    - `busy`: working on a turn. A message sent now is queued.
+    - `waiting`: stopped at a permission prompt or a question; `peek` shows what it asks.
+    - `shell`: in `!` shell mode; a message would run as a command, so none is sent.
+    - `stopped`: not running, conversation kept; `resume_session` brings it back.
+    - `dead`: its process went away (a reboot, a crash); `resume_session` brings it back.
+    - `failed`: it exited with an error; `resume_session` retries.
+    - `unknown`: Claude reported something cc does not recognise; `ccs doctor` lists it.
+
+    `rc` is Remote Control's health (`ok` means the phone can reach it). Claude's own raw status
+    words are left out on purpose: they do not mean what they say (an idle session reads
+    `blocked`). `sources` says whether each source answered; an unreadable one gives an empty
+    `sessions` list with the reason, never a silent empty list.
     """
-    return core.list_sessions(core.Context.load(), include_all=include_all).as_dict()
+    return core.list_sessions(core.Context.load(), include_all=include_all).as_dict(raw=False)
 
 
 @server.tool

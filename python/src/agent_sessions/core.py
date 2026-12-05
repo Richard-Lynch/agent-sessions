@@ -94,6 +94,11 @@ class Context:
 # --- listing --------------------------------------------------------------------------------------
 
 
+# Claude's own status words on a Session: kept for `ccs list --json` and debugging, never shown to
+# an agent (see Row.as_dict).
+RAW_CLAUDE_FIELDS = ("status", "raw_state")
+
+
 @dataclass(frozen=True)
 class Row:
     """One session as `cc list` shows it."""
@@ -103,9 +108,18 @@ class Row:
     where: str
     last: str = ""
 
-    def as_dict(self) -> dict[str, object]:
+    def as_dict(self, *, raw: bool = True) -> dict[str, object]:
+        """The row as JSON. `raw=False` leaves out Claude's own `status` and `state` words.
+
+        Claude's `state` does not mean what it says (an idle session waiting for its next message
+        shows `blocked`, spec §6), so an agent reading it misreports a healthy session as stuck.
+        The MCP tools give agents cc's normalised `state` only; `ccs list --json` keeps both.
+        """
         data: dict[str, object] = {}
         data.update(asdict(self.session))
+        if not raw:
+            for name in RAW_CLAUDE_FIELDS:
+                data.pop(name, None)
         data["state"] = self.session.state.value
         data["rc"] = self.rc
         data["where"] = self.where
@@ -120,8 +134,11 @@ class Listing:
     rows: tuple[Row, ...]
     sources: dict[str, str] = field(default_factory=dict)
 
-    def as_dict(self) -> dict[str, object]:
-        return {"sessions": [row.as_dict() for row in self.rows], "sources": dict(self.sources)}
+    def as_dict(self, *, raw: bool = True) -> dict[str, object]:
+        return {
+            "sessions": [row.as_dict(raw=raw) for row in self.rows],
+            "sources": dict(self.sources),
+        }
 
 
 def read_sessions(ctx: Context, *, include_all: bool) -> list[Session]:

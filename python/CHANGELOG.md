@@ -21,6 +21,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [Sem
 - `--trust` on `ccs adopt` and `ccs resume` (and `trust` on the MCP `resume_session` tool): approve
   the folder in trusted-dirs and pre-accept workspace trust, as `ccs new --trust` does. Off by
   default: unlike `new`, these act on a session someone already started.
+- An opt-in end-to-end test (`CC_E2E=1`, marked `live`, never in the gate): a real `claude --bg`
+  through `ccs new` in a trusted scratch repo, listed by `ccs list` with Remote Control `ok`, then
+  stopped and deleted.
+
+### Changed
+
+- The MCP tools no longer return Claude's raw `status` and `state` words, only cc's normalised
+  `state`. Claude reports an idle session waiting for its next message as `state: blocked`, and an
+  agent reading `list_sessions` told the user a healthy session was stuck. `list_sessions` now
+  explains what each `state` means. `ccs list --json` keeps the raw fields for debugging.
 
 ## [0.1.0] - 2026-12-04
 

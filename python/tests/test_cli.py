@@ -372,6 +372,8 @@ def test_mcp_list_sessions_tool(fake_claude: FakeClaude) -> None:
     first = sessions[0]
     assert isinstance(first, dict)
     assert first["name"] == "waiting-one"
+    assert "raw_state" not in first
+    assert "status" not in first
 
 
 def test_mcp_command_runs_the_server(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -747,6 +749,7 @@ def test_mcp_peek_and_send(fake_claude: FakeClaude, fast_send: None) -> None:
             return peeked.data, sent.data
 
     peeked, sent = asyncio.run(call())
+    assert "raw_state" not in json.dumps([peeked, sent])
     assert peeked["view"]["kind"] == "idle prompt"  # pyrefly: ignore[bad-index] our own dict
     assert sent["confirmed_by"] == "input empty + busy"
     assert sent["id"] == ID
