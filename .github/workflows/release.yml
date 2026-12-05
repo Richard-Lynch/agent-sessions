@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
-    uses: Richard-Lynch/workflows-python/.github/workflows/build.yml@v3.2.0
+    uses: Richard-Lynch/workflows-python/.github/workflows/build.yml@v3.2.1
     permissions:
       contents: read
       packages: read
@@ -69,7 +69,7 @@ jobs:
 
   docs:
     needs: [build, github-release]
-    uses: Richard-Lynch/workflows-python/.github/workflows/docs.yml@v3.2.0
+    uses: Richard-Lynch/workflows-python/.github/workflows/docs.yml@v3.2.1
     permissions:
       contents: write
       packages: read

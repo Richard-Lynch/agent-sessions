@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   core:
-    uses: Richard-Lynch/workflows-python/.github/workflows/python.yml@v3.2.0
+    uses: Richard-Lynch/workflows-python/.github/workflows/python.yml@v3.2.1
     # The ceiling for the called jobs: each keeps only what it needs, and only the image-cache job
     # (pushes to main; the core's caller owns it) writes packages.
     permissions:
