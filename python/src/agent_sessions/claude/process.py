@@ -133,6 +133,10 @@ class Claude:
         """`claude respawn <id>`: same conversation, new process, Remote Control reconnects."""
         return self.checked("respawn", session_id, timeout=STOP_TIMEOUT)
 
+    def mcp_add(self, name: str, command: list[str]) -> Output:
+        """`claude mcp add -s user <name> -- <command…>`: an MCP server for every project."""
+        return self.checked("mcp", "add", "-s", "user", name, "--", *command, timeout=STOP_TIMEOUT)
+
     def start_background(self, args: tuple[str, ...], cwd: Path) -> Output:
         """`claude --bg <args>` in `cwd`; claude prints the new session's id."""
         return self.checked("--bg", *args, timeout=START_TIMEOUT, cwd=cwd)

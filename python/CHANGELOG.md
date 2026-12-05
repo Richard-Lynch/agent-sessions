@@ -5,7 +5,7 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
-## [0.1.0]
+## [0.1.0] - 2026-12-04
 
 ### Added
 
@@ -69,3 +69,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [Sem
   [--fresh]`, `ccs keep NAME [on|off]`, `ccs stop --force`. `send`, `rename` and `doctor` now
   judge keepalive sessions by their binding, never their name; `doctor` reports the supervisor's
   last tick.
+- `ccs mcp` serves the full agent-facing tool set over stdio, each a thin layer over the same core
+  function the CLI calls: `list_sessions`, `new_session` (never attaches), `resume_session` (bare,
+  detached, never a fork), `stop_session` (only sessions cc started, never a keepalive one, no
+  `confirm` argument), `peek`, `send_message` (the send gate with no override), `heal_session`,
+  `keepalive_status`, `version`. A refusal reaches the agent as a tool error with its reason.
+  `ccs mcp install` registers it: `claude mcp add -s user cc -- <abs path>/ccs mcp`.

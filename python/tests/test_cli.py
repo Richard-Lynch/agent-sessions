@@ -794,3 +794,13 @@ def test_supervise_once_uses_the_configured_tick(fake_claude: FakeClaude, home: 
         "supervising 0 keepalive entries every 7s"
         in (ctx.paths.log_dir / "supervise.log").read_text()
     )
+
+
+def test_mcp_install_command(fake_claude: FakeClaude) -> None:
+    ccs = fake_claude.bin_dir / "ccs"
+    ccs.write_text("#!/bin/sh\n")
+    ccs.chmod(0o755)
+    result = runner.invoke(app, ["mcp", "install"])
+    assert result.exit_code == 0, result.output
+    assert result.output == f"claude mcp add -s user cc -- {ccs.resolve()} mcp\n"
+    assert fake_claude.argvs()[-1][:5] == ["mcp", "add", "-s", "user", "cc"]

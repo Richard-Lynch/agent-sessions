@@ -8,4 +8,5 @@ the view parser reads. Placeholder and suggestion text is drawn faint (SGR 2), w
 it from typed text; a permission prompt replaces the prompt line entirely.
 
 The `.txt` files are synthetic: `queued.txt` guesses the shape of a mid-turn screen with a queued
-message (not recorded yet), `garbage.txt` is a screen with no prompt at all.
+message (not recorded yet), `typing.txt` is the prompt line holding pasted text (the fake shows it
+once a paste lands), `garbage.txt` is a screen with no prompt at all.
