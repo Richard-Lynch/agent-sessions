@@ -1,0 +1,80 @@
+# Quick start
+
+`ccs` runs Claude Code sessions as Claude's own **background sessions** (`claude --bg`). A
+background session is held by Claude's daemon, not by your terminal: you attach to it, detach with
+**Ctrl+Z**, close the tab, and it keeps running. Every session `ccs` starts has Remote Control on,
+so it also appears in the Claude app on your phone.
+
+## Requirements
+
+- macOS. It is the only platform `ccs` is tested on.
+- Claude Code **2.1.311** or later (`claude --version`), signed in.
+- Python 3.13+ and [uv](https://docs.astral.sh/uv/).
+- Optional: [fzf](https://github.com/junegunn/fzf), which makes `ccs list` an interactive picker.
+
+## Install
+
+```bash
+uv tool install code-is-magic-agent-sessions
+ccs --version
+ccs doctor          # versions, the daemon, every source cc reads; problems are marked `!!`
+```
+
+Optional extras:
+
+```bash
+ccs --install-completion   # shell completion, including live session names
+ccs mcp install            # let Claude sessions use cc's MCP tools (see Usage)
+```
+
+## Five commands
+
+```bash
+ccs ~/code/my-repo
+```
+
+Starts a background session in that folder and attaches to it. Its name defaults to
+`<folder>-<HHMM>`, for example `my-repo-0930`; `-n NAME` picks one. The folder must be one Claude
+trusts: `ccs new` pre-accepts the trust prompt for the folder you name, since asking for a session
+there is the approval. `ccs` with no arguments starts one in the current directory. `ccs -d DIR`
+starts one without attaching.
+
+Press **Ctrl+Z** to detach. The session keeps working.
+
+```bash
+ccs list
+```
+
+Lists every Claude Code session cc can see: its own background sessions, and also interactive ones
+running in VS Code, a plain terminal or an old tmux pane. On a terminal with fzf it is a picker:
+**enter** attaches (or resumes a stopped session), **ctrl-x** stops, and the preview shows the
+session's screen. `ccs list --plain` prints the table instead.
+
+```bash
+ccs attach my-repo-0930
+```
+
+Opens a running session in this terminal (`claude attach`). Ctrl+Z returns.
+
+```bash
+ccs peek my-repo-0930
+ccs send my-repo-0930 "run the tests and tell me what fails"
+```
+
+`peek` shows the session's screen without attaching. `send` types a message into it and confirms
+that it arrived. It only types into an empty input box, and it refuses a session that is waiting
+on a permission prompt.
+
+```bash
+ccs stop my-repo-0930
+ccs resume my-repo-0930
+```
+
+`stop` ends the process and keeps the conversation. `resume` brings it back under the same id with
+the options it was started with.
+
+## Next
+
+- [Usage](usage.md): every command, the config file, keepalive sessions and the supervisor, the MCP
+  server, and troubleshooting.
+- [Release notes](release-notes.md).

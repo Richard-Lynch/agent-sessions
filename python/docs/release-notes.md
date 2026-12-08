@@ -1,0 +1,53 @@
+# Release notes
+
+The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
+has every detail and is what each GitHub release is built from.
+
+## 0.1.1 (2026-12-05)
+
+**Safer adopt and resume.** `ccs adopt` (including the `--all-legacy` drain) could stop a session
+and only then find that Claude refused to resume it in an untrusted folder, leaving the
+conversation stopped. `adopt` and `resume` now check workspace trust before they stop or start
+anything. A folder listed in `~/.config/cc/trusted-dirs` is granted first; any other is refused
+while the session is still running. The drain records the refusal as pending in its manifest, so
+`--retry` picks it up once the folder is approved.
+
+**`--trust` on `adopt` and `resume`** (and `trust` on the MCP `resume_session` tool) approves the
+folder in one step, as `ccs new` does. It is off by default, because these commands act on a
+session someone already started.
+
+**Clearer session state for agents.** The MCP tools now return only cc's own `state` (`idle`,
+`busy`, `waiting`, ...). Claude's raw status words are gone from them: Claude reports an idle
+session waiting for its next message as `blocked`, and an agent told its user that a healthy
+session was stuck. `list_sessions` now explains each state. `ccs list --json` keeps the raw fields
+for debugging.
+
+**An opt-in end-to-end test.** `CC_E2E=1` runs a real `claude --bg` session through `ccs new` in a
+scratch repo, checks that `ccs list` shows it with Remote Control `ok`, then stops and deletes it.
+It never runs in the normal gate.
+
+## 0.1.0 (2026-12-04)
+
+The first release: one command line and an MCP server for Claude Code background sessions.
+
+- **Start and attach.** `ccs new` (or just `ccs DIR`) starts a background session with Remote
+  Control on, pre-accepts workspace trust for the folder you name, and attaches; `-d` leaves it
+  detached. It reports whether Remote Control actually connected, with the phone link.
+  `ccs attach`, `ccs stop`, `ccs resume` (same id; `--fork` for a copy) and `ccs claude …`
+  (passthrough) round it out.
+- **One list of every session.** `ccs list` shows background sessions and interactive ones running
+  in VS Code, a terminal tab or a legacy tmux pane, with a normalised state and Remote Control
+  health. On a terminal with fzf it is a picker. Stopped transcripts join in with `--all`.
+- **Move sessions in.** `ccs adopt` moves an interactive session into a background session, one
+  process at a time; `--all-legacy --manifest` drains every session left in legacy tmux panes.
+- **Look and talk without attaching.** `ccs peek` renders a session's screen. `ccs send` types a
+  message into an empty input box and confirms it arrived, and refuses whenever typing would be
+  wrong. `ccs rename` goes through the same gate.
+- **Keepalive sessions.** `[[keepalive]]` entries in `~/.config/cc/config.toml` are kept running
+  and reachable by `ccs supervise`, run under launchd. `ccs heal`, `ccs restart` and `ccs keep`
+  manage them by hand.
+- **The MCP server.** `ccs mcp` exposes the same operations to agents as typed tools, with guards:
+  it never stops a session cc did not start or a keepalive session, and never overrides the send
+  gate. `ccs mcp install` registers it with Claude Code.
+- **`ccs doctor`** reports versions, the daemon, every source cc reads, keepalive bindings, the
+  supervisor's last pass and legacy sessions.

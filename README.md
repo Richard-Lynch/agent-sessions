@@ -1,32 +1,38 @@
 <!-- Seeded by template-core: this file is yours. -->
 # agent-sessions
 
-Run, list, attach to and supervise Claude Code sessions: one command line (`ccs`) and an MCP
-server over the same functions, built on Claude Code's own background sessions (`claude --bg`).
+Run, list, attach to and supervise Claude Code sessions. `ccs` is one command line and an MCP
+server over the same functions, built on Claude Code's own background sessions (`claude --bg`):
+every session it starts has Remote Control on, so it shows up in the Claude app on your phone, and
+you attach to it, detach with Ctrl+Z and leave it running. It adds names, defaults, a picker,
+safe message delivery, supervision of always-on "keepalive" sessions, and an MCP surface so one
+Claude session can start and manage others.
+
+Requires macOS (the only platform it is tested on), Python 3.13+ and Claude Code 2.1.311 or later.
+`fzf` is optional and turns `ccs list` into a picker.
 
 ```bash
 uv tool install code-is-magic-agent-sessions   # installs the `ccs` command
-ccs --version
-ccs mcp                                        # the MCP server, over stdio
 ```
 
-Status: early. Built so far: `ccs new` (a background session with Remote Control on, then
-attach; `-d` to leave it detached), `ccs attach`, `ccs stop`, `ccs resume` (bare, same id;
-`--fork` for a copy), `ccs adopt` (move a session running in VS Code, a plain tab or a legacy tmux
-pane into a background session; `--all-legacy --manifest` drains them; like `resume`, it refuses a
-folder that is not trusted before stopping anything, and `--trust` approves it), `ccs list` (an fzf
-picker on a terminal; `--plain`/`--json`/`--all`, with interactive sessions placed by process
-ancestry and stopped transcripts joined in), `ccs doctor`, `ccs peek` (the screen from `claude logs`, rendered), `ccs send` (a message typed
-through a private `claude attach` pty into an EMPTY input box, confirmed, then detached; refused on
-a permission prompt, in shell mode, on a stopped or unknown session, on a keepalive session or when
-another terminal is attached), `ccs rename`, `ccs heal` / `ccs restart` / `ccs keep` and the hidden `ccs supervise` loop
-(keeps every `[[keepalive]]` entry alive and reachable, bound to its session id by key), `ccs
-claude …` (passthrough), shell completion of live session names, and `ccs mcp` (`ccs mcp install`
-registers it with claude) with `list_sessions`, `new_session`, `resume_session`, `stop_session`
-(only sessions cc started, never a keepalive one), `peek`, `send_message`, `heal_session`,
-`keepalive_status` and `version`. Preferences live in `~/.config/cc/config.toml` (the package's
-own defaults are generic: the cwd, `~`, claude's permission mode). macOS first; it needs Claude
-Code 2.1.311 or later.
+## Quick start
+
+```bash
+ccs ~/code/my-repo          # new background session there, attached; Ctrl+Z detaches, it keeps running
+ccs list                    # every session: a picker on a terminal (enter attaches, ctrl-x stops)
+ccs attach my-repo-0930     # back into a session by name or id
+ccs peek my-repo-0930       # its screen, without attaching
+ccs send my-repo-0930 "run the tests"   # type a message into it, confirmed
+ccs stop my-repo-0930       # stop it; `ccs resume my-repo-0930` brings it back
+ccs doctor                  # what cc can see, and what is wrong
+```
+
+`ccs mcp install` registers the MCP server with Claude Code, so any session can list, start, peek
+at and message others. Preferences live in `~/.config/cc/config.toml`.
+
+Docs: [quick start](python/docs/quickstart.md), [usage](python/docs/usage.md) (every command, the
+config file, keepalive and supervision, the MCP tools) and
+[release notes](python/docs/release-notes.md). Changes: [CHANGELOG](python/CHANGELOG.md).
 
 Generated from [template-core](https://github.com/Richard-Lynch/template-core):
 `.copier-answers.yml` records the version and answers; Renovate opens a PR for each template release
