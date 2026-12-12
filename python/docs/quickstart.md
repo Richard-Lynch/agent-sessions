@@ -73,6 +73,20 @@ ccs resume my-repo-0930
 `stop` ends the process and keeps the conversation. `resume` brings it back under the same id with
 the options it was started with.
 
+## A second subscription
+
+```bash
+ccs account add sub2 --config-dir ~/.claude-sub2
+# add the [accounts] tables it prints to ~/.config/cc/config.toml (your current login is the
+# home account, config_dir = ""), then:
+ccs account login sub2      # Claude's own login, as sub2
+ccs account status home     # pins your existing login (use the name you gave it)
+ccs new --account sub2      # or `ccs account use sub2 --for 5h` for every new session
+```
+
+Each account keeps its own conversations, and its sessions appear in that account's phone app. See
+[Accounts](usage.md#accounts) for the config, the identity check and how an account is chosen.
+
 ## Next
 
 - [Usage](usage.md): every command, the config file, keepalive sessions and the supervisor, the MCP

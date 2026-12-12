@@ -67,6 +67,8 @@ def test_tool_list_is_the_agent_facing_set() -> None:
             return sorted(tool.name for tool in await client.list_tools())
 
     assert asyncio.run(names()) == [
+        "accounts_status",
+        "clear_default_override",
         "heal_session",
         "keepalive_status",
         "list_sessions",
@@ -74,6 +76,7 @@ def test_tool_list_is_the_agent_facing_set() -> None:
         "peek",
         "resume_session",
         "send_message",
+        "set_default_override",
         "stop_session",
         "version",
     ]

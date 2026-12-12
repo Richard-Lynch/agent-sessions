@@ -11,6 +11,10 @@ the picker, `cc claude`, tabs) and the CLI-only overrides (`--force`, `--wait-id
   with a terminal attached, never a non-empty prompt.
 - `resume_session` is bare and detached (same id, saved options), never a fork.
 - `new_session` never attaches.
+- Accounts (issue #14): `new_session` takes `account`/`pool`, `resume_session` refuses any account
+  but the session's own, `accounts_status` reports each account (no identity fields), and
+  `set_default_override`/`clear_default_override` steer new sessions from the phone. There is no
+  tool to log in, add or remove an account.
 
 A core refusal reaches the agent as a tool error carrying its reason.
 """
@@ -21,7 +25,7 @@ from functools import wraps
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
-from agent_sessions import __version__, core, keepalive
+from agent_sessions import __version__, account_ops, core, keepalive
 from agent_sessions.errors import CcError
 
 server: FastMCP = FastMCP("agent-sessions")
@@ -41,7 +45,7 @@ def _guarded[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
 
 
 def _started(result: core.NewResult) -> dict[str, object]:
-    return {
+    data: dict[str, object] = {
         "id": result.session.id,
         "session_id": result.session.session_id,
         "name": result.session.name,
@@ -51,6 +55,9 @@ def _started(result: core.NewResult) -> dict[str, object]:
         "notes": list(result.notes),
         "debug_log": str(result.debug_log),
     }
+    if result.account:
+        data["account"] = result.account
+    return data
 
 
 @server.tool
@@ -97,6 +104,8 @@ def new_session(  # ruff: ignore[too-many-arguments] one argument per `cc new` f
     worktree: str = "",
     create_dir: bool = False,
     trust: bool = False,
+    account: str | None = None,
+    pool: str | None = None,
 ) -> dict[str, object]:
     """Start a background Claude Code session with Remote Control on; never attaches.
 
@@ -105,6 +114,10 @@ def new_session(  # ruff: ignore[too-many-arguments] one argument per `cc new` f
     reported connected AND the phone link was printed; otherwise `RC pending`, with notes. Pass
     `trust=true` only when the user asked for a session in that directory: it pre-accepts
     Claude's workspace trust and records the folder in `~/.config/cc/trusted-dirs`.
+
+    With several accounts configured, `account` (or `pool`) picks the Claude subscription it runs
+    on; otherwise the default override, the repo's `.cc.toml`, `[repos]` and the default decide.
+    The session appears in the phone app of the account it runs on.
     """
     request = core.NewRequest(
         dir=directory,
@@ -118,20 +131,28 @@ def new_session(  # ruff: ignore[too-many-arguments] one argument per `cc new` f
         effort=effort,
         worktree=worktree,
         trust=trust,
+        account=account,
+        pool=pool,
     )
     return _started(core.new_session(core.Context.load(), request))
 
 
 @server.tool
 @_guarded
-def resume_session(session: str, *, trust: bool = False) -> dict[str, object]:
+def resume_session(
+    session: str, *, trust: bool = False, account: str | None = None
+) -> dict[str, object]:
     """Bring a stopped session back under the same id with its saved options (never a fork).
 
     A running session is reported as `already running`. Stopped sessions sharing a name are
     listed with their ids in the error; resume one by id. Its folder must be trusted or listed in
-    trusted-dirs; pass `trust` when the user asked for this session (that is the approval).
+    trusted-dirs; pass `trust` when the user asked for this session (that is the approval). A
+    session always resumes on its own account; an `account` naming another one is refused (start
+    a new session there instead).
     """
-    return _started(core.resume_session(core.Context.load(), session, detach=True, trust=trust))
+    return _started(
+        core.resume_session(core.Context.load(), session, detach=True, trust=trust, account=account)
+    )
 
 
 @server.tool
@@ -217,3 +238,47 @@ def keepalive_status() -> dict[str, object]:
             for entry in ctx.config.keepalive
         ]
     }
+
+
+@server.tool
+@_guarded
+def accounts_status() -> dict[str, object]:
+    """Each configured Claude account: login state, fingerprint check, live sessions, problems.
+
+    Also the active default override (`ccs account use`), or null. No email, org or credential
+    is ever included. With no accounts configured, `accounts` is empty.
+    """
+    ctx = core.Context.load()
+    if not ctx.multi:
+        return {"accounts": [], "override": None, "notices": []}
+    return account_ops.account_list(ctx).as_dict()
+
+
+@server.tool
+@_guarded
+def set_default_override(
+    target: str, for_minutes: float | None = None, until: str | None = None
+) -> dict[str, object]:
+    """Send every NEW session to `target` (an account or pool) for a while.
+
+    `for_minutes` or `until` (HH:MM, or an ISO date-time) bounds it; with neither it lasts until
+    `clear_default_override`. It outranks a repo's `.cc.toml` but never an explicit `account`
+    argument, and never moves a running session. The owner's phone switch after a usage limit.
+    """
+    _, line = account_ops.account_use(
+        core.Context.load(),
+        target,
+        for_=account_ops.override_for_minutes(for_minutes),
+        until=until,
+        set_by="mcp",
+    )
+    override, _ = account_ops.account_use(core.Context.load(), None)
+    return {"override": override.as_dict() if override else None, "message": line}
+
+
+@server.tool
+@_guarded
+def clear_default_override() -> dict[str, object]:
+    """Remove the default override; new sessions follow the usual rules again."""
+    _, line = account_ops.account_use(core.Context.load(), None, clear=True)
+    return {"override": None, "message": line}

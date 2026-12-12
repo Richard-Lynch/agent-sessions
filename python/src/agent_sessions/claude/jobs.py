@@ -20,6 +20,7 @@ class JobState:
     session_id: str
     cwd: str
     respawn_flags: tuple[str, ...] = ()
+    bridge_owner: str = ""  # bridgeOwnerAccountUuid: the account its Remote Control runs as
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,7 @@ def _job(path: Path) -> JobState | None:
         detail=_str(record, "detail"),
         session_id=_str(record, "sessionId"),
         cwd=_str(record, "cwd"),
+        bridge_owner=_str(record, "bridgeOwnerAccountUuid"),
         respawn_flags=tuple(f for f in flags if isinstance(f, str))
         if isinstance(flags, list)
         else (),
@@ -59,8 +61,12 @@ def _job(path: Path) -> JobState | None:
 
 
 def read_jobs(home: Path) -> JobsRead:
-    """Every job's state and the pin list."""
-    root = jobs_dir(home)
+    """Every job's state and the pin list, under `~/.claude/jobs`."""
+    return read_jobs_dir(jobs_dir(home))
+
+
+def read_jobs_dir(root: Path) -> JobsRead:
+    """Every job's state and the pin list under one account's `jobs/` directory."""
     if not root.is_dir():
         return JobsRead(status="not present")
     jobs: dict[str, JobState] = {}

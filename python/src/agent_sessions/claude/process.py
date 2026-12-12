@@ -9,7 +9,8 @@ import os
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from agent_sessions.errors import ClaudeFailedError, SourceUnreadableError
@@ -20,6 +21,7 @@ AGENTS_TIMEOUT = 10.0
 LOGS_TIMEOUT = 10.0
 STOP_TIMEOUT = 30.0
 START_TIMEOUT = 60.0
+AUTH_TIMEOUT = 20.0
 
 # Variables that identify the *calling* Claude Code session. A child that inherits them believes it
 # is nested inside the parent and can attach to the wrong Remote Control bridge or messaging socket
@@ -61,9 +63,18 @@ def find_claude() -> Path:
 
 @dataclass(frozen=True)
 class Claude:
-    """The `claude` CLI at one path. Methods map one-to-one onto its subcommands."""
+    """The `claude` CLI at one path. Methods map one-to-one onto its subcommands.
+
+    `env` is the whole environment of every child (an account's launch context, see
+    `agent_sessions.accounts.account_env`); `None` means `clean_env()`, as before accounts existed.
+    """
 
     exe: Path
+    env: Mapping[str, str] | None = field(default=None, compare=False)
+
+    def child_env(self) -> dict[str, str]:
+        """The environment a child of this `claude` gets."""
+        return clean_env() if self.env is None else dict(self.env)
 
     @classmethod
     def on_path(cls) -> "Claude":
@@ -80,7 +91,7 @@ class Claude:
                 capture_output=True,
                 timeout=timeout,
                 cwd=cwd,
-                env=clean_env(),
+                env=self.child_env(),
                 check=False,
                 stdin=subprocess.DEVNULL,
             )
@@ -140,6 +151,10 @@ class Claude:
     def start_background(self, args: tuple[str, ...], cwd: Path) -> Output:
         """`claude --bg <args>` in `cwd`; claude prints the new session's id."""
         return self.checked("--bg", *args, timeout=START_TIMEOUT, cwd=cwd)
+
+    def auth_status(self, cwd: Path) -> Output:
+        """`claude auth status --json` in `cwd` (settings there can change the answer)."""
+        return self.run("auth", "status", "--json", timeout=AUTH_TIMEOUT, cwd=cwd)
 
     def attach_argv(self, session_id: str) -> list[str]:
         """What to exec for `claude attach <id>` (interactive: the caller execs it)."""

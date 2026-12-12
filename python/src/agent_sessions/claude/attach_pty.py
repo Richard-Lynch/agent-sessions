@@ -42,9 +42,14 @@ class Attachment:
 
     @classmethod
     def open(
-        cls, argv: list[str], *, columns: int = DEFAULT_COLUMNS, lines: int = DEFAULT_LINES
+        cls,
+        argv: list[str],
+        *,
+        columns: int = DEFAULT_COLUMNS,
+        lines: int = DEFAULT_LINES,
+        env: dict[str, str] | None = None,
     ) -> "Attachment":
-        """Start `argv` on a new pty of `columns` x `lines`."""
+        """Start `argv` on a new pty of `columns` x `lines`; `env` defaults to `clean_env()`."""
         master, slave = os.openpty()
         os.set_blocking(master, False)  # writes are bounded by a deadline, never a hang
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", lines, columns, 0, 0))
@@ -58,7 +63,7 @@ class Attachment:
                 stderr=slave,
                 start_new_session=True,
                 close_fds=True,
-                env=clean_env(),
+                env=clean_env() if env is None else env,
             )
         finally:
             os.close(slave)

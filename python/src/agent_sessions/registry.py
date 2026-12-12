@@ -6,6 +6,7 @@ did not start. A source that does not answer is reported as `cannot read`, and t
 still used; nothing is ever shown as an empty set because a read failed.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -39,18 +40,48 @@ class Registry:
         return {name: status for name, status in self.sources.items() if status != "ok"}
 
 
-def read_agents(claude: Claude, *, include_all: bool) -> list[Session]:
-    """Every record of `claude agents --json [--all]`, parsed."""
-    return parse_agents(claude.agents_json(include_all=include_all))
+@dataclass(frozen=True)
+class Lister:
+    """One account's sources: its `claude` (environment set) and its transcripts.
+
+    With no `[accounts]` there is one, with account "" and the source names cc always used.
+    """
+
+    account: str
+    claude: Claude
+    projects_dir: Path
+    transcript_cache: Path
+
+    def source(self, base: str) -> str:
+        return f"{base} [{self.account}]" if self.account else base
 
 
-def _agents(claude: Claude, *, include_all: bool, sources: dict[str, str]) -> list[Session]:
+def read_agents(claude: Claude, *, include_all: bool, account: str = "") -> list[Session]:
+    """Every record of `claude agents --json [--all]`, parsed and tagged with `account`."""
+    return parse_agents(claude.agents_json(include_all=include_all), account)
+
+
+def _agents_of(lister: Lister, *, include_all: bool) -> tuple[list[Session], str]:
     try:
-        sessions = read_agents(claude, include_all=include_all)
+        sessions = read_agents(lister.claude, include_all=include_all, account=lister.account)
     except (SourceUnreadableError, ClaudeFailedError) as error:
-        sources[AGENTS_SOURCE] = f"cannot read: {error}"
-        return []
-    sources[AGENTS_SOURCE] = "ok"
+        return [], f"cannot read: {error}"
+    return sessions, "ok"
+
+
+def _agents(
+    listers: tuple[Lister, ...], *, include_all: bool, sources: dict[str, str]
+) -> list[Session]:
+    """Every account's listing, read in parallel (one `claude` call each)."""
+    if len(listers) == 1:
+        reads = [_agents_of(listers[0], include_all=include_all)]
+    else:
+        with ThreadPoolExecutor(max_workers=len(listers)) as pool:
+            reads = list(pool.map(lambda x: _agents_of(x, include_all=include_all), listers))
+    sessions: list[Session] = []
+    for lister, (found, status) in zip(listers, reads, strict=True):
+        sources[lister.source(AGENTS_SOURCE)] = status
+        sessions.extend(found)
     return sessions
 
 
@@ -79,7 +110,7 @@ def _epoch_ms(iso: str) -> int | None:
         return None
 
 
-def transcript_session(transcript: transcripts.Transcript) -> Session:
+def transcript_session(transcript: transcripts.Transcript, account: str = "") -> Session:
     """A transcript as a `Session` row: stopped, placed nowhere, resumable by its uuid."""
     return Session(
         kind=TRANSCRIPT_KIND,
@@ -91,21 +122,23 @@ def transcript_session(transcript: transcripts.Transcript) -> Session:
         status=None,
         raw_state=TRANSCRIPT_KIND,
         started_at_ms=_epoch_ms(transcript.last_activity) or int(transcript.mtime * 1000),
+        account=account,
     )
 
 
 def _transcripts(
-    paths: Paths, known: set[str], sources: dict[str, str]
+    lister: Lister, known: set[str], sources: dict[str, str]
 ) -> list[transcripts.Transcript]:
-    if not paths.projects_dir.is_dir():
-        sources[TRANSCRIPTS_SOURCE] = "not present"
+    source = lister.source(TRANSCRIPTS_SOURCE)
+    if not lister.projects_dir.is_dir():
+        sources[source] = "not present"
         return []
     try:
-        found, reread = transcripts.scan(paths.projects_dir, paths.transcript_cache)
+        found, reread = transcripts.scan(lister.projects_dir, lister.transcript_cache)
     except OSError as error:
-        sources[TRANSCRIPTS_SOURCE] = f"cannot read: {error}"
+        sources[source] = f"cannot read: {error}"
         return []
-    sources[TRANSCRIPTS_SOURCE] = "ok"
+    sources[source] = "ok"
     # `reread` is a cost, not a health: it never joins the source statuses, which `list` exits 2 on.
     del reread
     return [t for t in found if t.session_id not in known]
@@ -118,10 +151,17 @@ def read_registry(
     include_all: bool = False,
     with_transcripts: bool | None = None,
     tmux_dir: Path | None = None,
+    listers: tuple[Lister, ...] | None = None,
 ) -> Registry:
-    """Read every source once. Transcripts are read only with `--all` (or when asked for)."""
+    """Read every source once. Transcripts are read only with `--all` (or when asked for).
+
+    `listers` gives one per account (multi-account mode); by default the one `claude` and the
+    fixed `~/.claude/projects`.
+    """
     sources: dict[str, str] = {}
-    sessions = _agents(claude, include_all=include_all, sources=sources)
+    if listers is None:
+        listers = (Lister("", claude, paths.projects_dir, paths.transcript_cache),)
+    sessions = _agents(listers, include_all=include_all, sources=sources)
     table = _table(sources)
     tmux = _tmux(sources, tmux_dir)
     panes = legacy_tmux.pane_pids(tmux)
@@ -135,12 +175,15 @@ def read_registry(
         else:
             placements[session.ref] = table.place(session.pid, panes)
     if include_all if with_transcripts is None else with_transcripts:
-        known = {s.session_id for s in sessions if s.session_id}
-        for transcript in _transcripts(paths, known, sources):
-            session = transcript_session(transcript)
-            sessions.append(session)
-            placements[session.ref] = NO_PLACEMENT
-            last[session.ref] = transcript.first_message
+        for lister in listers:
+            # Known within the same account only: a conversation copied by hand into a second
+            # account shows up twice, and `resume` refuses to guess between them.
+            known = {s.session_id for s in sessions if s.session_id and s.account == lister.account}
+            for transcript in _transcripts(lister, known, sources):
+                session = transcript_session(transcript, lister.account)
+                sessions.append(session)
+                placements[session.ref] = NO_PLACEMENT
+                last[session.ref] = transcript.first_message
     return Registry(
         sessions=sessions, placements=placements, last=last, tmux=tmux, table=table, sources=sources
     )

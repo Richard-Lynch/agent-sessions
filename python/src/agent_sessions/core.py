@@ -14,11 +14,12 @@ import shutil
 import signal
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from agent_sessions import __version__, keepalive, registry
+from agent_sessions import __version__, accounts, keepalive, registry
 from agent_sessions.claude import attach_pty, jobs, process_tree, screen, view
 from agent_sessions.claude.argv import NewArgv, permission_args
 from agent_sessions.claude.debug_log import (
@@ -39,7 +40,7 @@ from agent_sessions.claude.state import (
     sort_key,
 )
 from agent_sessions.claude.trust import ensure_trusted
-from agent_sessions.config import Config, Keepalive, Paths, expand, load_config
+from agent_sessions.config import Account, Config, Keepalive, Paths, expand, load_config
 from agent_sessions.dirs import resolve_dir
 from agent_sessions.errors import (
     CcError,
@@ -71,11 +72,49 @@ class Context:
         """The real thing: `claude` on PATH, `~/.config/cc/config.toml`, paths under `home`."""
         home = home or Path.home()
         config = load_config(home)
+        accounts.check_config(config, home)
         return cls(
             claude=Claude.on_path(),
             config=config,
             paths=Paths.build(home, config),
             tmux_dir=tmux_dir,
+        )
+
+    @property
+    def multi(self) -> bool:
+        """Multi-account mode (an `[accounts]` table)."""
+        return accounts.multi(self.config)
+
+    def account(self, name: str) -> Account | None:
+        """The account a session tag names; `None` with no `[accounts]`."""
+        return accounts.of_session(self.config, name)
+
+    def claude_for(self, account: Account | str | None) -> Claude:
+        """The `claude` whose children run as `account` (`self.claude` with no `[accounts]`)."""
+        found = self.account(account) if isinstance(account, str) else account
+        return accounts.claude_for(self.claude, self.config, found, self.paths.home)
+
+    def paths_for(self, account: Account | None) -> Paths:
+        """`paths`, with the account's global config file (where its trust is recorded)."""
+        return accounts.paths_for(self.paths, self.config, account)
+
+    def exec_env(self, account: Account | None) -> dict[str, str] | None:
+        """The environment for an exec on `account`; `None` (exec unchanged) with no accounts."""
+        return accounts.inherited_env(self.config, account, self.paths.home)
+
+    def listers(self) -> tuple[registry.Lister, ...] | None:
+        """One lister per account in multi-account mode; `None` (the default one) otherwise."""
+        if self.config.accounts is None:
+            return None
+        return tuple(self.lister(a) for a in self.config.accounts.accounts)
+
+    def lister(self, account: Account) -> registry.Lister:
+        found = accounts.claude_paths(self.config, account, self.paths.home)
+        return registry.Lister(
+            account=account.name,
+            claude=self.claude_for(account),
+            projects_dir=found.projects,
+            transcript_cache=accounts.transcript_cache(self.paths, account),
         )
 
     def read(
@@ -88,6 +127,7 @@ class Context:
             include_all=include_all,
             with_transcripts=with_transcripts,
             tmux_dir=self.tmux_dir,
+            listers=self.listers(),
         )
 
 
@@ -107,6 +147,7 @@ class Row:
     rc: str
     where: str
     last: str = ""
+    multi: bool = False  # multi-account mode: the row carries its `account`
 
     def as_dict(self, *, raw: bool = True) -> dict[str, object]:
         """The row as JSON. `raw=False` leaves out Claude's own `status` and `state` words.
@@ -117,6 +158,8 @@ class Row:
         """
         data: dict[str, object] = {}
         data.update(asdict(self.session))
+        if not self.multi:
+            data.pop("account", None)
         if not raw:
             for name in RAW_CLAUDE_FIELDS:
                 data.pop(name, None)
@@ -133,17 +176,90 @@ class Listing:
 
     rows: tuple[Row, ...]
     sources: dict[str, str] = field(default_factory=dict)
+    multi: bool = False
+    account_column: bool = False  # more than one account: the ACCOUNT column
+    override: accounts.Override | None = None
+    notices: tuple[str, ...] = ()  # accounts that are not ok, an unusable override
 
     def as_dict(self, *, raw: bool = True) -> dict[str, object]:
-        return {
+        data: dict[str, object] = {
             "sessions": [row.as_dict(raw=raw) for row in self.rows],
             "sources": dict(self.sources),
         }
+        if self.multi:
+            data["override"] = self.override.as_dict() if self.override else None
+            data["notices"] = list(self.notices)
+        return data
 
 
 def read_sessions(ctx: Context, *, include_all: bool) -> list[Session]:
-    """Every record `claude agents --json [--all]` returns, parsed."""
-    return parse_agents(ctx.claude.agents_json(include_all=include_all))
+    """Every record `claude agents --json [--all]` returns, parsed (every account's).
+
+    In multi-account mode an account whose listing cannot be read makes this unreadable too: a
+    session there could be the one asked for, and "not found" would be a guess.
+    """
+    if not ctx.multi:
+        return parse_agents(ctx.claude.agents_json(include_all=include_all))
+    sessions, unreadable = read_sessions_tolerant(ctx, include_all=include_all)
+    if unreadable:
+        reasons = "; ".join(f"{name}: {why}" for name, why in unreadable.items())
+        msg = f"cannot read every account's sessions ({reasons})"
+        raise SourceUnreadableError(msg)
+    return sessions
+
+
+def read_sessions_tolerant(
+    ctx: Context, *, include_all: bool
+) -> tuple[list[Session], dict[str, str]]:
+    """Every readable account's records, and why each unreadable account could not be read."""
+    listers = ctx.listers() or (registry.Lister("", ctx.claude, Path(), Path()),)
+    sources: dict[str, str] = {}
+    found = registry._agents(listers, include_all=include_all, sources=sources)  # ruff: ignore[private-member-access] the registry's own reader
+    unreadable = {
+        lister.account: sources[lister.source(AGENTS_SOURCE)]
+        for lister in listers
+        if sources[lister.source(AGENTS_SOURCE)] != "ok"
+    }
+    return found, unreadable
+
+
+def read_account_sessions(
+    ctx: Context, account: Account | None, *, include_all: bool
+) -> list[Session]:
+    """One account's records (every record with no `[accounts]`)."""
+    if account is None:
+        return read_sessions(ctx, include_all=include_all)
+    claude = ctx.claude_for(account)
+    return parse_agents(claude.agents_json(include_all=include_all), account.name)
+
+
+def _account_notices(ctx: Context) -> list[str]:
+    """One line per account that cannot launch now (not logged in, a different login, …)."""
+    config = ctx.config
+    table = accounts.table(config)
+    try:
+        pins = accounts.read_pins(ctx.paths)
+    except CcError as error:
+        return [str(error)]
+
+    def health(account: Account) -> list[str]:
+        try:
+            status = accounts.auth_status(ctx.claude_for(account), ctx.paths.home)
+        except CcError as error:
+            return [f"{account.name}: cannot read its login ({error})"]
+        return accounts.identity_problems(account, ctx.paths.home, status, pins.get(account.name))
+
+    with ThreadPoolExecutor(max_workers=len(table.accounts)) as pool:
+        results = list(pool.map(health, table.accounts))
+    return [line for lines in results for line in lines]
+
+
+def _override_line(ctx: Context) -> tuple[accounts.Override | None, list[str]]:
+    try:
+        override = accounts.active_override(ctx.config, ctx.paths)
+    except accounts.OverrideError as error:
+        return None, [f"default override: {error}"]
+    return override, ([f"default override: {override.describe()}"] if override else [])
 
 
 def _rc(ctx: Context, session: Session, now: float) -> str:
@@ -160,14 +276,27 @@ def _recent_enough(session: Session, now: float, days: int) -> bool:
     return now - session.started_at_ms / 1000 <= days * 86400
 
 
-def list_sessions(ctx: Context, *, include_all: bool = False, now: float | None = None) -> Listing:
+def list_sessions(
+    ctx: Context, *, include_all: bool = False, now: float | None = None, account: str = ""
+) -> Listing:
     """Spec §4.5: every session, sorted waiting → busy → idle → failed → stopped, then by recency.
 
     An unreadable source is reported in `sources` and the listing is empty; the CLI shows the
-    reason, never a bare empty table.
+    reason, never a bare empty table. In multi-account mode each row carries its account, and the
+    active default override and every account that cannot launch are reported too; `account`
+    shows one account's sessions only.
     """
     now = time.time() if now is None else now
-    reg = ctx.read(include_all=include_all)
+    if account:
+        accounts.get(ctx.config, account)
+    notices: list[str] = []
+    if ctx.multi:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(_account_notices, ctx)
+            reg = ctx.read(include_all=include_all)
+            notices = pending.result()
+    else:
+        reg = ctx.read(include_all=include_all)
     days = ctx.config.list.show_stopped_days
     rows = tuple(
         Row(
@@ -175,11 +304,23 @@ def list_sessions(ctx: Context, *, include_all: bool = False, now: float | None 
             rc=_rc(ctx, s, now),
             where=reg.placements.get(s.ref, registry.UNPLACED),
             last=reg.last.get(s.ref, ""),
+            multi=ctx.multi,
         )
         for s in sorted(reg.sessions, key=sort_key)
-        if _recent_enough(s, now, days)
+        if _recent_enough(s, now, days) and (not account or s.account == account)
     )
-    return Listing(rows=rows, sources=reg.sources)
+    if not ctx.multi:
+        return Listing(rows=rows, sources=reg.sources)
+    override, override_lines = _override_line(ctx)
+    table = accounts.table(ctx.config)
+    return Listing(
+        rows=rows,
+        sources=reg.sources,
+        multi=True,
+        account_column=len(table.accounts) > 1,
+        override=override,
+        notices=tuple(override_lines + notices),
+    )
 
 
 def age(started_at_ms: int | None, now: float) -> str:
@@ -196,13 +337,16 @@ def age(started_at_ms: int | None, now: float) -> str:
 def format_plain(listing: Listing, now: float | None = None) -> str:
     """The `--plain` table, followed by one line per source that is not `ok`."""
     now = time.time() if now is None else now
-    header = ("NAME", "STATE", "RC", "WHERE", "REPO", "AGE", "ID", "LAST")
+    header: tuple[str, ...] = ("NAME", "STATE", "RC", "WHERE", "REPO", "AGE", "ID", "LAST")
+    if listing.account_column:
+        header = (*header[:4], "ACCOUNT", *header[4:])
     table = [
         (
             row.session.name or "(unnamed)",
             row.session.state.value,
             row.rc,
             row.where,
+            *((row.session.account,) if listing.account_column else ()),
             Path(row.session.cwd).name or row.session.cwd or "?",
             age(row.session.started_at_ms, now),
             row.session.ref,
@@ -220,6 +364,7 @@ def format_plain(listing: Listing, now: float | None = None) -> str:
     elif all(status == "ok" for status in listing.sources.values()):
         lines.append("no sessions")
     lines.extend(f"({name}) {status}" for name, status in listing.sources.items() if status != "ok")
+    lines.extend(listing.notices)
     return "\n".join(lines)
 
 
@@ -256,8 +401,14 @@ def resolve(ref: str, sessions: list[Session]) -> Session:
 
 def attach_argv(ctx: Context, ref: str) -> list[str]:
     """What the CLI execs for `cc attach <id|name>`: `claude attach <id>`, from live state."""
+    return attach_command(ctx, ref)[0]
+
+
+def attach_command(ctx: Context, ref: str) -> tuple[list[str], dict[str, str] | None]:
+    """`claude attach <id>` and the environment to exec it in (its account's; `None`: inherit)."""
     session = resolve(ref, read_sessions(ctx, include_all=False))
-    return ctx.claude.attach_argv(session.id)
+    account = ctx.account(session.account)
+    return ctx.claude_for(account).attach_argv(session.id), ctx.exec_env(account)
 
 
 def stop_session(ctx: Context, ref: str, *, force: bool = False) -> Session:
@@ -277,7 +428,7 @@ def stop_session(ctx: Context, ref: str, *, force: bool = False) -> Session:
             raise CcError(msg)
         keepalive.set_paused(ctx.paths, entry.key, paused=True)
     with keepalive.session_lock(ctx.paths, session.id):
-        ctx.claude.stop(session.id)
+        ctx.claude_for(session.account).stop(session.id)
     return session
 
 
@@ -325,6 +476,9 @@ class NewRequest:
     worktree: str = ""
     trust: bool = True
     extra: tuple[str, ...] = ()
+    account: str | None = None  # multi-account mode: `--account`
+    pool: str | None = None  # multi-account mode: `--pool`
+    force_settings: bool = False  # launch with --settings / --setting-sources anyway
 
 
 @dataclass(frozen=True)
@@ -338,6 +492,8 @@ class NewResult:
     link: str | None
     notes: tuple[str, ...]
     attach: list[str] | None  # argv to exec next, unless detached
+    account: str = ""  # the account it runs on ("" with no [accounts])
+    attach_env: dict[str, str] | None = None  # the exec's environment (None: inherit)
 
 
 def default_name(work_dir: Path, now: datetime | None = None) -> str:
@@ -354,7 +510,7 @@ def unique_name(base: str, taken: set[str]) -> str:
     return name
 
 
-def _record_started(paths: Paths, session: Session) -> None:
+def _record_started(paths: Paths, session: Session, account: str = "", chosen_by: str = "") -> None:
     """Append to `started.json`: MCP `stop_session` may only stop what cc started (spec §5)."""
     file = paths.started_file
     file.parent.mkdir(parents=True, exist_ok=True)
@@ -369,37 +525,48 @@ def _record_started(paths: Paths, session: Session) -> None:
             except ValueError:
                 loaded = []
             entries = loaded if isinstance(loaded, list) else []
-        entries.append(
-            {
-                "id": session.id,
-                "session_id": session.session_id,
-                "name": session.name,
-                "cwd": session.cwd,
-                "started": datetime.now(tz=UTC).isoformat(timespec="seconds"),
-            }
-        )
+        entry: dict[str, object] = {
+            "id": session.id,
+            "session_id": session.session_id,
+            "name": session.name,
+            "cwd": session.cwd,
+            "started": datetime.now(tz=UTC).isoformat(timespec="seconds"),
+        }
+        if account:  # multi-account mode only: the session's account, fixed for its life
+            entry["account"] = account
+            entry["chosen_by"] = chosen_by
+        entries.append(entry)
         tmp = file.with_suffix(".tmp")
         tmp.write_text(json.dumps(entries, indent=2) + "\n", encoding="utf-8")
         tmp.replace(file)
 
 
+def _started_entries(paths: Paths, session: Session) -> list[dict[str, object]]:
+    try:
+        loaded = json.loads(paths.started_file.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return []
+    if not isinstance(loaded, list):
+        return []
+    return [
+        entry
+        for entry in loaded
+        if isinstance(entry, dict)
+        and (
+            (session.id and entry.get("id") == session.id)
+            or (session.session_id and entry.get("session_id") == session.session_id)
+        )
+    ]
+
+
 def started_by_cc(paths: Paths, session: Session) -> bool:
     """Did cc start (or resume, or adopt) this session? From `started.json` (spec §5)."""
-    file = paths.started_file
-    try:
-        loaded = json.loads(file.read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError):
-        return False
-    if not isinstance(loaded, list):
-        return False
-    for entry in loaded:
-        if not isinstance(entry, dict):
-            continue
-        if session.id and entry.get("id") == session.id:
-            return True
-        if session.session_id and entry.get("session_id") == session.session_id:
-            return True
-    return False
+    return bool(_started_entries(paths, session))
+
+
+def recorded_accounts(paths: Paths, session: Session, home_account: str) -> set[str]:
+    """The accounts `started.json` recorded for this conversation (no field: the home account)."""
+    return {str(entry.get("account") or home_account) for entry in _started_entries(paths, session)}
 
 
 def _settle_debug_log(pending: Path, final: Path) -> None:
@@ -419,15 +586,21 @@ def _settle_debug_log(pending: Path, final: Path) -> None:
 
 
 def _find_started(
-    ctx: Context, output: Output, name: str, pacing: Pacing, session_id: str = ""
+    ctx: Context,
+    output: Output,
+    name: str,
+    pacing: Pacing,
+    session_id: str = "",
+    account: Account | None = None,
 ) -> Session:
     """The record of the session `--bg` just started: by the id it printed, by uuid, or by name."""
     match = BACKGROUNDED_RE.search(output.stdout)
     short_id = match["id"] if match else None
     deadline = time.monotonic() + pacing.find_wait
     ended: Session | None = None
+    claude = ctx.claude_for(account)
     while True:
-        for s in read_sessions(ctx, include_all=True):
+        for s in read_account_sessions(ctx, account, include_all=True):
             # By the id claude printed; else by the uuid being resumed; else by the name (unique
             # among live sessions before the start), so a concurrent launch's record is never
             # taken. A live match wins; an ended one is remembered.
@@ -445,7 +618,7 @@ def _find_started(
             break
         pacing.sleep(pacing.poll)
     if ended is not None:
-        tail = ctx.claude.run("logs", ended.id, timeout=10.0).stdout.strip()[-1500:]
+        tail = claude.run("logs", ended.id, timeout=10.0).stdout.strip()[-1500:]
         msg = f"session {ended.id} ({name}) is {ended.state.value} right after starting\n{tail}"
         raise CcError(msg)
     printed = output.stdout.strip() or "(nothing)"
@@ -455,7 +628,12 @@ def _find_started(
 
 
 def _wait_for_rc(
-    ctx: Context, session: Session, debug_log: Path, since: float, pacing: Pacing
+    ctx: Context,
+    session: Session,
+    debug_log: Path,
+    since: float,
+    pacing: Pacing,
+    claude: Claude | None = None,
 ) -> tuple[str, str | None, list[str]]:
     """Spec §4.3: `RC connected` needs a `state=connected` line AND the link in `claude logs`."""
     notes: list[str] = []
@@ -463,10 +641,11 @@ def _wait_for_rc(
     bridge: Bridge | None = None
     wait = ctx.config.new.rc_wait if pacing.rc_wait is None else pacing.rc_wait
     deadline = time.monotonic() + wait
+    claude = claude or ctx.claude
     while True:
         bridge = read_bridge(debug_log, since)
         try:
-            link = link or phone_link(ctx.claude.logs(session.id))
+            link = link or phone_link(claude.logs(session.id))
         except (ClaudeFailedError, SourceUnreadableError) as error:
             notes.append(f"claude logs: {error}")
             break
@@ -485,7 +664,55 @@ def _wait_for_rc(
 
 
 def _live_names(ctx: Context) -> set[str]:
-    return {s.name for s in read_sessions(ctx, include_all=False) if s.live}
+    """Names live sessions use, on every account that answers (a name is unique across them)."""
+    if not ctx.multi:
+        return {s.name for s in read_sessions(ctx, include_all=False) if s.live}
+    sessions, _ = read_sessions_tolerant(ctx, include_all=False)
+    return {s.name for s in sessions if s.live}
+
+
+@dataclass(frozen=True)
+class AccountChoice:
+    """The account a new conversation gets, why, and the notes `new` prints about it."""
+
+    account: Account | None  # None: no [accounts]
+    chosen_by: str = ""
+    notes: tuple[str, ...] = ()
+    explain: tuple[str, ...] = ()
+
+
+def _gate(ctx: Context, account: Account) -> accounts.Gate:
+    return accounts.Gate(ctx.config, ctx.paths, ctx.claude_for(account))
+
+
+def choose_account(ctx: Context, request: NewRequest, work_dir: Path) -> AccountChoice:
+    """Issue #14 §5: which account a new conversation in `work_dir` runs on, identity-checked.
+
+    With no `[accounts]` nothing is read (no `.cc.toml`, no override) and `--account` is refused.
+    """
+    if not ctx.multi:
+        if request.account or request.pool:
+            msg = "--account/--pool need [accounts] in ~/.config/cc/config.toml"
+            raise CcError(msg)
+        return AccountChoice(None)
+    problem = accounts.settings_problem(request.extra, force=request.force_settings)
+    if problem:
+        raise CcError(problem)
+    selection = accounts.select(
+        ctx.config, ctx.paths, work_dir, account=request.account, pool=request.pool
+    )
+    choice = selection.choice
+    account, notes = accounts.allocate(
+        ctx.config, choice.target, lambda a: accounts.check_launch(_gate(ctx, a), a, work_dir)
+    )
+    pool = accounts.table(ctx.config).pool(choice.target) is not None
+    chosen_by = f"pool:{choice.target}+{choice.chosen_by}" if pool else choice.chosen_by
+    outranked = [c.describe() for c in selection.outranked if c.chosen_by != "default"]
+    line = f"account: {account.name} ({choice.describe()}"
+    line += f"; outranked {', '.join(outranked)})" if outranked else ")"
+    return AccountChoice(
+        account, chosen_by, (*notes, line), (*selection.explain(), f"launches on: {account.name}")
+    )
 
 
 def new_session(ctx: Context, request: NewRequest, pacing: Pacing = Pacing()) -> NewResult:
@@ -499,13 +726,37 @@ def new_session(ctx: Context, request: NewRequest, pacing: Pacing = Pacing()) ->
     work_dir, notes = resolve_dir(
         target, expand(cfg.code_dir, ctx.paths.home), create=request.create_dir
     )
-    trust_note = ensure_trusted(work_dir, ctx.paths, approve_now=request.trust)
+    chosen = choose_account(ctx, request, work_dir)
+    notes.extend(chosen.notes)
+    trust_note = ensure_trusted(work_dir, ctx.paths_for(chosen.account), approve_now=request.trust)
     if trust_note:
         notes.append(trust_note)
     name = unique_name(request.name or default_name(work_dir), _live_names(ctx))
     pending = _pending_debug_file(ctx)
     argv = _session_argv(ctx, request, name, pending)
-    return _start(ctx, argv, work_dir, name, pending, notes, detach=request.detach, pacing=pacing)
+    return _start(
+        ctx,
+        argv,
+        work_dir,
+        name,
+        pending,
+        notes,
+        detach=request.detach,
+        pacing=pacing,
+        account=chosen.account,
+        chosen_by=chosen.chosen_by,
+        checked=True,
+    )
+
+
+def explain_new(ctx: Context, request: NewRequest) -> list[str]:
+    """`cc new --explain`: which rule picks the account, what it outranked; nothing is started."""
+    cfg = ctx.config.new
+    target = request.dir or (cfg.detached_default_dir if request.detach else ".")
+    work_dir, _ = resolve_dir(target, expand(cfg.code_dir, ctx.paths.home), create=False)
+    if not ctx.multi:
+        return ["no [accounts] configured: every session runs on the one Claude login"]
+    return list(choose_account(ctx, request, work_dir).explain)
 
 
 def _start(  # ruff: ignore[too-many-arguments] the one place every start goes through
@@ -519,18 +770,29 @@ def _start(  # ruff: ignore[too-many-arguments] the one place every start goes t
     detach: bool,
     pacing: Pacing,
     session_id: str = "",
+    account: Account | None = None,
+    chosen_by: str = "",
+    checked: bool = False,
 ) -> NewResult:
-    """`claude --bg <argv>` in `work_dir`, then the record, the debug file and the RC evidence."""
+    """`claude --bg <argv>` in `work_dir`, then the record, the debug file and the RC evidence.
+
+    In multi-account mode it runs as `account`, after the identity check (unless the caller just
+    ran it: `checked`), and the session's account is recorded in `started.json`.
+    """
+    claude = ctx.claude_for(account)
+    if account is not None and not checked:
+        accounts.check_launch(_gate(ctx, account), account, work_dir)
     since = time.time()
-    output = ctx.claude.start_background(argv, work_dir)
+    output = claude.start_background(argv, work_dir)
     if "started a copy" in output.stdout + output.stderr:
         notes.append("claude started a COPY under a new id (it kept the original's saved options)")
-    session = _find_started(ctx, output, name, pacing, session_id)
+    session = _find_started(ctx, output, name, pacing, session_id, account)
     debug_log = ctx.paths.debug_log(session.id)
     if pending is not None:
         _settle_debug_log(pending, debug_log)
-    _record_started(ctx.paths, session)
-    outcome, link, rc_notes = _wait_for_rc(ctx, session, debug_log, since, pacing)
+    name_of = account.name if account else ""
+    _record_started(ctx.paths, session, name_of, chosen_by)
+    outcome, link, rc_notes = _wait_for_rc(ctx, session, debug_log, since, pacing, claude)
     return NewResult(
         session=session,
         work_dir=work_dir,
@@ -538,7 +800,9 @@ def _start(  # ruff: ignore[too-many-arguments] the one place every start goes t
         outcome=outcome,
         link=link,
         notes=tuple(notes + rc_notes),
-        attach=None if detach else ctx.claude.attach_argv(session.id),
+        attach=None if detach else claude.attach_argv(session.id),
+        account=name_of,
+        attach_env=None if detach else ctx.exec_env(account),
     )
 
 
@@ -564,6 +828,42 @@ def _session_argv(ctx: Context, request: NewRequest, name: str, pending: Path) -
     ).build()
 
 
+def passthrough_command(
+    ctx: Context, args: list[str], cwd: Path
+) -> tuple[list[str], dict[str, str]]:
+    """`cc claude [--account N | --pool P] [--force-settings] ARGS…` in multi-account mode.
+
+    The account follows the same rules as `new` for `cwd`, and the identity check runs before the
+    exec. The exec inherits this environment with only the account variables adjusted.
+    """
+    account = pool = None
+    force = False
+    rest = list(args)
+    while rest:
+        word = rest[0]
+        flag, _, value = word.partition("=")
+        if flag in {"--account", "--pool"}:
+            if not value:
+                if len(rest) < 2:  # ruff: ignore[magic-value-comparison] the flag and its value
+                    msg = f"{flag} needs a name"
+                    raise CcError(msg)
+                value, rest = rest[1], rest[2:]
+            else:
+                rest = rest[1:]
+            if flag == "--account":
+                account = value
+            else:
+                pool = value
+        elif word == "--force-settings":
+            force, rest = True, rest[1:]
+        else:
+            break
+    request = NewRequest(account=account, pool=pool, extra=tuple(rest), force_settings=force)
+    chosen = choose_account(ctx, request, cwd)
+    env = ctx.exec_env(chosen.account) or {}
+    return ctx.claude_for(chosen.account).passthrough_argv(tuple(rest)), env
+
+
 # --- resume ---------------------------------------------------------------------------------------
 
 
@@ -576,6 +876,13 @@ def resolve_resumable(ref: str, reg: registry.Registry) -> Session:
     """
     candidates = [s for s in reg.sessions if s.background or s.kind == TRANSCRIPT_KIND]
     exact = [s for s in candidates if ref in {s.id, s.session_id} and ref]
+    owners = sorted({s.account for s in exact})
+    if len(owners) > 1:
+        msg = (
+            f"{ref} is in more than one account ({', '.join(owners)}): someone copied its "
+            f"transcript by hand, and cc will not guess which one owns it"
+        )
+        raise CcError(msg)
     if exact:
         return exact[0]
     by_name = [s for s in candidates if s.name == ref]
@@ -598,7 +905,7 @@ def resolve_resumable(ref: str, reg: registry.Registry) -> Session:
     raise CcError(msg)
 
 
-def resume_session(
+def resume_session(  # ruff: ignore[too-many-arguments] one keyword per CLI/MCP input
     ctx: Context,
     ref: str,
     *,
@@ -606,6 +913,7 @@ def resume_session(
     fork: NewRequest | None = None,
     trust: bool = False,
     pacing: Pacing = Pacing(),
+    account: str | None = None,
 ) -> NewResult:
     """Bring a session back: a bare `claude --bg --resume <uuid>` reuses its saved options.
 
@@ -614,16 +922,54 @@ def resume_session(
     already running is attached to, not started twice. The directory must be trusted, or approved
     in trusted-dirs (`trust` approves it now), before claude is run: `claude --bg` refuses an
     untrusted one.
+
+    A session runs on the account it started on, for its whole life (issue #14 §4): `account`,
+    when given, must be that account, and is otherwise refused.
     """
     with keepalive.creation_lock(ctx.paths):
-        return _resume_locked(ctx, ref, detach=detach, fork=fork, trust=trust, pacing=pacing)
+        return _resume_locked(
+            ctx, ref, detach=detach, fork=fork, trust=trust, pacing=pacing, account=account
+        )
 
 
-def _resume_locked(
-    ctx: Context, ref: str, *, detach: bool, fork: NewRequest | None, trust: bool, pacing: Pacing
+def session_account(ctx: Context, session: Session, wanted: str | None = None) -> Account | None:
+    """The account `session` lives on, refusing a different `wanted` one or a conflicting record."""
+    if not ctx.multi:
+        if wanted:
+            msg = "--account needs [accounts] in ~/.config/cc/config.toml"
+            raise CcError(msg)
+        return None
+    found = accounts.get(ctx.config, session.account)
+    who = session.name or session.ref
+    if wanted and wanted != found.name:
+        msg = (
+            f"{who} lives on {found.name}; its conversation is not visible to {wanted}. "
+            f"`ccs new --account {wanted}` starts a new session there"
+        )
+        raise CcError(msg)
+    recorded = recorded_accounts(ctx.paths, session, accounts.table(ctx.config).home.name)
+    if recorded and found.name not in recorded:
+        msg = (
+            f"{who} was started on {', '.join(sorted(recorded))} but is seen on {found.name} "
+            f"(a transcript copied by hand?); cc refuses to act on it"
+        )
+        raise CcError(msg)
+    return found
+
+
+def _resume_locked(  # ruff: ignore[too-many-arguments] resume_session's keywords, passed on
+    ctx: Context,
+    ref: str,
+    *,
+    detach: bool,
+    fork: NewRequest | None,
+    trust: bool,
+    pacing: Pacing,
+    account: str | None = None,
 ) -> NewResult:
     reg = ctx.read(include_all=True, with_transcripts=True)
     target = resolve_resumable(ref, reg)
+    owner = session_account(ctx, target, account)
     if target.live and fork is None:
         return NewResult(
             session=target,
@@ -632,7 +978,9 @@ def _resume_locked(
             outcome="already running",
             link=None,
             notes=(f"{target.name or target.ref} is running; attaching instead",),
-            attach=None if detach else ctx.claude.attach_argv(target.id),
+            attach=None if detach else ctx.claude_for(owner).attach_argv(target.id),
+            account=owner.name if owner else "",
+            attach_env=None if detach else ctx.exec_env(owner),
         )
     if not target.cwd:
         msg = f"cannot resume {target.name or target.ref}: its directory is not recorded"
@@ -642,7 +990,7 @@ def _resume_locked(
         msg = f"cannot resume {target.name or target.ref}: its directory {work_dir} is gone"
         raise CcError(msg)
     notes: list[str] = []
-    trust_note = ensure_trusted(work_dir, ctx.paths, approve_now=trust)
+    trust_note = ensure_trusted(work_dir, ctx.paths_for(owner), approve_now=trust)
     if trust_note:
         notes.append(trust_note)
     if fork is None and target.background:
@@ -657,6 +1005,8 @@ def _resume_locked(
             detach=detach,
             pacing=pacing,
             session_id=target.session_id,
+            account=owner,
+            chosen_by="session",
         )
     request = fork or NewRequest()
     base = request.name or (f"{target.name}-fork" if fork and target.name else target.name)
@@ -677,6 +1027,8 @@ def _resume_locked(
         detach=detach,
         pacing=pacing,
         session_id="" if fork else target.session_id,
+        account=owner,
+        chosen_by="session",
     )
 
 
@@ -795,8 +1147,12 @@ def adopt_session(  # ruff: ignore[too-many-arguments] one keyword per CLI flag
     if not work_dir.is_dir():
         msg = f"cannot adopt {s.name or s.pid}: its directory {work_dir} is gone"
         raise CcError(msg)
-    trust_note = ensure_trusted(work_dir, ctx.paths, approve_now=trust)
-    live_now = read_sessions(ctx, include_all=False)
+    owner = session_account(ctx, s)
+    if owner is not None:
+        # Before anything is stopped: a session that could not come back must keep running.
+        accounts.check_launch(_gate(ctx, owner), owner, work_dir)
+    trust_note = ensure_trusted(work_dir, ctx.paths_for(owner), approve_now=trust)
+    live_now = read_account_sessions(ctx, owner, include_all=False)
     others = {x.name for x in live_now if x.live and x.session_id != s.session_id}
     name = unique_name(request.name or s.name or default_name(work_dir), others)
     # The registry snapshot may be minutes old (a confirmation prompt, an earlier adoption): the
@@ -823,6 +1179,9 @@ def adopt_session(  # ruff: ignore[too-many-arguments] one keyword per CLI flag
         detach=request.detach,
         pacing=pacing,
         session_id=s.session_id,
+        account=owner,
+        chosen_by="adopt",
+        checked=True,
     )
 
 
@@ -933,12 +1292,28 @@ def _daemon_line() -> tuple[str, bool]:
     return "daemon: not running (it starts with the first `--bg` session)", False
 
 
+def keepalive_account(ctx: Context, entry: Keepalive) -> Account | None:
+    """The account a keepalive entry runs on: its `account`, else the home account."""
+    if ctx.config.accounts is None:
+        return None
+    return accounts.get(ctx.config, entry.account or ctx.config.accounts.home.name)
+
+
+def _jobs_of(ctx: Context, account: Account | None) -> jobs.JobsRead:
+    if account is None:
+        return jobs.read_jobs(ctx.paths.home)
+    return jobs.read_jobs_dir(accounts.claude_paths(ctx.config, account, ctx.paths.home).jobs)
+
+
 def _keepalive_lines(
     ctx: Context, reg: registry.Registry, read: jobs.JobsRead
 ) -> list[tuple[str, bool]]:
     out: list[tuple[str, bool]] = []
     bindings = keepalive.read_bindings(ctx.paths)
+    home_read = read
     for entry in ctx.config.keepalive:
+        owner = keepalive_account(ctx, entry)
+        read = _jobs_of(ctx, owner) if owner is not None and not owner.home else home_read
         binding = bindings.get(entry.key)
         paused = keepalive.is_paused(ctx.paths, entry.key)
         if binding is None:
@@ -956,6 +1331,11 @@ def _keepalive_lines(
             out.append((f"keepalive {entry.key}: bound to {binding.id}, {state}", not paused))
             continue
         s = live[0]
+        if owner is not None and s.account != owner.name:
+            out.append(
+                (f"keepalive {entry.key}: bound to {s.id} on {s.account}, not {owner.name}", True)
+            )
+            continue
         pinned = s.id in read.pins or s.session_id in read.pins
         flags = read.jobs[s.id].respawn_flags if s.id in read.jobs else ()
         wanted = ("--remote-control", *permission_args(entry.permission))
@@ -1027,7 +1407,173 @@ def doctor(ctx: Context) -> Report:
     legacy = legacy_targets(reg)
     add(f"legacy tmux: {len(legacy)} Claude session(s) left in panes", problem=bool(legacy))
     add(f"config: {ctx.config.path or 'defaults (no file)'}")
+    if ctx.multi:
+        for line, bad in _account_doctor_lines(ctx):
+            add(line, problem=bad)
     return Report(lines=tuple(lines), problems=tuple(problems))
+
+
+def _mcp_registered(global_config: Path) -> str:
+    try:
+        data = json.loads(global_config.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "no"
+    except (OSError, ValueError):
+        return "cannot tell"
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    return "yes" if isinstance(servers, dict) and MCP_SERVER_NAME in servers else "no"
+
+
+def _account_uuid(global_config: Path) -> str:
+    """`oauthAccount.accountUuid`, one field, compared only with job bridge owners."""
+    try:
+        data = json.loads(global_config.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    oauth = data.get("oauthAccount") if isinstance(data, dict) else None
+    value = oauth.get("accountUuid") if isinstance(oauth, dict) else None
+    return value if isinstance(value, str) else ""
+
+
+def _bridge_line(ctx: Context, account: Account, global_config: Path) -> tuple[str, bool]:
+    jobs_read = _jobs_of(ctx, account).jobs.values()
+    owners = {job.bridge_owner for job in jobs_read if job.bridge_owner}
+    mine = _account_uuid(global_config)
+    prefix = f"account {account.name}: bridge owner"
+    if not owners or not mine:
+        return f"{prefix}: unknown", False
+    if owners == {mine}:
+        return f"{prefix}: matches", False
+    return f"{prefix}: differs (a job's Remote Control runs as another login)", True
+
+
+Finding = tuple[str, bool]  # a doctor line, and whether it is a problem
+
+
+def _login_lines(
+    account: Account, home: Path, status: accounts.AuthStatus | str, pinned: dict[str, str] | None
+) -> list[Finding]:
+    name = account.name
+    if isinstance(status, str):
+        return [(f"account {name}: login: cannot read ({status})", True)]
+    if not status.logged_in:
+        return [(f"account {name}: login: not logged in; `ccs account login {name}`", True)]
+    out: list[Finding] = [
+        (f"account {name}: login: {status.auth_method}, {status.subscription_type or '?'}", False)
+    ]
+    problems = accounts.identity_problems(account, home, status, pinned)
+    out.extend((f"account {problem}", True) for problem in problems)
+    out.append(
+        (f"account {name}: fingerprint: {accounts.fingerprint_state(status, pinned)}", False)
+    )
+    return out
+
+
+def _one_account_lines(
+    ctx: Context, account: Account, status: accounts.AuthStatus | str, pinned: dict[str, str] | None
+) -> list[Finding]:
+    home = ctx.paths.home
+    table = accounts.table(ctx.config)
+    paths = accounts.claude_paths(ctx.config, account, home)
+    label = f" ({account.label})" if account.label else ""
+    out: list[Finding] = [
+        (f"account {account.name}{label}: {accounts.account_dir(account, home)}", False)
+    ]
+    out.extend(_login_lines(account, home, status, pinned))
+    out.extend((f"account {p}", True) for p in accounts.entry_problems(account, home))
+    out.extend(
+        (f"account {account.name}: shared {item}: {state}", state == "diverged")
+        for item, state in accounts.share_state(account, table, home).items()
+        if state != "ok"
+    )
+    registered = _mcp_registered(paths.global_config)
+    out.append((f"account {account.name}: global config: {paths.global_config}", False))
+    out.append((f"account {account.name}: cc MCP server registered: {registered}", False))
+    out.append(_bridge_line(ctx, account, paths.global_config))
+    return out
+
+
+def _override_findings(ctx: Context, now: datetime) -> list[Finding]:
+    try:
+        raw = accounts.read_override(ctx.paths)
+    except accounts.OverrideError as error:
+        return [(f"default override: {error}", True)]
+    if raw is None:
+        return []
+    if not raw.active(now):
+        return [("default override: expired (ignored; the next `account use` removes it)", False)]
+    if raw.target not in accounts.table(ctx.config).names():
+        return [(f"default override: names {raw.target!r}, which is not configured", True)]
+    out: list[Finding] = [(f"default override: {raw.describe()}", False)]
+    if raw.until is None and now - raw.set_at > accounts.OVERRIDE_WARN_AGE:
+        out.append(("default override: set over 24 h ago with no end; `--clear` ends it", True))
+    return out
+
+
+def _environment_findings(ctx: Context) -> list[Finding]:
+    table = accounts.table(ctx.config)
+    environ = os.environ  # ruff: ignore[banned-api] reporting what cc's own environment holds
+    out: list[Finding] = [
+        (f"environment: {name} is set; launches are refused while it is", True)
+        for name in accounts.credential_vars(environ)
+    ]
+    caller = environ.get("CLAUDE_CONFIG_DIR")
+    if caller is not None:
+        home = ctx.paths.home
+        match = next(
+            (a.name for a in table.accounts if accounts.config_dir(a, home) == caller), "no account"
+        )
+        out.append((f"CLAUDE_CONFIG_DIR: {caller} (called from {match}; never passed on)", False))
+    known = {a.name for a in table.accounts}
+    orphans = sorted(
+        {
+            str(e["account"])
+            for e in _all_started(ctx.paths)
+            if e.get("account") not in {None, *known}
+        }
+    )
+    if orphans:
+        out.append(
+            (f"started.json names accounts no longer configured: {', '.join(orphans)}", True)
+        )
+    return out
+
+
+def _account_doctor_lines(ctx: Context) -> list[Finding]:
+    """Issue #14 §9: each account's login, directory, fingerprint, links, MCP, then the rest."""
+    table = accounts.table(ctx.config)
+    home = ctx.paths.home
+    out: list[Finding] = [(f"accounts: {p}", True) for p in accounts.physical_problems(table, home)]
+    try:
+        pins = accounts.read_pins(ctx.paths)
+    except CcError as error:
+        out.append((str(error), True))
+        pins = {}
+
+    def status_of(account: Account) -> accounts.AuthStatus | str:
+        try:
+            return accounts.auth_status(ctx.claude_for(account), home)
+        except CcError as error:
+            return str(error)
+
+    with ThreadPoolExecutor(max_workers=len(table.accounts)) as pool:
+        statuses = list(pool.map(status_of, table.accounts))
+    for account, status in zip(table.accounts, statuses, strict=True):
+        out.extend(_one_account_lines(ctx, account, status, pins.get(account.name)))
+    seen = [p["fingerprint"] for p in pins.values() if p.get("fingerprint")]
+    if len(seen) != len(set(seen)):
+        out.append(("accounts: two accounts are pinned to the same login", True))
+    out.extend(_override_findings(ctx, datetime.now(tz=UTC)))
+    out.extend(_environment_findings(ctx))
+    return out
+
+
+def _all_started(paths: Paths) -> list[dict[str, object]]:
+    try:
+        loaded = json.loads(paths.started_file.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return []
+    return [e for e in loaded if isinstance(e, dict)] if isinstance(loaded, list) else []
 
 
 # --- peek, send, rename (spec §9) -----------------------------------------------------------------
@@ -1059,7 +1605,7 @@ class Peek:
 def peek(ctx: Context, ref: str, *, lines: int = 40) -> Peek:
     """`cc peek`: the screen without attaching (`claude logs` rendered through pyte)."""
     session = resolve(ref, read_sessions(ctx, include_all=False))
-    raw = ctx.claude.logs(session.id)
+    raw = ctx.claude_for(session.account).logs(session.id)
     rendered = screen.render(raw.encode("utf-8", errors="replace"))
     rows = rendered.rows()
     parsed = view.parse_view(rows, rendered.faint())
@@ -1223,7 +1769,13 @@ def send_message(
         )
         raise CcError(msg)
     text = f"[{request.label}] {request.text}" if request.label else request.text
-    attachment = attach_pty.Attachment.open(ctx.claude.attach_argv(session.id))
+    claude = ctx.claude_for(session.account)
+    argv = claude.attach_argv(session.id)
+    attachment = (
+        attach_pty.Attachment.open(argv, env=claude.child_env())
+        if ctx.multi
+        else attach_pty.Attachment.open(argv)
+    )
     try:
         if not attachment.wait_for(lambda _: _view_of(attachment).recognised, pacing.attach_wait):
             msg = (
@@ -1346,7 +1898,7 @@ def heal_session(
                 )
         else:
             step = "respawn"
-            ctx.claude.respawn(session.id)
+            ctx.claude_for(session.account).respawn(session.id)
     evidence = _fresh_heartbeat(ctx, session, now, wait, pacing)
     if evidence is None:
         msg = f"{step} done, but no heartbeat followed within {wait:g}s: cannot verify"
@@ -1374,14 +1926,15 @@ def restart_session(
             )
             raise CcError(msg)
     entry = keepalive_entry(ctx, session)
+    claude = ctx.claude_for(session.account)
     with keepalive.session_lock(ctx.paths, session.id):
         if not fresh:
-            ctx.claude.respawn(session.id)
+            claude.respawn(session.id)
             return session
         # Stop, replace and rebind under the one lock: a supervisor tick must not resume the old
         # conversation while the replacement is starting.
         saved = saved_options(ctx, session)
-        ctx.claude.stop(session.id)
+        claude.stop(session.id)
         request = NewRequest(
             dir=entry.dir if entry else session.cwd,
             name=session.name,
@@ -1390,6 +1943,7 @@ def restart_session(
             agent=(entry.agent or None) if entry else saved.agent,
             model=saved.model,
             effort=saved.effort,
+            account=session.account or None,  # the replacement stays on the session's account
         )
         result = new_session(ctx, request, pacing)
         if entry is not None:
@@ -1413,7 +1967,7 @@ def saved_options(ctx: Context, session: Session) -> SavedOptions:
     The replacement is the same session minus the conversation; with no saved record the config
     decides, as for a new session.
     """
-    job = jobs.read_jobs(ctx.paths.home).jobs.get(session.id)
+    job = _jobs_of(ctx, ctx.account(session.account)).jobs.get(session.id)
     if job is None:
         return SavedOptions()
     flags = list(job.respawn_flags)
@@ -1471,9 +2025,29 @@ def ccs_executable() -> Path:
     return Path(found).resolve()
 
 
-def mcp_install(ctx: Context, executable: Path | None = None) -> list[str]:
-    """`claude mcp add -s user cc -- <abs path>/ccs mcp` (spec §4.2). Returns the command run."""
+def mcp_install(
+    ctx: Context, executable: Path | None = None, *, account: str = "", all_accounts: bool = False
+) -> list[str]:
+    """`claude mcp add -s user cc -- <abs path>/ccs mcp` (spec §4.2). Returns the command run.
+
+    The registration lives in each account's global config file, so in multi-account mode it is
+    made for `account` (default: the home account) or for every account with `all_accounts`.
+    """
     exe = executable or ccs_executable()
     command = [str(exe), "mcp"]
-    ctx.claude.mcp_add(MCP_SERVER_NAME, command)
-    return ["claude", "mcp", "add", "-s", "user", MCP_SERVER_NAME, "--", *command]
+    shown = ["claude", "mcp", "add", "-s", "user", MCP_SERVER_NAME, "--", *command]
+    if not ctx.multi:
+        if account or all_accounts:
+            msg = "--account/--all need [accounts] in ~/.config/cc/config.toml"
+            raise CcError(msg)
+        ctx.claude.mcp_add(MCP_SERVER_NAME, command)
+        return shown
+    table = accounts.table(ctx.config)
+    targets = (
+        list(table.accounts)
+        if all_accounts
+        else [accounts.get(ctx.config, account or table.home.name)]
+    )
+    for target in targets:
+        ctx.claude_for(target).mcp_add(MCP_SERVER_NAME, command)
+    return [f"{' '.join(shown)}  # on {', '.join(t.name for t in targets)}"]

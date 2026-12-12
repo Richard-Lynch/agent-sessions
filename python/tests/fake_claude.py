@@ -8,6 +8,11 @@ appends a line to `calls.jsonl` (argv, cwd, the CLAUDE* variables it saw). An op
 answers the n-th call instead, when present) and `logs/<id>.txt`.
 `--bg` also writes `bg.json`'s `debug_lines` into the `--debug-file` it was given, as claude would
 (`{ts}` in a line becomes the current timestamp, so the lines belong to this generation).
+
+Accounts: each call also logs `config_dir`, the `CLAUDE_CONFIG_DIR` it saw (`null` when unset).
+With the variable set, `agents --json` answers from `accounts/<basename of the dir>/` instead of
+the root when a test created that folder, and `auth status --json` prints `auth/<basename>.json`
+(`auth/home.json` when unset), else a logged-out answer.
 """
 
 import json
@@ -112,11 +117,37 @@ def _attach(root: Path, session_id: str) -> None:
     sys.exit(0)
 
 
+def _agents(root: Path, data_root: Path, argv: list[str]) -> None:
+    base = "agents_all" if "--all" in argv else "agents"
+    counter = data_root / f"{base}.calls"
+    n = int(counter.read_text()) + 1 if counter.exists() else 1
+    counter.write_text(str(n))
+    # The n-th call answers from `<base>.<n>.json` when a test staged one (state changes
+    # between reads, as after `--bg --resume`), else from `<base>.json`.
+    data = data_root / f"{base}.{n}.json"
+    if not data.exists():
+        data = data_root / f"{base}.json"
+    text = data.read_text(encoding="utf-8") if data.exists() else "[]"
+    _answer(_spec(root, "agents_cmd"), text)
+
+
+def _auth_status(root: Path, config_dir: str | None) -> None:
+    answer = root / "auth" / f"{Path(config_dir).name if config_dir else 'home'}.json"
+    text = answer.read_text(encoding="utf-8") if answer.exists() else '{"loggedIn": false}'
+    _answer({}, text)
+
+
 def main(argv: list[str]) -> None:
     root = Path(os.environ["CCS_FAKE_CLAUDE_DIR"])  # ruff: ignore[banned-api] this is the fake, not the app
     seen = sorted(k for k in os.environ if k.startswith("CLAUDE"))  # ruff: ignore[banned-api] same
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR")  # ruff: ignore[banned-api] same
+    call = {"argv": argv, "cwd": str(Path.cwd()), "claude_env": seen, "config_dir": config_dir}
     with (root / "calls.jsonl").open("a", encoding="utf-8") as log:
-        log.write(json.dumps({"argv": argv, "cwd": str(Path.cwd()), "claude_env": seen}) + "\n")
+        log.write(json.dumps(call) + "\n")
+    if argv[:3] == ["auth", "status", "--json"]:
+        _auth_status(root, config_dir)
+    per_account = root / "accounts" / Path(config_dir).name if config_dir else root
+    data_root = per_account if per_account.is_dir() else root
     if argv[:1] == ["--bg"]:
         spec = _spec(root, "bg")
         lines = spec.get("debug_lines")
@@ -132,17 +163,7 @@ def main(argv: list[str]) -> None:
             debug.write_text(text, encoding="utf-8")
         _answer(spec)
     if argv[:2] == ["agents", "--json"]:
-        base = "agents_all" if "--all" in argv else "agents"
-        counter = root / f"{base}.calls"
-        n = int(counter.read_text()) + 1 if counter.exists() else 1
-        counter.write_text(str(n))
-        # The n-th call answers from `<base>.<n>.json` when a test staged one (state changes
-        # between reads, as after `--bg --resume`), else from `<base>.json`.
-        data = root / f"{base}.{n}.json"
-        if not data.exists():
-            data = root / f"{base}.json"
-        text = data.read_text(encoding="utf-8") if data.exists() else "[]"
-        _answer(_spec(root, "agents_cmd"), text)
+        _agents(root, data_root, argv)
     if argv[:1] == ["logs"] and len(argv) > 1:
         text = root / "logs" / f"{argv[1]}.txt"
         # Bytes, not read_text(): universal newlines would turn a recording's "\r" into "\n".
