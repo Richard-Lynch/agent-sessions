@@ -575,8 +575,12 @@ def _fzf() -> str | None:
 
 
 def _ccs_command() -> str:
-    """The shell command for this very ccs (its interpreter), never another `ccs` on PATH."""
-    return shlex.join([sys.executable, "-m", "agent_sessions"])
+    """The shell command for this very ccs (its interpreter), never another `ccs` on PATH.
+
+    `-P` keeps the current directory off `sys.path`: fzf runs the preview wherever ccs was
+    started, and a repo there must not be able to plant a module the preview imports.
+    """
+    return shlex.join([sys.executable, "-P", "-m", "agent_sessions"])
 
 
 def picker_lines(listing: core.Listing, config_dirs: dict[str, str] | None = None) -> list[str]:

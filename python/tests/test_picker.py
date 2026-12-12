@@ -2,6 +2,8 @@
 session argument left out on the command line."""
 
 import re
+import shlex
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -263,3 +265,16 @@ def test_the_card_says_what_enter_does_for_a_command(
     fake_claude.agents(fixture_json("agents_live.json"))
     row = core.list_sessions(ctx).rows[0]
     assert picker.card(row, "stop it")[-1] == "enter: stop it"
+
+
+def test_the_preview_ignores_modules_planted_in_the_folder(tmp_path: Path) -> None:
+    planted = tmp_path / "agent_sessions"
+    planted.mkdir()
+    (planted / "__init__.py").write_text("raise SystemExit('planted module ran')\n")
+    (planted / "__main__.py").write_text("raise SystemExit('planted module ran')\n")
+    command = [*shlex.split(cli._ccs_command()), "_preview", "--", "x", "card text", "card"]
+    done = subprocess.run(
+        command, cwd=tmp_path, capture_output=True, text=True, timeout=60, check=False
+    )
+    assert done.stdout == "card text\n", done.stderr
+    assert "planted" not in done.stderr
