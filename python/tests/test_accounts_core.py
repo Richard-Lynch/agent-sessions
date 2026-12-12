@@ -784,3 +784,118 @@ def test_mcp_new_session_on_an_account(
 def test_mcp_accounts_status_without_accounts(ctx: core.Context) -> None:
     assert call("accounts_status") == {"accounts": [], "override": None, "notices": []}
     del ctx
+
+
+# --- review fixes (0.2.1) -------------------------------------------------------------------------
+
+
+def test_restart_runs_the_identity_check_before_respawning(
+    multi: core.Context, fake_claude: FakeClaude, home: Path
+) -> None:
+    agents_on(fake_claude, [record("t1")], include_all=False)
+    auth(fake_claude, home, SUB2_DIR, email="login-other")
+    with pytest.raises(CcError, match="differs from the one pinned"):
+        core.restart_session(multi, "t1", force=True)
+    assert calls_of(fake_claude, ["respawn"]) == []
+
+
+def test_restart_fresh_checks_the_replacement_before_stopping(
+    multi: core.Context, fake_claude: FakeClaude, home: Path, tmp_path: Path
+) -> None:
+    agents_on(fake_claude, [record("t1", cwd=str(tmp_path))], include_all=False)
+    auth(fake_claude, home, SUB2_DIR, loggedIn=False)
+    with pytest.raises(CcError, match="not logged in"):
+        core.restart_session(multi, "t1", force=True, fresh=True)
+    assert calls_of(fake_claude, ["stop"]) == []  # still running
+
+
+def test_heal_respawn_is_gated(
+    multi: core.Context, fake_claude: FakeClaude, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(core, "attached_clients", lambda _s: [])
+    agents_on(fake_claude, [record("t1")], include_all=False)
+    auth(fake_claude, home, SUB2_DIR, authMethod="api_key")
+    with pytest.raises(CcError, match="authMethod is api_key"):
+        core.heal_session(multi, "t1", wait=0.0, pacing=FAST)
+    assert calls_of(fake_claude, ["respawn"]) == []
+
+
+def test_supervisor_steps_are_gated(
+    multi: core.Context, fake_claude: FakeClaude, home: Path, tmp_path: Path
+) -> None:
+    write_config(
+        home,
+        CONFIG + f"[[keepalive]]\nkey = 'k'\npermission = 'plan'\naccount = 'sub2'\n"
+        f"restart = 'fresh'\ndir = '{tmp_path}'\n",
+    )
+    ctx = reload(multi)
+    agents_on(fake_claude, [record("t1")], include_all=False)
+    session = core.read_sessions(ctx, include_all=False)[0]
+    auth(fake_claude, home, SUB2_DIR, loggedIn=False)
+    sup = supervise.Supervisor(ctx, online=lambda: True, pacing=FAST)
+    entry = ctx.config.keepalive[0]
+    with pytest.raises(CcError, match="not logged in"):
+        sup._respawn(sup.memory("k"), session, 0.0)
+    with pytest.raises(CcError, match="not logged in"):
+        sup._restart(entry, session, sup.memory("k"), 0.0)
+    assert calls_of(fake_claude, ["respawn"]) == []
+    assert calls_of(fake_claude, ["stop"]) == []
+
+
+def test_mcp_stop_needs_the_recorded_account(multi: core.Context, fake_claude: FakeClaude) -> None:
+    agents_on(fake_claude, [record("t1")], include_all=False)
+    session = core.read_sessions(multi, include_all=False)[0]
+    core._record_started(multi.paths, session, "sub1", "cli")
+    assert not core.started_by_cc(multi.paths, session, "sub1")
+    assert "was not started by cc" in refused("stop_session", session="t1")
+    core._record_started(multi.paths, session, "sub2", "cli")
+    assert core.started_by_cc(multi.paths, session, "sub1")
+    assert call("stop_session", session="t1") == {"id": ID, "name": "t1", "stopped": True}
+
+
+def test_legacy_records_count_as_the_home_account(
+    multi: core.Context, fake_claude: FakeClaude
+) -> None:
+    fake_claude.agents([record("t1")])
+    session = core.read_sessions(multi, include_all=False)[0]
+    core._record_started(multi.paths, session)  # written before accounts existed
+    assert core.started_by_cc(multi.paths, session, "sub1")
+
+
+def test_an_id_on_two_accounts_is_ambiguous(multi: core.Context, fake_claude: FakeClaude) -> None:
+    fake_claude.agents([record("t1")])
+    agents_on(fake_claude, [record("t1")], include_all=False)
+    with pytest.raises(CcError, match="matches sessions on sub1, sub2"):
+        core.attach_command(multi, ID)
+
+
+def test_adopt_reserves_names_across_accounts(
+    multi: core.Context,
+    fake_claude: FakeClaude,
+    tmp_path: Path,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (home / SUB2_DIR / ".claude.json").write_text(
+        json.dumps({"projects": {str(tmp_path.resolve()): {"hasTrustDialogAccepted": True}}})
+    )
+    fake_claude.agents([record("t1", id="0b0b0b0b", sessionId=SID.replace("a", "b"))])
+    monkeypatch.setattr(core, "stop_process", lambda *_a, **_k: "exited after SIGTERM")
+    arm_sub2(fake_claude, tmp_path)
+    interactive = core.Session(
+        kind="interactive",
+        id="",
+        session_id=SID,
+        name="t1",
+        cwd=str(tmp_path),
+        pid=4242,
+        status="idle",
+        raw_state=None,
+        started_at_ms=None,
+        account="sub2",
+    )
+    target = core.AdoptTarget(interactive, "iTerm (external)", "Mon  5 Jan 09:00:00 2026")
+    core.adopt_session(multi, target, core.NewRequest(detach=True), pacing=FAST)
+    bg = fake_claude.bg_call()["argv"]
+    assert isinstance(bg, list)
+    assert bg[bg.index("--name") + 1] == "t1-2"

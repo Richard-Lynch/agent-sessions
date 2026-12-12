@@ -5,6 +5,24 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.2.1] - 2026-12-12
+
+### Fixed
+
+Review findings on 0.2.0's accounts. Only multi-account mode changes; without `[accounts]` nothing
+does.
+
+- `restart`, `heal` and the supervisor respawned a session without the identity check, so after
+  a re-login the new process could bill a login the check would refuse. Every respawn now runs
+  the check first.
+- `restart --fresh` and the supervisor's restart stopped the session before checking its
+  replacement, leaving it stopped on a refusal. The check now comes before the stop.
+- MCP `stop_session` accepted any `started.json` record of the conversation. The record must now
+  name the account the session runs on (a record with no account means the home account).
+- An id matching sessions on two accounts was resolved to the first one. It is now refused.
+- `adopt` chose a name unique on its own account only. Names are now unique across accounts, as
+  for `new`.
+
 ## [0.2.0] - 2026-12-12
 
 ### Added

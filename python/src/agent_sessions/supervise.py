@@ -26,7 +26,7 @@ from pathlib import Path
 from agent_sessions import core, keepalive
 from agent_sessions.claude.debug_log import HEARTBEAT_STALE, TORN_DOWN, Bridge, read_bridge
 from agent_sessions.claude.state import Session, State
-from agent_sessions.config import Keepalive
+from agent_sessions.config import Keepalive, expand
 from agent_sessions.errors import CcError
 
 TICK = 15.0
@@ -286,6 +286,9 @@ class Supervisor:
         mem.next_restart_at = now + backoff(mem.restarts)
         mem.respawns = 0
         mem.healed_at = 0.0
+        # The replacement's account is checked BEFORE the stop: a refusal leaves it running.
+        where = expand(entry.dir, self.ctx.paths.home) if entry.restart == "fresh" else None
+        core.check_session_account(self.ctx, session, where)
         self.ctx.claude_for(session.account).stop(session.id)
         if entry.restart == "fresh":
             return self._fresh(entry, session)
@@ -294,6 +297,7 @@ class Supervisor:
     def _respawn(self, mem: Memory, session: Session, now: float) -> str:
         mem.respawns += 1
         mem.healed_at = now
+        core.check_session_account(self.ctx, session)
         self.ctx.claude_for(session.account).respawn(session.id)
         return f"respawned {session.id}"
 
