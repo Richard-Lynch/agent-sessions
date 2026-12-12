@@ -5,6 +5,37 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.3.0] - 2026-12-12
+
+### Added
+
+- A SESSION argument left out of `attach`, `stop`, `peek`, `send`, `heal`, `restart` or `resume`
+  opens the picker for it on a terminal with fzf. `resume` offers every stopped session and
+  transcript, however old; the others offer live background sessions. The header says what enter
+  does. Without a terminal or fzf it is a usage error, as before. `ccs send` on a terminal with no
+  MSG asks for the message instead of waiting on stdin.
+- `[picker]` in `config.toml`: `height`, `preview`, `preview_window` and `options` (extra fzf
+  options, shell-quoted, applied last).
+- Completion per command, with descriptions: live sessions for `attach` and the like, stopped
+  ones for `resume`, interactive ones for `adopt`, each shown with its state, account, repo and
+  age. Ids are offered when a name is missing or shared, or when you start typing one. Account
+  names complete for `--account` and the `account` commands, pools for `--pool` and
+  `account use`, keepalive entries for `keep`.
+
+### Changed
+
+- The picker draws aligned columns under a header, with short state and place words (`● idle`,
+  `bg`, `vscode`, `rc✗`), the ACCOUNT column with several accounts, and its key bindings in the
+  header. Its preview is a hidden `ccs _preview` command: a live background session's screen as
+  `ccs peek` renders it, or a card (state, place, account, folder, id, last prompt, and what enter
+  does) for any other session. It used to run `claude logs`, whose raw terminal codes fzf cannot
+  draw, and failed for sessions outside cc.
+- fzf runs with cc's own options and `[picker]` only: `FZF_DEFAULT_OPTS`,
+  `FZF_DEFAULT_OPTS_FILE` and `FZF_DEFAULT_COMMAND` are removed from its environment.
+- The picker needs fzf 0.42 or newer. When fzf fails (an older fzf, a bad `[picker]` option) cc
+  prints its error and exits 1, instead of quietly doing nothing. The preview runs the same ccs as
+  the picker (`python -m agent_sessions`), never another `ccs` on PATH.
+
 ## [0.2.1] - 2026-12-12
 
 ### Fixed

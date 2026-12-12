@@ -13,8 +13,8 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from typer.testing import CliRunner
 
-from agent_sessions import account_ops, accounts, cli, core, keepalive, supervise
-from agent_sessions.config import config_path
+from agent_sessions import account_ops, accounts, cli, core, keepalive, picker, supervise
+from agent_sessions.config import PickerConfig, config_path
 from agent_sessions.errors import CcError
 from agent_sessions.mcp_server import server
 from tests.conftest import FIXTURES, FakeClaude
@@ -723,13 +723,16 @@ def test_cli_resume_account_is_checked(
 def test_picker_lines_carry_the_account(multi: core.Context, fake_claude: FakeClaude) -> None:
     agents_on(fake_claude, [record("t1")], include_all=False)
     listing = core.list_sessions(multi)
-    dirs = cli._config_dirs(multi)
-    assert dirs is not None
-    line = cli.picker_lines(listing, dirs)[0].split("\t")
-    assert line[4:] == ["sub2", dirs["sub2"], ID]
-    fake_claude.tools.fzf_picks("enter", "\t".join(line))
-    picked = cli.run_picker(listing, str(fake_claude.bin_dir / "fzf"), "claude", dirs)
-    assert picked == ("enter", ID)
+    header, line = picker.lines(listing)[:2]
+    assert "ACCOUNT" in header
+    drawn, ref, card, shows = line.split("\t")
+    assert shows == picker.SCREEN
+    assert "sub2" in drawn
+    assert ref == ID
+    assert "account  sub2" in card.split(picker.CARD_SEP)
+    fake_claude.tools.fzf_picks("", line)
+    picked = picker.run(listing, str(fake_claude.bin_dir / "fzf"), PickerConfig(), ccs="ccs")
+    assert picked == picker.Pick("enter", ID)
 
 
 # --- MCP ------------------------------------------------------------------------------------------

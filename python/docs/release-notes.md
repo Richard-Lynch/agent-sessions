@@ -3,6 +3,18 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.3.0 (2026-12-12)
+
+**A tidier picker.** `ccs list`'s picker has aligned columns under a header, short state and
+place words (`● idle`, `bg`, `vscode`) and a preview that shows a live session's screen properly,
+or a short card for any other session instead of an error. It no longer follows your shell's
+`FZF_DEFAULT_OPTS`; change its look in the new `[picker]` section of `config.toml`.
+
+**Pick instead of typing.** Leave the session out of `peek`, `attach`, `stop`, `send`, `heal`,
+`restart` or `resume` and the picker opens for it. Completion now offers only the sessions a
+command can act on (stopped ones for `resume`), with their state, account and repo, and completes
+account, pool and keepalive names too.
+
 ## 0.2.0 (2026-12-12)
 
 **Several subscriptions.** Configure isolated Claude accounts, select one for a new session or

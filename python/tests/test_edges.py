@@ -7,11 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from agent_sessions import core, keepalive, registry, supervise
+from agent_sessions import core, keepalive, picker, registry, supervise
 from agent_sessions.claude import transcripts, view
 from agent_sessions.claude.state import parse_agents
-from agent_sessions.cli import app, run_picker
-from agent_sessions.config import Config, Paths
+from agent_sessions.cli import app
+from agent_sessions.config import Config, Paths, PickerConfig
 from tests.conftest import FakeClaude
 from tests.test_cli import runner
 from tests.test_core_new import FAST, ID, record
@@ -197,7 +197,7 @@ def test_cli_drain_output_fresh_restart_and_empty_picker(
     fresh = runner.invoke(app, ["restart", "--fresh", "demo"])
     assert fresh.exit_code == 0, fresh.output
     assert "RC pending: demo (0a0a0a0a)" in fresh.output
-    assert run_picker(core.Listing(rows=()), "fzf", "claude") is None
+    assert picker.run(core.Listing(rows=()), "fzf", PickerConfig(), ccs="ccs") is None
     del fake_claude
 
 

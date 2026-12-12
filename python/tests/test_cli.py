@@ -336,7 +336,7 @@ def test_entry_rewrites_sys_argv(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_completion_offers_live_names(fake_claude: FakeClaude) -> None:
     fake_claude.agents(fixture_json("agents_live.json"))
-    assert cli._complete_session("bu") == ["busy-one"]
+    assert [value for value, _ in cli._complete_live("bu")] == ["busy-one"]
 
 
 def test_exec_replaces_the_process(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -569,16 +569,17 @@ def test_picker_attaches_on_enter(
 ) -> None:
     del tty
     fake_claude.agents(fixture_json("agents_live.json"))
-    fake_claude.tools.fzf_picks("", "busy-one\tbusy\tbackground\tbusy\t0b0b0b0b")
+    fake_claude.tools.fzf_picks("", "busy-one  busy\t0b0b0b0b\tbusy-one")
     result = runner.invoke(app, ["list"])
     assert result.exit_code == 0, result.output
     assert execs == [[str(fake_claude.bin_dir / "claude"), "attach", "0b0b0b0b"]]
-    assert (
-        fake_claude.tools.fzf_input().splitlines()[0].startswith("waiting-one\twaiting\tbackground")
-    )
-    argv = (fake_claude.tools.root / "fzf_argv.txt").read_text()
+    header, first = fake_claude.tools.fzf_input().splitlines()[:2]
+    assert "NAME" in header
+    assert "waiting-one" in first
+    assert first.split("\t")[1] == "0c0c0c0c"
+    argv = (fake_claude.tools.root / "fzf_argv.txt").read_text().splitlines()
     assert "--expect=ctrl-x" in argv
-    assert f"--preview={fake_claude.bin_dir / 'claude'} logs {{5}}" in argv
+    assert any(a.startswith("--preview=") and a.endswith(" _preview -- {2} {3} {4}") for a in argv)
 
 
 def test_picker_stops_on_ctrl_x_and_cancel_does_nothing(
@@ -586,7 +587,7 @@ def test_picker_stops_on_ctrl_x_and_cancel_does_nothing(
 ) -> None:
     del tty
     fake_claude.agents(fixture_json("agents_live.json"))
-    fake_claude.tools.fzf_picks("ctrl-x", "demo\tidle\tbackground\tproject\t0a0a0a0a")
+    fake_claude.tools.fzf_picks("ctrl-x", "demo  idle\t0a0a0a0a\tdemo")
     result = runner.invoke(app, ["ls"])
     assert result.exit_code == 0, result.output
     assert result.output == f"stopped demo ({ID})\n"
@@ -611,7 +612,7 @@ def test_picker_resumes_a_stopped_pick(
     fake_claude.agents([live], include_all=True)
     fake_claude.set("bg", stdout=bg_line(), debug_lines=CONNECTED)
     fake_claude.logs(ID, "")
-    fake_claude.tools.fzf_picks("", f"t1\tstopped\t—\t{tmp_path.name}\t{ID}")
+    fake_claude.tools.fzf_picks("", f"t1  stop\t{ID}\tt1")
     config_path(Path.home()).parent.mkdir(parents=True)
     config_path(Path.home()).write_text("[list]\nshow_stopped_days = 100000\n")
     result = runner.invoke(app, ["list", "--all"])
@@ -636,7 +637,7 @@ def test_picker_reports_unreadable_sources_first(
     del tty, execs
     fake_claude.agents(fixture_json("agents_live.json"))
     fake_claude.tools.tmux_server("hung")
-    fake_claude.tools.fzf_picks("ctrl-x", "demo\tidle\tbackground\tproject\t0a0a0a0a")
+    fake_claude.tools.fzf_picks("ctrl-x", "demo  idle\t0a0a0a0a\tdemo")
     result = runner.invoke(app, ["list"])
     assert "(tmux:hung) cannot read" in result.output
     assert f"stopped demo ({ID})" in result.output

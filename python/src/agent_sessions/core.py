@@ -13,10 +13,12 @@ import secrets
 import shutil
 import signal
 import time
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 
 from agent_sessions import __version__, accounts, keepalive, registry
@@ -277,14 +279,20 @@ def _recent_enough(session: Session, now: float, days: int) -> bool:
 
 
 def list_sessions(
-    ctx: Context, *, include_all: bool = False, now: float | None = None, account: str = ""
+    ctx: Context,
+    *,
+    include_all: bool = False,
+    now: float | None = None,
+    account: str = "",
+    every_age: bool = False,
 ) -> Listing:
     """Spec §4.5: every session, sorted waiting → busy → idle → failed → stopped, then by recency.
 
     An unreadable source is reported in `sources` and the listing is empty; the CLI shows the
     reason, never a bare empty table. In multi-account mode each row carries its account, and the
     active default override and every account that cannot launch are reported too; `account`
-    shows one account's sessions only.
+    shows one account's sessions only. `every_age` keeps stopped sessions older than
+    `[list] show_stopped_days` (the `resume` picker offers everything `resume` takes).
     """
     now = time.time() if now is None else now
     if account:
@@ -307,7 +315,7 @@ def list_sessions(
             multi=ctx.multi,
         )
         for s in sorted(reg.sessions, key=sort_key)
-        if _recent_enough(s, now, days) and (not account or s.account == account)
+        if (every_age or _recent_enough(s, now, days)) and (not account or s.account == account)
     )
     if not ctx.multi:
         return Listing(rows=rows, sources=reg.sources)
@@ -447,6 +455,124 @@ def completion_names(incomplete: str, load: Callable[[], Context] = Context.load
         return []
     words = [w for s in sessions if s.background and s.live for w in (s.name, s.id) if w]
     return [w for w in dict.fromkeys(words) if w.startswith(incomplete)]
+
+
+class CompletionKind(StrEnum):
+    """Which sessions a command's argument can name."""
+
+    LIVE = "live"  # attach, stop, peek, send, rename, heal, restart: a live background session
+    RESUMABLE = "resumable"  # resume: a background session that stopped, failed or died
+    ADOPTABLE = "adoptable"  # adopt: a live interactive session outside cc
+
+
+# (value, description): zsh shows `value -- description`.
+Candidate = tuple[str, str]
+RESUMABLE_STATES = frozenset({State.STOPPED, State.FAILED, State.DEAD})
+
+
+def _completes(kind: CompletionKind, session: Session) -> bool:
+    if kind is CompletionKind.LIVE:
+        return session.background and session.live
+    if kind is CompletionKind.RESUMABLE:
+        return session.background and session.state in RESUMABLE_STATES
+    return session.kind == "interactive" and session.live
+
+
+def _session_detail(session: Session, *, multi: bool, now: float) -> str:
+    """`idle · sub2 · hv-scratch-1 · 5m`: the account only in multi-account mode."""
+    parts = [
+        session.state.value,
+        *((session.account,) if multi else ()),
+        Path(session.cwd).name or session.cwd or "?",
+        age(session.started_at_ms, now),
+    ]
+    return " · ".join(parts)
+
+
+def completion_candidates(
+    kind: CompletionKind,
+    incomplete: str,
+    load: Callable[[], Context] = Context.load,
+    now: float | None = None,
+) -> list[Candidate]:
+    """The sessions an argument of `kind` can name, as (value, description), in `cc list` order.
+
+    The value is the session's name; its id (the pid for an interactive session) is offered too
+    when it has no name, when several candidates share the name (which then refuses to resolve),
+    or when `incomplete` already starts it. Live listings only (spec §4.5: never transcripts);
+    completion cannot report an error, so an unreadable account just contributes nothing.
+    """
+    now = time.time() if now is None else now
+    try:
+        ctx = load()
+        found, _ = read_sessions_tolerant(ctx, include_all=kind is CompletionKind.RESUMABLE)
+    except CcError:
+        return []
+    sessions = sorted((s for s in found if _completes(kind, s)), key=sort_key)
+    names = Counter(s.name for s in sessions if s.name)
+    use_id = "use the pid" if kind is CompletionKind.ADOPTABLE else "use the id"
+    candidates: dict[str, str] = {}
+    for s in sessions:
+        detail = _session_detail(s, multi=ctx.multi, now=now)
+        shared = names[s.name] > 1
+        if s.name:
+            candidates.setdefault(
+                s.name, f"{names[s.name]} sessions, {use_id}" if shared else detail
+            )
+        alias = str(s.pid) if kind is CompletionKind.ADOPTABLE else s.id
+        typed = bool(incomplete) and alias.startswith(incomplete)
+        if alias and (not s.name or shared or typed):
+            candidates.setdefault(alias, f"{s.name or '(unnamed)'} · {detail}")
+    return [(value, help_) for value, help_ in candidates.items() if value.startswith(incomplete)]
+
+
+def _home_config() -> Config:
+    return load_config(Path.home())
+
+
+def account_candidates(
+    incomplete: str, *, pools: bool, load: Callable[[], Config] = _home_config
+) -> list[Candidate]:
+    """Account names (and pool names, with `pools`) for `--account`/`--pool`; none without accounts.
+
+    An account reads `Work (home) · default`: its label, whether it is the home account, and
+    whether `[accounts] default` names it. A pool reads `pool: a, b`.
+    """
+    try:
+        config = load()
+    except CcError:
+        return []
+    if config.accounts is None:
+        return []
+    table = config.accounts
+    found: list[Candidate] = []
+    for account in table.accounts:
+        parts = [account.label, "(home)" if account.home else ""]
+        detail = " ".join(p for p in parts if p) or "account"
+        found.append((account.name, detail))
+    if pools:
+        found.extend((pool, f"pool: {', '.join(members)}") for pool, members in table.pools)
+    marked = [(v, f"{d} · default" if v == table.default else d) for v, d in found]
+    return [(v, d) for v, d in marked if v.startswith(incomplete)]
+
+
+def keepalive_candidates(
+    incomplete: str, load: Callable[[], Config] = _home_config
+) -> list[Candidate]:
+    """`[[keepalive]]` keys, and the session names they keep, as `keepalive · <dir> · <account>`."""
+    try:
+        config = load()
+    except CcError:
+        return []
+    home = config.accounts.home.name if config.accounts else ""
+    candidates: dict[str, str] = {}
+    for entry in config.keepalive:
+        account = entry.account or home
+        detail = " · ".join(p for p in ("keepalive", entry.dir, account) if p)
+        candidates.setdefault(entry.key, detail)
+        if entry.name:
+            candidates.setdefault(entry.name, f"keepalive {entry.key} · {entry.dir}")
+    return [(v, d) for v, d in candidates.items() if v.startswith(incomplete)]
 
 
 # --- new ------------------------------------------------------------------------------------------

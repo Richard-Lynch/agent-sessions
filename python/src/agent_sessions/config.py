@@ -11,6 +11,7 @@ refused. Only their structure is checked here; `agent_sessions.accounts` does ev
 """
 
 import re
+import shlex
 import tomllib
 from dataclasses import MISSING, dataclass, field, fields
 from pathlib import Path
@@ -59,6 +60,16 @@ class ListDefaults:
     """`[list]`."""
 
     show_stopped_days: int = 14
+
+
+@dataclass(frozen=True)
+class PickerConfig:
+    """`[picker]`: how the fzf picker looks. Only this applies, never `FZF_DEFAULT_OPTS`."""
+
+    height: str = "90%"  # fzf --height
+    preview: bool = True
+    preview_window: str = "right,60%,border-left"  # fzf --preview-window
+    options: str = ""  # more fzf options, shell-quoted, after cc's own (so they win)
 
 
 @dataclass(frozen=True)
@@ -139,6 +150,7 @@ class Config:
     keepalive: tuple[Keepalive, ...] = ()
     path: Path | None = None
     accounts: Accounts | None = None  # None: single-account mode, exactly as before accounts
+    picker: PickerConfig = field(default_factory=PickerConfig)  # last: keeps the positional order
 
 
 def config_path(home: Path) -> Path:
@@ -166,7 +178,7 @@ def _table(raw: object, where: str) -> dict[str, object]:
     return raw
 
 
-def _fill[T: (NewDefaults, ListDefaults, LogsConfig, SuperviseConfig, Keepalive)](
+def _fill[T: (NewDefaults, ListDefaults, PickerConfig, LogsConfig, SuperviseConfig, Keepalive)](
     cls: type[T], raw: dict[str, object], where: str
 ) -> T:
     """Build `cls` from a TOML table: every key known, every value of the field's type."""
@@ -399,7 +411,17 @@ def parse_config(text: str, path: Path | None = None) -> Config:
     except tomllib.TOMLDecodeError as error:
         msg = f"config: {path or '<text>'}: {error}"
         raise ConfigError(msg) from error
-    sections = {"new", "list", "logs", "supervise", "keepalive", "accounts", "pools", "repos"}
+    sections = {
+        "new",
+        "list",
+        "picker",
+        "logs",
+        "supervise",
+        "keepalive",
+        "accounts",
+        "pools",
+        "repos",
+    }
     unknown = sorted(set(data) - sections)
     if unknown:
         known = ", ".join(sorted(sections))
@@ -410,9 +432,16 @@ def parse_config(text: str, path: Path | None = None) -> Config:
     accounts = _accounts(data)
     keepalives = _keepalives(data.get("keepalive", []))
     _check_keepalive_accounts(keepalives, accounts)
+    picker = _fill(PickerConfig, _table(data.get("picker", {}), "picker"), "picker")
+    try:
+        shlex.split(picker.options)
+    except ValueError as error:
+        msg = f"config: picker.options must be shell-quoted fzf options: {error}"
+        raise ConfigError(msg) from error
     return Config(
         new=new,
         list=_fill(ListDefaults, _table(data.get("list", {}), "list"), "list"),
+        picker=picker,
         logs=_fill(LogsConfig, _table(data.get("logs", {}), "logs"), "logs"),
         supervise=_fill(
             SuperviseConfig, _table(data.get("supervise", {}), "supervise"), "supervise"
