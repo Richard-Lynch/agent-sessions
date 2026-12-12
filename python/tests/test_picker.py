@@ -29,6 +29,8 @@ def tty(monkeypatch: pytest.MonkeyPatch) -> None:
 def execs(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     calls: list[list[str]] = []
     monkeypatch.setattr(cli, "_exec", calls.append)
+    # An attach runs as a child now (the agents view follows a detach): record it the same way.
+    monkeypatch.setattr(cli, "_run_attached", lambda argv, _env: calls.append(argv) or 0)
     return calls
 
 
@@ -174,7 +176,7 @@ def test_a_left_out_session_is_picked(fake_claude: FakeClaude, tty: None) -> Non
     assert result.output.strip().startswith("--")  # demo's status line
     argv = fzf_argv(fake_claude)
     assert not any(a.startswith("--expect") for a in argv)  # no ctrl-x stop here
-    assert "--header=enter: show its screen   ctrl-/: preview" in argv
+    assert "--header=enter show its screen · ^/ preview" in argv
     # Only live background sessions are offered.
     refs = [line.split("\t")[1] for line in fake_claude.tools.fzf_input().splitlines()[1:]]
     assert set(refs) == {"0a0a0a0a", "0b0b0b0b", "0c0c0c0c", "0d0d0d0d", "0e0e0e0e"}

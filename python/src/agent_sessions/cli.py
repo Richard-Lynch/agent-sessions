@@ -8,6 +8,8 @@ import json
 import os
 import shlex
 import shutil
+import signal
+import subprocess
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -111,6 +113,80 @@ def _exec_in(argv: list[str], env: dict[str, str] | None) -> None:
         _exec(argv)
     else:
         _execve(argv, env)
+
+
+def _run_attached(argv: list[str], env: dict[str, str] | None) -> int:
+    """Run `claude attach` as a child in this terminal; its exit status (tests swap this out).
+
+    Claude's detach (Ctrl+Z) makes it exit 0. While it runs, Ctrl+C and Ctrl+Backslash are claude's:
+    ccs ignores them (after the child started, so the child keeps the default handlers).
+    """
+    sys.stdout.flush()
+    child = subprocess.Popen(argv, env=env)
+    previous = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGQUIT)}
+    try:
+        return child.wait()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def _attach_here(argv: list[str], env: dict[str, str] | None, current: str) -> None:
+    """Attach in this terminal. A detach (Ctrl+Z) then lands on the agents view, not the shell.
+
+    In the view, enter attaches the next session (resuming a stopped one) and esc leaves to the
+    shell. Without fzf, or with `[attach] view = false`, ccs becomes `claude attach` as before.
+    """
+    fzf = _fzf()
+    with _reporting():
+        context = core.Context.load()
+    if fzf is None or not context.config.attach.view:
+        _exec_in(argv, env)
+        return
+    while True:
+        status = _run_attached(argv, env)
+        if status != 0:
+            typer.echo(f"`claude attach` exited {status}", err=True)
+        chosen = _agents_view(context, fzf, current)
+        if chosen is None:
+            return
+        argv, env, current = chosen
+
+
+def _agents_view(
+    ctx: core.Context, fzf: str, current: str
+) -> tuple[list[str], dict[str, str] | None, str] | None:
+    """The agents view: the next session's attach command and ref, or `None` to leave.
+
+    ctrl-x stops the selected session and shows the view again. An error is printed and the
+    view comes back, so one failed action never drops you out of it.
+    """
+    while True:
+        with _reporting():
+            listing = core.list_sessions(ctx)
+        for name, status in listing.sources.items():
+            if status != "ok":
+                typer.echo(f"({name}) {status}", err=True)
+        with _reporting():
+            picked = picker.run(listing, fzf, ctx.config.picker, ccs=_ccs_command(), view=current)
+        if picked is None:
+            return None
+        row = next((r for r in listing.rows if r.session.ref == picked.ref), None)
+        try:
+            if picked.key == "ctrl-x":
+                stopped = core.stop_session(ctx, picked.ref)
+                typer.echo(f"stopped {stopped.name} ({stopped.id})")
+                continue
+            if row is not None and row.session.live and row.session.background:
+                argv, env = core.attach_command(ctx, picked.ref)
+                return argv, env, picked.ref
+            result = core.resume_session(ctx, picked.ref, detach=False)
+        except CcError as error:
+            typer.echo(f"error: {error}", err=True)
+            continue
+        _print_started(result)
+        if result.attach:
+            return result.attach, result.attach_env, result.session.ref
 
 
 def _complete_live(incomplete: str) -> list[tuple[str, str]]:
@@ -316,7 +392,14 @@ def new(  # ruff: ignore[too-many-arguments] one keyword per flag, packed into a
 
 
 def _report_started(result: core.NewResult) -> None:
-    """What `new`, `resume` and `adopt` print, then the attach exec unless detached."""
+    """What `new`, `resume` and `adopt` print, then the attach unless detached."""
+    _print_started(result)
+    if result.attach:
+        _attach_here(result.attach, result.attach_env, result.session.ref)
+
+
+def _print_started(result: core.NewResult) -> None:
+    """What `new`, `resume` and `adopt` print about the session they started."""
     for note in result.notes:
         typer.echo(note)
     on = f" on {result.account}" if result.account else ""
@@ -326,8 +409,6 @@ def _report_started(result: core.NewResult) -> None:
     typer.echo(f"  phone:  {result.link or 'not seen yet; `ccs list` shows RC once it connects'}")
     typer.echo(f"  attach: ccs attach {result.session.name or result.session.id}")
     typer.echo(f"  debug:  {result.debug_log}")
-    if result.attach:
-        _exec_in(result.attach, result.attach_env)
 
 
 def _resume(  # ruff: ignore[too-many-arguments] one keyword per flag
@@ -480,7 +561,7 @@ def _attach(session: LiveSession = None) -> None:
     session = _pick_session(session, "attach")
     with _reporting():
         argv, env = core.attach_command(core.Context.load(), session)
-    _exec_in(argv, env)
+    _attach_here(argv, env, argv[-1])  # the id it resolved to: a name can be shared
 
 
 app.command("attach")(_attach)
@@ -613,7 +694,8 @@ def _picked(ctx: core.Context, listing: core.Listing, fzf: str) -> None:
         typer.echo(f"stopped {stopped.name} ({stopped.id})")
     elif row is not None and row.session.live and row.session.background:
         with _reporting():
-            _exec_in(*core.attach_command(ctx, picked.ref))
+            argv, env = core.attach_command(ctx, picked.ref)
+        _attach_here(argv, env, picked.ref)
     else:
         with _reporting():
             _report_started(core.resume_session(ctx, picked.ref, detach=False))

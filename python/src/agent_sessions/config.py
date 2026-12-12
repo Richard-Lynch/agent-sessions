@@ -73,6 +73,13 @@ class PickerConfig:
 
 
 @dataclass(frozen=True)
+class AttachConfig:
+    """`[attach]`: what happens when you detach (Ctrl+Z) from a session cc attached."""
+
+    view: bool = True  # back to the agents view (needs fzf); false: back to the shell
+
+
+@dataclass(frozen=True)
 class LogsConfig:
     """`[logs]`: where each session's debug file goes, and for how long."""
 
@@ -150,7 +157,8 @@ class Config:
     keepalive: tuple[Keepalive, ...] = ()
     path: Path | None = None
     accounts: Accounts | None = None  # None: single-account mode, exactly as before accounts
-    picker: PickerConfig = field(default_factory=PickerConfig)  # last: keeps the positional order
+    picker: PickerConfig = field(default_factory=PickerConfig)  # new fields last: positional order
+    attach: AttachConfig = field(default_factory=AttachConfig)
 
 
 def config_path(home: Path) -> Path:
@@ -178,9 +186,17 @@ def _table(raw: object, where: str) -> dict[str, object]:
     return raw
 
 
-def _fill[T: (NewDefaults, ListDefaults, PickerConfig, LogsConfig, SuperviseConfig, Keepalive)](
-    cls: type[T], raw: dict[str, object], where: str
-) -> T:
+def _fill[
+    T: (
+        NewDefaults,
+        ListDefaults,
+        PickerConfig,
+        AttachConfig,
+        LogsConfig,
+        SuperviseConfig,
+        Keepalive,
+    )
+](cls: type[T], raw: dict[str, object], where: str) -> T:
     """Build `cls` from a TOML table: every key known, every value of the field's type."""
     known = {f.name: f for f in fields(cls)}
     hints: dict[str, type[object]] = get_type_hints(cls)
@@ -415,6 +431,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         "new",
         "list",
         "picker",
+        "attach",
         "logs",
         "supervise",
         "keepalive",
@@ -442,6 +459,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         new=new,
         list=_fill(ListDefaults, _table(data.get("list", {}), "list"), "list"),
         picker=picker,
+        attach=_fill(AttachConfig, _table(data.get("attach", {}), "attach"), "attach"),
         logs=_fill(LogsConfig, _table(data.get("logs", {}), "logs"), "logs"),
         supervise=_fill(
             SuperviseConfig, _table(data.get("supervise", {}), "supervise"), "supervise"

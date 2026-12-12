@@ -106,12 +106,21 @@ the table and exits 2, rather than showing a silently short list.
 ## Attach, peek and message
 
 ```bash
-ccs attach SESSION                  # claude attach; Ctrl+Z detaches, the session keeps running
+ccs attach SESSION                  # claude attach; Ctrl+Z detaches to the agents view
 ccs peek SESSION                    # the screen, rendered, without attaching
 ccs peek SESSION -n 80 --json       # more rows, plus what the parser recognised
 ccs send SESSION "message"          # or pipe the text on stdin
 ccs rename SESSION NEW
 ```
+
+**The agents view.** When ccs attached you (`ccs attach`, `ccs`, `ccs new`, `ccs resume`, or
+enter in the picker), Claude's **Ctrl+Z** detach doesn't drop you at the shell: it lands on ccs's
+own view of every session, with the cursor on the one you just left. There, **enter** attaches
+the selected session (resuming a stopped one), **ctrl-x** stops it, and **esc** goes back to the
+shell. The session you left keeps running, Remote Control included. ccs runs `claude attach` as a
+child to make this work. With `[attach] view = false`, or without fzf, ccs hands the terminal to
+`claude attach` and Ctrl+Z returns to the shell, as before. Claude's own agents view (`←` in a
+session) is unchanged.
 
 `peek` options: `-n`, `--lines` (rows from the bottom, default 40), `--raw` (the bytes
 `claude logs` printed), `--json`.
@@ -206,6 +215,10 @@ height = "90%"                # fzf --height
 preview = true                # the preview pane
 preview_window = "right,60%,border-left"   # fzf --preview-window, e.g. "down,50%"
 options = ""                  # more fzf options, shell-quoted; they come last, so they win
+
+[attach]
+view = true                   # Ctrl+Z from a session ccs attached lands on the agents view
+                              # (needs fzf); false: back to the shell, as before 0.4
 
 [logs]
 dir = "~/.local/state/cc/logs"   # per-session debug files and the supervisor's log

@@ -622,6 +622,10 @@ def test_keepalive_fresh_start_pins_its_account(
 def execve(monkeypatch: pytest.MonkeyPatch) -> list[tuple[list[str], dict[str, str]]]:
     calls: list[tuple[list[str], dict[str, str]]] = []
     monkeypatch.setattr(cli, "_execve", lambda argv, env: calls.append((argv, env)))
+    # An attach runs as a child (the agents view follows a detach): record it, with its env.
+    monkeypatch.setattr(
+        cli, "_run_attached", lambda argv, env: calls.append((argv, env or {})) or 0
+    )
     return calls
 
 
