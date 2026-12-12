@@ -380,6 +380,10 @@ def resolve(ref: str, sessions: list[Session]) -> Session:
     """
     background = [s for s in sessions if s.background]
     by_id = [s for s in background if ref in {s.id, s.session_id}]
+    owners = sorted({s.account for s in by_id})
+    if len(owners) > 1:
+        msg = f"{ref} matches sessions on {', '.join(owners)}; cc will not guess which one"
+        raise CcError(msg)
     if by_id:
         return by_id[0]
     by_name = [s for s in background if s.name == ref]
@@ -559,9 +563,17 @@ def _started_entries(paths: Paths, session: Session) -> list[dict[str, object]]:
     ]
 
 
-def started_by_cc(paths: Paths, session: Session) -> bool:
-    """Did cc start (or resume, or adopt) this session? From `started.json` (spec §5)."""
-    return bool(_started_entries(paths, session))
+def started_by_cc(paths: Paths, session: Session, home_account: str = "") -> bool:
+    """Did cc start (or resume, or adopt) this session? From `started.json` (spec §5).
+
+    In multi-account mode (`home_account` given) the record must also name the account the
+    session is seen on (no `account` field: the home account), so a conversation cc started on
+    one account and someone copied to another does not count.
+    """
+    entries = _started_entries(paths, session)
+    if not home_account:
+        return bool(entries)
+    return any(str(e.get("account") or home_account) == session.account for e in entries)
 
 
 def recorded_accounts(paths: Paths, session: Session, home_account: str) -> set[str]:
@@ -1153,7 +1165,13 @@ def adopt_session(  # ruff: ignore[too-many-arguments] one keyword per CLI flag
         accounts.check_launch(_gate(ctx, owner), owner, work_dir)
     trust_note = ensure_trusted(work_dir, ctx.paths_for(owner), approve_now=trust)
     live_now = read_account_sessions(ctx, owner, include_all=False)
-    others = {x.name for x in live_now if x.live and x.session_id != s.session_id}
+    # Names are unique across accounts: every account that answers is consulted.
+    everyone = read_sessions_tolerant(ctx, include_all=False)[0] if ctx.multi else live_now
+    others = {
+        x.name
+        for x in everyone
+        if x.live and not (x.session_id == s.session_id and x.account == s.account)
+    }
     name = unique_name(request.name or s.name or default_name(work_dir), others)
     # The registry snapshot may be minutes old (a confirmation prompt, an earlier adoption): the
     # turn state is re-read right before anything is signalled.
@@ -1898,12 +1916,26 @@ def heal_session(
                 )
         else:
             step = "respawn"
+            check_session_account(ctx, session)
             ctx.claude_for(session.account).respawn(session.id)
     evidence = _fresh_heartbeat(ctx, session, now, wait, pacing)
     if evidence is None:
         msg = f"{step} done, but no heartbeat followed within {wait:g}s: cannot verify"
         raise NotConfirmedError(msg)
     return HealResult(session, step, healed=True, evidence=evidence)
+
+
+def check_session_account(ctx: Context, session: Session, cwd: Path | None = None) -> None:
+    """The launch gate for a (re)start of `session` on its own account; nothing without accounts.
+
+    A respawn starts a new claude process, so it bills whatever login the account has NOW: it
+    gets the same identity check as a new session.
+    """
+    account = ctx.account(session.account)
+    if account is None:
+        return
+    where = cwd or Path(session.cwd)
+    accounts.check_launch(_gate(ctx, account), account, where if where.is_dir() else ctx.paths.home)
 
 
 def restart_session(
@@ -1929,11 +1961,15 @@ def restart_session(
     claude = ctx.claude_for(session.account)
     with keepalive.session_lock(ctx.paths, session.id):
         if not fresh:
+            check_session_account(ctx, session)
             claude.respawn(session.id)
             return session
         # Stop, replace and rebind under the one lock: a supervisor tick must not resume the old
-        # conversation while the replacement is starting.
+        # conversation while the replacement is starting. The replacement's account is checked
+        # BEFORE the stop, so a refusal leaves the session running.
         saved = saved_options(ctx, session)
+        replacement_dir = expand(entry.dir, ctx.paths.home) if entry else Path(session.cwd)
+        check_session_account(ctx, session, replacement_dir)
         claude.stop(session.id)
         request = NewRequest(
             dir=entry.dir if entry else session.cwd,
