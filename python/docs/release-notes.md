@@ -3,6 +3,15 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.4.0 (2026-12-12)
+
+**Ctrl+Z goes to the agents view.** Detaching from a session ccs attached now lands on ccs's own
+view of all your sessions, with the cursor on the one you left. Press enter to jump into another
+one, or esc to get back to the shell. `[attach] view = false` keeps the old behaviour.
+
+**A clearer picker.** The current row is marked with `▶`, which newer fzf versions no longer
+confuse with their gutter, and the key help fits beside the preview.
+
 ## 0.3.0 (2026-12-12)
 
 **A tidier picker.** `ccs list`'s picker has aligned columns under a header, short state and

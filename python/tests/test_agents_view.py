@@ -1,0 +1,142 @@
+"""The agents view: a detach (Ctrl+Z) from a session ccs attached lands on ccs's own view."""
+
+import signal
+import sys
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from agent_sessions import cli
+from agent_sessions.config import AttachConfig, config_path, parse_config
+from agent_sessions.errors import ConfigError
+from tests.conftest import FakeClaude, fixture_json
+
+runner = CliRunner()
+ID = "0a0a0a0a"
+BUSY = "0b0b0b0b"
+
+
+@pytest.fixture
+def tty(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "_has_tty", lambda: True)
+
+
+@pytest.fixture
+def attached(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Each `claude attach` the CLI runs as a child (status 0, as Claude's detach exits)."""
+    calls: list[list[str]] = []
+    monkeypatch.setattr(cli, "_run_attached", lambda argv, _env: calls.append(argv) or 0)
+    return calls
+
+
+@pytest.fixture
+def execs(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(cli, "_exec", calls.append)
+    return calls
+
+
+def fzf_argv(fake_claude: FakeClaude) -> list[str]:
+    return (fake_claude.tools.root / "fzf_argv.txt").read_text().splitlines()
+
+
+def write_config(text: str) -> None:
+    config_path(Path.home()).parent.mkdir(parents=True, exist_ok=True)
+    config_path(Path.home()).write_text(text)
+
+
+def test_a_detach_lands_on_the_view_with_the_session_just_left_selected(
+    fake_claude: FakeClaude, tty: None, attached: list[list[str]], execs: list[list[str]]
+) -> None:
+    del tty
+    fake_claude.agents(fixture_json("agents_live.json"))
+    result = runner.invoke(cli.app, ["attach", "demo"])
+    assert result.exit_code == 0, result.output
+    claude = str(fake_claude.bin_dir / "claude")
+    assert attached == [[claude, "attach", ID]]
+    assert execs == []  # ccs stayed, to show the view
+    argv = fzf_argv(fake_claude)
+    assert "--header=enter attach · ^X stop · esc shell · ^/ preview" in argv
+    # demo is the fifth row (waiting, busy, then idle ones by recency): the cursor starts there.
+    refs = [line.split("\t")[1] for line in fake_claude.tools.fzf_input().splitlines()[1:]]
+    assert f"--bind=load:pos({refs.index(ID) + 1})" in argv
+
+
+def test_enter_in_the_view_attaches_the_next_session(
+    fake_claude: FakeClaude, tty: None, attached: list[list[str]]
+) -> None:
+    del tty
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.tools.fzf_picks("", f"busy-one  busy\t{BUSY}\tbusy-one\tscreen")
+    result = runner.invoke(cli.app, ["attach", "demo"])
+    assert result.exit_code == 0, result.output
+    claude = str(fake_claude.bin_dir / "claude")
+    # demo, then busy-one from the view, then the view again (esc: fzf has no more answers).
+    assert attached == [[claude, "attach", ID], [claude, "attach", BUSY]]
+
+
+def test_ctrl_x_in_the_view_stops_and_stays_in_the_view(
+    fake_claude: FakeClaude, tty: None, attached: list[list[str]]
+) -> None:
+    del tty
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.tools.fzf_picks("ctrl-x", f"busy-one  busy\t{BUSY}\tbusy-one\tscreen")
+    result = runner.invoke(cli.app, ["attach", "demo"])
+    assert result.exit_code == 0, result.output
+    assert "stopped busy-one (0b0b0b0b)" in result.output
+    assert ["stop", BUSY] in fake_claude.argvs()
+    assert len(attached) == 1
+
+
+def test_a_failed_action_in_the_view_is_reported_and_the_view_returns(
+    fake_claude: FakeClaude, tty: None, attached: list[list[str]]
+) -> None:
+    del tty
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.tools.fzf_picks("", "gone  stop\tdeadbeef\tgone\tcard")
+    result = runner.invoke(cli.app, ["attach", "demo"])
+    assert result.exit_code == 0, result.output
+    assert "error: " in result.output
+    assert len(attached) == 1
+
+
+def test_a_failing_attach_is_said_and_still_shows_the_view(
+    fake_claude: FakeClaude, tty: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del tty
+    monkeypatch.setattr(cli, "_run_attached", lambda _argv, _env: 1)
+    fake_claude.agents(fixture_json("agents_live.json"))
+    result = runner.invoke(cli.app, ["attach", "demo"])
+    assert result.exit_code == 0, result.output
+    assert "`claude attach` exited 1" in result.output
+    assert (fake_claude.tools.root / "fzf_argv.txt").exists()
+
+
+def test_view_off_or_no_fzf_means_exec_as_before(
+    fake_claude: FakeClaude, tty: None, attached: list[list[str]], execs: list[list[str]]
+) -> None:
+    del tty
+    fake_claude.agents(fixture_json("agents_live.json"))
+    claude = str(fake_claude.bin_dir / "claude")
+    write_config("[attach]\nview = false\n")
+    assert runner.invoke(cli.app, ["attach", "demo"]).exit_code == 0
+    config_path(Path.home()).unlink()
+    fake_claude.tools.remove("fzf")
+    assert runner.invoke(cli.app, ["attach", "demo"]).exit_code == 0
+    assert execs == [[claude, "attach", ID], [claude, "attach", ID]]
+    assert attached == []
+
+
+def test_run_attached_returns_the_status_and_restores_signals() -> None:
+    before = signal.getsignal(signal.SIGINT)
+    status = cli._run_attached([sys.executable, "-c", "raise SystemExit(3)"], None)
+    assert status == 3
+    assert signal.getsignal(signal.SIGINT) == before
+
+
+def test_attach_section_is_checked() -> None:
+    assert parse_config("").attach == AttachConfig(view=True)
+    assert parse_config("[attach]\nview = false\n").attach == AttachConfig(view=False)
+    with pytest.raises(ConfigError, match="unknown key attach"):
+        parse_config("[attach]\nshell = true\n")

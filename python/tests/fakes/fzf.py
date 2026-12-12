@@ -22,6 +22,7 @@ def main(argv: list[str]) -> None:
     if not out.exists():
         sys.exit(130)  # cancelled
     sys.stdout.write(out.read_text(encoding="utf-8"))
+    out.unlink()  # one answer per pick: a second fzf (the agents view) cancels
 
 
 if __name__ == "__main__":

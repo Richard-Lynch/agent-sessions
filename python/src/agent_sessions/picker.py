@@ -185,7 +185,7 @@ def fzf_argv(
         "--border=rounded",
         "--info=inline-right",
         "--prompt=> ",
-        "--pointer=▌",
+        "--pointer=▶",  # not ▌: fzf 0.5x+ draws its gutter with that
         "--no-scrollbar",
         "--color=header:dim,info:dim,prompt:cyan,pointer:cyan,hl:yellow,hl+:yellow",
         "--bind=ctrl-/:toggle-preview",
@@ -210,6 +210,7 @@ def run(
     *,
     ccs: str,
     action: str | None = None,
+    view: str | None = None,
 ) -> Pick | None:
     """Pick one row; `None` when cancelled.
 
@@ -217,21 +218,32 @@ def run(
     `action` this is `ccs list`'s picker (enter attaches or resumes, ctrl-x stops); with it, the
     picker answers a command's left-out session and enter does `action`.
 
+    With `view` this is the agents view a detach (Ctrl+Z) lands on: esc goes back to the shell,
+    and the cursor starts on the session `view` names (a ref, id or name; "" for none): the one
+    just left.
+
     Raises:
         CcError: fzf itself failed (too old for these options, or a bad `[picker]` setting).
     """
     if not listing.rows:
         return None
     stop_key = action is None
-    header = "enter: attach (resume if stopped)   ctrl-x: stop" if stop_key else f"enter: {action}"
+    # Short: the header shares the list's side with the preview (40% of the width by default).
+    keys_help = ["enter attach", "^X stop"] if stop_key else [f"enter {action}"]
+    if view is not None:
+        keys_help.append("esc shell")
+    argv = fzf_argv(
+        fzf,
+        settings,
+        preview=f"{ccs} _preview -- {{2}} {{3}} {{4}}",
+        header=" · ".join([*keys_help, "^/ preview"]),
+        keys=("ctrl-x",) if stop_key else (),
+    )
+    position = _position(listing, view or "")
+    if position:
+        argv.append(f"--bind=load:pos({position})")
     done = subprocess.run(
-        fzf_argv(
-            fzf,
-            settings,
-            preview=f"{ccs} _preview -- {{2}} {{3}} {{4}}",
-            header=f"{header}   ctrl-/: preview",
-            keys=("ctrl-x",) if stop_key else (),
-        ),
+        argv,
         input="\n".join(lines(listing, action=action)),
         capture_output=True,
         text=True,
@@ -272,3 +284,14 @@ def preview(ctx: core.Context, ref: str, card_field: str, rows: int) -> list[str
     facts = " · ".join(value for _, value in labelled)
     title = f"{_BOLD}{card_lines[0]}{_RESET}  {_DIM}{facts}{_RESET}"
     return [title, "", *screen[-max(rows - 2, 1) :]]
+
+
+def _position(listing: core.Listing, current: str) -> int:
+    """The 1-based row of the session `current` names (its ref, id or name), else 0."""
+    if not current:
+        return 0
+    for index, row in enumerate(listing.rows, start=1):
+        s = row.session
+        if current in {s.ref, s.id, s.session_id, s.name}:
+            return index
+    return 0

@@ -29,6 +29,8 @@ def execs(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     """Record what the CLI would exec instead of replacing the test process."""
     calls: list[list[str]] = []
     monkeypatch.setattr(cli, "_exec", calls.append)
+    # An attach runs as a child now (the agents view follows a detach): record it the same way.
+    monkeypatch.setattr(cli, "_run_attached", lambda argv, _env: calls.append(argv) or 0)
     return calls
 
 
@@ -592,7 +594,7 @@ def test_picker_stops_on_ctrl_x_and_cancel_does_nothing(
     assert result.exit_code == 0, result.output
     assert result.output == f"stopped demo ({ID})\n"
     assert fake_claude.argvs()[-1] == ["stop", ID]
-    (fake_claude.tools.root / "fzf_out.txt").unlink()
+    (fake_claude.tools.root / "fzf_out.txt").unlink(missing_ok=True)
     cancelled = runner.invoke(app, ["list"])
     assert cancelled.exit_code == 0
     assert cancelled.output == ""

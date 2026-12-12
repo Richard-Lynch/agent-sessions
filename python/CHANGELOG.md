@@ -5,6 +5,25 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.4.0] - 2026-12-12
+
+### Added
+
+- The agents view (#27). When ccs attached you (`attach`, `ccs`/`new`, `resume`, enter in the
+  picker), it now runs `claude attach` as a child instead of exec'ing it. Claude's Ctrl+Z detach
+  exits that child, and ccs shows its picker as an agents view: every session, with the cursor on
+  the one just left. Enter attaches the selected session (resuming a stopped one), ctrl-x stops
+  it and stays in the view, and esc returns to the shell. A failed action is printed and the view
+  comes back. While `claude attach` runs, ccs ignores SIGINT and SIGQUIT.
+- `[attach] view` (default `true`). With `false`, or without fzf, ccs exec's `claude attach` as
+  before.
+
+### Changed
+
+- The picker's pointer is `▶`; fzf 0.5x+ draws its gutter with `▌`, so every row looked
+  selected. The key help in the header is shorter (`enter attach · ^X stop · ^/ preview`), so it
+  fits beside the preview.
+
 ## [0.3.0] - 2026-12-12
 
 ### Added

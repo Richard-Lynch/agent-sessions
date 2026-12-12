@@ -39,7 +39,8 @@ trusts: `ccs new` pre-accepts the trust prompt for the folder you name, since as
 there is the approval. `ccs` with no arguments starts one in the current directory. `ccs -d DIR`
 starts one without attaching.
 
-Press **Ctrl+Z** to detach. The session keeps working.
+Press **Ctrl+Z** to detach. The session keeps working, and you land on ccs's agents view:
+pick another session with **enter**, or press **esc** to get back to the shell.
 
 ```bash
 ccs list
