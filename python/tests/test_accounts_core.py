@@ -1,0 +1,786 @@
+"""Accounts (issue #14) end to end over the fake claude: new, resume, list, doctor, keepalive, MCP.
+
+Two accounts: `sub1` (the home account, `~/.claude`, CLAUDE_CONFIG_DIR unset) and `sub2`
+(`~/.claude-sub2`). The fake answers `auth status --json` and `agents --json` per directory.
+"""
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+from fastmcp import Client
+from fastmcp.exceptions import ToolError
+from typer.testing import CliRunner
+
+from agent_sessions import account_ops, accounts, cli, core, keepalive, supervise
+from agent_sessions.config import config_path
+from agent_sessions.errors import CcError
+from agent_sessions.mcp_server import server
+from tests.conftest import FIXTURES, FakeClaude
+from tests.test_core_new import CONNECTED, FAST, ID, SID, record
+from tests.test_transcripts import SID as TRANSCRIPT_SID
+from tests.test_transcripts import write_transcript
+
+runner = CliRunner()
+SUB2_DIR = ".claude-sub2"
+CONFIG = """
+[accounts]
+[accounts.sub1]
+config_dir = ""
+[accounts.sub2]
+config_dir = "~/.claude-sub2"
+[pools.subs]
+accounts = ["sub1", "sub2"]
+"""
+BG_LINE = f"backgrounded · {ID} · t1 (idle — send a prompt to start)\n"
+
+
+def auth(fake: FakeClaude, home: Path, key: str, **fields: object) -> None:
+    """What `auth status --json` says for one account (`home` or the sub2 directory name)."""
+    directory = home / ".claude" if key == "home" else home / key
+    base: dict[str, object] = {
+        "loggedIn": True,
+        "authMethod": "claude.ai",
+        "configDirectory": str(directory),
+        "email": f"login-{key}",
+        "orgId": f"org-{key}",
+        "subscriptionType": "max",
+    }
+    base.update(fields)
+    (fake.root / "auth").mkdir(exist_ok=True)
+    (fake.root / "auth" / f"{key}.json").write_text(json.dumps(base), encoding="utf-8")
+
+
+def agents_on(
+    fake: FakeClaude, records: list[dict[str, object]], *, include_all: bool, key: str = SUB2_DIR
+) -> None:
+    """What `agents --json [--all]` prints for the account whose directory is `~/<key>`."""
+    folder = fake.root / "accounts" / key
+    folder.mkdir(parents=True, exist_ok=True)
+    name = "agents_all.json" if include_all else "agents.json"
+    (folder / name).write_text(json.dumps(records), encoding="utf-8")
+
+
+def write_config(home: Path, text: str = CONFIG) -> None:
+    path = config_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+@pytest.fixture
+def multi(fake_claude: FakeClaude, home: Path) -> core.Context:
+    """Two accounts, both logged in and pinned."""
+    (home / ".claude").mkdir()
+    (home / SUB2_DIR).mkdir()
+    (fake_claude.root / "accounts" / SUB2_DIR).mkdir(parents=True)  # sub2's own listings
+    write_config(home)
+    auth(fake_claude, home, "home")
+    auth(fake_claude, home, SUB2_DIR)
+    ctx = core.Context.load(home, tmux_dir=fake_claude.tools.tmux_dir)
+    for name in ("sub1", "sub2"):
+        account_ops.account_status(ctx, name)
+    return ctx
+
+
+def reload(ctx: core.Context) -> core.Context:
+    return core.Context.load(ctx.paths.home, tmux_dir=ctx.tmux_dir)
+
+
+def calls_of(fake: FakeClaude, prefix: list[str]) -> list[dict[str, object]]:
+    return [
+        c
+        for c in fake.calls()
+        if isinstance(c["argv"], list) and c["argv"][: len(prefix)] == prefix
+    ]
+
+
+@pytest.fixture
+def work(tmp_path: Path) -> Path:
+    path = tmp_path / "work"
+    path.mkdir()
+    return path
+
+
+def arm_sub2(fake: FakeClaude, cwd: Path) -> None:
+    fake.set("bg", stdout=BG_LINE, debug_lines=CONNECTED)
+    agents_on(fake, [record("t1", cwd=str(cwd))], include_all=True)
+    fake.logs(ID, (FIXTURES / "logs_with_link.txt").read_text())
+
+
+# --- new ------------------------------------------------------------------------------------------
+
+
+def test_new_on_an_account_runs_there_and_records_it(
+    multi: core.Context, fake_claude: FakeClaude, work: Path, home: Path
+) -> None:
+    arm_sub2(fake_claude, work)
+    request = core.NewRequest(dir=str(work), name="t1", detach=True, account="sub2")
+    result = core.new_session(multi, request, FAST)
+    assert result.account == "sub2"
+    assert result.session.account == "sub2"
+    assert result.outcome == "RC connected"
+    assert "account: sub2 (--account sub2)" in result.notes
+    bg = fake_claude.bg_call()
+    assert bg["config_dir"] == str(home / SUB2_DIR)
+    # The identity check ran in the session's folder, as sub2.
+    checks = calls_of(fake_claude, ["auth", "status"])
+    assert {"cwd": str(work.resolve()), "config_dir": str(home / SUB2_DIR)} in [
+        {"cwd": c["cwd"], "config_dir": c["config_dir"]} for c in checks
+    ]
+    started = json.loads(multi.paths.started_file.read_text())
+    assert started[0]["account"] == "sub2"
+    assert started[0]["chosen_by"] == "cli"
+    # Trust went to sub2's own global config file, never the home one.
+    sub2_json = json.loads((home / SUB2_DIR / ".claude.json").read_text())
+    assert sub2_json["projects"][str(work.resolve())]["hasTrustDialogAccepted"] is True
+    assert not (home / ".claude.json").exists()
+
+
+def test_home_account_unsets_the_callers_dir(
+    multi: core.Context,
+    fake_claude: FakeClaude,
+    work: Path,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # cc itself runs under sub2 (an MCP server in a sub2 session); sub1 must still be sub1.
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / SUB2_DIR))
+    fake_claude.set("bg", stdout=BG_LINE, debug_lines=CONNECTED)
+    fake_claude.agents([record("t1", cwd=str(work))], include_all=True)
+    fake_claude.logs(ID, "idle\n")
+    result = core.new_session(
+        reload(multi), core.NewRequest(dir=str(work), name="t1", detach=True), FAST
+    )
+    assert result.account == "sub1"
+    assert fake_claude.bg_call()["config_dir"] is None
+
+
+def test_a_credential_variable_refuses_the_launch_by_name(
+    multi: core.Context, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-do-not-print")
+    with pytest.raises(CcError, match="ANTHROPIC_API_KEY is set") as raised:
+        core.new_session(reload(multi), core.NewRequest(dir=str(work), detach=True), FAST)
+    assert "sk-do-not-print" not in str(raised.value)
+
+
+def test_identity_mismatch_refuses_before_starting(
+    multi: core.Context, fake_claude: FakeClaude, work: Path, home: Path
+) -> None:
+    auth(fake_claude, home, SUB2_DIR, email="login-someone-else")
+    request = core.NewRequest(dir=str(work), detach=True, account="sub2")
+    with pytest.raises(CcError, match="differs from the one pinned"):
+        core.new_session(multi, request, FAST)
+    assert not any(argv[:1] == ["--bg"] for argv in fake_claude.argvs())
+
+
+def test_settings_flag_needs_force(multi: core.Context, work: Path) -> None:
+    request = core.NewRequest(dir=str(work), detach=True, extra=("--settings", "x.json"))
+    with pytest.raises(CcError, match="--force-settings"):
+        core.new_session(multi, request, FAST)
+
+
+def test_account_flag_without_accounts_is_refused(ctx: core.Context, work: Path) -> None:
+    with pytest.raises(CcError, match="need \\[accounts\\]"):
+        core.new_session(ctx, core.NewRequest(dir=str(work), detach=True, account="x"), FAST)
+    assert core.explain_new(ctx, core.NewRequest(dir=str(work))) == [
+        "no [accounts] configured: every session runs on the one Claude login"
+    ]
+
+
+# --- precedence -----------------------------------------------------------------------------------
+
+
+def explain(ctx: core.Context, work: Path, **request: object) -> list[str]:
+    return core.explain_new(ctx, core.NewRequest(dir=str(work), **request))  # pyrefly: ignore[bad-argument-type] test kwargs
+
+
+def test_precedence_default_then_repos_then_cc_toml(
+    multi: core.Context, work: Path, home: Path
+) -> None:
+    assert explain(multi, work)[0] == "chosen: sub1 by [accounts] default=sub1"
+    write_config(home, CONFIG + f'[repos]\n"{work.resolve()}" = "sub2"\n')
+    lines = explain(reload(multi), work)
+    assert lines[0].startswith("chosen: sub2 by [repos]")
+    assert "outranked: [accounts] default=sub1" in lines
+    (work / ".cc.toml").write_text('account = "sub1"\n')
+    lines = explain(reload(multi), work)
+    assert lines[0] == "chosen: sub1 by .cc.toml account=sub1"
+    assert any(line.startswith("outranked: [repos]") for line in lines)
+
+
+def test_override_beats_cc_toml_and_account_beats_override(multi: core.Context, work: Path) -> None:
+    (work / ".cc.toml").write_text('pool = "subs"\n')
+    account_ops.account_use(multi, "sub2", for_="5h")
+    lines = explain(multi, work)
+    assert lines[0].startswith("chosen: sub2 by override sub2 (until ")
+    assert "outranked: .cc.toml pool=subs" in lines
+    lines = explain(multi, work, account="sub1")
+    assert lines[0] == "chosen: sub1 by --account sub1"
+    assert any(line.startswith("outranked: override sub2") for line in lines)
+
+
+def test_an_expired_override_is_skipped(multi: core.Context, work: Path) -> None:
+    file = accounts.override_file(multi.paths)
+    file.write_text(
+        "[default]\ntarget = 'sub2'\nset_at = '2020-01-01T00:00:00Z'\n"
+        "until = '2020-01-01T05:00:00Z'\n"
+    )
+    assert explain(multi, work)[0] == "chosen: sub1 by [accounts] default=sub1"
+
+
+def test_a_pool_takes_its_first_account_that_passes(
+    multi: core.Context, fake_claude: FakeClaude, work: Path, home: Path
+) -> None:
+    auth(fake_claude, home, "home", loggedIn=False)
+    lines = explain(multi, work, pool="subs")
+    assert lines[-1] == "launches on: sub2"
+    auth(fake_claude, home, SUB2_DIR, authMethod="api_key")
+    with pytest.raises(CcError, match="no account of pool subs can launch"):
+        explain(multi, work, pool="subs")
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ('account = "sub1"\npool = "subs"\n', "exactly one"),
+        ('colour = "red"\n', "exactly one"),
+        ('account = "nobody"\n', "not one of your accounts"),
+        ('account = "subs"\n', "not one of your accounts"),
+        ('pool = "sub1"\n', "not one of your pools"),
+        ("account = 3\n", "must be a name"),
+        ("account = [\n", "--account overrides it"),
+    ],
+)
+def test_bad_cc_toml_is_refused(multi: core.Context, work: Path, text: str, message: str) -> None:
+    (work / ".cc.toml").write_text(text)
+    with pytest.raises(CcError, match=None) as raised:
+        explain(multi, work)
+    assert message in str(raised.value)
+
+
+def test_repo_selectable_false_cannot_be_named(multi: core.Context, work: Path, home: Path) -> None:
+    write_config(
+        home, CONFIG.replace('"~/.claude-sub2"', '"~/.claude-sub2"\nrepo_selectable = false')
+    )
+    ctx = reload(multi)
+    for text in ('account = "sub2"\n', 'pool = "subs"\n'):
+        (work / ".cc.toml").write_text(text)
+        with pytest.raises(CcError, match="repo_selectable = false"):
+            explain(ctx, work)
+    assert explain(ctx, work, account="sub2")[0] == "chosen: sub2 by --account sub2"
+
+
+def test_account_and_pool_together_are_refused(multi: core.Context, work: Path) -> None:
+    with pytest.raises(CcError, match="cannot be combined"):
+        explain(multi, work, account="sub1", pool="subs")
+    with pytest.raises(CcError, match="not a configured pool"):
+        explain(multi, work, pool="sub1")
+    with pytest.raises(CcError, match="a pool, not an account"):
+        explain(multi, work, account="subs")
+
+
+def test_a_broken_override_refuses_new_but_not_list(
+    multi: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    accounts.override_file(multi.paths).write_text("broken [")
+    with pytest.raises(accounts.OverrideError):
+        core.new_session(multi, core.NewRequest(dir=str(work), detach=True), FAST)
+    assert explain(multi, work, account="sub2")[0] == "chosen: sub2 by --account sub2"
+    listing = core.list_sessions(multi)
+    assert any("default override:" in notice for notice in listing.notices)
+    del fake_claude
+
+
+# --- resume follows the session's account ---------------------------------------------------------
+
+
+def stopped(cwd: Path) -> dict[str, object]:
+    return record("t1", state="stopped", pid=None, status=None, cwd=str(cwd))
+
+
+def test_resume_runs_on_the_sessions_account(
+    multi: core.Context, fake_claude: FakeClaude, tmp_path: Path, home: Path
+) -> None:
+    (home / SUB2_DIR / ".claude.json").write_text(
+        json.dumps({"projects": {str(tmp_path.resolve()): {"hasTrustDialogAccepted": True}}})
+    )
+    agents_on(fake_claude, [stopped(tmp_path)], include_all=True)
+    fake_claude.set("bg", stdout=BG_LINE, debug_lines=CONNECTED)
+    fake_claude.logs(ID, "idle\n")
+    folder = fake_claude.root / "accounts" / SUB2_DIR
+    (folder / "agents_all.2.json").write_text(json.dumps([record("t1", cwd=str(tmp_path))]))
+    result = core.resume_session(multi, "t1", detach=True, pacing=FAST)
+    assert result.account == "sub2"
+    assert fake_claude.bg_call()["config_dir"] == str(home / SUB2_DIR)
+    assert fake_claude.bg_call()["argv"] == ["--bg", "--resume", SID]
+
+
+def test_resume_on_another_account_is_refused(
+    multi: core.Context, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    agents_on(fake_claude, [stopped(tmp_path)], include_all=True)
+    with pytest.raises(CcError, match=r"lives on sub2.*`ccs new --account sub1`"):
+        core.resume_session(multi, "t1", detach=True, pacing=FAST, account="sub1")
+
+
+def test_resume_account_without_accounts_is_refused(
+    ctx: core.Context, fake_claude: FakeClaude, trusted_tmp: Path
+) -> None:
+    fake_claude.agents([stopped(trusted_tmp)], include_all=True)
+    with pytest.raises(CcError, match="needs \\[accounts\\]"):
+        core.resume_session(ctx, "t1", detach=True, pacing=FAST, account="x")
+
+
+def test_a_transcript_in_two_accounts_is_refused(multi: core.Context, home: Path) -> None:
+    write_transcript(home / ".claude" / "projects")
+    write_transcript(home / SUB2_DIR / "projects")
+
+    with pytest.raises(CcError, match=r"more than one account \(sub1, sub2\)"):
+        core.resume_session(multi, TRANSCRIPT_SID, detach=True, pacing=FAST)
+
+
+def test_a_transcript_resumes_on_the_account_that_has_it(multi: core.Context, home: Path) -> None:
+    write_transcript(home / SUB2_DIR / "projects")
+    reg = multi.read(include_all=True, with_transcripts=True)
+    transcript = next(s for s in reg.sessions if s.kind == "transcript")
+    assert transcript.account == "sub2"
+    assert core.session_account(multi, transcript) == multi.account("sub2")
+
+
+def test_a_session_seen_on_another_account_than_recorded_is_refused(
+    multi: core.Context, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    agents_on(fake_claude, [stopped(tmp_path)], include_all=True)
+    session = core.read_sessions(multi, include_all=True)[0]
+    core._record_started(multi.paths, session, "sub1", "cli")
+    with pytest.raises(CcError, match="started on sub1 but is seen on sub2"):
+        core.resume_session(multi, "t1", detach=True, pacing=FAST)
+
+
+def test_lifecycle_commands_use_the_sessions_account(
+    multi: core.Context, fake_claude: FakeClaude, home: Path
+) -> None:
+    agents_on(fake_claude, [record("t1")], include_all=False)
+    fake_claude.logs(ID, "hello\n")
+    core.stop_session(multi, "t1")
+    assert calls_of(fake_claude, ["stop"])[0]["config_dir"] == str(home / SUB2_DIR)
+    core.peek(multi, "t1")
+    assert calls_of(fake_claude, ["logs"])[-1]["config_dir"] == str(home / SUB2_DIR)
+    core.restart_session(multi, "t1", force=True)
+    assert calls_of(fake_claude, ["respawn"])[0]["config_dir"] == str(home / SUB2_DIR)
+    argv, env = core.attach_command(multi, "t1")
+    assert argv[-2:] == ["attach", ID]
+    assert env is not None
+    assert env["CLAUDE_CONFIG_DIR"] == str(home / SUB2_DIR)
+
+
+def test_an_unreadable_account_makes_lookups_unreadable(
+    multi: core.Context, fake_claude: FakeClaude
+) -> None:
+    folder = fake_claude.root / "accounts" / SUB2_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "agents.json").write_text("not json")
+    with pytest.raises(CcError, match="cannot read every account's sessions \\(sub2:"):
+        core.read_sessions(multi, include_all=False)
+    listing = core.list_sessions(multi)
+    assert listing.sources["claude agents --json [sub2]"].startswith("cannot read")
+
+
+# --- list, account ls, doctor ---------------------------------------------------------------------
+
+
+def test_list_shows_the_account(multi: core.Context, fake_claude: FakeClaude, home: Path) -> None:
+    fake_claude.agents([record("home-one", id="0b0b0b0b", sessionId=SID.replace("a", "b"))])
+    agents_on(fake_claude, [record("t1")], include_all=False)
+    account_ops.account_use(multi, "sub2")
+    listing = core.list_sessions(multi)
+    assert {row.session.name: row.session.account for row in listing.rows} == {
+        "home-one": "sub1",
+        "t1": "sub2",
+    }
+    text = core.format_plain(listing)
+    assert text.splitlines()[0].split()[:5] == ["NAME", "STATE", "RC", "WHERE", "ACCOUNT"]
+    assert "default override: sub2 until cleared" in text
+    data = listing.as_dict()
+    assert data["override"]["target"] == "sub2"  # pyrefly: ignore[bad-index] JSON-shaped
+    assert {row["account"] for row in data["sessions"]} == {"sub1", "sub2"}  # pyrefly: ignore[bad-index, not-iterable] JSON-shaped
+    only = core.list_sessions(multi, account="sub2")
+    assert [row.session.name for row in only.rows] == ["t1"]
+    del home
+
+
+def test_list_reports_an_account_that_cannot_launch(
+    multi: core.Context, fake_claude: FakeClaude, home: Path
+) -> None:
+    auth(fake_claude, home, SUB2_DIR, loggedIn=False)
+    listing = core.list_sessions(multi)
+    assert "sub2: not logged in; `ccs account login sub2`" in listing.notices
+
+
+def test_single_account_listing_is_unchanged(ctx: core.Context, fake_claude: FakeClaude) -> None:
+    fake_claude.agents([record("t1")])
+    data = core.list_sessions(ctx).as_dict()
+    assert set(data) == {"sessions", "sources"}
+    assert "account" not in data["sessions"][0]  # pyrefly: ignore[bad-index] JSON-shaped
+    assert "ACCOUNT" not in core.format_plain(core.list_sessions(ctx))
+
+
+def test_account_ls_has_no_identity_fields(multi: core.Context, fake_claude: FakeClaude) -> None:
+    agents_on(fake_claude, [record("t1")], include_all=False)
+    report = account_ops.account_list(multi)
+    text = json.dumps(report.as_dict())
+    assert "login-" not in text
+    assert "org-" not in text
+    rows = {row.name: row for row in report.rows}
+    assert rows["sub2"].live == 1
+    assert rows["sub1"].fingerprint == "matches"
+    assert "sub1 (home)" in account_ops.format_accounts(report)
+
+
+def test_doctor_reports_each_account(
+    multi: core.Context, fake_claude: FakeClaude, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    auth(fake_claude, home, SUB2_DIR, configDirectory=str(home / "typo"))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / SUB2_DIR))
+    (home / SUB2_DIR / "projects").symlink_to(home / ".claude")
+    accounts.override_file(multi.paths).write_text("broken [")
+    report = core.doctor(reload(multi))
+    problems = "\n".join(report.problems)
+    assert "configDirectory is" in problems
+    assert "is a link; per-account files must be real" in problems
+    assert "ANTHROPIC_API_KEY is set" in problems
+    assert "default override:" in problems
+    assert "shared settings.json: missing" in "\n".join(report.lines)
+    assert any("called from sub2" in line for line in report.lines)
+
+
+def test_doctor_flags_a_duplicate_login(
+    multi: core.Context, fake_claude: FakeClaude, home: Path
+) -> None:
+    auth(fake_claude, home, SUB2_DIR, email="login-home", orgId="org-home")
+    account_ops.account_status(multi, "sub2", repin=True)
+    report = core.doctor(multi)
+    assert "accounts: two accounts are pinned to the same login" in report.problems
+
+
+def test_single_account_doctor_has_no_account_lines(ctx: core.Context) -> None:
+    assert not any(line.startswith("account") for line in core.doctor(ctx).lines)
+
+
+# --- account commands -----------------------------------------------------------------------------
+
+
+def test_account_add_makes_the_directory_and_links(ctx: core.Context, home: Path) -> None:
+    (home / ".claude").mkdir()
+    lines = account_ops.account_add(ctx, "sub2", "~/.claude-sub2")
+    target = home / SUB2_DIR
+    assert target.stat().st_mode & 0o777 == 0o700
+    assert (target / "skills").is_symlink()
+    assert "[accounts.sub2]" in "\n".join(lines)
+    assert "[accounts.home]" in "\n".join(lines)  # no [accounts] yet: the home account too
+    assert lines[-1] == "then: ccs account login sub2"
+    # Idempotent over its own links; a plain file where a link belongs is refused by name.
+    account_ops.account_add(ctx, "sub2", "~/.claude-sub2")
+    (target / "skills").unlink()
+    (target / "skills").mkdir()
+    with pytest.raises(CcError, match="holds skills"):
+        account_ops.account_add(ctx, "sub2", "~/.claude-sub2")
+
+
+def test_account_add_refusals(multi: core.Context, home: Path) -> None:
+    with pytest.raises(CcError, match="must be absolute"):
+        account_ops.account_add(multi, "sub3", "rel")
+    with pytest.raises(CcError, match="is configured with"):
+        account_ops.account_add(multi, "sub2", "~/.claude-other")
+    with pytest.raises(CcError, match="home account's directory"):
+        account_ops.account_add(multi, "sub3", "~/.claude")
+    out = account_ops.account_add(multi, "sub2", "~/.claude-sub2")
+    assert not any("[accounts.sub2]" in line for line in out)  # already configured
+    assert account_ops.account_relink(multi, "sub2") == ["every link is in place"]
+    assert account_ops.account_relink(multi, "sub1") == ["the home account links nothing"]
+    del home
+
+
+def test_account_status_pins_once_and_repins(
+    multi: core.Context, fake_claude: FakeClaude, home: Path
+) -> None:
+    auth(fake_claude, home, SUB2_DIR, email="login-new")
+    report = account_ops.account_status(multi, "sub2")
+    assert any("differs from the one pinned" in p for p in report.problems)
+    report = account_ops.account_status(multi, "sub2", repin=True)
+    assert report.problems == ()
+    assert "fingerprint: re-pinned" in report.lines
+    auth(fake_claude, home, SUB2_DIR, loggedIn=False)
+    assert account_ops.account_status(multi, "sub2").problems == ("`ccs account login sub2`",)
+
+
+def test_account_login_runs_claudes_own_login(
+    multi: core.Context, fake_claude: FakeClaude, home: Path
+) -> None:
+    report = account_ops.account_login(multi, "sub2")
+    login = calls_of(fake_claude, ["auth", "login"])[0]
+    assert login["argv"] == ["auth", "login", "--claudeai"]
+    assert login["config_dir"] == str(home / SUB2_DIR)
+    assert report.problems == ()
+    fake_claude.set("other", rc=1)
+    with pytest.raises(CcError, match="exited 1"):
+        account_ops.account_login(multi, "sub2")
+
+
+def test_account_use_show_and_clear(multi: core.Context) -> None:
+    assert account_ops.account_use(multi, None)[1] == "no default override is active"
+    override, line = account_ops.account_use(multi, "subs", until="23:59")
+    assert override is not None
+    assert line.startswith("new sessions now go to subs until ")
+    assert account_ops.account_use(multi, None)[0] == override
+    assert account_ops.account_use(multi, None, clear=True)[1] == "default override cleared"
+    assert account_ops.account_use(multi, None, clear=True)[1] == "no default override was set"
+    with pytest.raises(CcError, match="not both"):
+        account_ops.account_use(multi, "sub2", for_="1h", until="23:59")
+    with pytest.raises(CcError, match="takes no target"):
+        account_ops.account_use(multi, "sub2", clear=True)
+    with pytest.raises(CcError, match="name an account"):
+        account_ops.account_use(multi, None, for_="1h")
+    assert account_ops.override_for_minutes(90) == "90m"
+    with pytest.raises(CcError, match="positive"):
+        account_ops.override_for_minutes(0)
+
+
+def test_account_commands_need_accounts(ctx: core.Context) -> None:
+    with pytest.raises(CcError, match="accounts are not configured"):
+        account_ops.account_use(ctx, "sub2")
+
+
+def test_mcp_install_per_account(multi: core.Context, fake_claude: FakeClaude, home: Path) -> None:
+    exe = Path("/opt/ccs")
+    shown = core.mcp_install(multi, exe, all_accounts=True)
+    assert shown[0].endswith("# on sub1, sub2")
+    dirs = [c["config_dir"] for c in calls_of(fake_claude, ["mcp", "add"])]
+    assert dirs == [None, str(home / SUB2_DIR)]
+
+
+def test_mcp_install_account_needs_accounts(ctx: core.Context) -> None:
+    with pytest.raises(CcError, match="need \\[accounts\\]"):
+        core.mcp_install(ctx, Path("/opt/ccs"), account="sub2")
+
+
+# --- keepalive ------------------------------------------------------------------------------------
+
+
+def test_supervise_binds_only_on_the_entry_account(
+    multi: core.Context, fake_claude: FakeClaude, home: Path
+) -> None:
+    write_config(home, CONFIG + "[[keepalive]]\nkey = 'k'\nname = 't1'\npermission = 'plan'\n")
+    ctx = reload(multi)
+    agents_on(fake_claude, [record("t1")], include_all=True)  # the name, but on sub2
+    sup = supervise.Supervisor(ctx, online=lambda: True)
+    entry = ctx.config.keepalive[0]
+    sessions = core.read_sessions(ctx, include_all=True)
+    assert sup.session_of(entry, sessions) is None
+    keepalive.bind(ctx.paths, "k", sessions[0])
+    decisions = sup.tick()
+    assert decisions["k"][0] == supervise.WAIT
+    assert "is on sub2, not sub1" in decisions["k"][1]
+
+
+def test_supervise_skips_an_entry_whose_account_cannot_be_read(
+    multi: core.Context, fake_claude: FakeClaude, home: Path
+) -> None:
+    write_config(home, CONFIG + "[[keepalive]]\nkey = 'k'\npermission = 'plan'\naccount = 'sub2'\n")
+    folder = fake_claude.root / "accounts" / SUB2_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "agents_all.json").write_text("nope")
+    decisions = supervise.Supervisor(reload(multi), online=lambda: True).tick()
+    assert decisions["k"][0] == supervise.WAIT
+    assert "cannot read sub2's sessions" in decisions["k"][1]
+
+
+def test_keepalive_fresh_start_pins_its_account(
+    multi: core.Context, fake_claude: FakeClaude, home: Path, tmp_path: Path
+) -> None:
+    write_config(
+        home,
+        CONFIG + f"[[keepalive]]\nkey = 'k'\nname = 't1'\npermission = 'plan'\naccount = 'sub2'\n"
+        f"dir = '{tmp_path}'\n",
+    )
+    ctx = reload(multi)
+    account_ops.account_use(ctx, "sub1")  # the override never steers a keepalive entry
+    arm_sub2(fake_claude, tmp_path)
+    sup = supervise.Supervisor(ctx, online=lambda: True, pacing=FAST)
+    note = sup._fresh(ctx.config.keepalive[0], None)
+    assert note.startswith(f"started {ID}")
+    assert fake_claude.bg_call()["config_dir"] == str(home / SUB2_DIR)
+
+
+# --- CLI ------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def execve(monkeypatch: pytest.MonkeyPatch) -> list[tuple[list[str], dict[str, str]]]:
+    calls: list[tuple[list[str], dict[str, str]]] = []
+    monkeypatch.setattr(cli, "_execve", lambda argv, env: calls.append((argv, env)))
+    return calls
+
+
+def test_cli_claude_passthrough_picks_the_account(
+    multi: core.Context,
+    execve: list[tuple[list[str], dict[str, str]]],
+    home: Path,
+    work: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(work)
+    result = runner.invoke(cli.app, ["claude", "--account", "sub2", "-p", "hi"])
+    assert result.exit_code == 0, result.output
+    argv, env = execve[0]
+    assert argv[1:] == ["-p", "hi"]
+    assert env["CLAUDE_CONFIG_DIR"] == str(home / SUB2_DIR)
+    result = runner.invoke(cli.app, ["claude", "--pool=subs", "--version"])
+    assert result.exit_code == 0, result.output
+    assert "CLAUDE_CONFIG_DIR" not in execve[1][1]
+    result = runner.invoke(cli.app, ["claude", "--account"])
+    assert result.exit_code == 1
+    assert "needs a name" in result.output
+    del multi
+
+
+def test_cli_account_commands(
+    multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del multi
+    result = runner.invoke(cli.app, ["account", "ls", "--json"])
+    assert result.exit_code == 0, result.output
+    assert [a["name"] for a in json.loads(result.output)["accounts"]] == ["sub1", "sub2"]
+    assert runner.invoke(cli.app, ["account", "ls"]).exit_code == 0
+    result = runner.invoke(cli.app, ["account", "use", "sub2", "--for", "2h"])
+    assert result.exit_code == 0, result.output
+    assert "new sessions now go to sub2" in result.output
+    assert runner.invoke(cli.app, ["account", "use"]).output.startswith("default override: sub2")
+    assert runner.invoke(cli.app, ["account", "use", "--clear"]).exit_code == 0
+    result = runner.invoke(cli.app, ["account", "status", "sub2"])
+    assert result.exit_code == 0, result.output
+    assert runner.invoke(cli.app, ["account", "relink", "sub2"]).exit_code == 0
+    assert runner.invoke(cli.app, ["account", "login", "sub2"]).exit_code != 0  # no terminal
+    monkeypatch.setattr(cli, "_has_tty", lambda: True)
+    assert runner.invoke(cli.app, ["account", "login", "sub2"]).exit_code == 0
+    result = runner.invoke(cli.app, ["account", "add", "sub3", "--config-dir", "~/.claude-sub3"])
+    assert result.exit_code == 0, result.output
+    fake_claude.set("other", rc=0)
+
+
+def test_cli_status_with_problems_exits_3(
+    multi: core.Context, fake_claude: FakeClaude, home: Path
+) -> None:
+    auth(fake_claude, home, SUB2_DIR, loggedIn=False)
+    result = runner.invoke(cli.app, ["account", "status", "sub2"])
+    assert result.exit_code == cli.EXIT_PROBLEMS
+    assert "!! `ccs account login sub2`" in result.output
+    del multi
+
+
+def test_cli_new_explain_and_attach_env(
+    multi: core.Context,
+    fake_claude: FakeClaude,
+    work: Path,
+    home: Path,
+    execve: list[tuple[list[str], dict[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = runner.invoke(cli.app, ["new", str(work), "--explain", "--account", "sub2"])
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines()[0] == "chosen: sub2 by --account sub2"
+    assert not any(argv[:1] == ["--bg"] for argv in fake_claude.argvs())
+    monkeypatch.setattr(cli, "_has_tty", lambda: True)
+    original = core.new_session
+    monkeypatch.setattr(core, "new_session", lambda c, r, _p=None: original(c, r, FAST))
+    arm_sub2(fake_claude, work)
+    result = runner.invoke(cli.app, ["new", str(work), "-n", "t1", "--account", "sub2"])
+    assert result.exit_code == 0, result.output
+    assert f"t1 ({ID}) on sub2 in" in result.output
+    argv, env = execve[0]
+    assert argv[-2:] == ["attach", ID]
+    assert env["CLAUDE_CONFIG_DIR"] == str(home / SUB2_DIR)
+    agents_on(fake_claude, [record("t1", cwd=str(work))], include_all=False)
+    assert runner.invoke(cli.app, ["attach", "t1"]).exit_code == 0
+    assert execve[1][1]["CLAUDE_CONFIG_DIR"] == str(home / SUB2_DIR)
+    result = runner.invoke(cli.app, ["list", "--plain", "--account", "sub2"])
+    assert "ACCOUNT" in result.output
+
+
+def test_cli_resume_account_is_checked(
+    multi: core.Context, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    agents_on(fake_claude, [stopped(tmp_path)], include_all=True)
+    result = runner.invoke(cli.app, ["resume", "t1", "-d", "--account", "sub1"])
+    assert result.exit_code == 1
+    assert "lives on sub2" in result.output
+    del multi
+
+
+def test_picker_lines_carry_the_account(multi: core.Context, fake_claude: FakeClaude) -> None:
+    agents_on(fake_claude, [record("t1")], include_all=False)
+    listing = core.list_sessions(multi)
+    dirs = cli._config_dirs(multi)
+    assert dirs is not None
+    line = cli.picker_lines(listing, dirs)[0].split("\t")
+    assert line[4:] == ["sub2", dirs["sub2"], ID]
+    fake_claude.tools.fzf_picks("enter", "\t".join(line))
+    picked = cli.run_picker(listing, str(fake_claude.bin_dir / "fzf"), "claude", dirs)
+    assert picked == ("enter", ID)
+
+
+# --- MCP ------------------------------------------------------------------------------------------
+
+
+def call(tool: str, **arguments: object) -> object:
+    async def run() -> object:
+        async with Client(server) as client:
+            return (await client.call_tool(tool, arguments)).data
+
+    return asyncio.run(run())
+
+
+def refused(tool: str, **arguments: object) -> str:
+    with pytest.raises(ToolError) as raised:
+        call(tool, **arguments)
+    return str(raised.value)
+
+
+def test_mcp_account_tools(multi: core.Context, fake_claude: FakeClaude, tmp_path: Path) -> None:
+    status = call("accounts_status")
+    assert isinstance(status, dict)
+    assert [a["name"] for a in status["accounts"]] == ["sub1", "sub2"]
+    assert "login-" not in json.dumps(status)
+    data = call("set_default_override", target="sub2", for_minutes=30)
+    assert isinstance(data, dict)
+    assert data["override"]["set_by"] == "mcp"
+    assert "not an account or pool" in refused("set_default_override", target="unknown")
+    assert call("clear_default_override") == {
+        "override": None,
+        "message": "default override cleared",
+    }
+    agents_on(fake_claude, [stopped(tmp_path)], include_all=True)
+    assert "lives on sub2" in refused("resume_session", session="t1", account="sub1")
+    del multi
+
+
+def test_mcp_new_session_on_an_account(
+    multi: core.Context, fake_claude: FakeClaude, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = core.new_session
+    monkeypatch.setattr(core, "new_session", lambda c, r, _p=None: original(c, r, FAST))
+    arm_sub2(fake_claude, work)
+    data = call("new_session", directory=str(work), name="t1", account="sub2", trust=True)
+    assert isinstance(data, dict)
+    assert data["account"] == "sub2"
+    listed = call("list_sessions")
+    assert isinstance(listed, dict)
+    del multi
+
+
+def test_mcp_accounts_status_without_accounts(ctx: core.Context) -> None:
+    assert call("accounts_status") == {"accounts": [], "override": None, "notices": []}
+    del ctx

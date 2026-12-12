@@ -3,6 +3,17 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.2.0 (2026-12-12)
+
+**Several subscriptions.** Configure isolated Claude accounts, select one for a new session or
+use a pool, repo rule or temporary default. Configuration can be linked from `~/.claude`, while
+conversations stay on their own account. cc checks the pinned login before launching. Existing
+single-account setups behave as before. See [Accounts](usage.md#accounts) for setup and details.
+
+**Account-aware tools.** List and manage sessions on their original account, inspect accounts and
+set the temporary default from MCP, and register MCP per account. Usage-based cooling and moving
+sessions between accounts are not in this release.
+
 ## 0.1.1 (2026-12-05)
 
 **Safer adopt and resume.** `ccs adopt` (including the `--all-legacy` drain) could stop a session

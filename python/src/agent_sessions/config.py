@@ -4,8 +4,13 @@ The package's own defaults are generic (the cwd, `~`, claude's own permission mo
 personal (`~/code`, `danger`, a launcher entry) is written into the file by whoever installs cc.
 Flags override the file; the file overrides these defaults. A key the loader does not know is an
 error rather than a silent no-op, and a `[[keepalive]]` entry must carry `key` and `permission`.
+
+`[accounts]`, `[pools]` and `[repos]` (several Claude subscriptions, issue #14) are optional; with
+no `[accounts]` table cc behaves exactly as it did before they existed, and the other two are
+refused. Only their structure is checked here; `agent_sessions.accounts` does everything else.
 """
 
+import re
 import tomllib
 from dataclasses import MISSING, dataclass, field, fields
 from pathlib import Path
@@ -21,6 +26,19 @@ CLAUDE_PERMISSION_MODES = frozenset(
 )
 PERMISSION_WORDS = CLAUDE_PERMISSION_MODES | {"danger", "settings", ""}
 RESTART_MODES = frozenset({"resume", "fresh"})
+# What an account may link from the home account's `~/.claude`: configuration only, never
+# transcripts, history, credentials or runtime state (issue #14 §3). The default shares all of it.
+SHAREABLE = (
+    "settings.json",
+    "CLAUDE.md",
+    "keybindings.json",
+    "agents",
+    "skills",
+    "commands",
+    "plugins",
+)
+ACCOUNT_NAME = re.compile(r"\A[a-z0-9][a-z0-9_-]*\Z")
+RESERVED_NAMES = frozenset({"default", "share"})  # keys of [accounts] itself
 
 
 @dataclass(frozen=True)
@@ -69,6 +87,45 @@ class Keepalive:
     agent: str = ""
     restart: str = "resume"
     debug_file: str = ""
+    account: str = ""  # "" = the home account (only with [accounts])
+
+
+@dataclass(frozen=True)
+class Account:
+    """One `[accounts.NAME]` table: a Claude Code config directory someone logged in to."""
+
+    name: str
+    config_dir: str  # as written; "" is the home account (CLAUDE_CONFIG_DIR unset)
+    label: str = ""
+    repo_selectable: bool = True
+
+    @property
+    def home(self) -> bool:
+        return self.config_dir == ""
+
+
+@dataclass(frozen=True)
+class Accounts:
+    """`[accounts]`, `[pools]` and `[repos]` together, validated as one namespace."""
+
+    accounts: tuple[Account, ...]
+    default: str  # an account or pool name
+    share: tuple[str, ...] = SHAREABLE
+    pools: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    repos: tuple[tuple[str, str], ...] = ()  # (glob, account or pool), in file order
+
+    @property
+    def home(self) -> Account:
+        return next(a for a in self.accounts if a.home)
+
+    def account(self, name: str) -> Account | None:
+        return next((a for a in self.accounts if a.name == name), None)
+
+    def pool(self, name: str) -> tuple[str, ...] | None:
+        return next((members for pool, members in self.pools if pool == name), None)
+
+    def names(self) -> tuple[str, ...]:
+        return (*(a.name for a in self.accounts), *(p for p, _ in self.pools))
 
 
 @dataclass(frozen=True)
@@ -81,6 +138,7 @@ class Config:
     supervise: SuperviseConfig = field(default_factory=SuperviseConfig)
     keepalive: tuple[Keepalive, ...] = ()
     path: Path | None = None
+    accounts: Accounts | None = None  # None: single-account mode, exactly as before accounts
 
 
 def config_path(home: Path) -> Path:
@@ -165,6 +223,175 @@ def _keepalives(raw: object) -> tuple[Keepalive, ...]:
     return tuple(entries)
 
 
+def _str_value(raw: object, where: str) -> str:
+    if not isinstance(raw, str):
+        msg = f"config: {where} must be str, got {type(raw).__name__}"
+        raise ConfigError(msg)
+    return raw
+
+
+def _check_name(name: str, where: str) -> None:
+    if not ACCOUNT_NAME.match(name) or name in RESERVED_NAMES:
+        msg = (
+            f"config: {where} {name!r} is not a usable name (lowercase letters, digits, '-' and "
+            f"'_', starting with a letter or digit; not {' or '.join(sorted(RESERVED_NAMES))})"
+        )
+        raise ConfigError(msg)
+
+
+def _check_config_dir(value: str, where: str) -> None:
+    """A non-home directory: absolute or `~/…`, written once, with no aliasing in the string.
+
+    Claude keys the login on the exact string (issue #14 fact 2), so `~/.claude-x/` and
+    `~/.claude-x` would be two logins: anything that could spell one directory two ways is refused.
+    """
+    if not (value.startswith(("/", "~/"))):
+        msg = f"config: {where} must be absolute or start with ~/ (got {value!r})"
+        raise ConfigError(msg)
+    parts = value.split("/")[1:]
+    if value.endswith("/") or any(part in {"", ".", ".."} for part in parts):
+        msg = f"config: {where} = {value!r} must not end in '/' or contain '//', '.' or '..'"
+        raise ConfigError(msg)
+
+
+def _account(name: str, raw: object) -> Account:
+    where = f"accounts.{name}"
+    _check_name(name, "account")
+    table = _table(raw, where)
+    known = {"config_dir", "label", "repo_selectable"}
+    unknown = sorted(set(table) - known)
+    if unknown:
+        msg = f"config: unknown key {where}.{unknown[0]} (known: {', '.join(sorted(known))})"
+        raise ConfigError(msg)
+    if "config_dir" not in table:
+        msg = f'config: {where} needs config_dir ("" for the home account, ~/.claude)'
+        raise ConfigError(msg)
+    config_dir = _str_value(table["config_dir"], f"{where}.config_dir")
+    if config_dir:
+        _check_config_dir(config_dir, f"{where}.config_dir")
+    selectable = table.get("repo_selectable", True)
+    if not isinstance(selectable, bool):
+        msg = f"config: {where}.repo_selectable must be bool, got {type(selectable).__name__}"
+        raise ConfigError(msg)
+    return Account(
+        name=name,
+        config_dir=config_dir,
+        label=_str_value(table.get("label", ""), f"{where}.label"),
+        repo_selectable=selectable,
+    )
+
+
+def _share(raw: object) -> tuple[str, ...]:
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        msg = "config: accounts.share must be a list of names"
+        raise ConfigError(msg)
+    for item in raw:
+        if item not in SHAREABLE:
+            msg = (
+                f"config: accounts.share cannot list {item!r}; only configuration may be shared "
+                f"({', '.join(SHAREABLE)})"
+            )
+            raise ConfigError(msg)
+    if len(set(raw)) != len(raw):
+        msg = "config: accounts.share lists a name twice"
+        raise ConfigError(msg)
+    return tuple(raw)
+
+
+def _pools(raw: object, accounts: tuple[Account, ...]) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    names = {a.name for a in accounts}
+    pools: list[tuple[str, tuple[str, ...]]] = []
+    for name, table in _table(raw, "pools").items():
+        where = f"pools.{name}"
+        _check_name(name, "pool")
+        if name in names:
+            msg = f"config: {where}: accounts and pools share one namespace; {name!r} is an account"
+            raise ConfigError(msg)
+        body = _table(table, where)
+        if set(body) != {"accounts"}:
+            msg = f"config: {where} takes exactly one key, accounts"
+            raise ConfigError(msg)
+        members = body["accounts"]
+        if not isinstance(members, list) or not members:
+            msg = f"config: {where}.accounts must be a non-empty list of account names"
+            raise ConfigError(msg)
+        for member in members:
+            if member not in names:
+                msg = f"config: {where} names {member!r}, which is not an account"
+                raise ConfigError(msg)
+        if len(set(members)) != len(members):
+            msg = f"config: {where} lists an account twice"
+            raise ConfigError(msg)
+        pools.append((name, tuple(members)))
+    return tuple(pools)
+
+
+def _accounts(data: dict[str, object]) -> Accounts | None:
+    if "accounts" not in data:
+        for section in ("pools", "repos"):
+            if section in data:
+                msg = f"config: [{section}] needs [accounts]"
+                raise ConfigError(msg)
+        return None
+    raw = _table(data["accounts"], "accounts")
+    accounts: list[Account] = []
+    for key, value in raw.items():
+        if key in RESERVED_NAMES:
+            if isinstance(value, dict):
+                msg = f"config: [accounts.{key}]: {key!r} is reserved, not an account name"
+                raise ConfigError(msg)
+            continue
+        if not isinstance(value, dict):
+            msg = f"config: unknown key accounts.{key} (known: default, share, [accounts.NAME])"
+            raise ConfigError(msg)
+        accounts.append(_account(key, value))
+    homes = [a.name for a in accounts if a.home]
+    if len(homes) != 1:
+        msg = (
+            'config: exactly one account must have config_dir = "" (the home account, ~/.claude); '
+            f"found {len(homes)}{': ' + ', '.join(homes) if homes else ''}"
+        )
+        raise ConfigError(msg)
+    pools = _pools(data.get("pools", {}), tuple(accounts))
+    names = {a.name for a in accounts} | {p for p, _ in pools}
+    default = _str_value(raw.get("default", homes[0]), "accounts.default")
+    if default not in names:
+        msg = f"config: accounts.default = {default!r} is not an account or pool"
+        raise ConfigError(msg)
+    return Accounts(
+        accounts=tuple(accounts),
+        default=default,
+        share=_share(raw["share"]) if "share" in raw else SHAREABLE,
+        pools=pools,
+        repos=_repos(data.get("repos", {}), names),
+    )
+
+
+def _repos(raw: object, names: set[str]) -> tuple[tuple[str, str], ...]:
+    repos: list[tuple[str, str]] = []
+    for glob, target in _table(raw, "repos").items():
+        name = _str_value(target, f"repos.{glob!r}")
+        if name not in names:
+            msg = f"config: repos.{glob!r} = {name!r} is not an account or pool"
+            raise ConfigError(msg)
+        repos.append((glob, name))
+    return tuple(repos)
+
+
+def _check_keepalive_accounts(entries: tuple[Keepalive, ...], accounts: Accounts | None) -> None:
+    for index, entry in enumerate(entries):
+        if not entry.account:
+            continue
+        where = f"keepalive[{index}].account"
+        if accounts is None:
+            msg = f"config: {where} needs [accounts]"
+            raise ConfigError(msg)
+        if accounts.account(entry.account) is None:
+            kind = "a pool" if accounts.pool(entry.account) else "not an account"
+            msg = f"config: {where} = {entry.account!r} is {kind}; a keepalive names one account"
+            raise ConfigError(msg)
+
+
 def parse_config(text: str, path: Path | None = None) -> Config:
     """Parse the file's text; `path` is only for messages."""
     try:
@@ -172,7 +399,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
     except tomllib.TOMLDecodeError as error:
         msg = f"config: {path or '<text>'}: {error}"
         raise ConfigError(msg) from error
-    sections = {"new", "list", "logs", "supervise", "keepalive"}
+    sections = {"new", "list", "logs", "supervise", "keepalive", "accounts", "pools", "repos"}
     unknown = sorted(set(data) - sections)
     if unknown:
         known = ", ".join(sorted(sections))
@@ -180,6 +407,9 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         raise ConfigError(msg)
     new = _fill(NewDefaults, _table(data.get("new", {}), "new"), "new")
     check_permission(new.permission, "new.permission")
+    accounts = _accounts(data)
+    keepalives = _keepalives(data.get("keepalive", []))
+    _check_keepalive_accounts(keepalives, accounts)
     return Config(
         new=new,
         list=_fill(ListDefaults, _table(data.get("list", {}), "list"), "list"),
@@ -187,7 +417,8 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         supervise=_fill(
             SuperviseConfig, _table(data.get("supervise", {}), "supervise"), "supervise"
         ),
-        keepalive=_keepalives(data.get("keepalive", [])),
+        keepalive=keepalives,
+        accounts=accounts,
         path=path,
     )
 

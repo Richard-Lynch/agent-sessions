@@ -62,6 +62,7 @@ class Session:
     status: str | None
     raw_state: str | None
     started_at_ms: int | None
+    account: str = ""  # the cc account whose listing it came from; "" with no [accounts]
 
     @property
     def background(self) -> bool:
@@ -118,8 +119,11 @@ def _optional_int(record: dict[str, object], key: str) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def parse_agents(text: str) -> list[Session]:
-    """`claude agents --json` output as records; unparsable input is unreadable, not empty."""
+def parse_agents(text: str, account: str = "") -> list[Session]:
+    """`claude agents --json` output as records; unparsable input is unreadable, not empty.
+
+    `account` tags every record with the cc account whose `claude` printed it.
+    """
     try:
         data = json.loads(text)
     except json.JSONDecodeError as error:
@@ -144,6 +148,7 @@ def parse_agents(text: str) -> list[Session]:
                 status=_optional_text(item, "status"),
                 raw_state=_optional_text(item, "state"),
                 started_at_ms=_optional_int(item, "startedAt"),
+                account=account,
             )
         )
     return sessions

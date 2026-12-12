@@ -5,6 +5,41 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.2.0] - 2026-12-12
+
+### Added
+
+- Several Claude subscription accounts (issue #14, first milestone). `[accounts]` in
+  `config.toml` names Claude Code config directories; exactly one (`config_dir = ""`) is the home
+  account, your existing `~/.claude` login. Accounts are isolated: conversations, transcripts and
+  memory are never shared; only configuration (`settings.json`, `CLAUDE.md`, `keybindings.json`,
+  `agents`, `skills`, `commands`, `plugins`, the `share` list) is linked from `~/.claude`. With no
+  `[accounts]` table nothing changes.
+- `ccs account add NAME --config-dir DIR` (the directory and its links; config.toml is never
+  edited), `account login NAME` (Claude's own `claude auth login --claudeai` as that account),
+  `account status NAME [--repin]`, `account ls [--json]`, `account relink NAME`.
+- An identity check before every launch with accounts: `claude auth status --json`, in the
+  launch's environment and folder, must report a claude.ai login in the account's directory whose
+  fingerprint (a hash of email and org, the only thing stored) matches the pinned one. Credential
+  variables such as `ANTHROPIC_API_KEY` refuse a launch by name; `--settings` needs
+  `--force-settings`.
+- Choosing the account of a new session: `--account`/`--pool` > `ccs account use` (the default
+  override, `--for`/`--until`/`--clear`, in `~/.config/cc/overrides.toml`) > the repo's `.cc.toml`
+  > `[repos]` > `[accounts] default`. `ccs new --explain` says which rule won. A pool takes its
+  first account that passes the identity check.
+- A session keeps its account for life: resume, attach, stop, peek, send, heal and restart use the
+  session's own account, `started.json` records it, and `resume --account OTHER` is refused.
+- `ccs list` shows an ACCOUNT column, `--account` filters, and the footer names the override and
+  any account that cannot launch; `--json` rows carry `account`. `ccs doctor` checks every
+  account. `[[keepalive]] account` (default: the home account) pins an entry to one account.
+- MCP: `account`/`pool` on `new_session`, `account` on `resume_session` (refused unless it is the
+  session's own), and the tools `accounts_status`, `set_default_override` and
+  `clear_default_override`.
+
+### Changed
+
+- `ccs mcp install` takes `--account NAME` or `--all`: the registration is per account.
+
 ## [0.1.1] - 2026-12-05
 
 ### Fixed

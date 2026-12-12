@@ -184,12 +184,19 @@ class Supervisor:
     def memory(self, key: str) -> Memory:
         return self.memories.setdefault(key, Memory())
 
+    def account_of(self, entry: Keepalive) -> str:
+        """The account tag the entry's sessions carry ("" with no `[accounts]`)."""
+        account = core.keepalive_account(self.ctx, entry)
+        return account.name if account else ""
+
     def session_of(self, entry: Keepalive, sessions: list[Session]) -> Session | None:
         """The entry's live session by its binding, binding it first when it never was.
 
         An unbound entry is bound to the live session of its configured name once (the migration
-        case); afterwards only the id counts.
+        case); afterwards only the id counts. Only sessions on the entry's account count.
         """
+        mine = self.account_of(entry)
+        sessions = [s for s in sessions if s.account == mine]
         bindings = keepalive.read_bindings(self.ctx.paths)
         binding = bindings.get(entry.key)
         if binding is not None:
@@ -208,6 +215,27 @@ class Supervisor:
             )
             return candidates[0]
         return None
+
+    def foreign_binding(self, entry: Keepalive, sessions: list[Session]) -> str | None:
+        """A problem when the entry's bound session is seen on another account (never acted on)."""
+        if not self.ctx.multi:
+            return None
+        binding = keepalive.read_bindings(self.ctx.paths).get(entry.key)
+        if binding is None:
+            return None
+        mine = self.account_of(entry)
+        elsewhere = sorted(
+            {
+                s.account
+                for s in sessions
+                if s.background
+                and s.account != mine
+                and (s.session_id == binding.session_id or s.id == binding.id)
+            }
+        )
+        if not elsewhere:
+            return None
+        return f"problem: bound session {binding.id} is on {', '.join(elsewhere)}, not {mine}"
 
     def observe(self, entry: Keepalive, session: Session | None, now: float) -> Observation:
         if session is None or not session.live:
@@ -258,7 +286,7 @@ class Supervisor:
         mem.next_restart_at = now + backoff(mem.restarts)
         mem.respawns = 0
         mem.healed_at = 0.0
-        self.ctx.claude.stop(session.id)
+        self.ctx.claude_for(session.account).stop(session.id)
         if entry.restart == "fresh":
             return self._fresh(entry, session)
         return self._resume(entry, session, now)
@@ -266,7 +294,7 @@ class Supervisor:
     def _respawn(self, mem: Memory, session: Session, now: float) -> str:
         mem.respawns += 1
         mem.healed_at = now
-        self.ctx.claude.respawn(session.id)
+        self.ctx.claude_for(session.account).respawn(session.id)
         return f"respawned {session.id}"
 
     def _type_rc(self, mem: Memory, session: Session, now: float) -> str:
@@ -284,8 +312,15 @@ class Supervisor:
         if binding is None:
             return self._fresh(entry, session)
         try:
-            result = core.resume_session(
-                self.ctx, binding.session_id, detach=True, pacing=self.pacing
+            mine = self.account_of(entry)
+            result = (
+                core.resume_session(
+                    self.ctx, binding.session_id, detach=True, pacing=self.pacing, account=mine
+                )
+                if mine
+                else core.resume_session(
+                    self.ctx, binding.session_id, detach=True, pacing=self.pacing
+                )
             )
         except CcError as error:
             return f"resume of {binding.session_id} failed: {error}"
@@ -302,6 +337,7 @@ class Supervisor:
             detach=True,
             permission=entry.permission,
             agent=entry.agent or None,
+            account=self.account_of(entry) or None,  # never the override, never a .cc.toml
         )
         try:
             result = core.new_session(self.ctx, request, self.pacing)
@@ -326,13 +362,27 @@ class Supervisor:
             for mem in self.memories.values():
                 mem.woke_at = now
         self._wall, self._mono = now, now_mono
+        unreadable: dict[str, str] = {}
         try:
-            sessions = core.read_sessions(self.ctx, include_all=True)
+            if self.ctx.multi:
+                # One account's broken listing must not stop the others' supervision.
+                sessions, unreadable = core.read_sessions_tolerant(self.ctx, include_all=True)
+            else:
+                sessions = core.read_sessions(self.ctx, include_all=True)
         except CcError as error:
             self.log(f"cannot read sessions: {error}")
             return {}
         decisions: dict[str, tuple[str, str]] = {}
         for entry in self.ctx.config.keepalive:
+            mine = self.account_of(entry)
+            if mine in unreadable:
+                why = f"cannot read {mine}'s sessions ({unreadable[mine]})"
+                decisions[entry.key] = self._record(entry.key, WAIT, why)
+                continue
+            foreign = self.foreign_binding(entry, sessions)
+            if foreign is not None:
+                decisions[entry.key] = self._record(entry.key, WAIT, foreign)
+                continue
             decisions[entry.key] = self._tick_entry(entry, sessions, now)
         self.write_state(now, decisions)
         return decisions

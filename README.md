@@ -30,6 +30,9 @@ ccs doctor                  # what cc can see, and what is wrong
 `ccs mcp install` registers the MCP server with Claude Code, so any session can list, start, peek
 at and message others. Preferences live in `~/.config/cc/config.toml`.
 
+Use several Claude subscriptions with [accounts](python/docs/usage.md#accounts); a session stays
+on the account it started on.
+
 Docs: [quick start](python/docs/quickstart.md), [usage](python/docs/usage.md) (every command, the
 config file, keepalive and supervision, the MCP tools) and
 [release notes](python/docs/release-notes.md). Changes: [CHANGELOG](python/CHANGELOG.md).

@@ -43,6 +43,9 @@ ccs new ~/code/my-repo -- --add-dir ~/code/other   # raw claude arguments after 
 | `--perm MODE`                          | `claude --permission-mode MODE`, or `danger` (`--dangerously-skip-permissions`) or `settings` (no flag: claude's settings decide). |
 | `--danger`                             | Shorthand for `--perm danger`.                                                                                                     |
 | `--trust` / `--no-trust`               | Pre-accept workspace trust for DIR. On by default for `new`.                                                                       |
+| `--account NAME`, `--pool NAME`        | With `[accounts]`: the account (or pool) it runs on. See [Accounts](#accounts).                                                    |
+| `--explain`                            | With `[accounts]`: print which rule picks the account and what it outranked; start nothing.                                        |
+| `--force-settings`                     | With `[accounts]`: allow `--settings`/`--setting-sources` in the raw arguments.                                                    |
 
 The flags cc sets itself (`--bg`, `--resume`, `--continue`, `--session-id`, `--print`,
 `--remote-control`, `--name`, `--debug-file`, `--permission-mode`,
@@ -299,6 +302,9 @@ tool error with its reason.
 | `heal_session`     | Reconnect Remote Control.                                                                                            | Healed only on a fresh heartbeat.                                                                                         |
 | `keepalive_status` | Each `[[keepalive]]` entry's key, name, binding and paused flag.                                                     | Read-only.                                                                                                                |
 | `version`          | The installed version.                                                                                               | Read-only.                                                                                                                |
+| `accounts_status`  | Each account's login state, fingerprint check, live sessions and problems, and the default override.                 | Read-only. No email, org or credential.                                                                                   |
+| `set_default_override`| Send new sessions to an account or pool (`for_minutes` or `until`; neither: until cleared).                          | Validated like `ccs account use`; recorded as set from MCP. Never moves a running session.                                |
+| `clear_default_override`| Remove the default override.                                                                                         |                                                                                                                           |
 
 Attaching, the picker, `claude` passthrough, and the CLI-only overrides (`--force`, `--wait-idle`,
 `--fork`, `rename`, `restart`, `keep`, `adopt`) are deliberately not tools.
@@ -320,6 +326,139 @@ fi
 Bash tool) should call `ccs` by absolute path. Hidden short forms exist for typing: `ccs a`
 (attach), `ccs r` (resume) and `ccs ls` (list).
 
+## Accounts
+
+An account is a Claude Code config directory someone logged in to. Accounts are fully isolated:
+conversations, transcripts and memory are never shared. By default only configuration is linked
+from `~/.claude`: `settings.json`, `CLAUDE.md`, `keybindings.json`, `agents`, `skills`, `commands`
+and `plugins`. The optional `share` list selects from these seven names. A session belongs to the
+account it started on for its whole life; switching accounts means starting a NEW session there.
+Each session appears in the phone app of its own account.
+
+Without an `[accounts]` table cc behaves exactly as in 0.1.1: nothing changes and nothing extra
+is read. To configure accounts in `~/.config/cc/config.toml`:
+
+```toml
+[accounts]
+default = "sub1"             # optional; defaults to the home account
+# share = [...]             # optional; defaults to all seven configuration names
+
+[accounts.sub1]
+config_dir = ""              # home: your existing ~/.claude login
+label = "Max, personal"
+
+[accounts.sub2]
+config_dir = "~/.claude-sub2"
+# repo_selectable = false
+
+[pools.subs]
+accounts = ["sub1", "sub2"]
+
+[repos]
+"~/code/myrepo" = "sub2"
+
+[[keepalive]]
+key = "launcher"
+permission = "settings"
+account = "sub1"             # optional; defaults to home; an account, not a pool
+```
+
+Exactly one account has `config_dir = ""`, the home account. Other directories must be absolute
+or start with `~/`, with no trailing slash, `//`, `.` or `..` path segments. They must be physically
+distinct and not nested. Account and pool names share one namespace and must match
+`[a-z0-9][a-z0-9_-]*`; `default` and `share` are reserved.
+
+### Set up another account
+
+```bash
+ccs account add sub2 --config-dir ~/.claude-sub2
+# Add the printed account tables to ~/.config/cc/config.toml (see above).
+ccs account login sub2
+ccs account status sub1
+```
+
+`add` creates the directory with mode 0700 and the share links. It never edits `config.toml`;
+when a table is missing it prints the table to add. If another tool manages `config.toml`, add the
+table there. `login` runs Claude's own `claude auth login --claudeai` in that account's
+environment, then pins the login. The first `status` pins the home login.
+
+```bash
+ccs account ls                # accounts, login, fingerprint and live sessions
+ccs account ls --json
+ccs account status sub2       # check login and pin it on the first check
+ccs account status sub2 --repin  # after a deliberate re-login
+ccs account relink sub2       # recreate missing links; never replace a diverged entry
+```
+
+Before every launch in multi-account mode cc runs `claude auth status --json` in the session's
+exact environment and folder. It refuses unless Claude is logged in with `authMethod` `claude.ai`,
+no API key is in use, `configDirectory` is the account's directory and the login matches the
+pinned fingerprint. The fingerprint is a SHA-256 hash of the email and org id; only the hash,
+not those identity fields or credentials, is stored in `~/.local/state/cc/accounts.json` (along
+with pin metadata). A credential variable such as `ANTHROPIC_API_KEY` also refuses the launch by
+name. Raw Claude arguments `--settings` and `--setting-sources` need `--force-settings`, since
+the identity check cannot see their effects. After a deliberate re-login, use
+`ccs account status NAME --repin`.
+
+### Choose an account
+
+For a new session, the first applicable rule wins:
+
+1. `ccs new --account NAME` or `ccs new --pool NAME`.
+2. The default override set by `ccs account use`.
+3. The repo root's `.cc.toml`, containing exactly one of `account = "sub2"` or `pool = "subs"`.
+   Only names are allowed; unknown keys and names are refused, as is an account marked
+   `repo_selectable = false`.
+4. `[repos]` globs matched segment by segment against the repo root; the first match wins.
+5. `[accounts] default`.
+
+A pool selects its first account that passes the identity check; usage-based cooling comes later.
+`ccs new --explain` prints the winning rule and what it outranked, and starts nothing. `ccs new`
+prints an `account: ...` line and `... on <account> in <dir>`.
+
+```bash
+ccs account use sub2 --for 5h
+ccs account use sub2 --until 19:30             # the next 19:30
+ccs account use sub2 --until 2026-12-13T09:00
+ccs account use sub2                           # until cleared
+ccs account use                                # show the override
+ccs account use --clear
+```
+
+The override can name an account or pool. cc writes `~/.config/cc/overrides.toml` atomically,
+mode 0600; only cc writes it. If dotfiles manage `~/.config/cc`, ignore that file. Expiry is
+checked when read. A bad file or a target no longer configured makes `new` refuse; list and resume
+are unaffected. The override never moves running sessions or affects keepalive entries. It appears
+in the `ccs list` footer and JSON (`override`), `ccs account ls` and `ccs doctor`, which warns
+when an override has no end and is over 24 hours old.
+
+Resume, attach, stop, peek, send, heal and restart follow the session's own account.
+`ccs resume NAME --account OTHER` is refused with a hint to use `ccs new --account OTHER`.
+`ccs list` adds an ACCOUNT column when there is more than one account, and `--account NAME`
+filters it. Its footer shows the override and accounts that cannot launch; JSON rows carry
+`account`, with top-level `override` and `notices`. The picker shows the account too.
+
+With accounts configured, `ccs claude --account NAME ARGS...` or `ccs claude --pool NAME
+ARGS...` selects an account. `--account`, `--pool` and `--force-settings` must be leading options;
+without a selection the same rules as `new` apply to the current folder. The identity check runs
+first. Register the MCP server per account with `ccs mcp install --account NAME` or
+`ccs mcp install --all`.
+
+`ccs doctor` reports each account's login, `configDirectory`, whether its fingerprint is pinned,
+matches and is unique, and whether links are ok, missing or diverged. It checks that per-account
+entries are not symlinks, and reports the global config file, cc MCP registration and bridge owner.
+It also reports the override, credential variables and the caller's `CLAUDE_CONFIG_DIR`, which is
+never passed on in multi-account mode.
+
+MCP `new_session` accepts `account` or `pool`; `resume_session(account=...)` refuses another
+account, and `list_sessions` rows carry `account`. `accounts_status`,
+`set_default_override(target, for_minutes=None, until=None)` and `clear_default_override` expose
+account status and the override. No MCP tool adds accounts or logs in.
+
+This release does not include usage tracking, cooling or statusline ingest, honouring
+`$CLAUDE_CONFIG_DIR` in single-account mode, sharing conversations across accounts, or moving
+sessions between accounts.
+
 ## Files
 
 | Path                                           | What                                                                                             |
@@ -331,6 +470,8 @@ Bash tool) should call `ccs` by absolute path. Hidden short forms exist for typi
 | `~/.local/state/cc/started.json`               | Ids of sessions cc started (what MCP `stop_session` may stop).                                   |
 | `~/.local/state/cc/paused/<key>`               | A keepalive entry's pause flag.                                                                  |
 | `~/.local/state/cc/locks/`                     | Per-session lifecycle locks, so a stop, restart or resume never races another.                   |
+| `~/.config/cc/overrides.toml`                  | The default override (`ccs account use`); written only by cc, mode 0600.                         |
+| `~/.local/state/cc/accounts.json`              | Each account's pinned login fingerprint (a hash), mode 0600.                                     |
 
 ## Troubleshooting: `ccs doctor`
 

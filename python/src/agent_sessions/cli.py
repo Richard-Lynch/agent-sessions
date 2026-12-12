@@ -16,7 +16,7 @@ from typing import Annotated
 
 import typer
 
-from agent_sessions import __version__, core
+from agent_sessions import __version__, account_ops, accounts, core
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 from agent_sessions.mcp_server import server
 
@@ -94,6 +94,20 @@ def _exec(argv: list[str]) -> None:
     """Replace this process with `argv` (tests swap this out)."""
     sys.stdout.flush()
     os.execv(argv[0], argv)
+
+
+def _execve(argv: list[str], env: dict[str, str]) -> None:
+    """Replace this process with `argv` in `env` (an account's; tests swap this out)."""
+    sys.stdout.flush()
+    os.execve(argv[0], argv, env)
+
+
+def _exec_in(argv: list[str], env: dict[str, str] | None) -> None:
+    """`_exec` with no `[accounts]` (unchanged since 0.1), else `_execve` in the account's env."""
+    if env is None:
+        _exec(argv)
+    else:
+        _execve(argv, env)
 
 
 def _complete_session(incomplete: str) -> list[str]:
@@ -183,6 +197,22 @@ def new(  # ruff: ignore[too-many-arguments] one keyword per flag, packed into a
     trust: Annotated[
         bool, typer.Option("--trust/--no-trust", help="Pre-accept workspace trust for DIR.")
     ] = True,
+    account: Annotated[
+        str | None, typer.Option("--account", help="Run on this account ([accounts]).")
+    ] = None,
+    pool: Annotated[
+        str | None, typer.Option("--pool", help="Run on this pool's first usable account.")
+    ] = None,
+    explain: Annotated[
+        bool,
+        typer.Option("--explain", help="Say which account it would use and why; start nothing."),
+    ] = False,
+    force_settings: Annotated[
+        bool,
+        typer.Option(
+            "--force-settings", help="Launch with --settings/--setting-sources anyway (accounts)."
+        ),
+    ] = False,
 ) -> None:
     """Start a background session (`claude --bg --remote-control --name …`), then attach to it.
 
@@ -195,6 +225,19 @@ def new(  # ruff: ignore[too-many-arguments] one keyword per flag, packed into a
         msg = "--perm and --danger cannot be combined; pass one"
         raise typer.BadParameter(msg)
     dir_word, prompt_text, extra = _split_words(dir_word, prompt, ctx.args)
+    if explain:
+        request = core.NewRequest(
+            dir=dir_word,
+            detach=detach,
+            account=account,
+            pool=pool,
+            extra=extra,
+            force_settings=force_settings,
+        )
+        with _reporting():
+            lines = core.explain_new(core.Context.load(), request)
+        typer.echo("\n".join(lines))
+        return
     if not detach and not _has_tty():
         msg = "attaching needs a terminal; pass -d/--detach to start the session without attaching"
         raise typer.BadParameter(msg)
@@ -211,6 +254,9 @@ def new(  # ruff: ignore[too-many-arguments] one keyword per flag, packed into a
         worktree=worktree,
         trust=trust,
         extra=extra,
+        account=account,
+        pool=pool,
+        force_settings=force_settings,
     )
     with _reporting():
         result = core.new_session(core.Context.load(), request)
@@ -221,17 +267,18 @@ def _report_started(result: core.NewResult) -> None:
     """What `new`, `resume` and `adopt` print, then the attach exec unless detached."""
     for note in result.notes:
         typer.echo(note)
+    on = f" on {result.account}" if result.account else ""
     typer.echo(
-        f"{result.outcome}: {result.session.name} ({result.session.id}) in {result.work_dir}"
+        f"{result.outcome}: {result.session.name} ({result.session.id}){on} in {result.work_dir}"
     )
     typer.echo(f"  phone:  {result.link or 'not seen yet; `ccs list` shows RC once it connects'}")
     typer.echo(f"  attach: ccs attach {result.session.name or result.session.id}")
     typer.echo(f"  debug:  {result.debug_log}")
     if result.attach:
-        _exec(result.attach)
+        _exec_in(result.attach, result.attach_env)
 
 
-def _resume(
+def _resume(  # ruff: ignore[too-many-arguments] one keyword per flag
     session: SessionRef,
     *,
     detach: Annotated[bool, typer.Option("--detach", "-d", help="Do not attach.")] = False,
@@ -249,6 +296,10 @@ def _resume(
             help="Approve the session's folder in trusted-dirs and pre-accept workspace trust.",
         ),
     ] = False,
+    account: Annotated[
+        str | None,
+        typer.Option("--account", help="Must be the session's own account (it never moves)."),
+    ] = None,
 ) -> None:
     """Bring a stopped session back under the same id (`claude --bg --resume <uuid>`), then attach.
 
@@ -260,8 +311,14 @@ def _resume(
         raise typer.BadParameter(msg)
     request = core.NewRequest(name=name, detach=detach, permission=perm) if fork else None
     with _reporting():
-        result = core.resume_session(
-            core.Context.load(), session, detach=detach, fork=request, trust=trust
+        context = core.Context.load()
+        # `account` only when given, so the call is 0.1's exactly without accounts.
+        result = (
+            core.resume_session(
+                context, session, detach=detach, fork=request, trust=trust, account=account
+            )
+            if account
+            else core.resume_session(context, session, detach=detach, fork=request, trust=trust)
         )
     _report_started(result)
 
@@ -361,8 +418,8 @@ def _attach(session: SessionRef) -> None:
         msg = "attach needs a terminal (peek and send are not built yet)"
         raise typer.BadParameter(msg)
     with _reporting():
-        argv = core.attach_argv(core.Context.load(), session)
-    _exec(argv)
+        argv, env = core.attach_command(core.Context.load(), session)
+    _exec_in(argv, env)
 
 
 app.command("attach")(_attach)
@@ -448,8 +505,19 @@ def _fzf() -> str | None:
     return shutil.which("fzf")
 
 
-def picker_lines(listing: core.Listing) -> list[str]:
-    """One fzf line per session: name, state, where, repo, then the id (the key) last."""
+def picker_lines(listing: core.Listing, config_dirs: dict[str, str] | None = None) -> list[str]:
+    """One fzf line per session: name, state, where, repo, then the id (the key) last.
+
+    With `config_dirs` (multi-account mode) the account and its `CLAUDE_CONFIG_DIR` come before
+    the id, so the preview runs `claude logs` as the session's own account.
+    """
+    if config_dirs is not None:
+        return [
+            f"{row.session.name or '(unnamed)'}\t{row.session.state.value}\t{row.where}\t"
+            f"{Path(row.session.cwd).name}\t{row.session.account}\t"
+            f"{config_dirs.get(row.session.account, '')}\t{row.session.ref}"
+            for row in listing.rows
+        ]
     return [
         f"{row.session.name or '(unnamed)'}\t{row.session.state.value}\t{row.where}\t"
         f"{Path(row.session.cwd).name}\t{row.session.ref}"
@@ -457,19 +525,36 @@ def picker_lines(listing: core.Listing) -> list[str]:
     ]
 
 
-def run_picker(listing: core.Listing, fzf: str, claude_exe: str) -> tuple[str, str] | None:
+# The multi-account preview: the account's directory in {6} ("" = the home account, unset).
+_ACCOUNT_PREVIEW = (
+    'sh -c \'if [ -n "$1" ]; then CLAUDE_CONFIG_DIR="$1"; export CLAUDE_CONFIG_DIR; '
+    'else unset CLAUDE_CONFIG_DIR; fi; exec "$2" logs "$3"\' sh {6} '
+)
+
+
+def run_picker(
+    listing: core.Listing,
+    fzf: str,
+    claude_exe: str,
+    config_dirs: dict[str, str] | None = None,
+) -> tuple[str, str] | None:
     """The fzf picker over the listing: (key, session ref), or None when cancelled."""
-    lines = picker_lines(listing)
+    lines = picker_lines(listing, config_dirs)
     if not lines:
         return None
+    if config_dirs is None:
+        shape = ["--with-nth=1,2,3,4", f"--preview={claude_exe} logs {{5}}"]
+    else:
+        quoted = "'" + claude_exe.replace("'", "'\\''") + "'"
+        shape = ["--with-nth=1,2,3,4,5", f"--preview={_ACCOUNT_PREVIEW}{quoted} {{7}}"]
     done = subprocess.run(
         [
             fzf,
             "--delimiter=\t",
-            "--with-nth=1,2,3,4",
+            shape[0],
             "--expect=ctrl-x",
             "--header=enter: attach (resume if stopped)   ctrl-x: stop",
-            f"--preview={claude_exe} logs {{5}}",
+            shape[1],
         ],
         input="\n".join(lines),
         capture_output=True,
@@ -483,8 +568,14 @@ def run_picker(listing: core.Listing, fzf: str, claude_exe: str) -> tuple[str, s
     return key.strip() or "enter", chosen.strip().split("\t")[-1]
 
 
+def _config_dirs(ctx: core.Context) -> dict[str, str] | None:
+    if ctx.config.accounts is None:
+        return None
+    return {a.name: accounts.config_dir(a, ctx.paths.home) for a in ctx.config.accounts.accounts}
+
+
 def _picked(ctx: core.Context, listing: core.Listing, fzf: str) -> None:
-    picked = run_picker(listing, fzf, str(ctx.claude.exe))
+    picked = run_picker(listing, fzf, str(ctx.claude.exe), _config_dirs(ctx))
     if picked is None:
         return
     key, ref = picked
@@ -495,7 +586,7 @@ def _picked(ctx: core.Context, listing: core.Listing, fzf: str) -> None:
         typer.echo(f"stopped {stopped.name} ({stopped.id})")
     elif row is not None and row.session.live and row.session.background:
         with _reporting():
-            _exec(core.attach_argv(ctx, ref))
+            _exec_in(*core.attach_command(ctx, ref))
     else:
         with _reporting():
             _report_started(core.resume_session(ctx, ref, detach=False))
@@ -508,6 +599,9 @@ def _list(
         bool, typer.Option("--json", help="JSON: sessions and source statuses.")
     ] = False,
     include_all: Annotated[bool, typer.Option("--all", help="Include stopped sessions.")] = False,
+    account: Annotated[
+        str, typer.Option("--account", help="Only this account's sessions ([accounts]).")
+    ] = "",
 ) -> None:
     """Every session `claude agents --json` knows, with cc's normalised STATE and RC.
 
@@ -515,7 +609,7 @@ def _list(
     """
     with _reporting():
         context = core.Context.load()
-        listing = core.list_sessions(context, include_all=include_all)
+        listing = core.list_sessions(context, include_all=include_all, account=account)
     fzf = _fzf()
     if as_json:
         typer.echo(json.dumps(listing.as_dict(), indent=2))
@@ -523,6 +617,8 @@ def _list(
         for name, status in listing.sources.items():
             if status != "ok":
                 typer.echo(f"({name}) {status}")
+        for notice in listing.notices:
+            typer.echo(notice)
         _picked(context, listing, fzf)
         return
     else:
@@ -541,10 +637,19 @@ app.command("ls", hidden=True)(_list)
     add_help_option=False,
 )
 def claude_passthrough(ctx: typer.Context) -> None:
-    """Run `claude ARGS…` unchanged (exec)."""
+    """Run `claude ARGS…` unchanged (exec).
+
+    With `[accounts]`, a leading `--account NAME` or `--pool NAME` picks the account (else the
+    same rules as `new`, for this folder), and the identity check runs first.
+    """
     with _reporting():
-        argv = core.Context.load().claude.passthrough_argv(tuple(ctx.args))
-    _exec(argv)
+        context = core.Context.load()
+        if not context.multi:
+            argv = context.claude.passthrough_argv(tuple(ctx.args))
+            _exec(argv)
+            return
+        argv, env = core.passthrough_command(context, list(ctx.args), Path.cwd())
+    _execve(argv, env)
 
 
 @app.command(name="peek")
@@ -627,11 +732,122 @@ def mcp(ctx: typer.Context) -> None:
 
 
 @mcp_app.command("install")
-def mcp_install() -> None:
+def mcp_install(
+    *,
+    account: Annotated[
+        str, typer.Option("--account", help="Register on this account ([accounts]).")
+    ] = "",
+    all_accounts: Annotated[bool, typer.Option("--all", help="Register on every account.")] = False,
+) -> None:
     """Register this server with claude: `claude mcp add -s user cc -- <abs path>/ccs mcp`."""
     with _reporting():
-        command = core.mcp_install(core.Context.load())
+        command = core.mcp_install(core.Context.load(), account=account, all_accounts=all_accounts)
     typer.echo(" ".join(command))
+
+
+account_app = typer.Typer(
+    name="account",
+    help="Several Claude subscription accounts: add, log in, check, list, the default override.",
+    no_args_is_help=True,
+)
+app.add_typer(account_app, name="account")
+
+
+def _account_ls(
+    *, as_json: Annotated[bool, typer.Option("--json", help="JSON (no identity fields).")] = False
+) -> None:
+    """Every account: login, fingerprint, live sessions, and the default override."""
+    with _reporting():
+        report = account_ops.account_list(core.Context.load())
+    if as_json:
+        typer.echo(json.dumps(report.as_dict(), indent=2))
+    else:
+        typer.echo(account_ops.format_accounts(report))
+
+
+account_app.command("ls")(_account_ls)
+account_app.command("list", hidden=True)(_account_ls)
+
+
+@account_app.command("add")
+def account_add(
+    name: Annotated[str, typer.Argument(metavar="NAME")],
+    *,
+    config_dir: Annotated[
+        str, typer.Option("--config-dir", help="The account's directory, e.g. ~/.claude-sub2.")
+    ],
+) -> None:
+    """Create an account's directory (0700) and its links to ~/.claude's configuration."""
+    with _reporting():
+        lines = account_ops.account_add(core.Context.load(), name, config_dir)
+    typer.echo("\n".join(lines))
+
+
+@account_app.command("login")
+def account_login(name: Annotated[str, typer.Argument(metavar="NAME")]) -> None:
+    """Run Claude's own login (`claude auth login --claudeai`) as NAME, then pin the login."""
+    if not _has_tty():
+        msg = "logging in needs a terminal"
+        raise typer.BadParameter(msg)
+    with _reporting():
+        report = account_ops.account_login(core.Context.load(), name)
+    _print_status(report)
+
+
+@account_app.command("status")
+def account_status(
+    name: Annotated[str, typer.Argument(metavar="NAME")],
+    *,
+    repin: Annotated[
+        bool, typer.Option("--repin", help="Pin the current login (after a deliberate re-login).")
+    ] = False,
+) -> None:
+    """Check one account's login, directory and fingerprint; the first check pins the login."""
+    with _reporting():
+        report = account_ops.account_status(core.Context.load(), name, repin=repin)
+    _print_status(report)
+
+
+def _print_status(report: account_ops.StatusReport) -> None:
+    typer.echo(f"{report.name}:")
+    for line in report.lines:
+        typer.echo(f"   {line}")
+    for problem in report.problems:
+        typer.echo(f"!! {problem}")
+    if report.problems:
+        raise typer.Exit(EXIT_PROBLEMS)
+
+
+@account_app.command("relink")
+def account_relink(name: Annotated[str, typer.Argument(metavar="NAME")]) -> None:
+    """Recreate an account's missing configuration links (never replaces a plain file)."""
+    with _reporting():
+        lines = account_ops.account_relink(core.Context.load(), name)
+    typer.echo("\n".join(lines))
+
+
+@account_app.command("use")
+def account_use(
+    target: Annotated[str | None, typer.Argument(metavar="[ACCOUNT|POOL]")] = None,
+    *,
+    for_: Annotated[
+        str | None, typer.Option("--for", help="For a while: 5h, 90m, 1h30m, 2d.")
+    ] = None,
+    until: Annotated[
+        str | None, typer.Option("--until", help="Until HH:MM (next one) or an ISO date-time.")
+    ] = None,
+    clear: Annotated[bool, typer.Option("--clear", help="Remove the override.")] = False,
+) -> None:
+    """New sessions go to ACCOUNT (or POOL) for a while, then back to the usual rules.
+
+    It outranks a repo's .cc.toml but never `--account`, and never moves a running session.
+    Without --for or --until it lasts until `--clear`. With no argument it shows the override.
+    """
+    with _reporting():
+        _, line = account_ops.account_use(
+            core.Context.load(), target, for_=for_, until=until, clear=clear
+        )
+    typer.echo(line)
 
 
 # Every command name, hidden aliases included (a test keeps this equal to what is registered).
@@ -656,6 +872,7 @@ COMMANDS = frozenset(
         "restart",
         "keep",
         "supervise",
+        "account",
     }
 )
 
