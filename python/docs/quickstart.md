@@ -10,7 +10,7 @@ so it also appears in the Claude app on your phone.
 - macOS. It is the only platform `ccs` is tested on.
 - Claude Code **2.1.311** or later (`claude --version`), signed in.
 - Python 3.13+ and [uv](https://docs.astral.sh/uv/).
-- Optional: [fzf](https://github.com/junegunn/fzf), which makes `ccs list` an interactive picker.
+- Optional: [fzf](https://github.com/junegunn/fzf) 0.42 or newer, which makes `ccs list` an interactive picker.
 
 ## Install
 

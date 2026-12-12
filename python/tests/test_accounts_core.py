@@ -725,7 +725,8 @@ def test_picker_lines_carry_the_account(multi: core.Context, fake_claude: FakeCl
     listing = core.list_sessions(multi)
     header, line = picker.lines(listing)[:2]
     assert "ACCOUNT" in header
-    drawn, ref, card = line.split("\t")
+    drawn, ref, card, shows = line.split("\t")
+    assert shows == picker.SCREEN
     assert "sub2" in drawn
     assert ref == ID
     assert "account  sub2" in card.split(picker.CARD_SEP)

@@ -6,6 +6,7 @@
 
 import json
 import os
+import shlex
 import shutil
 import sys
 from collections.abc import Generator
@@ -17,6 +18,7 @@ from typing import Annotated
 import typer
 
 from agent_sessions import __version__, account_ops, core, picker
+from agent_sessions.claude.state import TRANSCRIPT_KIND
 from agent_sessions.config import PickerConfig
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 from agent_sessions.mcp_server import server
@@ -363,7 +365,7 @@ def _resume(  # ruff: ignore[too-many-arguments] one keyword per flag
     if not detach and not _has_tty():
         msg = "attaching needs a terminal; pass -d/--detach"
         raise typer.BadParameter(msg)
-    session = _pick_session(session, stopped=True)
+    session = _pick_session(session, "resume it", stopped=True)
     request = core.NewRequest(name=name, detach=detach, permission=perm) if fork else None
     with _reporting():
         context = core.Context.load()
@@ -475,7 +477,7 @@ def _attach(session: LiveSession = None) -> None:
     if not _has_tty():
         msg = "attach needs a terminal (`ccs peek` shows the screen without one)"
         raise typer.BadParameter(msg)
-    session = _pick_session(session)
+    session = _pick_session(session, "attach")
     with _reporting():
         argv, env = core.attach_command(core.Context.load(), session)
     _exec_in(argv, env)
@@ -494,7 +496,7 @@ def stop(
     ] = False,
 ) -> None:
     """Stop a background session (`claude stop <id>`); its conversation is kept."""
-    session = _pick_session(session)
+    session = _pick_session(session, "stop it")
     with _reporting():
         stopped = core.stop_session(core.Context.load(), session, force=force)
     typer.echo(f"stopped {stopped.name} ({stopped.id})")
@@ -506,7 +508,7 @@ def heal(session: LiveSession = None) -> None:
 
     Reports healed only on a fresh heartbeat; otherwise "cannot verify" and exit 3.
     """
-    session = _pick_session(session)
+    session = _pick_session(session, "heal it")
     with _reporting():
         result = core.heal_session(core.Context.load(), session)
     typer.echo(
@@ -525,7 +527,7 @@ def restart(
     ] = False,
 ) -> None:
     """`claude respawn <id>`: same conversation, current binary, Remote Control reconnects."""
-    session = _pick_session(session)
+    session = _pick_session(session, "restart it")
     with _reporting():
         result = core.restart_session(core.Context.load(), session, force=force, fresh=fresh)
     if isinstance(result, core.NewResult):
@@ -573,8 +575,8 @@ def _fzf() -> str | None:
 
 
 def _ccs_command() -> str:
-    """How the picker's preview runs ccs again: the one on PATH, else this very script."""
-    return shutil.which("ccs") or sys.argv[0]
+    """The shell command for this very ccs (its interpreter), never another `ccs` on PATH."""
+    return shlex.join([sys.executable, "-m", "agent_sessions"])
 
 
 def picker_lines(listing: core.Listing, config_dirs: dict[str, str] | None = None) -> list[str]:
@@ -596,7 +598,8 @@ def run_picker(
 
 
 def _picked(ctx: core.Context, listing: core.Listing, fzf: str) -> None:
-    picked = picker.run(listing, fzf, ctx.config.picker, ccs=_ccs_command())
+    with _reporting():
+        picked = picker.run(listing, fzf, ctx.config.picker, ccs=_ccs_command())
     if picked is None:
         return
     row = next((r for r in listing.rows if r.session.ref == picked.ref), None)
@@ -612,10 +615,19 @@ def _picked(ctx: core.Context, listing: core.Listing, fzf: str) -> None:
             _report_started(core.resume_session(ctx, picked.ref, detach=False))
 
 
-def _pick_session(session: str | None, *, stopped: bool = False) -> str:
-    """`session`, or (left out) one picked from the live (`stopped`: stopped) background ones.
+def _pickable(row: core.Row, *, stopped: bool) -> bool:
+    """A live background session, or (`stopped`) one `resume` takes: stopped, or a transcript."""
+    s = row.session
+    if stopped:
+        return not s.live and (s.background or s.kind == TRANSCRIPT_KIND)
+    return s.background and s.live
 
-    Picking needs a terminal and fzf; without them a missing session is a usage error.
+
+def _pick_session(session: str | None, action: str, *, stopped: bool = False) -> str:
+    """`session`, or (left out) one picked from the live (`stopped`: resumable) sessions.
+
+    Picking needs a terminal and fzf; without them a missing session is a usage error. `action`
+    is what enter does, for the picker's header. Every stopped session is offered, however old.
     """
     if session:
         return session
@@ -625,16 +637,22 @@ def _pick_session(session: str | None, *, stopped: bool = False) -> str:
         raise typer.BadParameter(msg, param_hint="SESSION")
     with _reporting():
         context = core.Context.load()
-        listing = core.list_sessions(context, include_all=stopped)
-    rows = tuple(
-        row for row in listing.rows if row.session.background and row.session.live != stopped
-    )
+        listing = core.list_sessions(context, include_all=stopped, every_age=stopped)
+    for name, status in listing.sources.items():
+        if status != "ok":  # what could not be read may hold the session wanted
+            typer.echo(f"({name}) {status}", err=True)
+    rows = tuple(row for row in listing.rows if _pickable(row, stopped=stopped))
     if not rows:
-        typer.echo(f"no {'stopped' if stopped else 'live'} background session to pick", err=True)
+        typer.echo(f"no {'stopped' if stopped else 'live'} session to pick", err=True)
         raise typer.Exit(EXIT_ERROR)
-    picked = picker.run(
-        replace(listing, rows=rows), fzf, context.config.picker, ccs=_ccs_command(), stop_key=False
-    )
+    with _reporting():
+        picked = picker.run(
+            replace(listing, rows=rows),
+            fzf,
+            context.config.picker,
+            ccs=_ccs_command(),
+            action=action,
+        )
     if picked is None:
         raise typer.Exit(EXIT_ERROR)
     return picked.ref
@@ -644,10 +662,14 @@ def _pick_session(session: str | None, *, stopped: bool = False) -> str:
 def preview_command(
     ref: Annotated[str, typer.Argument()],
     card: Annotated[str, typer.Argument()] = "",
+    shows: Annotated[str, typer.Argument()] = picker.SCREEN,
     *,
     rows: Annotated[int, typer.Option(envvar="FZF_PREVIEW_LINES")] = 40,
 ) -> None:
     """The picker's preview pane (fzf runs it): the session's screen, else its card."""
+    if shows != picker.SCREEN:  # not a live background session: no need to ask claude
+        typer.echo("\n".join(card.split(picker.CARD_SEP)))
+        return
     try:
         context = core.Context.load()
     except CcError:
@@ -730,7 +752,7 @@ def peek_command(
     as_json: Annotated[bool, typer.Option("--json", help="Rows plus the parsed view.")] = False,
 ) -> None:
     """The session's screen without attaching: `claude logs`, rendered."""
-    session = _pick_session(session)
+    session = _pick_session(session, "show its screen")
     with _reporting():
         result = core.peek(core.Context.load(), session, lines=lines)
     if raw:
@@ -764,7 +786,9 @@ def send(
     Idle and busy sessions take it (claude queues mid-turn input); waiting, shell-mode, stopped
     and unknown ones are refused with the reason. Exit 3 means typed but not confirmed.
     """
-    session = _pick_session(session)
+    session = _pick_session(session, "send it the message")
+    if message is None and _has_tty():  # nothing piped in: ask rather than wait silently
+        message = typer.prompt("message")
     text = message if message is not None else sys.stdin.read()
     if not text.strip():
         msg = "nothing to send (pass MSG or pipe it in)"

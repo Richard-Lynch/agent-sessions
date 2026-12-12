@@ -14,7 +14,7 @@ from pathlib import Path
 
 from agent_sessions import core
 from agent_sessions.claude.process import clean_env
-from agent_sessions.claude.state import State
+from agent_sessions.claude.state import TRANSCRIPT_KIND, State
 from agent_sessions.config import PickerConfig
 from agent_sessions.registry import NO_PLACEMENT
 
@@ -22,6 +22,12 @@ from agent_sessions.registry import NO_PLACEMENT
 AMBIENT_FZF = ("FZF_DEFAULT_OPTS", "FZF_DEFAULT_OPTS_FILE", "FZF_DEFAULT_COMMAND")
 # The card's lines travel in one hidden field, joined by this (a control character no name has).
 CARD_SEP = "\x1f"
+# The last hidden field: what the preview shows for the row.
+SCREEN = "screen"
+CARD = "card"
+# fzf exits 1 when nothing matched and 130 when cancelled; anything else is fzf failing.
+FZF_NOTHING_PICKED = frozenset({1, 130})
+FZF_MINIMUM = "0.42"  # --info=inline-right
 # The card lines whose values make the preview's title, above a live screen.
 TITLE_LABELS = ("state ", "where ", "account ")
 NAME_WIDTH = 28
@@ -93,8 +99,12 @@ def _cells(row: core.Row, *, account: bool, now: float) -> list[tuple[str, str]]
     return cells
 
 
-def card(row: core.Row) -> list[str]:
-    """The preview for a session whose screen cannot be shown: what it is and what enter does."""
+def card(row: core.Row, action: str | None = None) -> list[str]:
+    """The preview for a session whose screen cannot be shown: what it is and what enter does.
+
+    `action` is what enter does when the picker answers a command (`stop it`, `peek`…); without
+    it, enter attaches or resumes, as in `ccs list`.
+    """
     s = row.session
     lines = [
         f"{s.name or '(unnamed)'}",
@@ -107,9 +117,11 @@ def card(row: core.Row) -> list[str]:
     if row.last:
         lines.extend(["", f"last prompt: {row.last}"])
     lines.append("")
-    if s.background and s.live:
+    if action is not None:
+        lines.append(f"enter: {action}")
+    elif s.background and s.live:
         lines.append("enter: attach (Ctrl+Z returns)")
-    elif s.background:
+    elif s.background or s.kind == TRANSCRIPT_KIND:
         lines.append("enter: resume it, then attach")
     else:
         where = short_where(row.where) or "an unknown place"
@@ -117,29 +129,46 @@ def card(row: core.Row) -> list[str]:
     return lines
 
 
-def lines(listing: core.Listing, now: float | None = None) -> list[str]:
-    """The column header, then one fzf line per row: the drawn row, its ref, its card."""
+def lines(listing: core.Listing, now: float | None = None, action: str | None = None) -> list[str]:
+    """The column header, then one fzf line per row: drawn row, ref, card, and what to preview.
+
+    The last field is `screen` for a live background session (the preview shows its screen) and
+    `card` for any other (the preview shows the card without asking claude).
+    """
     now = time.time() if now is None else now
     account = listing.account_column
-    titles = ["NAME", "x STATE", *(["ACCOUNT"] if account else []), "REPO", "WHERE", "AGE"]
+    titles = [
+        "NAME",
+        "x STATE",
+        *(["ACCOUNT"] if account else []),
+        "REPO",
+        "WHERE",
+        "AGE",
+    ]
     table = [_cells(row, account=account, now=now) for row in listing.rows]
     widths = [
-        max(len(title), *(len(cells[i][0]) for cells in table)) for i, title in enumerate(titles)
+        max([len(title), *(len(cells[i][0]) for cells in table)]) for i, title in enumerate(titles)
     ]
     header = "  ".join(
         title.removeprefix("x ").ljust(widths[i]) for i, title in enumerate(titles)
     ).rstrip()
-    out = [f"{_DIM}{header}{_RESET}\t\t"]
+    out = [f"{_DIM}{header}{_RESET}\t\t\t"]
     for row, cells in zip(listing.rows, table, strict=True):
         drawn = "  ".join(
             shown + " " * (widths[i] - len(plain)) for i, (plain, shown) in enumerate(cells)
         ).rstrip()
-        out.append(f"{drawn}\t{row.session.ref}\t{CARD_SEP.join(card(row))}")
+        shows = SCREEN if row.session.background and row.session.live else CARD
+        out.append(f"{drawn}\t{row.session.ref}\t{CARD_SEP.join(card(row, action))}\t{shows}")
     return out
 
 
 def fzf_argv(
-    fzf: str, settings: PickerConfig, *, preview: str | None, header: str, keys: tuple[str, ...]
+    fzf: str,
+    settings: PickerConfig,
+    *,
+    preview: str | None,
+    header: str,
+    keys: tuple[str, ...],
 ) -> list[str]:
     """The arguments to fzf: cc's look first, then `[picker]` (its `options` last, so they win)."""
     argv = [
@@ -180,32 +209,42 @@ def run(
     settings: PickerConfig,
     *,
     ccs: str,
-    stop_key: bool = True,
+    action: str | None = None,
 ) -> Pick | None:
-    """Pick one row; `None` when cancelled. `ccs` is the command the preview runs (`_preview`)."""
+    """Pick one row; `None` when cancelled.
+
+    `ccs` is the shell command that runs this ccs (the preview calls its `_preview`). Without
+    `action` this is `ccs list`'s picker (enter attaches or resumes, ctrl-x stops); with it, the
+    picker answers a command's left-out session and enter does `action`.
+
+    Raises:
+        CcError: fzf itself failed (too old for these options, or a bad `[picker]` setting).
+    """
     if not listing.rows:
         return None
-    header = "enter: attach (resume if stopped)   ctrl-/: preview"
-    if stop_key:
-        header += "   ctrl-x: stop"
-    preview = f"{shlex.quote(ccs)} _preview {{2}} {{3}}"
+    stop_key = action is None
+    header = "enter: attach (resume if stopped)   ctrl-x: stop" if stop_key else f"enter: {action}"
     done = subprocess.run(
         fzf_argv(
             fzf,
             settings,
-            preview=preview,
-            header=header,
+            preview=f"{ccs} _preview -- {{2}} {{3}} {{4}}",
+            header=f"{header}   ctrl-/: preview",
             keys=("ctrl-x",) if stop_key else (),
         ),
-        input="\n".join(lines(listing)),
+        input="\n".join(lines(listing, action=action)),
         capture_output=True,
         text=True,
         timeout=3600,
         check=False,
         env=fzf_env(),
     )
-    if done.returncode != 0 or not done.stdout.strip():
+    if done.returncode in FZF_NOTHING_PICKED:
         return None
+    if done.returncode != 0:
+        detail = " ".join(done.stderr.split()[:40]) or "no message"
+        msg = f"fzf failed (exit {done.returncode}; cc needs fzf {FZF_MINIMUM}+): {detail}"
+        raise core.CcError(msg)
     # With --expect, fzf prints the key pressed (empty for enter) on a line of its own first.
     key, _, chosen = done.stdout.partition("\n") if stop_key else ("", "", done.stdout)
     _, _, after = chosen.strip("\n").partition("\t")
@@ -214,7 +253,7 @@ def run(
 
 
 def preview(ctx: core.Context, ref: str, card_field: str, rows: int) -> list[str]:
-    """What the preview pane shows: the live screen of a background session, else its card.
+    """A live background session's screen in the preview pane (else its card).
 
     The screen is `ccs peek`'s render, its blank rows dropped and its bottom `rows` kept, under
     a one-line title.

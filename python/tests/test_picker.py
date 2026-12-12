@@ -152,6 +152,11 @@ def test_preview_command(fake_claude: FakeClaude) -> None:
     result = runner.invoke(cli.app, ["_preview", "deadbeef", f"gone{picker.CARD_SEP}x"])
     assert result.exit_code == 0, result.output
     assert result.output == "gone\nx\n"
+    # A row that is not a live background session: its card, without asking claude.
+    calls = len(fake_claude.argvs())
+    card = runner.invoke(cli.app, ["_preview", "--", "-odd", f"gone{picker.CARD_SEP}y", "card"])
+    assert card.output == "gone\ny\n"
+    assert len(fake_claude.argvs()) == calls
 
 
 # --- a session argument left out ------------------------------------------------------------------
@@ -167,6 +172,7 @@ def test_a_left_out_session_is_picked(fake_claude: FakeClaude, tty: None) -> Non
     assert result.output.strip().startswith("--")  # demo's status line
     argv = fzf_argv(fake_claude)
     assert not any(a.startswith("--expect") for a in argv)  # no ctrl-x stop here
+    assert "--header=enter: show its screen   ctrl-/: preview" in argv
     # Only live background sessions are offered.
     refs = [line.split("\t")[1] for line in fake_claude.tools.fzf_input().splitlines()[1:]]
     assert set(refs) == {"0a0a0a0a", "0b0b0b0b", "0c0c0c0c", "0d0d0d0d", "0e0e0e0e"}
@@ -186,7 +192,7 @@ def test_resume_picks_among_stopped_sessions(
     }
     fake_claude.agents(fixture_json("agents_live.json"))
     fake_claude.agents([*fixture_json("agents_live.json")[1:], stopped], include_all=True)
-    write_config("[list]\nshow_stopped_days = 100000\n")
+    # No `show_stopped_days` raise: the resume picker offers stopped sessions however old.
     result = runner.invoke(cli.app, ["resume", "-d"])
     assert result.exit_code == 1  # cancelled in fzf
     refs = [line.split("\t")[1] for line in fake_claude.tools.fzf_input().splitlines()[1:]]
@@ -205,7 +211,7 @@ def test_nothing_to_pick(fake_claude: FakeClaude, tty: None) -> None:
     fake_claude.agents([])
     result = runner.invoke(cli.app, ["heal"])
     assert result.exit_code == 1
-    assert "no live background session to pick" in result.output
+    assert "no live session to pick" in result.output
 
 
 def test_the_0_2_picker_names_still_work(ctx: core.Context, fake_claude: FakeClaude) -> None:
@@ -217,3 +223,43 @@ def test_the_0_2_picker_names_still_work(ctx: core.Context, fake_claude: FakeCla
     picked = cli.run_picker(listing, str(fake_claude.bin_dir / "fzf"), "claude")
     assert picked == ("ctrl-x", listing.rows[0].session.ref)
     assert cli.run_picker(core.Listing(rows=()), "fzf", "claude") is None
+    assert cli.picker_lines(core.Listing(rows=())) == []
+
+
+def test_fzf_failing_is_reported(fake_claude: FakeClaude, tty: None) -> None:
+    del tty
+    fake_claude.agents(fixture_json("agents_live.json"))
+    (fake_claude.tools.root / "fzf_fail.txt").write_text("unknown option: --info=inline-right\n")
+    listed = runner.invoke(cli.app, ["list"])
+    assert listed.exit_code == 1
+    assert "fzf failed (exit 2; cc needs fzf 0.42+): unknown option" in listed.output
+    picked = runner.invoke(cli.app, ["stop"])
+    assert picked.exit_code == 1
+    assert "fzf failed" in picked.output
+
+
+def test_send_asks_for_the_message_on_a_terminal(
+    fake_claude: FakeClaude, tty: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del tty
+    sent: list[tuple[str, str]] = []
+
+    def send(_ctx: core.Context, ref: str, request: core.SendRequest) -> core.SendResult:
+        sent.append((ref, request.text))
+        msg = "stop here"
+        raise core.CcError(msg)
+
+    monkeypatch.setattr(core, "send_message", send)
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.tools.fzf_picks("", f"demo  idle\t{ID}\tdemo")
+    result = runner.invoke(cli.app, ["send"], input="run the tests\n")
+    assert "message:" in result.output
+    assert sent == [(ID, "run the tests")]
+
+
+def test_the_card_says_what_enter_does_for_a_command(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    row = core.list_sessions(ctx).rows[0]
+    assert picker.card(row, "stop it")[-1] == "enter: stop it"

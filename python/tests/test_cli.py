@@ -579,7 +579,7 @@ def test_picker_attaches_on_enter(
     assert first.split("\t")[1] == "0c0c0c0c"
     argv = (fake_claude.tools.root / "fzf_argv.txt").read_text().splitlines()
     assert "--expect=ctrl-x" in argv
-    assert any(a.startswith("--preview=") and a.endswith(" _preview {2} {3}") for a in argv)
+    assert any(a.startswith("--preview=") and a.endswith(" _preview -- {2} {3} {4}") for a in argv)
 
 
 def test_picker_stops_on_ctrl_x_and_cancel_does_nothing(

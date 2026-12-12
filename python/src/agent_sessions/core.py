@@ -279,14 +279,20 @@ def _recent_enough(session: Session, now: float, days: int) -> bool:
 
 
 def list_sessions(
-    ctx: Context, *, include_all: bool = False, now: float | None = None, account: str = ""
+    ctx: Context,
+    *,
+    include_all: bool = False,
+    now: float | None = None,
+    account: str = "",
+    every_age: bool = False,
 ) -> Listing:
     """Spec §4.5: every session, sorted waiting → busy → idle → failed → stopped, then by recency.
 
     An unreadable source is reported in `sources` and the listing is empty; the CLI shows the
     reason, never a bare empty table. In multi-account mode each row carries its account, and the
     active default override and every account that cannot launch are reported too; `account`
-    shows one account's sessions only.
+    shows one account's sessions only. `every_age` keeps stopped sessions older than
+    `[list] show_stopped_days` (the `resume` picker offers everything `resume` takes).
     """
     now = time.time() if now is None else now
     if account:
@@ -309,7 +315,7 @@ def list_sessions(
             multi=ctx.multi,
         )
         for s in sorted(reg.sessions, key=sort_key)
-        if _recent_enough(s, now, days) and (not account or s.account == account)
+        if (every_age or _recent_enough(s, now, days)) and (not account or s.account == account)
     )
     if not ctx.multi:
         return Listing(rows=rows, sources=reg.sources)

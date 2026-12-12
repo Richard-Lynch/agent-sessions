@@ -10,8 +10,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [Sem
 ### Added
 
 - A SESSION argument left out of `attach`, `stop`, `peek`, `send`, `heal`, `restart` or `resume`
-  opens the picker for it on a terminal with fzf (`resume` offers stopped sessions, the others
-  live ones). Without a terminal or fzf it is a usage error, as before.
+  opens the picker for it on a terminal with fzf. `resume` offers every stopped session and
+  transcript, however old; the others offer live background sessions. The header says what enter
+  does. Without a terminal or fzf it is a usage error, as before. `ccs send` on a terminal with no
+  MSG asks for the message instead of waiting on stdin.
 - `[picker]` in `config.toml`: `height`, `preview`, `preview_window` and `options` (extra fzf
   options, shell-quoted, applied last).
 - Completion per command, with descriptions: live sessions for `attach` and the like, stopped
@@ -30,6 +32,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [Sem
   draw, and failed for sessions outside cc.
 - fzf runs with cc's own options and `[picker]` only: `FZF_DEFAULT_OPTS`,
   `FZF_DEFAULT_OPTS_FILE` and `FZF_DEFAULT_COMMAND` are removed from its environment.
+- The picker needs fzf 0.42 or newer. When fzf fails (an older fzf, a bad `[picker]` option) cc
+  prints its error and exits 1, instead of quietly doing nothing. The preview runs the same ccs as
+  the picker (`python -m agent_sessions`), never another `ccs` on PATH.
 
 ## [0.2.1] - 2026-12-12
 

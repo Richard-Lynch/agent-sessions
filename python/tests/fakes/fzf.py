@@ -14,6 +14,10 @@ def main(argv: list[str]) -> None:
     # What the shell's fzf defaults reached it as (cc must strip them).
     ambient = environ.get("FZF_DEFAULT_OPTS", "<unset>")
     (root / "fzf_env.txt").write_text(ambient, encoding="utf-8")
+    failure = root / "fzf_fail.txt"
+    if failure.exists():  # fzf refusing its options, as an old fzf does
+        sys.stderr.write(failure.read_text(encoding="utf-8"))
+        sys.exit(2)
     out = root / "fzf_out.txt"
     if not out.exists():
         sys.exit(130)  # cancelled
