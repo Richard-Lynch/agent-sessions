@@ -170,7 +170,8 @@ def stop_session(session: str) -> dict[str, object]:
         who = target.name or target.id
         msg = f"{who} is the keepalive session {entry.key!r}; MCP never stops it"
         raise ToolError(msg)
-    if not core.started_by_cc(ctx.paths, target):
+    home = ctx.config.accounts.home.name if ctx.config.accounts else ""
+    if not core.started_by_cc(ctx.paths, target, home):
         who = target.name or target.id
         msg = f"{who} was not started by cc; MCP only stops sessions cc started"
         raise ToolError(msg)
