@@ -903,12 +903,20 @@ the other <code>FZF_*</code> defaults in your shell are ignored.</p>
 <p>If a source cannot be read (for example a tmux server that does not answer), <code>list</code> says so under
 the table and exits 2, rather than showing a silently short list.</p>
 <h2 id="attach-peek-and-message">Attach, peek and message</h2>
-<div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>attach<span class="w"> </span>SESSION<span class="w">                  </span><span class="c1"># claude attach; Ctrl+Z detaches, the session keeps running</span>
+<div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>attach<span class="w"> </span>SESSION<span class="w">                  </span><span class="c1"># claude attach; Ctrl+Z detaches to the agents view</span>
 ccs<span class="w"> </span>peek<span class="w"> </span>SESSION<span class="w">                    </span><span class="c1"># the screen, rendered, without attaching</span>
 ccs<span class="w"> </span>peek<span class="w"> </span>SESSION<span class="w"> </span>-n<span class="w"> </span><span class="m">80</span><span class="w"> </span>--json<span class="w">       </span><span class="c1"># more rows, plus what the parser recognised</span>
 ccs<span class="w"> </span>send<span class="w"> </span>SESSION<span class="w"> </span><span class="s2">"message"</span><span class="w">          </span><span class="c1"># or pipe the text on stdin</span>
 ccs<span class="w"> </span>rename<span class="w"> </span>SESSION<span class="w"> </span>NEW
 </code></pre></div>
+<p><strong>The agents view.</strong> When ccs attached you (<code>ccs attach</code>, <code>ccs</code>, <code>ccs new</code>, <code>ccs resume</code>, or
+enter in the picker), Claude's <strong>Ctrl+Z</strong> detach doesn't drop you at the shell: it lands on ccs's
+own view of every session, with the cursor on the one you just left. There, <strong>enter</strong> attaches
+the selected session (resuming a stopped one), <strong>ctrl-x</strong> stops it, and <strong>esc</strong> goes back to the
+shell. The session you left keeps running, Remote Control included. ccs runs <code>claude attach</code> as a
+child to make this work. With <code>[attach] view = false</code>, or without fzf, ccs hands the terminal to
+<code>claude attach</code> and Ctrl+Z returns to the shell, as before. Claude's own agents view (<code>←</code> in a
+session) is unchanged.</p>
 <p><code>peek</code> options: <code>-n</code>, <code>--lines</code> (rows from the bottom, default 40), <code>--raw</code> (the bytes
 <code>claude logs</code> printed), <code>--json</code>.</p>
 <p><code>send</code> attaches privately, waits for a prompt it recognises, requires the input box to be
@@ -1034,6 +1042,10 @@ does not know, or a value of the wrong type, is an error rather than silently ig
 <span class="n">preview</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span><span class="w">                </span><span class="c1"># the preview pane</span>
 <span class="n">preview_window</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"right,60%,border-left"</span><span class="w">   </span><span class="c1"># fzf --preview-window, e.g. "down,50%"</span>
 <span class="n">options</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">""</span><span class="w">                  </span><span class="c1"># more fzf options, shell-quoted; they come last, so they win</span>
+
+<span class="k">[attach]</span>
+<span class="n">view</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span><span class="w">                   </span><span class="c1"># Ctrl+Z from a session ccs attached lands on the agents view</span>
+<span class="w">                              </span><span class="c1"># (needs fzf); false: back to the shell, as before 0.4</span>
 
 <span class="k">[logs]</span>
 <span class="n">dir</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"~/.local/state/cc/logs"</span><span class="w">   </span><span class="c1"># per-session debug files and the supervisor's log</span>
