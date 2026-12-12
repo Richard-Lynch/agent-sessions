@@ -311,6 +311,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#030-2026-12-12" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        0.3.0 (2026-12-12)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#020-2026-12-12" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -418,6 +429,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#030-2026-12-12" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        0.3.0 (2026-12-12)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#020-2026-12-12" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -473,6 +495,15 @@
 <h1 id="release-notes">Release notes</h1>
 <p>The plain-language version. The <a href="https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md">CHANGELOG</a>
 has every detail and is what each GitHub release is built from.</p>
+<h2 id="030-2026-12-12">0.3.0 (2026-12-12)</h2>
+<p><strong>A tidier picker.</strong> <code>ccs list</code>'s picker has aligned columns under a header, short state and
+place words (<code>● idle</code>, <code>bg</code>, <code>vscode</code>) and a preview that shows a live session's screen properly,
+or a short card for any other session instead of an error. It no longer follows your shell's
+<code>FZF_DEFAULT_OPTS</code>; change its look in the new <code>[picker]</code> section of <code>config.toml</code>.</p>
+<p><strong>Pick instead of typing.</strong> Leave the session out of <code>peek</code>, <code>attach</code>, <code>stop</code>, <code>send</code>, <code>heal</code>,
+<code>restart</code> or <code>resume</code> and the picker opens for it. Completion now offers only the sessions a
+command can act on (stopped ones for <code>resume</code>), with their state, account and repo, and completes
+account, pool and keepalive names too.</p>
 <h2 id="020-2026-12-12">0.2.0 (2026-12-12)</h2>
 <p><strong>Several subscriptions.</strong> Configure isolated Claude accounts, select one for a new session or
 use a pool, repo rule or temporary default. Configuration can be linked from <code>~/.claude</code>, while

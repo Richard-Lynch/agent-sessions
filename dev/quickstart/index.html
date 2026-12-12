@@ -524,7 +524,7 @@ so it also appears in the Claude app on your phone.</p>
 <li>macOS. It is the only platform <code>ccs</code> is tested on.</li>
 <li>Claude Code <strong>2.1.311</strong> or later (<code>claude --version</code>), signed in.</li>
 <li>Python 3.13+ and <a href="https://docs.astral.sh/uv/">uv</a>.</li>
-<li>Optional: <a href="https://github.com/junegunn/fzf">fzf</a>, which makes <code>ccs list</code> an interactive picker.</li>
+<li>Optional: <a href="https://github.com/junegunn/fzf">fzf</a> 0.42 or newer, which makes <code>ccs list</code> an interactive picker.</li>
 </ul>
 <h2 id="install">Install</h2>
 <div class="highlight"><pre><span></span><code>uv<span class="w"> </span>tool<span class="w"> </span>install<span class="w"> </span>code-is-magic-agent-sessions
@@ -532,7 +532,7 @@ ccs<span class="w"> </span>--version
 ccs<span class="w"> </span>doctor<span class="w">          </span><span class="c1"># versions, the daemon, every source cc reads; problems are marked `!!`</span>
 </code></pre></div>
 <p>Optional extras:</p>
-<div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>--install-completion<span class="w">   </span><span class="c1"># shell completion, including live session names</span>
+<div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>--install-completion<span class="w">   </span><span class="c1"># shell completion: session, account and pool names</span>
 ccs<span class="w"> </span>mcp<span class="w"> </span>install<span class="w">            </span><span class="c1"># let Claude sessions use cc's MCP tools (see Usage)</span>
 </code></pre></div>
 <h2 id="five-commands">Five commands</h2>
@@ -549,7 +549,8 @@ starts one without attaching.</p>
 <p>Lists every Claude Code session cc can see: its own background sessions, and also interactive ones
 running in VS Code, a plain terminal or an old tmux pane. On a terminal with fzf it is a picker:
 <strong>enter</strong> attaches (or resumes a stopped session), <strong>ctrl-x</strong> stops, and the preview shows the
-session's screen. <code>ccs list --plain</code> prints the table instead.</p>
+session's screen. <code>ccs list --plain</code> prints the table instead. Commands that take a session open
+the same picker when you leave the session out: <code>ccs peek</code> on its own lets you choose one.</p>
 <div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>attach<span class="w"> </span>my-repo-0930
 </code></pre></div>
 <p>Opens a running session in this terminal (<code>claude attach</code>). Ctrl+Z returns.</p>

@@ -746,8 +746,11 @@
 
 <h1 id="usage">Usage</h1>
 <p>Everything <code>ccs</code> does, grouped by task. <code>ccs --help</code> and <code>ccs COMMAND --help</code> are the reference;
-this page explains how the pieces fit. A SESSION argument is a session's name or id; shell
-completion offers the live ones.</p>
+this page explains how the pieces fit. A SESSION argument is a session's name or id. Shell
+completion offers the ones the command can act on (live ones for <code>attach</code>, stopped ones for
+<code>resume</code>), each with its state, account, repo and age; account, pool and keepalive arguments
+complete too. Leave SESSION out on a terminal with fzf and a picker opens for it: <code>ccs peek</code>,
+<code>ccs attach</code>, <code>ccs stop</code>, <code>ccs send</code>, <code>ccs heal</code>, <code>ccs restart</code> and <code>ccs resume</code> all do this.</p>
 <h2 id="how-it-works">How it works</h2>
 <p>A Claude Code background session (<code>claude --bg</code>) is held by Claude's own daemon. <code>claude attach</code>
 opens it in a terminal and Ctrl+Z detaches; <code>claude agents</code> lists them; <code>claude logs</code> prints the
@@ -891,8 +894,12 @@ state:</p>
 it). <strong>WHERE</strong> is <code>background</code> for a background session, or where an interactive one runs, found
 by process ancestry: <code>VS Code (external)</code>, <code>iTerm (external)</code>, <code>tmux:&lt;server&gt; (legacy)</code> or
 <code>Unknown (external)</code>. Stopped sessions started more than <code>[list] show_stopped_days</code> days ago are left out.</p>
-<p>In the picker, <strong>enter</strong> attaches (or resumes a stopped session) and <strong>ctrl-x</strong> stops the selected
-session; the preview pane is <code>claude logs</code>.</p>
+<p>In the picker, <strong>enter</strong> attaches (or resumes a stopped session), <strong>ctrl-x</strong> stops the selected
+session and <strong>ctrl-/</strong> hides or shows the preview. The rows are abbreviated (<code>● idle</code>, <code>◐ busy</code>,
+<code>○ stop</code>; WHERE <code>bg</code>, <code>vscode</code>; <code>rc✗</code> when Remote Control is down). The preview shows a live
+background session's screen (as <code>ccs peek</code> renders it) and, for any other session, what it is and
+what enter would do. fzf runs with cc's own options and <code>[picker]</code> only: <code>FZF_DEFAULT_OPTS</code> and
+the other <code>FZF_*</code> defaults in your shell are ignored.</p>
 <p>If a source cannot be read (for example a tmux server that does not answer), <code>list</code> says so under
 the table and exits 2, rather than showing a silently short list.</p>
 <h2 id="attach-peek-and-message">Attach, peek and message</h2>
@@ -1021,6 +1028,12 @@ does not know, or a value of the wrong type, is an error rather than silently ig
 
 <span class="k">[list]</span>
 <span class="n">show_stopped_days</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">14</span><span class="w">        </span><span class="c1"># hide stopped sessions started more than this many days ago</span>
+
+<span class="k">[picker]</span><span class="w">                      </span><span class="c1"># the fzf picker (`ccs list`, or a SESSION left out)</span>
+<span class="n">height</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"90%"</span><span class="w">                </span><span class="c1"># fzf --height</span>
+<span class="n">preview</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span><span class="w">                </span><span class="c1"># the preview pane</span>
+<span class="n">preview_window</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"right,60%,border-left"</span><span class="w">   </span><span class="c1"># fzf --preview-window, e.g. "down,50%"</span>
+<span class="n">options</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">""</span><span class="w">                  </span><span class="c1"># more fzf options, shell-quoted; they come last, so they win</span>
 
 <span class="k">[logs]</span>
 <span class="n">dir</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"~/.local/state/cc/logs"</span><span class="w">   </span><span class="c1"># per-session debug files and the supervisor's log</span>
