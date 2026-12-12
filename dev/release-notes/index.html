@@ -311,6 +311,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#020-2026-12-12" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        0.2.0 (2026-12-12)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#011-2026-12-05" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -407,6 +418,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#020-2026-12-12" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        0.2.0 (2026-12-12)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#011-2026-12-05" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -451,6 +473,14 @@
 <h1 id="release-notes">Release notes</h1>
 <p>The plain-language version. The <a href="https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md">CHANGELOG</a>
 has every detail and is what each GitHub release is built from.</p>
+<h2 id="020-2026-12-12">0.2.0 (2026-12-12)</h2>
+<p><strong>Several subscriptions.</strong> Configure isolated Claude accounts, select one for a new session or
+use a pool, repo rule or temporary default. Configuration can be linked from <code>~/.claude</code>, while
+conversations stay on their own account. cc checks the pinned login before launching. Existing
+single-account setups behave as before. See <a href="../usage/#accounts">Accounts</a> for setup and details.</p>
+<p><strong>Account-aware tools.</strong> List and manage sessions on their original account, inspect accounts and
+set the temporary default from MCP, and register MCP per account. Usage-based cooling and moving
+sessions between accounts are not in this release.</p>
 <h2 id="011-2026-12-05">0.1.1 (2026-12-05)</h2>
 <p><strong>Safer adopt and resume.</strong> <code>ccs adopt</code> (including the <code>--all-legacy</code> drain) could stop a session
 and only then find that Claude refused to resume it in an untrusted folder, leaving the

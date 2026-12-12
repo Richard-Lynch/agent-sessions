@@ -445,6 +445,45 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#accounts" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Accounts
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Accounts">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#set-up-another-account" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Set up another account
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#choose-an-account" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Choose an account
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#files" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -625,6 +664,45 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#accounts" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Accounts
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Accounts">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#set-up-another-account" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Set up another account
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#choose-an-account" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Choose an account
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#files" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -732,6 +810,18 @@ ccs<span class="w"> </span>new<span class="w"> </span>~/code/my-repo<span class=
 <tr>
 <td><code>--trust</code> / <code>--no-trust</code></td>
 <td>Pre-accept workspace trust for DIR. On by default for <code>new</code>.</td>
+</tr>
+<tr>
+<td><code>--account NAME</code>, <code>--pool NAME</code></td>
+<td>With <code>[accounts]</code>: the account (or pool) it runs on. See <a href="#accounts">Accounts</a>.</td>
+</tr>
+<tr>
+<td><code>--explain</code></td>
+<td>With <code>[accounts]</code>: print which rule picks the account and what it outranked; start nothing.</td>
+</tr>
+<tr>
+<td><code>--force-settings</code></td>
+<td>With <code>[accounts]</code>: allow <code>--settings</code>/<code>--setting-sources</code> in the raw arguments.</td>
 </tr>
 </tbody>
 </table>
@@ -1065,6 +1155,21 @@ tool error with its reason.</p>
 <td>The installed version.</td>
 <td>Read-only.</td>
 </tr>
+<tr>
+<td><code>accounts_status</code></td>
+<td>Each account's login state, fingerprint check, live sessions and problems, and the default override.</td>
+<td>Read-only. No email, org or credential.</td>
+</tr>
+<tr>
+<td><code>set_default_override</code></td>
+<td>Send new sessions to an account or pool (<code>for_minutes</code> or <code>until</code>; neither: until cleared).</td>
+<td>Validated like <code>ccs account use</code>; recorded as set from MCP. Never moves a running session.</td>
+</tr>
+<tr>
+<td><code>clear_default_override</code></td>
+<td>Remove the default override.</td>
+<td></td>
+</tr>
 </tbody>
 </table>
 <p>Attaching, the picker, <code>claude</code> passthrough, and the CLI-only overrides (<code>--force</code>, <code>--wait-idle</code>,
@@ -1081,6 +1186,116 @@ scripts and build tools expect it. If you want to type <code>cc</code>, define i
 <p><code>ccs doctor</code> reports which <code>cc</code> is on PATH. Anything non-interactive (launchd, hotkey tools, Claude's
 Bash tool) should call <code>ccs</code> by absolute path. Hidden short forms exist for typing: <code>ccs a</code>
 (attach), <code>ccs r</code> (resume) and <code>ccs ls</code> (list).</p>
+<h2 id="accounts">Accounts</h2>
+<p>An account is a Claude Code config directory someone logged in to. Accounts are fully isolated:
+conversations, transcripts and memory are never shared. By default only configuration is linked
+from <code>~/.claude</code>: <code>settings.json</code>, <code>CLAUDE.md</code>, <code>keybindings.json</code>, <code>agents</code>, <code>skills</code>, <code>commands</code>
+and <code>plugins</code>. The optional <code>share</code> list selects from these seven names. A session belongs to the
+account it started on for its whole life; switching accounts means starting a NEW session there.
+Each session appears in the phone app of its own account.</p>
+<p>Without an <code>[accounts]</code> table cc behaves exactly as in 0.1.1: nothing changes and nothing extra
+is read. To configure accounts in <code>~/.config/cc/config.toml</code>:</p>
+<div class="highlight"><pre><span></span><code><span class="k">[accounts]</span>
+<span class="n">default</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"sub1"</span><span class="w">             </span><span class="c1"># optional; defaults to the home account</span>
+<span class="c1"># share = [...]             # optional; defaults to all seven configuration names</span>
+
+<span class="k">[accounts.sub1]</span>
+<span class="n">config_dir</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">""</span><span class="w">              </span><span class="c1"># home: your existing ~/.claude login</span>
+<span class="n">label</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"Max, personal"</span>
+
+<span class="k">[accounts.sub2]</span>
+<span class="n">config_dir</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"~/.claude-sub2"</span>
+<span class="c1"># repo_selectable = false</span>
+
+<span class="k">[pools.subs]</span>
+<span class="n">accounts</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"sub1"</span><span class="p">,</span><span class="w"> </span><span class="s2">"sub2"</span><span class="p">]</span>
+
+<span class="k">[repos]</span>
+<span class="s2">"~/code/myrepo"</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"sub2"</span>
+
+<span class="k">[[keepalive]]</span>
+<span class="n">key</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"launcher"</span>
+<span class="n">permission</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"settings"</span>
+<span class="n">account</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"sub1"</span><span class="w">             </span><span class="c1"># optional; defaults to home; an account, not a pool</span>
+</code></pre></div>
+<p>Exactly one account has <code>config_dir = ""</code>, the home account. Other directories must be absolute
+or start with <code>~/</code>, with no trailing slash, <code>//</code>, <code>.</code> or <code>..</code> path segments. They must be physically
+distinct and not nested. Account and pool names share one namespace and must match
+<code>[a-z0-9][a-z0-9_-]*</code>; <code>default</code> and <code>share</code> are reserved.</p>
+<h3 id="set-up-another-account">Set up another account</h3>
+<div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>account<span class="w"> </span>add<span class="w"> </span>sub2<span class="w"> </span>--config-dir<span class="w"> </span>~/.claude-sub2
+<span class="c1"># Add the printed account tables to ~/.config/cc/config.toml (see above).</span>
+ccs<span class="w"> </span>account<span class="w"> </span>login<span class="w"> </span>sub2
+ccs<span class="w"> </span>account<span class="w"> </span>status<span class="w"> </span>sub1
+</code></pre></div>
+<p><code>add</code> creates the directory with mode 0700 and the share links. It never edits <code>config.toml</code>;
+when a table is missing it prints the table to add. If another tool manages <code>config.toml</code>, add the
+table there. <code>login</code> runs Claude's own <code>claude auth login --claudeai</code> in that account's
+environment, then pins the login. The first <code>status</code> pins the home login.</p>
+<div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>account<span class="w"> </span>ls<span class="w">                </span><span class="c1"># accounts, login, fingerprint and live sessions</span>
+ccs<span class="w"> </span>account<span class="w"> </span>ls<span class="w"> </span>--json
+ccs<span class="w"> </span>account<span class="w"> </span>status<span class="w"> </span>sub2<span class="w">       </span><span class="c1"># check login and pin it on the first check</span>
+ccs<span class="w"> </span>account<span class="w"> </span>status<span class="w"> </span>sub2<span class="w"> </span>--repin<span class="w">  </span><span class="c1"># after a deliberate re-login</span>
+ccs<span class="w"> </span>account<span class="w"> </span>relink<span class="w"> </span>sub2<span class="w">       </span><span class="c1"># recreate missing links; never replace a diverged entry</span>
+</code></pre></div>
+<p>Before every launch in multi-account mode cc runs <code>claude auth status --json</code> in the session's
+exact environment and folder. It refuses unless Claude is logged in with <code>authMethod</code> <code>claude.ai</code>,
+no API key is in use, <code>configDirectory</code> is the account's directory and the login matches the
+pinned fingerprint. The fingerprint is a SHA-256 hash of the email and org id; only the hash,
+not those identity fields or credentials, is stored in <code>~/.local/state/cc/accounts.json</code> (along
+with pin metadata). A credential variable such as <code>ANTHROPIC_API_KEY</code> also refuses the launch by
+name. Raw Claude arguments <code>--settings</code> and <code>--setting-sources</code> need <code>--force-settings</code>, since
+the identity check cannot see their effects. After a deliberate re-login, use
+<code>ccs account status NAME --repin</code>.</p>
+<h3 id="choose-an-account">Choose an account</h3>
+<p>For a new session, the first applicable rule wins:</p>
+<ol>
+<li><code>ccs new --account NAME</code> or <code>ccs new --pool NAME</code>.</li>
+<li>The default override set by <code>ccs account use</code>.</li>
+<li>The repo root's <code>.cc.toml</code>, containing exactly one of <code>account = "sub2"</code> or <code>pool = "subs"</code>.
+   Only names are allowed; unknown keys and names are refused, as is an account marked
+   <code>repo_selectable = false</code>.</li>
+<li><code>[repos]</code> globs matched segment by segment against the repo root; the first match wins.</li>
+<li><code>[accounts] default</code>.</li>
+</ol>
+<p>A pool selects its first account that passes the identity check; usage-based cooling comes later.
+<code>ccs new --explain</code> prints the winning rule and what it outranked, and starts nothing. <code>ccs new</code>
+prints an <code>account: ...</code> line and <code>... on &lt;account&gt; in &lt;dir&gt;</code>.</p>
+<div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>account<span class="w"> </span>use<span class="w"> </span>sub2<span class="w"> </span>--for<span class="w"> </span>5h
+ccs<span class="w"> </span>account<span class="w"> </span>use<span class="w"> </span>sub2<span class="w"> </span>--until<span class="w"> </span><span class="m">19</span>:30<span class="w">             </span><span class="c1"># the next 19:30</span>
+ccs<span class="w"> </span>account<span class="w"> </span>use<span class="w"> </span>sub2<span class="w"> </span>--until<span class="w"> </span><span class="m">2026</span>-12-13T09:00
+ccs<span class="w"> </span>account<span class="w"> </span>use<span class="w"> </span>sub2<span class="w">                           </span><span class="c1"># until cleared</span>
+ccs<span class="w"> </span>account<span class="w"> </span>use<span class="w">                                </span><span class="c1"># show the override</span>
+ccs<span class="w"> </span>account<span class="w"> </span>use<span class="w"> </span>--clear
+</code></pre></div>
+<p>The override can name an account or pool. cc writes <code>~/.config/cc/overrides.toml</code> atomically,
+mode 0600; only cc writes it. If dotfiles manage <code>~/.config/cc</code>, ignore that file. Expiry is
+checked when read. A bad file or a target no longer configured makes <code>new</code> refuse; list and resume
+are unaffected. The override never moves running sessions or affects keepalive entries. It appears
+in the <code>ccs list</code> footer and JSON (<code>override</code>), <code>ccs account ls</code> and <code>ccs doctor</code>, which warns
+when an override has no end and is over 24 hours old.</p>
+<p>Resume, attach, stop, peek, send, heal and restart follow the session's own account.
+<code>ccs resume NAME --account OTHER</code> is refused with a hint to use <code>ccs new --account OTHER</code>.
+<code>ccs list</code> adds an ACCOUNT column when there is more than one account, and <code>--account NAME</code>
+filters it. Its footer shows the override and accounts that cannot launch; JSON rows carry
+<code>account</code>, with top-level <code>override</code> and <code>notices</code>. The picker shows the account too.</p>
+<p>With accounts configured, <code>ccs claude --account NAME ARGS...</code> or <code>ccs claude --pool NAME
+ARGS...</code> selects an account. <code>--account</code>, <code>--pool</code> and <code>--force-settings</code> must be leading options;
+without a selection the same rules as <code>new</code> apply to the current folder. The identity check runs
+first. Register the MCP server per account with <code>ccs mcp install --account NAME</code> or
+<code>ccs mcp install --all</code>.</p>
+<p><code>ccs doctor</code> reports each account's login, <code>configDirectory</code>, whether its fingerprint is pinned,
+matches and is unique, and whether links are ok, missing or diverged. It checks that per-account
+entries are not symlinks, and reports the global config file, cc MCP registration and bridge owner.
+It also reports the override, credential variables and the caller's <code>CLAUDE_CONFIG_DIR</code>, which is
+never passed on in multi-account mode.</p>
+<p>MCP <code>new_session</code> accepts <code>account</code> or <code>pool</code>; <code>resume_session(account=...)</code> refuses another
+account, and <code>list_sessions</code> rows carry <code>account</code>. <code>accounts_status</code>,
+<code>set_default_override(target, for_minutes=None, until=None)</code> and <code>clear_default_override</code> expose
+account status and the override. No MCP tool adds accounts or logs in.</p>
+<p>This release does not include usage tracking, cooling or statusline ingest, honouring
+<code>$CLAUDE_CONFIG_DIR</code> in single-account mode, sharing conversations across accounts, or moving
+sessions between accounts.</p>
 <h2 id="files">Files</h2>
 <table>
 <thead>
@@ -1117,6 +1332,14 @@ Bash tool) should call <code>ccs</code> by absolute path. Hidden short forms exi
 <tr>
 <td><code>~/.local/state/cc/locks/</code></td>
 <td>Per-session lifecycle locks, so a stop, restart or resume never races another.</td>
+</tr>
+<tr>
+<td><code>~/.config/cc/overrides.toml</code></td>
+<td>The default override (<code>ccs account use</code>); written only by cc, mode 0600.</td>
+</tr>
+<tr>
+<td><code>~/.local/state/cc/accounts.json</code></td>
+<td>Each account's pinned login fingerprint (a hash), mode 0600.</td>
 </tr>
 </tbody>
 </table>

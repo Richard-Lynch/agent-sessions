@@ -318,6 +318,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#a-second-subscription" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A second subscription
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#next" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -462,6 +473,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#a-second-subscription" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A second subscription
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#next" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -542,6 +564,16 @@ ccs<span class="w"> </span>resume<span class="w"> </span>my-repo-0930
 </code></pre></div>
 <p><code>stop</code> ends the process and keeps the conversation. <code>resume</code> brings it back under the same id with
 the options it was started with.</p>
+<h2 id="a-second-subscription">A second subscription</h2>
+<div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>account<span class="w"> </span>add<span class="w"> </span>sub2<span class="w"> </span>--config-dir<span class="w"> </span>~/.claude-sub2
+<span class="c1"># add the [accounts] tables it prints to ~/.config/cc/config.toml (your current login is the</span>
+<span class="c1"># home account, config_dir = ""), then:</span>
+ccs<span class="w"> </span>account<span class="w"> </span>login<span class="w"> </span>sub2<span class="w">      </span><span class="c1"># Claude's own login, as sub2</span>
+ccs<span class="w"> </span>account<span class="w"> </span>status<span class="w"> </span>home<span class="w">     </span><span class="c1"># pins your existing login (use the name you gave it)</span>
+ccs<span class="w"> </span>new<span class="w"> </span>--account<span class="w"> </span>sub2<span class="w">      </span><span class="c1"># or `ccs account use sub2 --for 5h` for every new session</span>
+</code></pre></div>
+<p>Each account keeps its own conversations, and its sessions appear in that account's phone app. See
+<a href="../usage/#accounts">Accounts</a> for the config, the identity check and how an account is chosen.</p>
 <h2 id="next">Next</h2>
 <ul>
 <li><a href="../usage/">Usage</a>: every command, the config file, keepalive sessions and the supervisor, the MCP
