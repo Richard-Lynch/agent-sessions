@@ -7,16 +7,17 @@
 import json
 import os
 import shutil
-import subprocess
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
-from agent_sessions import __version__, account_ops, accounts, core
+from agent_sessions import __version__, account_ops, core, picker
+from agent_sessions.config import PickerConfig
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 from agent_sessions.mcp_server import server
 
@@ -110,12 +111,55 @@ def _exec_in(argv: list[str], env: dict[str, str] | None) -> None:
         _execve(argv, env)
 
 
-def _complete_session(incomplete: str) -> list[str]:
-    return core.completion_names(incomplete)
+def _complete_live(incomplete: str) -> list[tuple[str, str]]:
+    return core.completion_candidates(core.CompletionKind.LIVE, incomplete)
+
+
+def _complete_stopped(incomplete: str) -> list[tuple[str, str]]:
+    return core.completion_candidates(core.CompletionKind.RESUMABLE, incomplete)
+
+
+def _complete_adoptable(incomplete: str) -> list[tuple[str, str]]:
+    return core.completion_candidates(core.CompletionKind.ADOPTABLE, incomplete)
+
+
+def _complete_account(incomplete: str) -> list[tuple[str, str]]:
+    return core.account_candidates(incomplete, pools=False)
+
+
+def _complete_target(incomplete: str) -> list[tuple[str, str]]:
+    return core.account_candidates(incomplete, pools=True)
+
+
+def _complete_pool(incomplete: str) -> list[tuple[str, str]]:
+    return [c for c in core.account_candidates(incomplete, pools=True) if c[1].startswith("pool")]
+
+
+def _complete_keepalive(incomplete: str) -> list[tuple[str, str]]:
+    return core.keepalive_candidates(incomplete)
 
 
 SessionRef = Annotated[
-    str, typer.Argument(help="A session's name or id.", autocompletion=_complete_session)
+    str, typer.Argument(help="A session's name or id.", autocompletion=_complete_live)
+]
+# Left out, a picker over the live (or, for resume, stopped) background sessions opens.
+LiveSession = Annotated[
+    str | None,
+    typer.Argument(
+        metavar="[SESSION]",
+        help="A session's name or id; left out, pick one.",
+        autocompletion=_complete_live,
+        show_default=False,
+    ),
+]
+StoppedSession = Annotated[
+    str | None,
+    typer.Argument(
+        metavar="[SESSION]",
+        help="A stopped session's name or id; left out, pick one.",
+        autocompletion=_complete_stopped,
+        show_default=False,
+    ),
 ]
 
 
@@ -198,10 +242,16 @@ def new(  # ruff: ignore[too-many-arguments] one keyword per flag, packed into a
         bool, typer.Option("--trust/--no-trust", help="Pre-accept workspace trust for DIR.")
     ] = True,
     account: Annotated[
-        str | None, typer.Option("--account", help="Run on this account ([accounts]).")
+        str | None,
+        typer.Option(
+            "--account", autocompletion=_complete_account, help="Run on this account ([accounts])."
+        ),
     ] = None,
     pool: Annotated[
-        str | None, typer.Option("--pool", help="Run on this pool's first usable account.")
+        str | None,
+        typer.Option(
+            "--pool", autocompletion=_complete_pool, help="Run on this pool's first usable account."
+        ),
     ] = None,
     explain: Annotated[
         bool,
@@ -279,7 +329,7 @@ def _report_started(result: core.NewResult) -> None:
 
 
 def _resume(  # ruff: ignore[too-many-arguments] one keyword per flag
-    session: SessionRef,
+    session: StoppedSession = None,
     *,
     detach: Annotated[bool, typer.Option("--detach", "-d", help="Do not attach.")] = False,
     fork: Annotated[
@@ -298,7 +348,11 @@ def _resume(  # ruff: ignore[too-many-arguments] one keyword per flag
     ] = False,
     account: Annotated[
         str | None,
-        typer.Option("--account", help="Must be the session's own account (it never moves)."),
+        typer.Option(
+            "--account",
+            autocompletion=_complete_account,
+            help="Must be the session's own account (it never moves).",
+        ),
     ] = None,
 ) -> None:
     """Bring a stopped session back under the same id (`claude --bg --resume <uuid>`), then attach.
@@ -309,6 +363,7 @@ def _resume(  # ruff: ignore[too-many-arguments] one keyword per flag
     if not detach and not _has_tty():
         msg = "attaching needs a terminal; pass -d/--detach"
         raise typer.BadParameter(msg)
+    session = _pick_session(session, stopped=True)
     request = core.NewRequest(name=name, detach=detach, permission=perm) if fork else None
     with _reporting():
         context = core.Context.load()
@@ -331,7 +386,10 @@ app.command("r", hidden=True)(_resume)
 def adopt(  # ruff: ignore[too-many-arguments] one keyword per flag
     ctx: typer.Context,
     target: Annotated[
-        str | None, typer.Argument(metavar="[NAME|PID]", help="An interactive session.")
+        str | None,
+        typer.Argument(
+            metavar="[NAME|PID]", help="An interactive session.", autocompletion=_complete_adoptable
+        ),
     ] = None,
     *,
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip the confirmation.")] = False,
@@ -412,11 +470,12 @@ def doctor() -> None:
     typer.echo("ok")
 
 
-def _attach(session: SessionRef) -> None:
+def _attach(session: LiveSession = None) -> None:
     """Open the session in this terminal: `claude attach <id>`. Ctrl+Z returns; it keeps running."""
     if not _has_tty():
-        msg = "attach needs a terminal (peek and send are not built yet)"
+        msg = "attach needs a terminal (`ccs peek` shows the screen without one)"
         raise typer.BadParameter(msg)
+    session = _pick_session(session)
     with _reporting():
         argv, env = core.attach_command(core.Context.load(), session)
     _exec_in(argv, env)
@@ -428,24 +487,26 @@ app.command("a", hidden=True)(_attach)
 
 @app.command()
 def stop(
-    session: SessionRef,
+    session: LiveSession = None,
     *,
     force: Annotated[
         bool, typer.Option("--force", help="A keepalive session too: pauses its supervision first.")
     ] = False,
 ) -> None:
     """Stop a background session (`claude stop <id>`); its conversation is kept."""
+    session = _pick_session(session)
     with _reporting():
         stopped = core.stop_session(core.Context.load(), session, force=force)
     typer.echo(f"stopped {stopped.name} ({stopped.id})")
 
 
 @app.command()
-def heal(session: SessionRef) -> None:
+def heal(session: LiveSession = None) -> None:
     """Reconnect Remote Control: respawn when idle and unattached, else type /remote-control.
 
     Reports healed only on a fresh heartbeat; otherwise "cannot verify" and exit 3.
     """
+    session = _pick_session(session)
     with _reporting():
         result = core.heal_session(core.Context.load(), session)
     typer.echo(
@@ -455,7 +516,7 @@ def heal(session: SessionRef) -> None:
 
 @app.command()
 def restart(
-    session: SessionRef,
+    session: LiveSession = None,
     *,
     force: Annotated[bool, typer.Option("--force", help="Even mid-turn or attached.")] = False,
     fresh: Annotated[
@@ -464,6 +525,7 @@ def restart(
     ] = False,
 ) -> None:
     """`claude respawn <id>`: same conversation, current binary, Remote Control reconnects."""
+    session = _pick_session(session)
     with _reporting():
         result = core.restart_session(core.Context.load(), session, force=force, fresh=fresh)
     if isinstance(result, core.NewResult):
@@ -474,7 +536,12 @@ def restart(
 
 @app.command()
 def keep(
-    entry: Annotated[str, typer.Argument(metavar="NAME", help="A keepalive key or name.")],
+    entry: Annotated[
+        str,
+        typer.Argument(
+            metavar="NAME", help="A keepalive key or name.", autocompletion=_complete_keepalive
+        ),
+    ],
     state: Annotated[str | None, typer.Argument(metavar="[on|off]")] = None,
 ) -> None:
     """Show or change whether `ccs supervise` keeps a keepalive entry alive."""
@@ -505,31 +572,15 @@ def _fzf() -> str | None:
     return shutil.which("fzf")
 
 
+def _ccs_command() -> str:
+    """How the picker's preview runs ccs again: the one on PATH, else this very script."""
+    return shutil.which("ccs") or sys.argv[0]
+
+
 def picker_lines(listing: core.Listing, config_dirs: dict[str, str] | None = None) -> list[str]:
-    """One fzf line per session: name, state, where, repo, then the id (the key) last.
-
-    With `config_dirs` (multi-account mode) the account and its `CLAUDE_CONFIG_DIR` come before
-    the id, so the preview runs `claude logs` as the session's own account.
-    """
-    if config_dirs is not None:
-        return [
-            f"{row.session.name or '(unnamed)'}\t{row.session.state.value}\t{row.where}\t"
-            f"{Path(row.session.cwd).name}\t{row.session.account}\t"
-            f"{config_dirs.get(row.session.account, '')}\t{row.session.ref}"
-            for row in listing.rows
-        ]
-    return [
-        f"{row.session.name or '(unnamed)'}\t{row.session.state.value}\t{row.where}\t"
-        f"{Path(row.session.cwd).name}\t{row.session.ref}"
-        for row in listing.rows
-    ]
-
-
-# The multi-account preview: the account's directory in {6} ("" = the home account, unset).
-_ACCOUNT_PREVIEW = (
-    'sh -c \'if [ -n "$1" ]; then CLAUDE_CONFIG_DIR="$1"; export CLAUDE_CONFIG_DIR; '
-    'else unset CLAUDE_CONFIG_DIR; fi; exec "$2" logs "$3"\' sh {6} '
-)
+    """0.2's name for the picker's fzf lines (no header); `agent_sessions.picker.lines` now."""
+    del config_dirs  # the preview resolves the account itself now
+    return picker.lines(listing)[1:]
 
 
 def run_picker(
@@ -538,58 +589,71 @@ def run_picker(
     claude_exe: str,
     config_dirs: dict[str, str] | None = None,
 ) -> tuple[str, str] | None:
-    """The fzf picker over the listing: (key, session ref), or None when cancelled."""
-    lines = picker_lines(listing, config_dirs)
-    if not lines:
-        return None
-    if config_dirs is None:
-        shape = ["--with-nth=1,2,3,4", f"--preview={claude_exe} logs {{5}}"]
-    else:
-        quoted = "'" + claude_exe.replace("'", "'\\''") + "'"
-        shape = ["--with-nth=1,2,3,4,5", f"--preview={_ACCOUNT_PREVIEW}{quoted} {{7}}"]
-    done = subprocess.run(
-        [
-            fzf,
-            "--delimiter=\t",
-            shape[0],
-            "--expect=ctrl-x",
-            "--header=enter: attach (resume if stopped)   ctrl-x: stop",
-            shape[1],
-        ],
-        input="\n".join(lines),
-        capture_output=True,
-        text=True,
-        timeout=3600,
-        check=False,
-    )
-    if done.returncode != 0 or not done.stdout.strip():
-        return None
-    key, _, chosen = done.stdout.partition("\n")
-    return key.strip() or "enter", chosen.strip().split("\t")[-1]
-
-
-def _config_dirs(ctx: core.Context) -> dict[str, str] | None:
-    if ctx.config.accounts is None:
-        return None
-    return {a.name: accounts.config_dir(a, ctx.paths.home) for a in ctx.config.accounts.accounts}
+    """0.2's picker call, (key, ref) or None; `agent_sessions.picker.run` now."""
+    del claude_exe, config_dirs  # the preview is `ccs _preview` now
+    picked = picker.run(listing, fzf, PickerConfig(), ccs=_ccs_command())
+    return None if picked is None else (picked.key, picked.ref)
 
 
 def _picked(ctx: core.Context, listing: core.Listing, fzf: str) -> None:
-    picked = run_picker(listing, fzf, str(ctx.claude.exe), _config_dirs(ctx))
+    picked = picker.run(listing, fzf, ctx.config.picker, ccs=_ccs_command())
     if picked is None:
         return
-    key, ref = picked
-    row = next((r for r in listing.rows if r.session.ref == ref), None)
-    if key == "ctrl-x":
+    row = next((r for r in listing.rows if r.session.ref == picked.ref), None)
+    if picked.key == "ctrl-x":
         with _reporting():
-            stopped = core.stop_session(ctx, ref)
+            stopped = core.stop_session(ctx, picked.ref)
         typer.echo(f"stopped {stopped.name} ({stopped.id})")
     elif row is not None and row.session.live and row.session.background:
         with _reporting():
-            _exec_in(*core.attach_command(ctx, ref))
+            _exec_in(*core.attach_command(ctx, picked.ref))
     else:
         with _reporting():
-            _report_started(core.resume_session(ctx, ref, detach=False))
+            _report_started(core.resume_session(ctx, picked.ref, detach=False))
+
+
+def _pick_session(session: str | None, *, stopped: bool = False) -> str:
+    """`session`, or (left out) one picked from the live (`stopped`: stopped) background ones.
+
+    Picking needs a terminal and fzf; without them a missing session is a usage error.
+    """
+    if session:
+        return session
+    fzf = _fzf()
+    if fzf is None or not _has_tty():
+        msg = "name a session (on a terminal with fzf installed, leaving it out opens a picker)"
+        raise typer.BadParameter(msg, param_hint="SESSION")
+    with _reporting():
+        context = core.Context.load()
+        listing = core.list_sessions(context, include_all=stopped)
+    rows = tuple(
+        row for row in listing.rows if row.session.background and row.session.live != stopped
+    )
+    if not rows:
+        typer.echo(f"no {'stopped' if stopped else 'live'} background session to pick", err=True)
+        raise typer.Exit(EXIT_ERROR)
+    picked = picker.run(
+        replace(listing, rows=rows), fzf, context.config.picker, ccs=_ccs_command(), stop_key=False
+    )
+    if picked is None:
+        raise typer.Exit(EXIT_ERROR)
+    return picked.ref
+
+
+@app.command("_preview", hidden=True)
+def preview_command(
+    ref: Annotated[str, typer.Argument()],
+    card: Annotated[str, typer.Argument()] = "",
+    *,
+    rows: Annotated[int, typer.Option(envvar="FZF_PREVIEW_LINES")] = 40,
+) -> None:
+    """The picker's preview pane (fzf runs it): the session's screen, else its card."""
+    try:
+        context = core.Context.load()
+    except CcError:
+        typer.echo("\n".join(card.split(picker.CARD_SEP)))
+        return
+    typer.echo("\n".join(picker.preview(context, ref, card, rows)))
 
 
 def _list(
@@ -600,7 +664,12 @@ def _list(
     ] = False,
     include_all: Annotated[bool, typer.Option("--all", help="Include stopped sessions.")] = False,
     account: Annotated[
-        str, typer.Option("--account", help="Only this account's sessions ([accounts]).")
+        str,
+        typer.Option(
+            "--account",
+            autocompletion=_complete_account,
+            help="Only this account's sessions ([accounts]).",
+        ),
     ] = "",
 ) -> None:
     """Every session `claude agents --json` knows, with cc's normalised STATE and RC.
@@ -654,13 +723,14 @@ def claude_passthrough(ctx: typer.Context) -> None:
 
 @app.command(name="peek")
 def peek_command(
-    session: SessionRef,
+    session: LiveSession = None,
     *,
     lines: Annotated[int, typer.Option("-n", "--lines", help="Rows from the bottom.")] = 40,
     raw: Annotated[bool, typer.Option("--raw", help="The bytes `claude logs` printed.")] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Rows plus the parsed view.")] = False,
 ) -> None:
     """The session's screen without attaching: `claude logs`, rendered."""
+    session = _pick_session(session)
     with _reporting():
         result = core.peek(core.Context.load(), session, lines=lines)
     if raw:
@@ -673,7 +743,7 @@ def peek_command(
 
 @app.command()
 def send(
-    session: SessionRef,
+    session: LiveSession = None,
     message: Annotated[
         str | None, typer.Argument(metavar="[MSG]", help="The text; stdin when omitted.")
     ] = None,
@@ -694,6 +764,7 @@ def send(
     Idle and busy sessions take it (claude queues mid-turn input); waiting, shell-mode, stopped
     and unknown ones are refused with the reason. Exit 3 means typed but not confirmed.
     """
+    session = _pick_session(session)
     text = message if message is not None else sys.stdin.read()
     if not text.strip():
         msg = "nothing to send (pass MSG or pipe it in)"
@@ -735,7 +806,12 @@ def mcp(ctx: typer.Context) -> None:
 def mcp_install(
     *,
     account: Annotated[
-        str, typer.Option("--account", help="Register on this account ([accounts]).")
+        str,
+        typer.Option(
+            "--account",
+            autocompletion=_complete_account,
+            help="Register on this account ([accounts]).",
+        ),
     ] = "",
     all_accounts: Annotated[bool, typer.Option("--all", help="Register on every account.")] = False,
 ) -> None:
@@ -784,7 +860,9 @@ def account_add(
 
 
 @account_app.command("login")
-def account_login(name: Annotated[str, typer.Argument(metavar="NAME")]) -> None:
+def account_login(
+    name: Annotated[str, typer.Argument(metavar="NAME", autocompletion=_complete_account)],
+) -> None:
     """Run Claude's own login (`claude auth login --claudeai`) as NAME, then pin the login."""
     if not _has_tty():
         msg = "logging in needs a terminal"
@@ -796,7 +874,7 @@ def account_login(name: Annotated[str, typer.Argument(metavar="NAME")]) -> None:
 
 @account_app.command("status")
 def account_status(
-    name: Annotated[str, typer.Argument(metavar="NAME")],
+    name: Annotated[str, typer.Argument(metavar="NAME", autocompletion=_complete_account)],
     *,
     repin: Annotated[
         bool, typer.Option("--repin", help="Pin the current login (after a deliberate re-login).")
@@ -819,7 +897,9 @@ def _print_status(report: account_ops.StatusReport) -> None:
 
 
 @account_app.command("relink")
-def account_relink(name: Annotated[str, typer.Argument(metavar="NAME")]) -> None:
+def account_relink(
+    name: Annotated[str, typer.Argument(metavar="NAME", autocompletion=_complete_account)],
+) -> None:
     """Recreate an account's missing configuration links (never replaces a plain file)."""
     with _reporting():
         lines = account_ops.account_relink(core.Context.load(), name)
@@ -828,7 +908,9 @@ def account_relink(name: Annotated[str, typer.Argument(metavar="NAME")]) -> None
 
 @account_app.command("use")
 def account_use(
-    target: Annotated[str | None, typer.Argument(metavar="[ACCOUNT|POOL]")] = None,
+    target: Annotated[
+        str | None, typer.Argument(metavar="[ACCOUNT|POOL]", autocompletion=_complete_target)
+    ] = None,
     *,
     for_: Annotated[
         str | None, typer.Option("--for", help="For a while: 5h, 90m, 1h30m, 2d.")
@@ -873,6 +955,7 @@ COMMANDS = frozenset(
         "keep",
         "supervise",
         "account",
+        "_preview",
     }
 )
 

@@ -1,8 +1,11 @@
 # Usage
 
 Everything `ccs` does, grouped by task. `ccs --help` and `ccs COMMAND --help` are the reference;
-this page explains how the pieces fit. A SESSION argument is a session's name or id; shell
-completion offers the live ones.
+this page explains how the pieces fit. A SESSION argument is a session's name or id. Shell
+completion offers the ones the command can act on (live ones for `attach`, stopped ones for
+`resume`), each with its state, account, repo and age; account, pool and keepalive arguments
+complete too. Leave SESSION out on a terminal with fzf and a picker opens for it: `ccs peek`,
+`ccs attach`, `ccs stop`, `ccs send`, `ccs heal`, `ccs restart` and `ccs resume` all do this.
 
 ## How it works
 
@@ -90,8 +93,12 @@ it). **WHERE** is `background` for a background session, or where an interactive
 by process ancestry: `VS Code (external)`, `iTerm (external)`, `tmux:<server> (legacy)` or
 `Unknown (external)`. Stopped sessions started more than `[list] show_stopped_days` days ago are left out.
 
-In the picker, **enter** attaches (or resumes a stopped session) and **ctrl-x** stops the selected
-session; the preview pane is `claude logs`.
+In the picker, **enter** attaches (or resumes a stopped session), **ctrl-x** stops the selected
+session and **ctrl-/** hides or shows the preview. The rows are abbreviated (`● idle`, `◐ busy`,
+`○ stop`; WHERE `bg`, `vscode`; `rc✗` when Remote Control is down). The preview shows a live
+background session's screen (as `ccs peek` renders it) and, for any other session, what it is and
+what enter would do. fzf runs with cc's own options and `[picker]` only: `FZF_DEFAULT_OPTS` and
+the other `FZF_*` defaults in your shell are ignored.
 
 If a source cannot be read (for example a tmux server that does not answer), `list` says so under
 the table and exits 2, rather than showing a silently short list.
@@ -193,6 +200,12 @@ rc_wait = 30.0                # seconds `new` waits for Remote Control to connec
 
 [list]
 show_stopped_days = 14        # hide stopped sessions started more than this many days ago
+
+[picker]                      # the fzf picker (`ccs list`, or a SESSION left out)
+height = "90%"                # fzf --height
+preview = true                # the preview pane
+preview_window = "right,60%,border-left"   # fzf --preview-window, e.g. "down,50%"
+options = ""                  # more fzf options, shell-quoted; they come last, so they win
 
 [logs]
 dir = "~/.local/state/cc/logs"   # per-session debug files and the supervisor's log

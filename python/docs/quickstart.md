@@ -23,7 +23,7 @@ ccs doctor          # versions, the daemon, every source cc reads; problems are 
 Optional extras:
 
 ```bash
-ccs --install-completion   # shell completion, including live session names
+ccs --install-completion   # shell completion: session, account and pool names
 ccs mcp install            # let Claude sessions use cc's MCP tools (see Usage)
 ```
 
@@ -48,7 +48,8 @@ ccs list
 Lists every Claude Code session cc can see: its own background sessions, and also interactive ones
 running in VS Code, a plain terminal or an old tmux pane. On a terminal with fzf it is a picker:
 **enter** attaches (or resumes a stopped session), **ctrl-x** stops, and the preview shows the
-session's screen. `ccs list --plain` prints the table instead.
+session's screen. `ccs list --plain` prints the table instead. Commands that take a session open
+the same picker when you leave the session out: `ccs peek` on its own lets you choose one.
 
 ```bash
 ccs attach my-repo-0930

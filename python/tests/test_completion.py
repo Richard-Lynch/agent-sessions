@@ -1,0 +1,167 @@
+"""Shell completion: which sessions, accounts, pools and keepalive entries each argument offers."""
+
+from pathlib import Path
+from typing import Never
+
+import pytest
+
+from agent_sessions import core
+from agent_sessions.config import Config, parse_config
+from agent_sessions.errors import ConfigError
+from tests.conftest import FakeClaude, fixture_json
+from tests.test_accounts_core import CONFIG, SUB2_DIR, agents_on, write_config
+from tests.test_core_new import record
+
+NOW = 1_700_000_000.0  # the fixtures' startedAt values are relative to this
+LIVE, RESUMABLE, ADOPTABLE = (
+    core.CompletionKind.LIVE,
+    core.CompletionKind.RESUMABLE,
+    core.CompletionKind.ADOPTABLE,
+)
+
+
+def candidates(
+    ctx: core.Context, kind: core.CompletionKind, incomplete: str = ""
+) -> dict[str, str]:
+    return dict(core.completion_candidates(kind, incomplete, load=lambda: ctx, now=NOW))
+
+
+def unloadable() -> Never:
+    msg = "config: unusable"
+    raise ConfigError(msg)
+
+
+@pytest.fixture
+def multi(fake_claude: FakeClaude, home: Path) -> core.Context:
+    """Two accounts, `sub1` (home) and `sub2`, from the accounts tests' config."""
+    (home / ".claude").mkdir()
+    (home / SUB2_DIR).mkdir()
+    (fake_claude.root / "accounts" / SUB2_DIR).mkdir(parents=True)
+    write_config(home)
+    return core.Context.load(home, tmux_dir=fake_claude.tools.tmux_dir)
+
+
+def test_live_offers_live_background_names_described(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    found = core.completion_candidates(LIVE, "", load=lambda: ctx, now=NOW)
+    values = [value for value, _ in found]
+    assert values[:3] == ["waiting-one", "busy-one", "shell-one"]  # `cc list` order
+    assert "editor-one" not in values  # interactive
+    assert "0a0a0a0a" not in values  # named and unique: the name is enough
+    assert dict(found)["demo"] == "idle · project · 9h"
+    assert fake_claude.argvs() == [["agents", "--json"]]  # live state only, no --all
+
+
+def test_live_prefix_and_ids_once_typed(ctx: core.Context, fake_claude: FakeClaude) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    assert candidates(ctx, LIVE, "bu") == {"busy-one": "busy · busy · 3h"}
+    assert candidates(ctx, LIVE, "0a") == {"0a0a0a0a": "demo · idle · project · 9h"}
+
+
+def test_unnamed_and_shared_names_offer_the_id(ctx: core.Context, fake_claude: FakeClaude) -> None:
+    fake_claude.agents(
+        [
+            record("", id="11111111", cwd="/w/a"),
+            record("twin", id="22222222", startedAt=1_699_999_000_000),
+            record("twin", id="33333333"),
+        ]
+    )
+    found = candidates(ctx, LIVE)
+    assert found["11111111"] == "(unnamed) · idle · a · 0s"
+    assert found["twin"] == "2 sessions, use the id"
+    assert found["33333333"] == "twin · idle · project · 0s"
+    assert found["22222222"].startswith("twin · idle")
+    assert "" not in found
+
+
+def test_resumable_offers_ended_background_sessions(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    fake_claude.agents(fixture_json("agents_all.json"), include_all=True)
+    found = candidates(ctx, RESUMABLE)
+    assert set(found) == {"sofa", "t1", "exited-one", "dead-one", "ancient"}
+    assert found["sofa"].startswith("stopped · the-sofa-room")
+    assert found["dead-one"].startswith("dead · ")
+    assert fake_claude.argvs() == [["agents", "--json", "--all"]]
+
+
+def test_adoptable_offers_live_interactive_sessions_by_name_or_pid(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    fake_claude.agents(
+        [
+            *fixture_json("agents_live.json"),
+            {"kind": "interactive", "sessionId": "x", "name": "", "cwd": "/w/b", "pid": 3001},
+        ]
+    )
+    found = candidates(ctx, ADOPTABLE)
+    assert {"editor-one", "demo", "no-status", "3001"} == set(found)
+    assert found["3001"].startswith("(unnamed) · unknown · b")
+    assert candidates(ctx, ADOPTABLE, "20") == {
+        "2001": "editor-one · idle · dotfiles · 1h",
+        "2002": "demo · busy · project · 2h",
+        "2003": "no-status · unknown · project · 30s",
+    }
+
+
+def test_unreadable_completes_to_nothing(ctx: core.Context, fake_claude: FakeClaude) -> None:
+    fake_claude.set("agents_cmd", rc=2)
+    assert candidates(ctx, LIVE) == {}
+    assert core.completion_candidates(LIVE, "", load=unloadable) == []
+
+
+def test_multi_account_names_the_account_and_tolerates_a_bad_one(
+    multi: core.Context, fake_claude: FakeClaude
+) -> None:
+    fake_claude.agents([record("home-one", id="11111111")])
+    agents_on(fake_claude, [record("sub-one", id="22222222")], include_all=False)
+    found = candidates(multi, LIVE)
+    assert found["home-one"] == "idle · sub1 · project · 0s"
+    assert found["sub-one"] == "idle · sub2 · project · 0s"
+    (fake_claude.root / "accounts" / SUB2_DIR / "agents.json").write_text("not json")
+    assert set(candidates(multi, LIVE)) == {"home-one"}
+
+
+def config_of(text: str) -> Config:
+    return parse_config(text, Path("config.toml"))
+
+
+def test_account_candidates_describe_accounts_and_pools() -> None:
+    text = CONFIG.replace('config_dir = ""', 'config_dir = ""\nlabel = "Work"', 1)
+    text = text.replace("[accounts]\n", '[accounts]\ndefault = "subs"\n', 1)
+    config = config_of(text)
+    assert core.account_candidates("", pools=False, load=lambda: config) == [
+        ("sub1", "Work (home)"),
+        ("sub2", "account"),
+    ]
+    assert core.account_candidates("", pools=True, load=lambda: config)[-1] == (
+        "subs",
+        "pool: sub1, sub2 · default",
+    )
+    assert core.account_candidates("sub2", pools=True, load=lambda: config) == [("sub2", "account")]
+
+
+def test_account_candidates_empty_without_accounts_or_config() -> None:
+    assert core.account_candidates("", pools=True, load=lambda: config_of("")) == []
+    assert core.account_candidates("", pools=True, load=unloadable) == []
+    assert core.keepalive_candidates("", load=unloadable) == []
+
+
+def test_keepalive_candidates_offer_keys_and_names() -> None:
+    entries = """
+[[keepalive]]
+key = "launcher"
+name = "cc-launcher"
+dir = "~/code"
+permission = "auto"
+"""
+    config = config_of(CONFIG + entries.replace("dir =", 'account = "sub2"\ndir ='))
+    assert core.keepalive_candidates("", load=lambda: config) == [
+        ("launcher", "keepalive · ~/code · sub2"),
+        ("cc-launcher", "keepalive launcher · ~/code"),
+    ]
+    assert core.keepalive_candidates("cc", load=lambda: config_of(entries)) == [
+        ("cc-launcher", "keepalive launcher · ~/code")
+    ]
