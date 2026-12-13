@@ -25,6 +25,7 @@ frontmatter (a flat subset: `key: value` or `key: [a, b]`, one per line):
 - **Lifecycles** (add a stack or module, take a template release, clean up...) are listed in
   `docs/template/lifecycles.md`, each with its make target and the `.claude/skills/template-*`
   skill that drives it: use them rather than the tools underneath.
+- **After a release**, converge it onto the Mac with `.claude/skills/release-converge`.
 - **Is it the template's problem?** If a failure involves a file headed `managed by template-core`
   or `Seeded by template-core`, `dk`, the make bridge, a hook, the devcontainer, CI or a Renovate
   preset, or began with a template update, `make template-why FILE=<path>` says whose it is. Don't
