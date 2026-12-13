@@ -1,23 +1,43 @@
-"""Resumable interactive sessions cc did not start, from Claude's transcripts, read-only and cached.
+"""Claude's transcripts, read-only and cached: sessions cc did not start, and message times.
 
 `~/.claude/projects/<encoded cwd>/<uuid>.jsonl` is large (gigabytes here), so only the head and the
 tail of each file are read: the head carries the first user message, the cwd and any
-`custom-title`; the tail carries the last timestamp. Results are cached in `~/.cache/cc/
-transcripts.json` keyed on `(path, mtime, size)`, so an unchanged file costs one `stat` (spec §6,
-F11). Only `list --all` and `resume` read them; completion never does.
+`custom-title`; the tail carries the last timestamp, the agent's last reply and the user's last
+message. When the tail has neither of those, earlier chunks are read: back to the bytes the cache
+already covers when the file has grown since it was last read, or `BACK_BYTES` from the end on a
+first read. Results are cached in `~/.cache/cc/transcripts.json` keyed on `(path, mtime, size)`,
+so an unchanged file costs one `stat` and a grown one only its new bytes (spec §6, F11).
+`list --all` and `resume` scan every transcript; `list` looks up those of the sessions it shows
+(`lookup`); completion never reads them.
 """
 
 import json
+import os
 import re
-from dataclasses import asdict, dataclass
+import tempfile
+import time
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from typing import BinaryIO
 
 from agent_sessions.claude.state import UUID
 
 HEAD_BYTES = 64 * 1024
 TAIL_BYTES = 64 * 1024
-CACHE_VERSION = 1
+# How far back from the end a first read looks for the agent's and the user's last messages.
+BACK_BYTES = 1024 * 1024
+CACHE_VERSION = 5
+# A person's prompt: typed at the prompt, or queued while the agent worked. Text `ccs send` types
+# into a session is one of these too.
+USER_PROMPT_SOURCES = frozenset({"typed", "queued"})
+# A record a person sent that has no `promptSource` (a typed slash command): its `origin.kind`.
+HUMAN_ORIGIN = "human"
+# The model Claude names on a reply it made up itself (an API error), not the agent's.
+SYNTHETIC_MODEL = "<synthetic>"
+# How long a conversation with no transcript anywhere is not searched for again (`lookup`).
+MISSING_TTL = 300.0
 _TIMESTAMP_RE = re.compile(r'"timestamp":\s*"([^"]+)"')
+_NOT_ALNUM = re.compile(r"[^A-Za-z0-9]")
 
 
 @dataclass(frozen=True)
@@ -33,6 +53,21 @@ class Transcript:
     last_activity: str  # ISO timestamp from the tail, or ""
     mtime: float
     size: int
+    last_agent_at: str = ""  # ISO timestamp of the agent's last reply with text, or ""
+    last_user_at: str = ""  # ISO timestamp of the user's last prompt, or ""
+    inode: int = 0  # the file's inode: a file replaced under the same path is read afresh
+    # Just past the last newline the read saw: a later read of the grown file starts here, so a
+    # line Claude was half-way through writing is read whole next time. None: not known (no
+    # newline was seen), so a later read starts afresh.
+    covered: int | None = None
+
+
+@dataclass(frozen=True)
+class Cache:
+    """The cache file: a summary per transcript path, and conversations with no transcript."""
+
+    entries: dict[str, dict[str, object]]
+    missing: dict[str, float]  # session id → when no transcript was found for it
 
 
 def _text(value: object) -> str:
@@ -57,8 +92,109 @@ def _records(chunk: bytes) -> list[dict[str, object]]:
     return out
 
 
-def parse_transcript(path: Path, head: bytes, tail: bytes) -> Transcript:
-    """Build the summary from the two chunks read."""
+def _message(record: dict[str, object]) -> dict[str, object]:
+    message = record.get("message")
+    return message if isinstance(message, dict) else {}
+
+
+def _has_block(content: object, kind: str) -> bool:
+    return isinstance(content, list) and any(
+        isinstance(item, dict) and item.get("type") == kind for item in content
+    )
+
+
+def is_agent_message(record: dict[str, object]) -> bool:
+    """An `assistant` record with some text: thinking and tool calls alone are not a reply.
+
+    Nor is a reply Claude made up for an API error (`isApiErrorMessage`, model `<synthetic>`).
+    """
+    if record.get("type") != "assistant" or record.get("isApiErrorMessage"):
+        return False
+    message = _message(record)
+    if message.get("model") == SYNTHETIC_MODEL:
+        return False
+    content = message.get("content")
+    return bool(content) if isinstance(content, str) else _has_block(content, "text")
+
+
+def is_user_message(record: dict[str, object]) -> bool:
+    """A `user` record a person (or `ccs send`) typed or queued: not meta, not a tool's result.
+
+    Typed with a `promptSource` of `typed` or `queued`, or a slash command (no `promptSource`,
+    `origin.kind` human). Transcripts older than `promptSource` have neither, so no user message.
+    """
+    if record.get("type") != "user" or record.get("isMeta"):
+        return False
+    origin = record.get("origin")
+    human = isinstance(origin, dict) and origin.get("kind") == HUMAN_ORIGIN
+    if record.get("promptSource") not in USER_PROMPT_SOURCES and not human:
+        return False
+    return not _has_block(_message(record).get("content"), "tool_result")
+
+
+def message_times(chunk: bytes) -> tuple[str, str]:
+    """(the agent's last message, the user's last message) timestamps in the chunk, or ""."""
+    agent = user = ""
+    for record in reversed(_records(chunk)):
+        stamp = record.get("timestamp")
+        if not isinstance(stamp, str):
+            continue
+        if not agent and is_agent_message(record):
+            agent = stamp
+        if not user and is_user_message(record):
+            user = stamp
+        if agent and user:
+            break
+    return agent, user
+
+
+def _split_first_line(data: bytes) -> tuple[bytes, bytes]:
+    """A chunk that starts mid-file: (its first, possibly cut, line; the whole lines after it)."""
+    first, _, rest = data.partition(b"\n")
+    return first, rest
+
+
+def _after_newline(data: bytes, start: int) -> int | None:
+    """The file offset just past the last newline in `data` (read from `start`), else None."""
+    last = data.rfind(b"\n")
+    return None if last < 0 else start + last + 1
+
+
+def _times_back(
+    handle: BinaryIO, tail: bytes, tail_start: int, floor: int
+) -> tuple[str, str, int | None]:
+    """`message_times` of the tail, then of earlier chunks, back to `floor`, while one is missing.
+
+    Also returns the offset just past the newest newline read (None if none was), which is where
+    a later read of the grown file starts. Reads backwards `TAIL_BYTES` at a time; the line a
+    chunk's start cuts is carried into the chunk before it, so every record is read whole. A
+    chunk starting where a line starts (the file's start, or the end of the bytes an earlier read
+    covered) has no cut line.
+    """
+    handle.seek(max(0, tail_start - 1))
+    whole = handle.read(1) == b"\n" if tail_start else True
+    newest = _after_newline(tail, tail_start)
+    carry, rest = (b"", tail) if whole else _split_first_line(tail)
+    agent, user = message_times(rest)
+    pos = tail_start
+    while not (agent and user) and pos > floor:
+        start = max(floor, pos - TAIL_BYTES)
+        handle.seek(max(0, start - 1))
+        before = handle.read(1) if start else b"\n"
+        data = handle.read(pos - start) + carry
+        pos = start
+        if newest is None:  # the carry holds no newline: one in `data` is the chunk's own
+            newest = _after_newline(data, start)
+        carry, rest = (b"", data) if before == b"\n" else _split_first_line(data)
+        earlier_agent, earlier_user = message_times(rest)
+        agent, user = agent or earlier_agent, user or earlier_user
+    return agent, user, newest
+
+
+def parse_transcript(
+    path: Path, head: bytes, tail: bytes, times: tuple[str, str] | None = None
+) -> Transcript:
+    """The summary from the two chunks read; `times` are the message times, else the tail's."""
     cwd = name = first = ""
     for record in _records(head):
         kind = record.get("type")
@@ -67,12 +203,12 @@ def parse_transcript(path: Path, head: bytes, tail: bytes) -> Transcript:
         if not cwd and isinstance(record.get("cwd"), str):
             cwd = record["cwd"]
         if kind == "user" and not first:
-            message = record.get("message")
-            first = _text(message.get("content")) if isinstance(message, dict) else ""
+            first = _text(_message(record).get("content"))
     for record in _records(tail):
         if record.get("type") == "custom-title":
             name = _text(record.get("customTitle"))  # a rename after the head: the newest one
     timestamps = _TIMESTAMP_RE.findall(tail.decode("utf-8", errors="replace"))
+    last_agent_at, last_user_at = message_times(tail) if times is None else times
     stat = path.stat()
     return Transcript(
         session_id=path.stem,
@@ -84,40 +220,124 @@ def parse_transcript(path: Path, head: bytes, tail: bytes) -> Transcript:
         last_activity=timestamps[-1] if timestamps else "",
         mtime=stat.st_mtime,
         size=stat.st_size,
+        last_agent_at=last_agent_at,
+        last_user_at=last_user_at,
+        inode=stat.st_ino,
     )
 
 
-def read_transcript(path: Path) -> Transcript:
-    """Head and tail bytes only, never the whole file."""
+def read_transcript(path: Path, before: Transcript | None = None) -> Transcript:
+    """The head and the tail, and further back for the message times; never the whole file.
+
+    `before` is what an earlier read of the same, since grown, file found: only the bytes after
+    the last whole line it saw (`covered`) are searched for the message times, and a time not
+    among them is kept from it. Otherwise the search goes back `BACK_BYTES` from the end.
+    """
     with path.open("rb") as handle:
         head = handle.read(HEAD_BYTES)
         size = path.stat().st_size
         if size > HEAD_BYTES + TAIL_BYTES:
-            handle.seek(size - TAIL_BYTES)
+            tail_start = size - TAIL_BYTES
+            handle.seek(tail_start)
             tail = handle.read(TAIL_BYTES)
         else:
+            tail_start = 0
             tail = head + handle.read()
-    return parse_transcript(path, head, tail)
+        inode = os.fstat(handle.fileno()).st_ino
+        grown = _grown_from(before, inode, size)
+        floor = max(0, size - BACK_BYTES)
+        if grown is not None and grown.covered is not None:
+            floor = grown.covered
+        agent, user, covered = _times_back(handle, tail, tail_start, min(floor, size))
+    if grown:
+        agent, user = agent or grown.last_agent_at, user or grown.last_user_at
+        if covered is None:  # one line, still being written, since the earlier read
+            covered = grown.covered
+    return replace(parse_transcript(path, head, tail, (agent, user)), covered=covered)
 
 
-def _load_cache(cache: Path) -> dict[str, dict[str, object]]:
+def _grown_from(before: Transcript | None, inode: int, size: int) -> Transcript | None:
+    """`before`, when the file now is the same one, grown (or as it was); else None."""
+    if before is None or before.covered is None or before.inode != inode or before.size > size:
+        return None
+    return before
+
+
+def _load_cache(cache: Path) -> Cache:
     try:
         data = json.loads(cache.read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError):
-        return {}
+        return Cache({}, {})
     if not isinstance(data, dict) or data.get("version") != CACHE_VERSION:
-        return {}
+        return Cache({}, {})
     entries = data.get("entries")
-    return entries if isinstance(entries, dict) else {}
+    missing = data.get("missing")
+    return Cache(
+        entries if isinstance(entries, dict) else {},
+        {
+            str(k): float(v)
+            for k, v in (missing.items() if isinstance(missing, dict) else ())
+            if isinstance(v, int | float)
+        },
+    )
 
 
-def _from_cache(entry: dict[str, object], mtime: float, size: int) -> Transcript | None:
-    if entry.get("mtime") != mtime or entry.get("size") != size:
-        return None
+def _entry(transcript: Transcript) -> dict[str, object]:
+    return {**asdict(transcript)}
+
+
+def _recent(missing: dict[str, float], now: float | None = None) -> dict[str, float]:
+    """The `missing` entries still within `MISSING_TTL` (the others would be searched anyway)."""
+    now = time.time() if now is None else now
+    return {sid: at for sid, at in missing.items() if now - at < MISSING_TTL}
+
+
+def _save_cache(cache: Path, content: Cache) -> None:
+    """Write the cache whole, through a temporary file: a concurrent reader never sees half."""
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        {"version": CACHE_VERSION, "entries": content.entries, "missing": content.missing},
+        indent=1,
+    )
+    fd, tmp = tempfile.mkstemp(dir=cache.parent, prefix=f".{cache.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(payload)
+        Path(tmp).replace(cache)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _transcript_of(entry: dict[str, object]) -> Transcript | None:
     try:
         return Transcript(**entry)  # pyrefly: ignore[bad-argument-type] our own JSON, re-validated by the key check
     except TypeError:
         return None
+
+
+def _cached_or_read(path: Path, cached: Cache) -> tuple[Transcript | None, bool]:
+    """(the transcript, whether it was read rather than cached); None when it cannot be read.
+
+    An unchanged file is the cached summary; a grown one is read from where the cache left off.
+    """
+    try:
+        stat = path.stat()
+    except OSError:
+        return None, False
+    entry = cached.entries.get(str(path))
+    before = _transcript_of(entry) if entry else None
+    if (
+        before is not None
+        and before.mtime == stat.st_mtime
+        and before.size == stat.st_size
+        and before.inode == stat.st_ino
+    ):
+        return before, False
+    try:
+        return read_transcript(path, before), True
+    except OSError:
+        return None, True
 
 
 def scan(projects_dir: Path, cache: Path) -> tuple[list[Transcript], int]:
@@ -133,20 +353,75 @@ def scan(projects_dir: Path, cache: Path) -> tuple[list[Transcript], int]:
     for path in sorted(projects_dir.glob("*/*.jsonl")):
         if not UUID.match(path.stem):
             continue
-        try:
-            stat = path.stat()
-        except OSError:
-            continue
-        entry = cached.get(str(path))
-        transcript = _from_cache(entry, stat.st_mtime, stat.st_size) if entry else None
-        if transcript is None:
-            reread += 1
-            try:
-                transcript = read_transcript(path)
-            except OSError:
-                continue
-        found.append(transcript)
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"version": CACHE_VERSION, "entries": {t.path: asdict(t) for t in found}}
-    cache.write_text(json.dumps(payload, indent=1), encoding="utf-8")
+        transcript, was_read = _cached_or_read(path, cached)
+        reread += was_read
+        if transcript is not None:
+            found.append(transcript)
+    _save_cache(cache, Cache({t.path: _entry(t) for t in found}, _recent(cached.missing)))
     return found, reread
+
+
+def transcript_path(
+    projects_dir: Path, session_id: str, cwd: str, *, search: bool = True
+) -> Path | None:
+    """Where Claude keeps a conversation's transcript: under its encoded cwd, else wherever it is.
+
+    Claude names the project folder after the cwd with every character but a letter or a digit
+    turned into `-`; a cwd too long for that gets another name, so any folder is searched next
+    (unless `search` is False).
+    """
+    if not UUID.match(session_id):
+        return None
+    if cwd:
+        guess = projects_dir / _NOT_ALNUM.sub("-", cwd) / f"{session_id}.jsonl"
+        if guess.is_file():
+            return guess
+    if not search:
+        return None
+    return next(iter(projects_dir.glob(f"*/{session_id}.jsonl")), None)
+
+
+def lookup(
+    projects_dir: Path, cache: Path, wanted: dict[str, str], now: float | None = None
+) -> dict[str, Transcript]:
+    """The transcripts of the conversations in `wanted` (session id → cwd), mostly from the cache.
+
+    A conversation with no transcript, or one that cannot be read, is left out. A transcript the
+    cache already knows is looked for where it was; one found nowhere is not searched for again
+    for `MISSING_TTL` (its encoded-cwd folder is still checked). The cache keeps its other entries.
+    """
+    if not wanted or not projects_dir.is_dir():
+        return {}
+    now = time.time() if now is None else now
+    cached = _load_cache(cache)
+    known = {
+        str(entry.get("session_id")): Path(path)
+        for path, entry in cached.entries.items()
+        if isinstance(entry, dict)
+    }
+    found: dict[str, Transcript] = {}
+    changed = False
+    for session_id, cwd in wanted.items():
+        path = known.get(session_id)
+        searched = False
+        if path is None or not path.is_file():
+            missed_at = cached.missing.get(session_id)
+            searched = missed_at is None or now - missed_at >= MISSING_TTL
+            path = transcript_path(projects_dir, session_id, cwd, search=searched)
+        if path is None:
+            if searched and UUID.match(session_id):
+                cached.missing[session_id] = now  # searched everywhere: not again for a while
+                changed = True
+            continue
+        if cached.missing.pop(session_id, None) is not None:
+            changed = True
+        transcript, was_read = _cached_or_read(path, cached)
+        if transcript is None:
+            continue
+        found[session_id] = transcript
+        if was_read:
+            cached.entries[transcript.path] = _entry(transcript)
+            changed = True
+    if changed:
+        _save_cache(cache, Cache(cached.entries, _recent(cached.missing, now)))
+    return found

@@ -995,11 +995,13 @@ def lines_command(
     """The picker's list again (fzf reloads it): alt-a and alt-1… change what it holds first."""
     scope = picker.rescope(state, toggle_all=toggle_all, account=account)
     try:
-        listing = picker.relist(core.Context.load(), scope)
+        ctx = core.Context.load()
+        listing = picker.relist(ctx, scope)
     except CcError as error:
         typer.echo(f"error: {error}\t\t\t")  # in the header line's place, where fzf shows it
         return
-    typer.echo("\n".join(picker.lines(listing, action=scope.action)))
+    width = picker.list_width(ctx.config.picker, picker.terminal_columns())
+    typer.echo("\n".join(picker.lines(listing, action=scope.action, width=width)))
 
 
 @app.command("_help", hidden=True)

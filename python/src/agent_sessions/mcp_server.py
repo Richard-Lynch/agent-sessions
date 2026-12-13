@@ -106,7 +106,10 @@ def list_sessions(*, include_all: bool = False) -> dict[str, object]:
 
     Each row is exactly a `ccs list --json` row without those raw words: every column the
     table and the picker show is a field (`ref`, `where`, `backend`, `repo`, `worktree`,
-    `age_s` in seconds, `last`...). Every per-session tool returns the same row as `session`.
+    `age_s` in seconds, `last`...). `started_at`, `last_agent_at` (the agent's last reply) and
+    `last_user_at` (the last message a person typed, queued or sent with `send_message`) are
+    ISO 8601 times, or null; `last_agent_s` and `last_user_s` are their ages in seconds. Every
+    per-session tool returns the same row as `session`.
     """
     return core.list_sessions(core.Context.load(), include_all=include_all).as_dict(raw=False)
 
