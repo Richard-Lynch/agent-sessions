@@ -770,14 +770,21 @@ def stop(
 
 
 @app.command()
-def heal(session: LiveSession = None) -> None:
+def heal(
+    session: LiveSession = None,
+    *,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Even when ps cannot tell whether a terminal is attached."),
+    ] = False,
+) -> None:
     """Reconnect Remote Control: respawn when idle and unattached, else type /remote-control.
 
     Reports healed only on a fresh heartbeat; otherwise "cannot verify" and exit 3.
     """
     session = _pick_session(session, "heal it")
     with _reporting():
-        result = core.heal_session(core.Context.load(), session)
+        result = core.heal_session(core.Context.load(), session, force=force)
     typer.echo(
         f"healed {result.session.name} ({result.session.id}): {result.step}, {result.evidence}"
     )

@@ -16,6 +16,7 @@ from agent_sessions.crew import identity, mailbox
 from tests.conftest import FakeClaude, fixture_json
 from tests.test_core_new import CONNECTED, FAST, ID, SID
 from tests.test_core_new import record as bg_record
+from tests.test_core_send import ps_fails
 
 # Resume and adopt refuse an untrusted folder; trust itself is tested in test_core_trust_gate.py.
 pytestmark = pytest.mark.usefixtures("trusted_tmp")
@@ -358,6 +359,24 @@ def test_respawn_never_happens_while_attached(home: Path, fake_claude: FakeClaud
     assert reason.endswith("-> typed /remote-control")
     assert not any(a[0] == "respawn" for a in fake_claude.argvs())
     assert b"/remote-control" in fake_claude.typed()
+
+
+def test_respawn_never_happens_when_ps_cannot_tell(
+    home: Path, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #78: unknown is the safe side, so the supervisor treats it as attached."""
+    ctx = configured(home, fake_claude, K1)
+    fake_claude.agents([bg_record("demo")])
+    fake_claude.agents([bg_record("demo")], include_all=True)
+    debug_log(ctx, ID, heartbeat_age=HEARTBEAT_STALE + 60)
+    fake_claude.screen(ID, "real_idle", after="real_midturn_bash")
+    ps_fails(monkeypatch)
+    sup = supervisor(ctx)
+    action, reason = sup.tick()["k1"]
+    assert action == "type_rc"
+    assert "a terminal is attached, so no respawn" in reason
+    assert not any(a[0] == "respawn" for a in fake_claude.argvs())
+    assert any("cannot read: ps hung; treated as attached" in line for line in sup.log_lines)
 
 
 def test_type_rc_refused_by_the_send_gate_is_reported_not_forced(

@@ -206,7 +206,8 @@ it). **BACKEND** is where a live session runs (`bg` for Claude Code's background
 one running outside cc), and where `resume` starts a stopped one cc manages (`bg`). **WHERE** is `background` for a background session, or where an interactive one runs, found
 by process ancestry: `VS Code (external)`, `iTerm (external)`, `tmux:<server> (legacy)` or
 `Unknown (external)`. **ATTACHED** says where each terminal attached to a background session
-(each `claude attach` client) runs, placed the same way: `iterm`, `vscode`, `terminal`,
+(each `claude attach` client, by short id, full session uuid or name, including a claude run by
+node or bun) runs, placed the same way: `iterm`, `vscode`, `terminal`,
 `ghostty`, `wezterm`, `tmux:<server>`, or `?` when no rule places it, joined with `+` and each
 place once (`iterm+tmux:cc`). It is `-` when nobody is attached (always, for interactive and
 stopped sessions), and `?` when the clients cannot be read: that is reported as the
@@ -301,13 +302,16 @@ for a tmux session from inside another tmux server.
 Enter, confirms that the box emptied and the session went busy (or the text shows as queued), and
 detaches. It takes idle and busy sessions; waiting, shell-mode, stopped and unknown ones are
 refused with the reason, and so are keepalive sessions and sessions with another terminal attached.
+When `ps` cannot be read, ccs cannot tell whether a terminal is attached, and `send`, `restart`,
+`heal` and `move` refuse ("cannot tell whether a terminal is attached (…); --force overrides")
+rather than assume nobody is (exit 2).
 
-| Option             | Meaning                                                     |
-| ------------------ | ----------------------------------------------------------- |
-| `--wait-idle SECS` | Wait up to SECS (max 600) for the session to go idle first. |
-| `--as LABEL`       | Prefix the text with `[LABEL]`.                             |
-| `--no-enter`       | Type it, do not submit.                                     |
-| `--force`          | Also a keepalive session, or one with a terminal attached.  |
+| Option             | Meaning                                                                                  |
+| ------------------ | ---------------------------------------------------------------------------------------- |
+| `--wait-idle SECS` | Wait up to SECS (max 600) for the session to go idle first.                              |
+| `--as LABEL`       | Prefix the text with `[LABEL]`.                                                          |
+| `--no-enter`       | Type it, do not submit.                                                                  |
+| `--force`          | Also a keepalive session, or one with a terminal attached (or when that cannot be told). |
 
 Exit status 3 means the text was typed but delivery could not be confirmed.
 
@@ -453,8 +457,8 @@ health from the session's own debug log and climbs a ladder, one step per pass:
 1. Remote Control lost while the session is idle and unattached: respawn it (`claude respawn`,
    same conversation).
 2. Busy: wait, up to 10 minutes.
-3. A terminal is attached: type `/remote-control` through the send gate rather than respawn under
-   someone's terminal.
+3. A terminal is attached, or `ps` cannot say whether one is: type `/remote-control` through the
+   send gate rather than respawn under someone's terminal.
 4. Two failed respawns: restart according to the entry's `restart` mode.
 5. Stopped, retired or dead: resume it, backing off from 30 s to 15 min. The first pass after a
    boot resumes every entry.
@@ -491,7 +495,9 @@ ccs keep launcher off   # pause supervision (on to resume it)
 ```
 
 `heal` respawns when the session is idle and unattached, otherwise types `/remote-control`. It
-reports healed only on a fresh heartbeat; otherwise it says "cannot verify" and exits 3. `restart`
+reports healed only on a fresh heartbeat; otherwise it says "cannot verify" and exits 3. When `ps`
+cannot say whether a terminal is attached, `heal` refuses unless `--force`, which types
+`/remote-control` (it disconnects no one). `restart`
 refuses a session mid-turn or attached unless `--force`. `ccs stop --force` writes the pause flag
 before it stops a keepalive session, so the supervisor does not bring it straight back; `ccs keep
 NAME on` hands it back to the supervisor.
