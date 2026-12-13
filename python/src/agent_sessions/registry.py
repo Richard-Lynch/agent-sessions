@@ -133,7 +133,7 @@ def _clients(
         sources[CLIENTS_SOURCE] = str(error)
         return None
     sources[CLIENTS_SOURCE] = "ok"
-    return process_tree.attach_clients(lines, attach_pty.helper_pids())
+    return process_tree.attach_clients(lines, attach_pty.helper_pids(table))
 
 
 def clients_of(session: Session, clients: dict[str, list[int]]) -> list[int]:

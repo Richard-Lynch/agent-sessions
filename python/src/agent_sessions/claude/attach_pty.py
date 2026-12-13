@@ -11,13 +11,13 @@ import os
 import select
 import struct
 import subprocess
-import tempfile
 import termios
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from agent_sessions.claude import process_tree
 from agent_sessions.claude.process import clean_env
 from agent_sessions.claude.screen import DEFAULT_COLUMNS, DEFAULT_LINES, Screen
 from agent_sessions.errors import CcError
@@ -34,24 +34,52 @@ SETTLE = 0.2  # seconds of silence that end a frame
 
 
 def helpers_dir() -> Path:
-    """Where every ccs process notes the pids of its own `claude attach` clients (one file each).
+    """Where each ccs notes its own `claude attach` clients: client pid → the ccs pid that runs it.
 
     Another ccs reads it so a client ccs runs to type into a session (send, heal) is never taken
-    for a terminal looking at that session (issue #58).
+    for a terminal looking at that session (issue #58). It lives in ccs's own state folder, never a
+    shared temp folder another user could plant files in.
     """
-    return Path(tempfile.gettempdir()) / f"ccs-attach-{os.getuid()}"
+    return Path.home() / ".local" / "state" / "cc" / "attach"
 
 
-def helper_pids() -> frozenset[int]:
-    """The pids of the `claude attach` clients ccs itself runs right now.
-
-    A file left by a ccs that died is harmless: its pid matches no running client.
-    """
+def _alive(pid: int) -> bool:
     try:
-        names = [entry.name for entry in helpers_dir().iterdir()]
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # someone else's process: alive
+        return True
+    return True
+
+
+def helper_pids(table: process_tree.ProcessTable | None) -> frozenset[int]:
+    """The `claude attach` clients ccs itself runs right now, checked against `table`.
+
+    An entry counts only while its ccs is alive AND is the client's parent in `table`, so a stale
+    file or a reused pid never hides a real terminal. An entry whose ccs is gone is deleted.
+    Without a table nothing is honoured: every client then counts as attached (the safe side).
+    """
+    if table is None:
+        return frozenset()
+    try:
+        entries = list(helpers_dir().iterdir())
     except OSError:
         return frozenset()
-    return frozenset(int(name) for name in names if name.isdigit())
+    found: set[int] = set()
+    for entry in entries:
+        try:
+            client, owner = int(entry.name), int(entry.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not _alive(owner):
+            with contextlib.suppress(OSError):
+                entry.unlink()
+            continue
+        process = table.processes.get(client)
+        if process is not None and process.ppid == owner:
+            found.add(client)
+    return frozenset(found)
 
 
 @dataclass
@@ -91,8 +119,8 @@ class Attachment:
         finally:
             os.close(slave)
         with contextlib.suppress(OSError):  # unrecorded, it shows as attached: never a failure
-            helpers_dir().mkdir(mode=0o700, exist_ok=True)
-            (helpers_dir() / str(process.pid)).touch()
+            helpers_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
+            (helpers_dir() / str(process.pid)).write_text(str(os.getpid()), encoding="utf-8")
         return cls(process=process, fd=master, screen=Screen(columns=columns, lines=lines))
 
     @property

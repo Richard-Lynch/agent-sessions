@@ -183,12 +183,12 @@ class Row:
     managed: bool = False  # its uuid is in sessions.json (on its account)
     bg_id: str = ""  # its background job's short id, live or ended ("" for none)
     crew: dict[str, object] | None = None
-    # Its `claude attach` clients, by pid (a live background session's; () for any other); None
-    # when they could not be read.
-    attached: tuple[registry.Client, ...] | None = ()
     # When the sources were read; AGE is as of then (None: unknown). A field, not an InitVar, so
     # `replace(row, rc=...)` keeps it and never re-ages a row behind its caller's back.
     now: float | None = field(default=None, repr=False, compare=False)
+    # Its `claude attach` clients, by pid (a live background session's; () for any other); None
+    # when they could not be read.
+    attached: tuple[registry.Client, ...] | None = ()
     repo: str = field(init=False)  # the REPO column: the folder's name, a worktree's repo's
     worktree: bool = field(init=False)  # it runs in a claude worktree (the card's `worktree`)
     age_s: int | None = field(init=False)  # seconds since it started (AGE); None when unknown
@@ -3182,7 +3182,11 @@ def attached_clients(session: Session) -> list[int]:
         lines = process_tree.command_lines()
     except SourceUnreadableError:
         return []
-    helpers = attach_pty.helper_pids()  # ccs's own clients (a concurrent send's) are not terminals
+    try:  # ccs's own clients (a concurrent send's) are not terminals; checked against ps
+        table: process_tree.ProcessTable | None = process_tree.read_process_table()
+    except SourceUnreadableError:
+        table = None
+    helpers = attach_pty.helper_pids(table)
     return registry.clients_of(session, process_tree.attach_clients(lines, helpers))
 
 

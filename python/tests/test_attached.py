@@ -1,8 +1,10 @@
 """The ATTACHED column (issue #58): where each `claude attach` client of a session runs."""
 
 import json
+import os
 import re
 import time
+from pathlib import Path
 
 import pytest
 
@@ -198,9 +200,38 @@ def test_ccs_own_clients_are_not_attached_terminals(
         " 3001 /opt/homebrew/bin/claude attach 0a0a0a0a\n"
         " 3002 /opt/homebrew/bin/claude attach 0a0a0a0a\n",
     )
-    monkeypatch.setattr(attach_pty, "helper_pids", lambda: frozenset({3001}))
+    monkeypatch.setattr(attach_pty, "helper_pids", lambda _table: frozenset({3001}))
     demo = rows(ctx)["0a0a0a0a"]
     assert demo.as_dict()["attached"] == [{"pid": 3002, "where": "tmux:default"}]
     assert core.attached_clients(demo.session) == [3002]
-    monkeypatch.setattr(attach_pty, "helper_pids", lambda: frozenset({3001, 3002}))
+    monkeypatch.setattr(attach_pty, "helper_pids", lambda _table: frozenset({3001, 3002}))
     assert core.attached_clients(demo.session) == []
+
+
+def test_a_helper_entry_counts_only_while_its_ccs_is_the_clients_parent(home: Path) -> None:
+    """Stale files and reused pids never hide a real terminal; a dead ccs's entry is deleted."""
+    del home  # its HOME holds the helpers folder
+    me, other = os.getpid(), os.getppid()
+    folder = attach_pty.helpers_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "3001").write_text(str(me))  # ours: honoured
+    (folder / "3002").write_text(str(other))  # a live process that is not its parent
+    (folder / "3003").write_text("999999")  # its ccs is gone (no such pid)
+    (folder / "junk").write_text("x")
+    table = process_tree.ProcessTable(
+        {
+            3001: process_tree.Process(3001, me, "claude"),
+            3002: process_tree.Process(3002, 301, "claude"),
+            3003: process_tree.Process(3003, 999999, "claude"),
+        }
+    )
+    assert attach_pty.helper_pids(table) == frozenset({3001})
+    assert not (folder / "3003").exists()  # deleted
+    assert (folder / "3002").exists()  # kept: its owner lives, it is just not honoured
+    assert attach_pty.helper_pids(None) == frozenset()  # cannot check: every client counts
+
+
+def test_helpers_live_in_ccs_state_folder(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.undo()  # the real location, under this test's HOME
+    monkeypatch.setenv("HOME", str(home))
+    assert attach_pty.helpers_dir() == home / ".local" / "state" / "cc" / "attach"

@@ -31,8 +31,9 @@ An ATTACHED column (#58): where each terminal attached to a background session r
   the clients afresh at action time, with the same matcher as the listing
   (`process_tree.attach_clients`).
 - The clients ccs itself runs to type into a session (`send`, `heal`) are never counted as
-  attached: each is noted in a per-user temp folder while it runs, so a concurrent `send` is not
-  refused because of another one.
+  attached: each is noted in `~/.local/state/cc/attach/` (client pid → the ccs pid running it)
+  while it runs, so a concurrent `send` is not refused because of another one. An entry counts
+  only while that ccs is alive and is the client's parent in `ps`; a dead one's entry is deleted.
 
 ## [0.15.0] - 2026-12-13
 
