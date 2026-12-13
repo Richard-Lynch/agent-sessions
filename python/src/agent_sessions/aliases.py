@@ -1,15 +1,18 @@
 """`cli_alias`: a command on PATH per account (`cc2` = `ccs claude --account sub2`).
 
-Each alias is a shim, a two-line sh script written beside the running ccs (or in
+Each alias is a shim, a three-line sh script written beside the running ccs (or in
 `[accounts] shim_dir`) that execs this ccs by its absolute path. Every ccs run reconciles them
 (`autosync`): missing shims are written, changed ones rewritten, and shims no longer configured
-removed. Only a file carrying `MARKER` is ever rewritten or removed; anything else with an alias's
-name is a collision, reported and left alone.
+removed. Only a file of exactly a shim's shape (`read_shim`) is ever rewritten or removed, and a
+stale one only when it came from this ccs and this config file; anything else with an alias's name
+is a collision, reported and left alone.
 """
 
 import os
+import re
 import shlex
 import shutil
+import stat
 import sys
 import tempfile
 from collections.abc import Iterable
@@ -22,7 +25,21 @@ from agent_sessions.errors import CcError
 # Kept the same however the command is named: it is how a shim is told from anything else.
 MARKER = "# managed by ccs: cli_alias"
 SHIM_MODE = 0o755
-_HEAD = 512  # bytes read to look for the marker; a shim is far shorter
+_MAX_SIZE = 1024  # a shim is far shorter; anything bigger is not one
+_COMMENT = re.compile(
+    rf"\A{re.escape(MARKER)} for account ([a-z0-9][a-z0-9_-]*) \(from (.+)\); "
+    r"edit the config, not this file\Z"
+)
+_EXEC = re.compile(r'\Aexec (.+) claude --account ([a-z0-9][a-z0-9_-]*) "\$@"\Z')
+
+
+@dataclass(frozen=True)
+class Written:
+    """What a shim on disk says: its account, the ccs it execs and the config it came from."""
+
+    account: str
+    executable: Path
+    config: str
 
 
 @dataclass(frozen=True)
@@ -58,23 +75,56 @@ def shim_dir(config: Config, home: Path, executable: Path) -> Path:
     return expand(configured, home) if configured else executable.parent
 
 
+def _source(home: Path) -> str:
+    """The config file a shim came from, as its comment records it: one line, always."""
+    return re.sub(r"[\x00-\x1f\x7f]", "?", str(config_path(home)))
+
+
 def shim_text(account: str, executable: Path, home: Path) -> str:
     """A shim's text: exec this ccs, on `account`, with the arguments passed through."""
-    shown = config_path(home)
-    where = f"~/{shown.relative_to(home)}" if shown.is_relative_to(home) else str(shown)
     return (
         "#!/bin/sh\n"
-        f"{MARKER} for account {account} (from {where}); edit the config, not this file\n"
+        f"{MARKER} for account {account} (from {_source(home)}); edit the config, not this file\n"
         f'exec {shlex.quote(str(executable))} claude --account {account} "$@"\n'
     )
 
 
-def _is_shim(path: Path) -> bool:
+def read_shim(path: Path) -> Written | None:
+    """What the shim at `path` says, or `None` when it is not exactly a shim `shim_text` writes.
+
+    A regular file (never followed through a link), at most 1 KB, of exactly three lines: so a
+    script that mentions the marker, or an edited copy of a shim, is never taken for one.
+    """
+    lines = _small_text(path).split("\n")
+    if lines[:1] != ["#!/bin/sh"] or lines[3:] != [""]:  # three lines, each ending in \n
+        return None
+    comment, command = _COMMENT.match(lines[1]), _EXEC.match(lines[2])
+    if comment is None or command is None or comment.group(1) != command.group(2):
+        return None
+    executable = _one_word(command.group(1))
+    if executable is None:
+        return None
+    return Written(account=comment.group(1), executable=Path(executable), config=comment.group(2))
+
+
+def _small_text(path: Path) -> str:
+    """A regular file's text (links not followed) when it is small enough to be a shim, else ""."""
     try:
-        with path.open("rb") as file:
-            return MARKER.encode() in file.read(_HEAD)
-    except OSError:
-        return False
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_SIZE:
+            return ""
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def _one_word(quoted: str) -> str | None:
+    """The one word `quoted` is, when it is exactly how `shlex.quote` would write it."""
+    try:
+        words = shlex.split(quoted)
+    except ValueError:
+        return None
+    return words[0] if len(words) == 1 and shlex.quote(words[0]) == quoted else None
 
 
 def _current(path: Path, text: str) -> bool:
@@ -97,17 +147,25 @@ def _write(path: Path, text: str) -> None:
         raise
 
 
-def _stale(directory: Path, wanted: set[str]) -> Iterable[Path]:
-    """Shims in `directory` (by their marker) that no alias names any more."""
+def _stale(directory: Path, wanted: set[str], executable: Path, home: Path) -> Iterable[Path]:
+    """Shims in `directory` no alias names any more, written by this ccs from this config.
+
+    Another install's shims, or ones from another HOME's config (`HOME=/tmp/x ccs …`), are
+    theirs to remove. A shim whose ccs is gone is broken anyway, so it goes whoever wrote it.
+    """
     try:
-        entries = list(directory.iterdir())
+        entries = sorted(directory.iterdir())
     except OSError:
         return []
-    return sorted(
-        p
-        for p in entries
-        if p.name not in wanted and not p.is_symlink() and p.is_file() and _is_shim(p)
-    )
+    source = _source(home)
+    found: list[Path] = []
+    for path in entries:
+        shim = read_shim(path) if path.name not in wanted else None
+        if shim is None or shim.config != source:
+            continue
+        if shim.executable == executable or not shim.executable.exists():
+            found.append(path)
+    return found
 
 
 def sync(config: Config, home: Path, executable: Path, *, write: bool = True) -> list[Shim]:
@@ -120,7 +178,7 @@ def sync(config: Config, home: Path, executable: Path, *, write: bool = True) ->
         path = directory / alias
         text = shim_text(account, executable, home)
         exists = path.exists() or path.is_symlink()
-        if exists and (path.is_symlink() or not _is_shim(path)):
+        if exists and read_shim(path) is None:
             status = "collision"
         elif _current(path, text):
             status = "ok"
@@ -133,11 +191,11 @@ def sync(config: Config, home: Path, executable: Path, *, write: bool = True) ->
             except OSError as error:
                 status = f"error: {error.strerror or error}"
         shims.append(Shim(alias, account, path, status))
-    for path in _stale(directory, {alias for alias, _ in configured}):
+    for path in _stale(directory, {alias for alias, _ in configured}, executable, home):
         status = "stale"
         if write:
             try:
-                path.unlink()
+                path.unlink(missing_ok=True)  # another ccs run may have removed it first
                 status = "removed"
             except OSError as error:
                 status = f"error: {error.strerror or error}"
@@ -162,8 +220,9 @@ def autosync(home: Path | None = None, argv0: str | None = None) -> list[str]:
     """What every ccs run does first: reconcile the shims; problems back as lines, never raised.
 
     Nothing happens without a command path to point at (see `running_executable`), nor while the
-    shell asks for completions (Typer's `_CCS_COMPLETE`); a config that does not load is left for
-    the command itself to report.
+    shell asks for completions (Typer's `_CCS_COMPLETE`), nor when the shims would go beside a ccs
+    that PATH does not reach (the uv tool's own venv, which `ccs mcp` runs from): set `shim_dir`
+    for that. A config that does not load is left for the command itself to report.
     """
     executable = running_executable(argv0)
     if executable is None or any(k.startswith("_") and k.endswith("_COMPLETE") for k in os.environ):
@@ -171,11 +230,18 @@ def autosync(home: Path | None = None, argv0: str | None = None) -> list[str]:
     home = home or Path.home()
     try:
         config = load_config(home)
+        if not (config.accounts and config.accounts.shim_dir) and not _on_path(executable.parent):
+            return []
         return problems(sync(config, home, executable))
     except CcError:
         return []
     except OSError as error:
         return [f"cli_alias: {error}"]
+
+
+def _on_path(directory: Path) -> bool:
+    entries = os.environ.get("PATH", "").split(os.pathsep)
+    return any(entry and Path(entry).absolute() == directory for entry in entries)
 
 
 def format_shims(shims: list[Shim]) -> str:

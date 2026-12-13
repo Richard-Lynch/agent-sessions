@@ -36,10 +36,11 @@ EDIT_NOTE = "edit the config, not this file"
 
 
 @pytest.fixture
-def ccs(tmp_path: Path) -> Path:
-    """A stand-in for the installed ccs: records its arguments, one per line."""
+def ccs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A stand-in for the installed ccs, on PATH: records its arguments, one per line."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
     exe = bin_dir / "ccs"
     exe.write_text(
         f'#!/bin/sh\nfor a in "$@"; do printf "%s\\n" "$a"; done > {tmp_path / "argv"}\n',
@@ -97,9 +98,51 @@ def test_shim_text_execs_ccs_claude_on_the_account(home: Path) -> None:
     text = aliases.shim_text("sub2", Path("/opt/my bin/ccs"), home)
     assert text.splitlines() == [
         "#!/bin/sh",
-        f"{aliases.MARKER} for account sub2 (from ~/.config/cc/config.toml); {EDIT_NOTE}",
+        f"{aliases.MARKER} for account sub2 (from {home}/.config/cc/config.toml); {EDIT_NOTE}",
         """exec '/opt/my bin/ccs' claude --account sub2 "$@\"""",
     ]
+
+
+def test_a_shim_is_read_back_and_only_a_shim(home: Path, ccs: Path) -> None:
+    aliases.sync(config(), home, ccs)
+    shim = ccs.parent / "cc2"
+    written = aliases.read_shim(shim)
+    assert written == aliases.Written("sub2", ccs, str(home / ".config/cc/config.toml"))
+    spaced = home / "my bin" / "ccs"
+    other = home / "other"
+    other.write_text(aliases.shim_text("sub1", spaced, home), encoding="utf-8")
+    assert aliases.read_shim(other) == aliases.Written(
+        "sub1", spaced, str(home / ".config/cc/config.toml")
+    )
+    text = shim.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    not_shims = {
+        "marker on another line": "#!/bin/sh\necho hi\n" + "\n".join(lines[1:]) + "\n",
+        "edited copy": text + "echo debug\n",
+        "edited exec": text.replace('"$@"', '--debug "$@"'),
+        "accounts differ": text.replace("account sub2 (", "account sub1 ("),
+        "greps for it": f"#!/bin/sh\ngrep -l '{aliases.MARKER}' ~/.local/bin/*\n",
+        "no last newline": text.rstrip("\n"),
+        "too big": text + "#" * 2000 + "\n",
+        "badly quoted": text.replace(str(ccs), "'/a b"),
+    }
+    for name, body in not_shims.items():
+        other.write_text(body, encoding="utf-8")
+        assert aliases.read_shim(other) is None, name
+    link = home / "link"
+    link.symlink_to(shim)
+    assert aliases.read_shim(link) is None
+    assert aliases.read_shim(home / "missing") is None
+
+
+def test_the_config_path_in_a_shim_is_one_line(tmp_path: Path, ccs: Path) -> None:
+    odd = tmp_path / "a\nb"
+    odd.mkdir()
+    text = aliases.shim_text("sub2", ccs, odd)
+    assert len(text.splitlines()) == 3
+    assert "a?b" in text.splitlines()[1]
+    (ccs.parent / "cc2").write_text(text, encoding="utf-8")
+    assert aliases.read_shim(ccs.parent / "cc2") is not None
 
 
 def test_the_shim_passes_its_arguments_through(home: Path, ccs: Path, tmp_path: Path) -> None:
@@ -183,6 +226,51 @@ def test_sync_never_touches_a_file_it_did_not_write(home: Path, ccs: Path) -> No
     assert mine.exists()
 
 
+def test_sync_never_removes_a_look_alike(home: Path, ccs: Path) -> None:
+    aliases.sync(config(), home, ccs)
+    text = (ccs.parent / "cc2").read_text(encoding="utf-8")
+    keep = {
+        "cc2-debug": text + "echo debug\n",
+        "find-shims": f"#!/bin/sh\ngrep -l '{aliases.MARKER}' ~/.local/bin/*\n",
+        "moved": "#!/bin/sh\necho\n" + "\n".join(text.splitlines()[1:]) + "\n",
+    }
+    for name, body in keep.items():
+        (ccs.parent / name).write_text(body, encoding="utf-8")
+    shims = aliases.sync(parse_config(""), home, ccs)
+    assert [(s.alias, s.status) for s in shims] == [("cc1", "removed"), ("cc2", "removed")]
+    assert sorted(p.name for p in ccs.parent.iterdir()) == sorted(["ccs", *keep])
+
+
+def test_sync_leaves_another_installs_and_another_homes_shims(
+    home: Path, ccs: Path, tmp_path: Path
+) -> None:
+    other_ccs = tmp_path / "other-ccs"
+    other_ccs.write_text("", encoding="utf-8")
+    (ccs.parent / "theirs").write_text(aliases.shim_text("sub2", other_ccs, home), encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    (ccs.parent / "other-home").write_text(aliases.shim_text("sub2", ccs, elsewhere), "utf-8")
+    assert aliases.sync(parse_config(""), home, ccs) == []
+    # `HOME=/tmp/x ccs …` reads another (empty) config: only that config's shims go.
+    aliases.sync(config(), home, ccs)
+    shims = aliases.sync(parse_config(""), elsewhere, ccs)
+    assert [(s.alias, s.status) for s in shims] == [("other-home", "removed")]
+    assert sorted(p.name for p in ccs.parent.iterdir()) == ["cc1", "cc2", "ccs", "theirs"]
+    # A shim whose ccs is gone is broken: it goes, whoever wrote it.
+    other_ccs.unlink()
+    shims = aliases.sync(config(), home, ccs)
+    assert [(s.alias, s.status) for s in shims][2:] == [("theirs", "removed")]
+
+
+def test_sync_survives_a_shim_removed_under_it(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gone = ccs.parent / "cc9"
+    monkeypatch.setattr(aliases, "_stale", lambda *_args: [gone])  # another run removed it first
+    assert [(s.alias, s.status) for s in aliases.sync(parse_config(""), home, ccs)] == [
+        ("cc9", "removed")
+    ]
+
+
 def test_sync_goes_to_shim_dir_when_set(home: Path, ccs: Path) -> None:
     (home / "bin").mkdir()
     text = ALIASED.replace("[accounts]\n", '[accounts]\nshim_dir = "~/bin"\n')
@@ -203,7 +291,7 @@ def test_sync_reports_a_directory_it_cannot_write(home: Path, ccs: Path) -> None
 
 def write_config(home: Path, text: str = ALIASED) -> None:
     path = home / ".config" / "cc" / "config.toml"
-    path.parent.mkdir(parents=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     (home / ".claude-sub2").mkdir(exist_ok=True)
 
@@ -220,6 +308,19 @@ def test_autosync_writes_shims_beside_ccs(home: Path, ccs: Path) -> None:
     assert aliases.autosync(home, str(ccs)) == []
     assert (ccs.parent / "cc1").exists()
     assert (ccs.parent / "cc2").exists()
+
+
+def test_autosync_skips_a_ccs_off_path(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_config(home)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")  # e.g. the uv tool's own venv, as `ccs mcp` runs
+    assert aliases.autosync(home, str(ccs)) == []
+    assert sorted(p.name for p in ccs.parent.iterdir()) == ["ccs"]
+    (home / "bin").mkdir()
+    write_config(home, ALIASED.replace("[accounts]\n", '[accounts]\nshim_dir = "~/bin"\n'))
+    assert aliases.autosync(home, str(ccs)) == []  # shim_dir set: it says where, so sync
+    assert sorted(p.name for p in (home / "bin").iterdir()) == ["cc1", "cc2"]
 
 
 def test_autosync_is_quiet_about_a_bad_config(home: Path, ccs: Path) -> None:
@@ -250,6 +351,16 @@ def test_entry_warns_on_stderr_and_still_runs(
         f"ccs: cli_alias cc2: {ccs.parent / 'cc2'} exists and is not a ccs shim; left alone "
         "(see `ccs account aliases`)\n"
     )
+
+
+def test_entry_skips_the_sync_for_mcp(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_config(home)
+    monkeypatch.setattr(cli, "app", lambda _argv: None)
+    monkeypatch.setattr(sys, "argv", [str(ccs), "mcp"])
+    cli.entry()
+    assert not (ccs.parent / "cc1").exists()
 
 
 def test_entry_skips_the_sync_while_completing(

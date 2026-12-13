@@ -1192,7 +1192,8 @@ COMMANDS = frozenset(
 def entry() -> None:
     """The `ccs` console script: `app`, after the `ccs DIR` rewrite and the `cli_alias` sync."""
     argv = rewrite_argv(sys.argv[1:], COMMANDS)
-    if argv[:2] != ["account", "aliases"]:  # that one shows its own sync
+    # `account aliases` shows its own sync; `mcp` runs from the uv tool's venv, off PATH.
+    if argv[:2] != ["account", "aliases"] and argv[:1] != ["mcp"]:
         for line in aliases.autosync():
             typer.echo(f"ccs: {line} (see `ccs account aliases`)", err=True)
     app(argv)

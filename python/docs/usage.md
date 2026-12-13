@@ -488,9 +488,15 @@ cannot be `ccs`.
 There is nothing to run: every ccs command first brings the shims in line with the config. It
 writes missing ones, rewrites changed ones and removes ones no longer configured, and touches no
 file when nothing changed. Shims go in the directory of the ccs that ran (`~/.local/bin` for a
-`uv tool` install), or in `[accounts] shim_dir`. ccs only rewrites or removes a file whose second
-line marks it as its own shim: anything else with an alias's name is a collision, left alone and
-reported in one line on stderr. A problem never stops the command you ran.
+`uv tool` install), or in `[accounts] shim_dir`. Without `shim_dir`, a ccs whose directory is not
+on PATH writes none (so `ccs mcp`, which runs from the uv tool's own folder, never does).
+
+ccs only rewrites or removes a file that is exactly a shim as it writes them: three lines, the
+marker comment naming the account and the config file, and the `exec` line. Anything else with an
+alias's name, a symlink, or an edited copy is a collision, left alone and reported in one line on
+stderr. A shim no longer configured is removed only when it came from this config file and
+execs this ccs (or a ccs that no longer exists), so another install's shims, or a run with another
+`HOME`, leave yours alone. A problem never stops the command you ran.
 
 ```bash
 ccs account aliases           # each alias, its account, status and shim; writes what is missing
