@@ -224,3 +224,22 @@ def test_a_tmux_launch_writes_the_folders_trust_so_a_resume_still_finds_it(
     projects = core.json.loads((ctx.paths.home / ".claude.json").read_text())["projects"]
     assert projects[str(agents.resolve())]["hasTrustDialogAccepted"] is True
     del fake_claude
+
+
+def test_a_fork_never_goes_to_tmux_and_an_unsure_state_never_repoints(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live_bg(fake_claude, agents)
+    managed(ctx, agents)
+    with pytest.raises(CcError, match="cannot be combined"):
+        core.resume_session(
+            ctx, "t1", detach=True, fork=core.NewRequest(), pacing=PACE, backend="tmux"
+        )
+
+    def unsure(*_a: object, **_k: object) -> core.Observed:
+        return core.Observed(UUID, core.Where.UNKNOWN, why="sub1 did not answer")
+
+    monkeypatch.setattr(core, "observe", unsure)
+    with pytest.raises(core.SourceUnreadableError, match="cannot tell"):
+        core.resume_session(ctx, "t1", detach=True, pacing=PACE, backend="tmux")
+    assert sessions.read(ctx.paths)[UUID].backend == "bg"

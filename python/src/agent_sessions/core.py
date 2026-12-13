@@ -1974,6 +1974,9 @@ def resume_session(  # ruff: ignore[too-many-arguments] one keyword per CLI/MCP 
     target = resolve_resumable(ref, reg)
     owner = session_account(ctx, target, account)
     if fork is not None:
+        if backend == sessions.TMUX:
+            msg = "a fork starts in the background (bg); `--fork` and `--tmux` cannot be combined"
+            raise CcError(msg)
         with keepalive.creation_lock(ctx.paths):
             request = replace(fork, detach=detach, trust=trust)
             started = _fork(ctx, target, owner, request, pacing)
@@ -2004,6 +2007,7 @@ def _repoint(ctx: Context, target: Session, backend: str) -> None:
         msg = f"{who} is a keepalive session: it always runs on bg"
         raise CcError(msg)
     seen = observe(ctx, target.session_id, ctx.account(target.account))
+    seen.refuse_unsure(who)  # never re-point while it might still be running
     if seen.running:
         msg = f"{who} is running ({seen.where.value}); `ccs move {who} --to {backend}` moves it"
         raise CcError(msg)

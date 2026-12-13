@@ -88,7 +88,11 @@ def _restart(ctx: core.Context, session: Session, term: Terminal) -> bool:
 
 
 def _move(ctx: core.Context, session: Session, term: Terminal) -> bool:
-    to = "bg" if session.kind == "interactive" else "tmux"
+    if session.live:
+        to = "bg" if session.kind == "interactive" else "tmux"
+    else:  # a stopped session: away from where it would resume
+        record = core.sessions.get(ctx.paths, session.session_id)
+        to = "bg" if record is not None and record.backend == "tmux" else "tmux"
     if not term.confirm(f"move {_who(session)} to {to}?"):
         return False
     result = core.move_session(ctx, session.session_id or session.ref, to)
