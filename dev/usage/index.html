@@ -1106,6 +1106,12 @@ it). <strong>BACKEND</strong> is where a live session runs (<code>bg</code> for 
 one running outside cc), and where <code>resume</code> starts a stopped one cc manages (<code>bg</code>). <strong>WHERE</strong> is <code>background</code> for a background session, or where an interactive one runs, found
 by process ancestry: <code>VS Code (external)</code>, <code>iTerm (external)</code>, <code>tmux:&lt;server&gt; (legacy)</code> or
 <code>Unknown (external)</code>. Stopped sessions started more than <code>[list] show_stopped_days</code> days ago are left out.</p>
+<p><code>ccs list --json</code> gives each session as one row with a field for every column the table and the
+picker show: <code>name</code>, <code>state</code>, <code>rc</code>, <code>backend</code>, <code>where</code>, <code>repo</code> (the REPO column), <code>worktree</code>
+(true in a claude worktree), <code>age_s</code> (AGE in seconds; <code>null</code> when unknown), <code>ref</code> (the ID
+column), <code>last</code>, <code>cwd</code>, <code>managed</code>, <code>bg_id</code> (and <code>account</code> with <code>[accounts]</code>), plus Claude's
+own <code>status</code> and <code>raw_state</code> words. MCP's <code>list_sessions</code> gives exactly the same rows without
+those two raw words, and every per-session MCP tool returns its session's row as <code>session</code>.</p>
 <p>In the picker, <strong>enter</strong> attaches (or resumes a stopped session), and every other session verb
 has a key, so most session work happens without leaving it. <strong>?</strong> shows them all in the preview
 pane (press it again for the session); the header keeps only <code>enter attach · ^X stop · ? keys</code>.</p>
@@ -1482,7 +1488,13 @@ ccs<span class="w"> </span>mcp<span class="w">            </span><span class="c1
 with permission mode <code>settings</code> or in auto mode needs allow rules for them, for example <code>mcp__cc</code>
 in the <code>permissions.allow</code> list of <code>~/.claude/settings.json</code>.</p>
 <p>Each tool is a thin layer over the same function the CLI calls. A refusal reaches the agent as a
-tool error with its reason.</p>
+tool error with its reason. Every tool that acts on one session (<code>stop_session</code>, <code>peek</code>,
+<code>send_message</code>, <code>heal_session</code>, <code>resume_session</code>, <code>new_session</code>, <code>move_session</code>) returns
+that session's <code>list_sessions</code> row, read after the action, as <code>session</code>; <code>peek</code> adds the
+<code>phone_link</code> (or
+<code>null</code>), and <code>sources</code> lists any source the re-read could not read (<code>{}</code> when all answered).
+Their top-level <code>id</code>, <code>session_id</code>, <code>name</code>, <code>cwd</code>, <code>account</code> and <code>backend</code> are deprecated
+copies of <code>session.*</code>.</p>
 <table>
 <thead>
 <tr>

@@ -311,6 +311,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#0150-2026-12-13" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        0.15.0 (2026-12-13)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#0140-2026-12-13" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -572,6 +583,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#0150-2026-12-13" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        0.15.0 (2026-12-13)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#0140-2026-12-13" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -781,6 +803,14 @@
 <h1 id="release-notes">Release notes</h1>
 <p>The plain-language version. The <a href="https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md">CHANGELOG</a>
 has every detail and is what each GitHub release is built from.</p>
+<h2 id="0150-2026-12-13">0.15.0 (2026-12-13)</h2>
+<p><strong>Agents see what you see.</strong> Everything the <code>ccs list</code> table and the picker show is now available
+over MCP, and stays that way: the table, the picker, <code>ccs list --json</code> and every MCP tool read one
+shared row per session. <code>ccs list --json</code> and <code>list_sessions</code> gain the repo, whether the session
+runs in a worktree, its age in seconds and its id as you type it. Tools that act on one session
+(stop, send, heal, resume, new, peek) now return that session's full row, and <code>peek</code> also returns
+the phone link. A stopped session's backend in those results now matches <code>ccs list</code>. The table
+and the picker look exactly as before.</p>
 <h2 id="0140-2026-12-13">0.14.0 (2026-12-13)</h2>
 <p><strong>ccs starts much faster.</strong> Every command used to load the MCP server first, even though only
 <code>ccs mcp</code> needs it; now it loads only there, and <code>ccs --version</code>, <code>ccs list</code> and the rest start
