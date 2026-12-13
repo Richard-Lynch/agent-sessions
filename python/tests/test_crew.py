@@ -60,6 +60,8 @@ def test_forest_walks(parents: list[int]) -> None:
 def test_cycles_and_orphans() -> None:
     records = {"a": record("b"), "b": record("a"), "c": record("missing")}
     assert lineage.problems(records) == (["a", "b"], ["c"])
+    extended = {"tail": record("a"), **records, "join": record("tail"), "self": record("self")}
+    assert lineage.problems(extended) == (["a", "b", "self"], ["c"])
     assert lineage.descendants_of(records, "a") == ["b"]
     assert lineage.ancestors_of(records, "a") == ["b"]
     assert lineage.parent_of(records, "c") is None
@@ -154,12 +156,21 @@ def test_records_tree_listing_and_doctor(
     child_row = next(row for row in listing.rows if row.session.session_id == c)
     assert child_row.as_dict()["crew"] == {
         "parent": p,
-        "parent_name": "parent",
+        "parent_name": parent.session.name,
         "depth": 1,
         "independent": False,
         "children": 0,
     }
     assert "crew" not in next(row for row in listing.rows if row.session.session_id == p).as_dict()
+    reg = ctx.read()
+    without_parent = replace(reg, sessions=[s for s in reg.sessions if s.session_id != p])
+    assert core._row(ctx, without_parent, child.session, sessions.read(ctx.paths), 0).crew == {
+        "parent": p,
+        "parent_name": "parent",
+        "depth": 1,
+        "independent": False,
+        "children": 0,
+    }
     trees = core.crew_tree(ctx)
     assert len(trees) == 1
     assert trees[0]["children"]
@@ -238,25 +249,43 @@ def test_cli_and_mcp_tree(
     parent_mcp = next(row for row in listed["sessions"] if row["session_id"] == parent.session_id)
     assert child_mcp["crew"] == {
         "parent": parent.session_id,
-        "parent_name": "name",
+        "parent_name": parent.name,
         "depth": 1,
         "independent": False,
         "children": 0,
     }
-    assert "crew" not in parent_mcp
+    assert {key: child_mcp[key] for key in ("crew",)} == snapshot(
+        {
+            "crew": {
+                "parent": "00000000-0000-4000-8000-00000000000c",
+                "parent_name": "waiting-one",
+                "depth": 1,
+                "independent": False,
+                "children": 0,
+            }
+        }
+    )
+    assert {key: value for key, value in parent_mcp.items() if key == "crew"} == snapshot({})
     action_row = core.session_result(*core.session_row(ctx, child))["session"]
     assert isinstance(action_row, dict)
     assert action_row["crew"] == child_mcp["crew"]
     cli_list = runner.invoke(cli.app, ["list", "--json"])
     assert cli_list.exit_code == 0
-    assert (
-        next(
-            row
-            for row in json.loads(cli_list.stdout)["sessions"]
-            if row["session_id"] == child.session_id
-        )["crew"]
-        == child_mcp["crew"]
+    cli_rows = json.loads(cli_list.stdout)["sessions"]
+    child_cli = next(row for row in cli_rows if row["session_id"] == child.session_id)
+    parent_cli = next(row for row in cli_rows if row["session_id"] == parent.session_id)
+    assert {key: child_cli[key] for key in ("crew",)} == snapshot(
+        {
+            "crew": {
+                "parent": "00000000-0000-4000-8000-00000000000c",
+                "parent_name": "waiting-one",
+                "depth": 1,
+                "independent": False,
+                "children": 0,
+            }
+        }
     )
+    assert {key: value for key, value in parent_cli.items() if key == "crew"} == snapshot({})
 
 
 def test_identity_listing_failure_refuses_all_fallbacks(
@@ -351,6 +380,8 @@ def test_deep_lineage_and_serialization(ctx: core.Context, monkeypatch: pytest.M
     monkeypatch.setattr(sessions, "read", lambda _: records)
     listing = core.Listing(rows=(), sources={})
     monkeypatch.setattr(core, "list_sessions", lambda *args, **kwargs: listing)
+    diagnostics = core.doctor(ctx).lines
+    assert not any("crew lineage cycle:" in line for line in diagnostics)
     trees = core.crew_tree(ctx)
     assert len(core.format_crew_tree(trees).splitlines()) == 1200
 

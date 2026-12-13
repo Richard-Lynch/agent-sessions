@@ -6,11 +6,45 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
-## [0.26.0] - 2026-12-13
+## [0.28.0] - 2026-12-13
 
 ### Added
 
 - Named open crew rooms with membership, fan-out, history and waiting.
+
+## [0.27.0] - 2026-12-13
+
+Attached terminals are found however they attached, and "cannot tell" never reads as "nobody"
+(#78).
+
+### Fixed
+
+- A terminal attached with `claude attach <session uuid>` now counts: a client's target is
+  matched against the session's short id, its full session id and its name. It shows in
+  ATTACHED, and `send`, `restart`, `heal`, `move` and the supervisor see it.
+- A claude run through node or bun (`node …/@anthropic-ai/claude-code/cli.js attach <id>`, or a
+  wrapper whose script is `…/claude`) is found: `attach` is looked for after any word that is
+  claude (its base name is `claude`, or it is an npm install's `cli.js`), past any flags, not
+  only after `argv[0]`. Other commands that merely contain the word `attach` are not clients.
+- When `ps` cannot be read, `send`, `restart`, `heal` and `move` refuse with "cannot tell whether
+  a terminal is attached (…); --force overrides" (exit 2) instead of going ahead, and the
+  supervisor treats the session as attached (it types `/remote-control` rather than respawn).
+  The listing still shows `?` / `null`.
+
+### Added
+
+- `ccs heal --force`: heal even when `ps` cannot tell whether a terminal is attached; it takes
+  the attached rung and types `/remote-control`, which disconnects no one.
+- `process_tree.attach_target(args)`: the target of one `claude attach` command line, or None.
+- `errors.AttachUnknownError` (a `SourceUnreadableError`), raised by `core.attached_clients`
+  when the command lines cannot be read.
+
+## [0.26.0] - 2026-12-13
+
+### Changed
+
+- Crew listing parent names follow observed session names, with the saved name as a fallback.
+- Doctor checks crew lineage cycles in linear time.
 
 ## [0.25.0] - 2026-12-13
 

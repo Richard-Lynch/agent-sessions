@@ -108,8 +108,11 @@ def _reconcile(ctx: core.Context, uuid: str) -> None:
         raise CcError(msg) from error
 
 
-def _write(ctx: core.Context, uuid: str, record: dict[str, object]) -> None:
-    _reconcile(ctx, uuid)
+def _write(
+    ctx: core.Context, uuid: str, record: dict[str, object], *, reconciled: bool = False
+) -> None:
+    if not reconciled:
+        _reconcile(ctx, uuid)
     try:
         _append(_path(ctx, uuid), record)
         _audit(ctx, {**record, "session": uuid})
@@ -181,9 +184,20 @@ def read_messages(ctx: core.Context, uuid: str) -> list[dict[str, object]]:
     return _messages(ctx, uuid, snapshot=True)
 
 
-def _status(ctx: core.Context, uuid: str, key: str, status: str, detail: str = "") -> None:
+def _status(
+    ctx: core.Context,
+    uuid: str,
+    key: str,
+    status: str,
+    detail: str = "",
+    *,
+    reconciled: bool = False,
+) -> None:
     _write(
-        ctx, uuid, {"kind": "status", "id": key, "at": _now(), "status": status, "detail": detail}
+        ctx,
+        uuid,
+        {"kind": "status", "id": key, "at": _now(), "status": status, "detail": detail},
+        reconciled=reconciled,
     )
 
 
@@ -327,19 +341,77 @@ def _reconcile_rooms(ctx: core.Context) -> None:
         raise SourceUnreadableError(msg) from error
     identity.validate_audit(content, str(audit_path))
     events = [json.loads(line) for line in content.splitlines()]
+    errors: list[str] = []
+    reconciled: set[str] = set()
+    failed: dict[str, str] = {}
     for file in rooms.files(ctx, ".json"):
-        data = rooms.read(ctx, file.stem)
-        if data is not None:
-            rooms.reconcile(ctx, file.stem, data)
+        try:
+            data = rooms.read(ctx, file.stem)
+            if data is not None:
+                rooms.reconcile(ctx, file.stem, data)
+        except (CcError, OSError) as error:
+            errors.append(f"room {file.stem}: {error}")
     for file in rooms.files(ctx, ".jsonl"):
-        for history in rooms.history(ctx, file.stem):
-            _reconcile_plan(ctx, history, events)
+        try:
+            errors.extend(_reconcile_history(ctx, file, events, reconciled, failed))
+        except (CcError, OSError) as error:
+            errors.append(f"room {file.stem}: {error}")
+    if errors:
+        raise SourceUnreadableError("; ".join(errors))
 
 
-def _reconcile_plan(ctx: core.Context, history: dict[str, object], events: list[object]) -> None:
+def _reconcile_history(
+    ctx: core.Context,
+    file: Path,
+    events: list[object],
+    reconciled: set[str],
+    failed: dict[str, str],
+) -> list[str]:
+    errors = []
+    completed = _completed_plans(file.with_suffix(".complete"))
+    for history in rooms.history(ctx, file.stem):
+        if history["id"] in completed:
+            continue
+        try:
+            plan_errors = _reconcile_plan(ctx, history, events, reconciled, failed)
+            if plan_errors:
+                errors.extend(f"room {file.stem} plan {history['id']}: {e}" for e in plan_errors)
+            else:
+                _append(file.with_suffix(".complete"), {"id": history["id"]})
+        except (CcError, OSError) as error:
+            errors.append(f"room {file.stem} plan {history['id']}: {error}")
+    return errors
+
+
+def _completed_plans(path: Path) -> set[str]:
+    try:
+        content = path.read_bytes()
+    except FileNotFoundError:
+        return set()
+    if content and not content.endswith(b"\n"):
+        msg = f"cannot read room completions {path}: incomplete final record"
+        raise SourceUnreadableError(msg)
+    try:
+        values = [json.loads(line) for line in content.splitlines()]
+    except ValueError as error:
+        msg = f"cannot read room completions {path}: {error}"
+        raise SourceUnreadableError(msg) from error
+    if any(not isinstance(v, dict) or not isinstance(v.get("id"), str) for v in values):
+        msg = f"cannot read room completions {path}: invalid record"
+        raise SourceUnreadableError(msg)
+    return {v["id"] for v in values}
+
+
+def _reconcile_plan(
+    ctx: core.Context,
+    history: dict[str, object],
+    events: list[object],
+    reconciled: set[str],
+    failed: dict[str, str],
+) -> list[str]:
     plan = history.get("recipients")
     if plan is None:
-        return
+        return []
     if not isinstance(plan, dict) or not all(
         isinstance(k, str) and isinstance(v, str) for k, v in plan.items()
     ):
@@ -349,16 +421,30 @@ def _reconcile_plan(ctx: core.Context, history: dict[str, object], events: list[
     if event not in events:
         identity.append_audit_locked(ctx, event)
         events.append(event)
+    errors = []
     for target, message_id in plan.items():
-        records = _read(ctx, target)
-        if not any(row.get("kind") == "message" and row.get("id") == message_id for row in records):
-            message = {k: v for k, v in history.items() if k != "recipients"}
-            message.update({"id": message_id, "to": target})
-            _write(ctx, target, message)
+        if target in failed:
+            errors.append(f"recipient {target}: {failed[target]}")
+            continue
+        try:
+            if target not in reconciled:
+                _reconcile(ctx, target)
+                reconciled.add(target)
             records = _read(ctx, target)
-        if not any(row.get("kind") == "status" and row.get("id") == message_id for row in records):
-            _status(ctx, target, message_id, "stored")
-        _reconcile(ctx, target)
+            if not any(
+                row.get("kind") == "message" and row.get("id") == message_id for row in records
+            ):
+                message = {k: v for k, v in history.items() if k != "recipients"}
+                message.update({"id": message_id, "to": target})
+                _write(ctx, target, message, reconciled=True)
+            if not any(
+                row.get("kind") == "status" and row.get("id") == message_id for row in records
+            ):
+                _status(ctx, target, message_id, "stored", reconciled=True)
+        except (CcError, OSError) as error:
+            failed[target] = str(error)
+            errors.append(f"recipient {target}: {error}")
+    return errors
 
 
 def _store(
@@ -713,11 +799,14 @@ def inbox(
 
 def retry(ctx: core.Context, now: float) -> None:
     records = sessions.read(ctx.paths)
-    with keepalive.crew_events_lock(ctx.paths):
-        _reconcile_rooms(ctx)
+    errors: list[str] = []
+    try:
+        with keepalive.crew_events_lock(ctx.paths):
+            _reconcile_rooms(ctx)
+    except (CcError, OSError) as error:
+        errors.append(f"room recovery: {error}")
     rows, _, _ = registry.by_conversation(core.read_sessions(ctx, include_all=True))
     current = {s.session_id: s for s in rows if s.session_id}
-    errors: list[str] = []
     for uuid in records:
         try:
             with keepalive.crew_delivery_lock(ctx.paths, uuid, wait=0):

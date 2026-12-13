@@ -91,6 +91,42 @@ def test_clients_by_id_and_by_name_each_place_once(
     assert "attached iTerm (pid 3001), tmux:default (pid 3002), iTerm (pid 3004)" in card
 
 
+def test_clients_by_uuid_and_through_node_are_listed(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    """Issue #78: a uuid target, and a claude that node runs as a script, are clients too."""
+    with_clients(
+        fake_claude,
+        " 3001 claude attach 00000000-0000-4000-8000-00000000000a\n"
+        " 3002 node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js attach 0a0a0a0a\n"
+        " 3004 bun /opt/claude/bin/claude --debug attach demo\n",
+    )
+    demo = rows(ctx)["0a0a0a0a"]
+    assert demo.as_dict()["attached"] == [
+        {"pid": 3001, "where": "iTerm"},
+        {"pid": 3002, "where": "tmux:default"},
+        {"pid": 3004, "where": "iTerm"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("args", "target"),
+    [
+        ("/opt/homebrew/bin/claude attach 0a0a0a0a", "0a0a0a0a"),
+        ("claude attach 'my demo'", "my demo"),
+        ("node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js attach x", "x"),
+        ("/usr/bin/node /opt/wrap/bin/claude attach x", "x"),
+        ("tmux attach -t claude", None),
+        ("vim claude attach.md", None),
+        ("claude -p attach-the-thing", None),
+        ("grep attach /opt/wrap/bin/claude", None),
+        ("node /srv/app/cli.js attach x", None),
+    ],
+)
+def test_only_a_claude_attach_is_a_client(args: str, target: str | None) -> None:
+    assert process_tree.attach_target(args) == target
+
+
 def test_an_unplaceable_client_is_unknown(ctx: core.Context, fake_claude: FakeClaude) -> None:
     with_clients(fake_claude, " 3003 /opt/homebrew/bin/claude attach busy-one\n")
     busy = rows(ctx)["0b0b0b0b"]

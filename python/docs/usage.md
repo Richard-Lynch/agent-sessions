@@ -206,7 +206,8 @@ it). **BACKEND** is where a live session runs (`bg` for Claude Code's background
 one running outside cc), and where `resume` starts a stopped one cc manages (`bg`). **WHERE** is `background` for a background session, or where an interactive one runs, found
 by process ancestry: `VS Code (external)`, `iTerm (external)`, `tmux:<server> (legacy)` or
 `Unknown (external)`. **ATTACHED** says where each terminal attached to a background session
-(each `claude attach` client) runs, placed the same way: `iterm`, `vscode`, `terminal`,
+(each `claude attach` client, by short id, full session uuid or name, including a claude run by
+node or bun) runs, placed the same way: `iterm`, `vscode`, `terminal`,
 `ghostty`, `wezterm`, `tmux:<server>`, or `?` when no rule places it, joined with `+` and each
 place once (`iterm+tmux:cc`). It is `-` when nobody is attached (always, for interactive and
 stopped sessions), and `?` when the clients cannot be read: that is reported as the
@@ -301,13 +302,16 @@ for a tmux session from inside another tmux server.
 Enter, confirms that the box emptied and the session went busy (or the text shows as queued), and
 detaches. It takes idle and busy sessions; waiting, shell-mode, stopped and unknown ones are
 refused with the reason, and so are keepalive sessions and sessions with another terminal attached.
+When `ps` cannot be read, ccs cannot tell whether a terminal is attached, and `send`, `restart`,
+`heal` and `move` refuse ("cannot tell whether a terminal is attached (…); --force overrides")
+rather than assume nobody is (exit 2).
 
-| Option             | Meaning                                                     |
-| ------------------ | ----------------------------------------------------------- |
-| `--wait-idle SECS` | Wait up to SECS (max 600) for the session to go idle first. |
-| `--as LABEL`       | Prefix the text with `[LABEL]`.                             |
-| `--no-enter`       | Type it, do not submit.                                     |
-| `--force`          | Also a keepalive session, or one with a terminal attached.  |
+| Option             | Meaning                                                                                  |
+| ------------------ | ---------------------------------------------------------------------------------------- |
+| `--wait-idle SECS` | Wait up to SECS (max 600) for the session to go idle first.                              |
+| `--as LABEL`       | Prefix the text with `[LABEL]`.                                                          |
+| `--no-enter`       | Type it, do not submit.                                                                  |
+| `--force`          | Also a keepalive session, or one with a terminal attached (or when that cannot be told). |
 
 Exit status 3 means the text was typed but delivery could not be confirmed.
 
@@ -453,8 +457,8 @@ health from the session's own debug log and climbs a ladder, one step per pass:
 1. Remote Control lost while the session is idle and unattached: respawn it (`claude respawn`,
    same conversation).
 2. Busy: wait, up to 10 minutes.
-3. A terminal is attached: type `/remote-control` through the send gate rather than respawn under
-   someone's terminal.
+3. A terminal is attached, or `ps` cannot say whether one is: type `/remote-control` through the
+   send gate rather than respawn under someone's terminal.
 4. Two failed respawns: restart according to the entry's `restart` mode.
 5. Stopped, retired or dead: resume it, backing off from 30 s to 15 min. The first pass after a
    boot resumes every entry.
@@ -491,7 +495,9 @@ ccs keep launcher off   # pause supervision (on to resume it)
 ```
 
 `heal` respawns when the session is idle and unattached, otherwise types `/remote-control`. It
-reports healed only on a fresh heartbeat; otherwise it says "cannot verify" and exits 3. `restart`
+reports healed only on a fresh heartbeat; otherwise it says "cannot verify" and exits 3. When `ps`
+cannot say whether a terminal is attached, `heal` refuses unless `--force`, which types
+`/remote-control` (it disconnects no one). `restart`
 refuses a session mid-turn or attached unless `--force`. `ccs stop --force` writes the pause flag
 before it stops a keepalive session, so the supervisor does not bring it straight back; `ccs keep
 NAME on` hands it back to the supervisor.
@@ -531,8 +537,10 @@ Claude parent process or its environment; a client outside Claude is the owner.
 `ccs crew spawn "TASK"` starts a detached worker; use `--workspace worktree` or `--workspace dir --dir PATH` to choose its workspace, and `--json` for structured output. MCP `crew_spawn` inherits the caller’s account and permission ceiling, and refuses when it cannot identify the calling session. Workers receive a saved brief and can report using `crew_send`.
 
 `ccs crew tree [SESSION]` shows teams; add `--json` for nested objects. The picker groups
-children under parents. `ccs list --json` includes crew details on crew records, and
-`ccs doctor` reports cycles and missing parents.
+children under parents. `ccs list --json` and MCP `list_sessions` include `crew` on crew
+records only: parent UUID and name, depth, independence and child count. The parent name uses
+the observed session name when available, falling back to its saved name. `ccs doctor` reports
+cycles and missing parents.
 
 ## The MCP server
 
@@ -567,7 +575,7 @@ copies of `session.*`.
 | `crew_inbox` | Read and mark the caller’s mail read. | Session caller only; messages are untrusted. |
 | `crew_spawn`             | Start a detached worker with a brief and lineage. | Parent account, permission ceiling and crew limits apply. |
 | `crew_tree`              | Show a session team, or the caller’s root team (all teams for the owner). | Read-only. |
-| `list_sessions`          | Every session, with cc's normalised `state` and `rc` (`include_all` adds stopped ones).                              | Read-only. Claude's raw status words are left out: an idle session reads `blocked` in them.                                  |
+| `list_sessions`          | Every session, with cc's normalised `state`, `rc` and crew details when present (`include_all` adds stopped ones).                              | Read-only. Claude's raw status words are left out: an idle session reads `blocked` in them.                                  |
 | `new_session`            | Start a background session (directory, prompt, name, permission, model, agent, effort, worktree, create_dir, trust). | Never attaches. `trust` only when the user asked for a session there. In a repo, its own worktree unless `worktree="never"`. |
 | `resume_session`         | Bring a stopped session back (`trust` optional).                                                                     | Bare and detached: same id, saved options, never a fork.                                                                     |
 | `stop_session`           | Stop a session.                                                                                                      | Only sessions cc manages (`~/.local/state/cc/sessions.json`); never a keepalive session, so a launcher cannot stop itself.   |

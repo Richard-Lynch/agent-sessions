@@ -7,6 +7,7 @@ name decides. A pid's start time (`lstart`) is what lets a destructive action pr
 talking to the process it read.
 """
 
+import itertools
 import shutil
 import subprocess
 import time
@@ -165,6 +166,30 @@ def wait_gone(
     return True
 
 
+_CLAUDE_SCRIPT = "/@anthropic-ai/claude-code/cli.js"  # an npm install's entry, run by node/bun
+
+
+def _is_claude(word: str) -> bool:
+    return PurePosixPath(word).name == "claude" or word.endswith(_CLAUDE_SCRIPT)
+
+
+def attach_target(args: str) -> str | None:
+    """The target of a `claude attach <id|name>` command line; None for any other command.
+
+    `attach` must follow (past any flags) a word that is claude: `argv[0]`, or the script that
+    node or bun runs (`node …/@anthropic-ai/claude-code/cli.js attach <id>`). A command that only
+    contains the word (`tmux attach`, `vim claude attach.md`) is not a client.
+    """
+    words = args.split()
+    for at, word in enumerate(words):
+        if not _is_claude(word):
+            continue
+        rest = list(itertools.dropwhile(lambda w: w.startswith("-"), words[at + 1 :]))
+        if rest[:1] == ["attach"]:
+            return " ".join(rest[1:]).strip("'\"")
+    return None
+
+
 def attach_clients(
     lines: dict[int, str], helpers: frozenset[int] = frozenset()
 ) -> dict[str, list[int]]:
@@ -174,11 +199,8 @@ def attach_clients(
     """
     found: dict[str, list[int]] = {}
     for pid, args in lines.items():
-        if pid in helpers:
-            continue
-        words = args.split()
-        if "attach" in words and words[0].endswith("claude"):
-            target = " ".join(words[words.index("attach") + 1 :]).strip("'\"")
+        target = None if pid in helpers else attach_target(args)
+        if target is not None:
             found.setdefault(target, []).append(pid)
     return found
 

@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     from agent_sessions.crew.identity import Caller
 from agent_sessions.dirs import resolve_dir
 from agent_sessions.errors import (
+    AttachUnknownError,
     CcError,
     ClaudeFailedError,
     NotConfirmedError,
@@ -545,9 +546,24 @@ def _row(
     crew: dict[str, object] | None = None
     if record and record.crew and records is not None:
         parent = record.crew.parent
+        observed = [
+            s
+            for s in reg.sessions
+            if s.session_id == parent
+            and sessions.managed(records, s.session_id, s.account, _home_name(ctx))
+        ]
+        parent_row = min(
+            observed, key=lambda s: (not s.live, -(s.started_at_ms or 0)), default=None
+        )
         crew = {
             "parent": parent,
-            "parent_name": records[parent].name if parent in records else None,
+            "parent_name": (
+                parent_row.name
+                if parent_row
+                else records[parent].name
+                if parent in records
+                else None
+            ),
             "depth": record.crew.depth,
             "independent": record.crew.independent,
             "children": len(lineage.children_of(records, session.session_id)),
@@ -3771,8 +3787,16 @@ def is_keepalive(ctx: Context, session: Session) -> bool:
 
 
 def attached_clients(session: Session) -> list[int]:
-    """The pids of `claude attach <id|name>` clients for this session (spec S4: argv, via ps)."""
-    lines = process_tree.command_lines()
+    """The pids of `claude attach <id|uuid|name>` clients for this session (spec S4: argv, via ps).
+
+    Raises AttachUnknownError when `ps` cannot be read: "cannot tell" is never "nobody attached"
+    (issue #78), so a gate refuses unless forced and the supervisor assumes a terminal.
+    """
+    try:
+        lines = process_tree.command_lines()
+    except SourceUnreadableError as error:
+        msg = f"cannot tell whether a terminal is attached ({error}); --force overrides"
+        raise AttachUnknownError(msg) from error
     try:  # ccs's own clients (a concurrent send's) are not terminals; checked against ps
         table: process_tree.ProcessTable | None = process_tree.read_process_table()
     except SourceUnreadableError:
@@ -3944,8 +3968,8 @@ def send_message_held(
     _gate_state(session)
     if not session.background:
         return _send_pane(ctx, session, request, pacing, expect)
-    others = attached_clients(session)
-    if others and not request.force:
+    others = [] if request.force else attached_clients(session)
+    if others:
         msg = (
             f"another terminal is attached to {session.name or session.id} "
             f"({describe_clients(ctx, others)}); the text would land in its view. --force overrides"
@@ -4136,12 +4160,19 @@ def _fresh_heartbeat(
 
 
 def heal_session(
-    ctx: Context, ref: str, *, wait: float = HEAL_WAIT, pacing: Pacing = Pacing()
+    ctx: Context,
+    ref: str,
+    *,
+    force: bool = False,
+    wait: float = HEAL_WAIT,
+    pacing: Pacing = Pacing(),
 ) -> HealResult:
     """One rung of the heal ladder (spec §5, D11).
 
     Respawn when idle and unattached, else type `/remote-control` through the send gate. Healed
     only on a fresh heartbeat; otherwise "cannot verify" (NotConfirmedError, exit 3). bg only.
+    When `ps` cannot say whether a terminal is attached it refuses, and `force` takes the
+    attached rung (typing disconnects no one).
     """
     session = resolve_session(ctx, ref, read_sessions(ctx, include_all=False))
     if not session.background:
@@ -4164,7 +4195,12 @@ def heal_session(
             healed=True,
             evidence=f"heartbeat {now - bridge.heartbeat:.0f}s ago",
         )
-    attached = attached_clients(session)
+    try:
+        attached = bool(attached_clients(session))
+    except AttachUnknownError:
+        if not force:
+            raise
+        attached = True
     with keepalive.session_lock(ctx.paths, session.session_id or session.id):
         if attached or session.state is State.BUSY:
             step = "type_rc"

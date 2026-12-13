@@ -434,13 +434,13 @@ def test_room_fanout_recovers_interruption(ctx, fake_claude, monkeypatch, fail_a
     original = mailbox._write
     count = 0
 
-    def interrupt(*args):
+    def interrupt(*args, **kwargs):
         nonlocal count
         if count == fail_at:
             msg = "interrupted"
             raise CcError(msg)
         count += 1
-        return original(*args)
+        return original(*args, **kwargs)
 
     monkeypatch.setattr(mailbox, "_write", interrupt)
     with pytest.raises(CcError, match="interrupted"):
@@ -450,6 +450,57 @@ def test_room_fanout_recovers_interruption(ctx, fake_claude, monkeypatch, fail_a
     mailbox.retry(ctx, time.time())
     for target in ids[1:]:
         assert len(mailbox.read_messages(ctx, target)) == 1
+
+
+def test_completed_room_plans_are_not_reconciled_again(ctx, fake_claude, monkeypatch):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    callers = [identity.Caller(key, "session", "env") for key in ids[:2]]
+    for who in callers:
+        rooms.join(ctx, who, "review")
+    for index in range(8):
+        mailbox.send(ctx, callers[0], "room:review", f"message {index}")
+    calls = []
+    original = mailbox._reconcile
+
+    def spy(ctx, uuid):
+        calls.append(uuid)
+        original(ctx, uuid)
+
+    monkeypatch.setattr(mailbox, "_reconcile", spy)
+    mailbox._reconcile_rooms(ctx)
+    assert calls == []
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_broken_room_recipient_does_not_block_unrelated_retry(
+    ctx, fake_claude, monkeypatch, partial
+):
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    live[2] = replace(live[2], kind="interactive", pid=123)
+    callers = [identity.Caller(key, "session", "env") for key in ids]
+    for who in callers:
+        rooms.join(ctx, who, "review")
+    mailbox.send(ctx, callers[0], "room:review", "room message")
+    if partial:
+        (ctx.paths.state_dir / "crew" / "rooms" / "review.complete").unlink()
+    notices = []
+    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: notices.append(uuid))
+    live[2] = replace(live[2], kind="transcript", pid=None)
+    mailbox.send(ctx, callers[0], ids[2], "queued message", "queue")
+    live[2] = replace(live[2], kind="interactive", pid=123, status="idle")
+    mailbox._path(ctx, ids[1]).write_text("corrupt\n")
+    with pytest.raises(CcError, match=ids[1]):
+        mailbox.retry(ctx, time.time())
+    assert ids[2] in notices
+
+
+@pytest.mark.parametrize("content", [b'{"id":', b"{}\n", b"bad\n"])
+def test_invalid_room_completion_records_are_reported(ctx, content):
+    path = ctx.paths.state_dir / "crew" / "rooms" / "review.complete"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(content)
+    with pytest.raises(CcError, match="cannot read room completions"):
+        mailbox._completed_plans(path)
 
 
 @pytest.mark.parametrize("fail_at", [0, 1, 2])
