@@ -149,6 +149,15 @@ class SuperviseConfig:
 
 
 @dataclass(frozen=True)
+class CrewConfig:
+    """Limits and default base for delegated worker sessions."""
+
+    max_depth: int = 5
+    max_children: int = 50
+    base_ref: str = "upstream-default"
+
+
+@dataclass(frozen=True)
 class Keepalive:
     """One `[[keepalive]]` entry: a session `ccs supervise` keeps alive."""
 
@@ -217,6 +226,7 @@ class Config:
     attach: AttachConfig = field(default_factory=AttachConfig)
     trust: TrustConfig = field(default_factory=TrustConfig)
     tmux: TmuxConfig = field(default_factory=TmuxConfig)
+    crew: CrewConfig = field(default_factory=CrewConfig)
 
 
 def config_path(home: Path) -> Path:
@@ -254,6 +264,7 @@ def _fill[
         TmuxConfig,
         LogsConfig,
         SuperviseConfig,
+        CrewConfig,
         Keepalive,
     )
 ](cls: type[T], raw: dict[str, object], where: str) -> T:
@@ -562,6 +573,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         "accounts",
         "pools",
         "repos",
+        "crew",
     }
     unknown = sorted(set(data) - sections)
     if unknown:
@@ -591,6 +603,10 @@ def parse_config(text: str, path: Path | None = None) -> Config:
     except ValueError as error:
         msg = f"config: picker.options must be shell-quoted fzf options: {error}"
         raise ConfigError(msg) from error
+    crew = _fill(CrewConfig, _table(data.get("crew", {}), "crew"), "crew")
+    if crew.max_depth < 1 or crew.max_children < 1:
+        msg = "config: crew limits must be positive"
+        raise ConfigError(msg)
     return Config(
         new=new,
         list=_fill(ListDefaults, _table(data.get("list", {}), "list"), "list"),
@@ -604,6 +620,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         ),
         keepalive=keepalives,
         accounts=accounts,
+        crew=crew,
         path=path,
     )
 

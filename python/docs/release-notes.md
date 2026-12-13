@@ -3,6 +3,10 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.14.0 (2026-12-13)
+
+**Delegate work to crew sessions.** Use `ccs crew spawn` or MCP `crew_spawn` to start a detached worker with a brief and lineage.
+
 ## 0.13.0 (2026-12-13)
 
 **Crew lineage.** Inspect managed session teams with `ccs crew tree` or MCP `crew_tree`.

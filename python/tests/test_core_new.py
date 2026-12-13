@@ -104,6 +104,15 @@ def test_child_environment_drops_the_callers_session_identity(
     assert bg_call["claude_env"] == ["CLAUDE_CONFIG_DIR"]
 
 
+def test_new_records_crew_in_initial_session_record(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    arm(fake_claude)
+    crew = core.sessions.Crew("parent", "session", 1, False, "2026-12-13", "task")
+    core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True, crew=crew), FAST)
+    assert core.sessions.read(ctx.paths)[SID].crew == crew
+
+
 def test_attached_session_returns_the_attach_argv(
     ctx: core.Context, fake_claude: FakeClaude, work: Path
 ) -> None:

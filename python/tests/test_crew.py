@@ -437,3 +437,12 @@ def test_cli_tree_snapshots(ctx: core.Context, monkeypatch: pytest.MonkeyPatch) 
             }
         ]
     )
+
+
+def test_caller_with_missing_process_uuid_refuses_env(ctx, monkeypatch):
+    session = core.Session("interactive", "", "", "parent", "/work", 123, None, None, None)
+    monkeypatch.setattr(identity.os, "getppid", lambda: 123)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "00000000-0000-4000-8000-000000000999")
+    monkeypatch.setattr(core, "read_sessions", lambda *_args, **_kwargs: [session])
+    with pytest.raises(CcError, match="no session UUID"):
+        identity.caller(ctx)

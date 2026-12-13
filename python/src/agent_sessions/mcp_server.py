@@ -22,6 +22,7 @@ A core refusal reaches the agent as a tool error carrying its reason.
 from collections.abc import Callable
 from contextvars import ContextVar
 from functools import wraps
+from typing import Literal
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
@@ -115,7 +116,7 @@ def list_sessions(*, include_all: bool = False) -> dict[str, object]:
 
 @server.tool
 @_guarded
-def new_session(  # ruff: ignore[too-many-arguments] one argument per `cc new` flag
+def new_session(
     directory: str | None = None,
     prompt: str = "",
     name: str = "",
@@ -330,6 +331,49 @@ def clear_default_override() -> dict[str, object]:
     """Remove the default override; new sessions follow the usual rules again."""
     _, line = account_ops.account_use(core.Context.load(), None, clear=True)
     return {"override": None, "message": line}
+
+
+@server.tool
+@_guarded
+def crew_spawn(
+    task: str,
+    name: str = "",
+    done_when: str = "",
+    context: str = "",
+    deliver: str = "",
+    workspace: Literal["parent", "worktree", "dir"] = "parent",
+    base_ref: str = "",
+    directory: str = "",
+    permission: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+    agent: str | None = None,
+    *,
+    independent: bool = False,
+) -> dict[str, object]:
+    """Delegate a task to a detached crew session."""
+    request = core.CrewSpawnRequest(
+        task,
+        name,
+        done_when,
+        context,
+        deliver,
+        workspace,
+        base_ref,
+        directory,
+        permission,
+        model,
+        effort,
+        agent,
+        independent,
+    )
+    caller = _caller.get()
+    if caller is None:
+        caller = identity.caller()
+    result = core.crew_spawn(core.Context.load(), caller, request)
+    data = _started(result.started)
+    data["crew"] = result.crew
+    return data
 
 
 @server.tool

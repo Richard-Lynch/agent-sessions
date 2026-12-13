@@ -19,3 +19,6 @@ ignore = [
 "tests/test_view.py" = ["RUF001", "RUF002", "RUF003"]
 # The cli_alias sync must stay out of shell completion, which Typer signals in the environment.
 "src/agent_sessions/aliases.py" = ["TID251"]
+# Public command and MCP signatures reflect their explicit user-facing options.
+"src/agent_sessions/cli.py" = ["PLR0913"]
+"src/agent_sessions/mcp_server.py" = ["PLR0913", "PLR0917"]

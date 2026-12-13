@@ -69,6 +69,7 @@ def test_tool_list_is_the_agent_facing_set() -> None:
     assert asyncio.run(names()) == [
         "accounts_status",
         "clear_default_override",
+        "crew_spawn",
         "crew_tree",
         "heal_session",
         "keepalive_status",
@@ -271,3 +272,36 @@ def test_mcp_install_registers_the_absolute_ccs_path(
         "mcp",
     ]
     del tmp_path
+
+
+def test_crew_spawn_schema() -> None:
+    async def schema() -> dict[str, object]:
+        async with Client(server) as client:
+            tool = next(tool for tool in await client.list_tools() if tool.name == "crew_spawn")
+            return tool.input_schema
+
+    value = asyncio.run(schema())
+    assert value["required"] == ["task"]
+    props = value["properties"]
+    assert isinstance(props, dict)
+    assert set(props) == {
+        "task",
+        "name",
+        "done_when",
+        "context",
+        "deliver",
+        "workspace",
+        "base_ref",
+        "directory",
+        "permission",
+        "model",
+        "effort",
+        "agent",
+        "independent",
+    }
+    assert isinstance(props["workspace"], dict)
+    assert props["workspace"]["enum"] == ["parent", "worktree", "dir"]
+
+
+def test_crew_spawn_guarded_refusal(fake_claude: FakeClaude) -> None:
+    assert "requires" in refused("crew_spawn", task="work", workspace="dir")
