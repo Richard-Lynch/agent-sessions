@@ -284,9 +284,11 @@ def test_exec_rebuilds_the_environment_then_becomes_claude(
 
 
 def test_mcp_starts_bg_by_default_and_tmux_when_asked(
-    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     del ctx
+    new_session = core.new_session
+    monkeypatch.setattr(core, "new_session", lambda ctx, request: new_session(ctx, request, PACE))
     data = mcp_server.new_session(str(agents), name="t1", backend="tmux", trust=True)
     assert data["backend"] == "tmux"
     assert data["session_id"] == UUID

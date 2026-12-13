@@ -6,7 +6,7 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
-## [0.13.0] - 2026-12-13
+## [0.14.0] - 2026-12-13
 
 MCP parity by construction (#59): one row model and one serializer feed the `ccs list` table, the
 picker, `ccs list --json`, MCP `list_sessions` and every per-session MCP result.
@@ -24,7 +24,7 @@ picker, `ccs list --json`, MCP `list_sessions` and every per-session MCP result.
 ### Changed
 
 - `core.COLUMNS` is the one column spec: the table's and the picker's headers and cells come from
-  it, reading `Row` fields only. The table and the picker look the same as in 0.12.
+  it, reading `Row` fields only. The table and the picker look the same as in 0.13.
 
 ### Fixed
 
@@ -39,6 +39,13 @@ picker, `ccs list --json`, MCP `list_sessions` and every per-session MCP result.
   one release; read `session.*`. The top-level `backend` is now the listed one too.
 - `core.Peek.as_dict()` (0.10's peek shape, without the session row) is kept one release for
   API compatibility; use `Peek.result(row, sources)`.
+
+## [0.13.0] - 2026-12-13
+
+### Added
+
+- Crew lineage in managed session records, listings, the picker, `ccs crew tree`, and MCP `crew_tree`.
+- Caller identity detection and doctor checks for lineage cycles and orphan parents.
 
 ## [0.12.0] - 2026-12-13
 

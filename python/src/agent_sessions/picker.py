@@ -269,6 +269,66 @@ def card(row: core.Row, action: str | None = None) -> list[str]:
     return lines
 
 
+MAX_CREW_INDENT = 5
+
+
+def _crew_cells(
+    listing: core.Listing, *, account: bool
+) -> tuple[list[core.Row], list[list[tuple[str, str]]]]:
+    rows = list(listing.rows)
+    by_id = {row.session.session_id: i for i, row in enumerate(rows) if row.managed}
+    parents: dict[int, int] = {}
+    for i, row in enumerate(rows):
+        parent = row.crew.get("parent") if row.crew else None
+        if isinstance(parent, str) and parent in by_id:
+            parents[i] = by_id[parent]
+    children: dict[int, list[int]] = {}
+    for child, parent in parents.items():
+        children.setdefault(parent, []).append(child)
+    ordered_indices: list[int] = []
+    seen: set[int] = set()
+    for i in range(len(rows)):
+        root = i
+        ancestors: set[int] = set()
+        while root in parents and root not in ancestors:
+            ancestors.add(root)
+            root = parents[root]
+        stack = [root]
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            ordered_indices.append(current)
+            stack.extend(reversed(children.get(current, [])))
+    ordered = [rows[i] for i in ordered_indices]
+    return ordered, _crew_indent(rows, ordered_indices, parents, account=account)
+
+
+def _crew_indent(
+    rows: list[core.Row],
+    ordered_indices: list[int],
+    parents: dict[int, int],
+    *,
+    account: bool,
+) -> list[list[tuple[str, str]]]:
+    table = []
+    for i in ordered_indices:
+        cells = _cells(rows[i], account=account)
+        depth = 0
+        current = i
+        visited = {i}
+        while current in parents and parents[current] not in visited and depth < MAX_CREW_INDENT:
+            current = parents[current]
+            visited.add(current)
+            depth += 1
+        if depth:
+            plain, shown = cells[0]
+            cells[0] = ("  " * depth + plain, "  " * depth + shown)
+        table.append(cells)
+    return table
+
+
 def lines(listing: core.Listing, now: float | None = None, action: str | None = None) -> list[str]:
     """The column header, then one fzf line per row: drawn row, ref, card, and what to preview.
 
@@ -283,7 +343,7 @@ def lines(listing: core.Listing, now: float | None = None, action: str | None = 
         f"x {column.header}" if column.key == "state" else column.header
         for column in core.columns(PICKER_KEYS, account=account)
     ]
-    table = [_cells(row, account=account) for row in listing.rows]
+    ordered, table = _crew_cells(listing, account=account)
     widths = [
         max([len(title), *(len(cells[i][0]) for cells in table)]) for i, title in enumerate(titles)
     ]
@@ -291,7 +351,7 @@ def lines(listing: core.Listing, now: float | None = None, action: str | None = 
         title.removeprefix("x ").ljust(widths[i]) for i, title in enumerate(titles)
     ).rstrip()
     out = [f"{_DIM}{header}{_RESET}\t\t\t"]
-    for row, cells in zip(listing.rows, table, strict=True):
+    for row, cells in zip(ordered, table, strict=True):
         drawn = "  ".join(
             shown + " " * (widths[i] - len(plain)) for i, (plain, shown) in enumerate(cells)
         ).rstrip()
@@ -577,7 +637,7 @@ def _position(listing: core.Listing, current: str) -> int:
     """The 1-based row of the session `current` names (its ref, id or name), else 0."""
     if not current:
         return 0
-    for index, row in enumerate(listing.rows, start=1):
+    for index, row in enumerate(_crew_cells(listing, account=listing.account_column)[0], start=1):
         s = row.session
         if current in {s.ref, s.id, s.session_id, s.name}:
             return index
