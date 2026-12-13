@@ -1620,6 +1620,7 @@ from <code>~/.claude</code>: <code>settings.json</code>, <code>CLAUDE.md</code>,
 and <code>plugins</code>. The optional <code>share</code> list selects from these seven names. A session belongs to the
 account it started on for its whole life; switching accounts means starting a NEW session there.
 Each session appears in the phone app of its own account.</p>
+<p>With <code>[accounts]</code>, every claude cc starts has <code>CCS_ACCOUNT=&lt;account name&gt;</code> in its environment (the home account too); an inherited value is replaced, and none is set without <code>[accounts]</code>.</p>
 <p>Without an <code>[accounts]</code> table cc behaves exactly as in 0.1.1: nothing changes and nothing extra
 is read. To configure accounts in <code>~/.config/cc/config.toml</code>:</p>
 <div class="highlight"><pre><span></span><code><span class="k">[accounts]</span>
