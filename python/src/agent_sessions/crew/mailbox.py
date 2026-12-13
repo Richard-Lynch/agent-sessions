@@ -5,6 +5,7 @@ import os
 import time
 import unicodedata
 from collections import Counter
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -226,9 +227,7 @@ def _deliver(ctx: core.Context, uuid: str, message: dict[str, object]) -> tuple[
 def _targets(
     ctx: core.Context, records: dict[str, sessions.Record], who: identity.Caller, to: str
 ) -> list[str]:
-    if who.uuid and who.uuid not in records:
-        msg = "caller is not managed; repair caller identity and retry"
-        raise CcError(msg)
+    validate_caller(ctx, records, who)
     if to in ("parent", "team"):
         if not who.uuid:
             msg = f"{to} requires a session caller; specify a session"
@@ -248,6 +247,27 @@ def _targets(
             msg = "outside your lineage; request access with the future access-request tool"
             raise CcError(msg)
     return targets
+
+
+def validate_caller(
+    ctx: core.Context, records: dict[str, sessions.Record], who: identity.Caller
+) -> None:
+    """Bind a session caller to its managed account, including environment identities."""
+    if not who.uuid:
+        return
+    record = records.get(who.uuid)
+    if record is None or record.conflict:
+        msg = "caller is not managed or has conflicting accounts; repair caller identity"
+        raise CcError(msg)
+    matches = [
+        s for s in core.read_sessions(ctx, include_all=True) if s.session_id == who.uuid and s.live
+    ]
+    if who.session is not None:
+        matches = [s for s in matches if s == who.session]
+    if len(matches) != 1:
+        msg = "cannot uniquely identify the live caller session; repair its listing and retry"
+        raise CcError(msg)
+    core.session_account(ctx, matches[0])
 
 
 def _store(
@@ -320,27 +340,47 @@ def _finish_delivery(
             status, detail = _deliver(ctx, uuid, message)
     else:
         status, detail = _deliver(ctx, uuid, message)
-    with keepalive.crew_events_lock(ctx.paths):
-        _status(ctx, uuid, key, status, detail)
+    try:
+        with keepalive.crew_events_lock(ctx.paths):
+            _status(ctx, uuid, key, status, detail)
+    except (CcError, OSError) as error:
+        return (
+            "stored",
+            (
+                f"delivery outcome {status} ({detail}); status persistence failed: {error}; "
+                "inspect before retrying"
+            ),
+        )
     return status, detail
+
+
+def _safe_finish_delivery(
+    ctx: core.Context, uuid: str, message: dict[str, object], on_stopped: str, *, stopped: bool
+) -> tuple[str, str]:
+    try:
+        return _finish_delivery(ctx, uuid, message, on_stopped, stopped=stopped)
+    except (CcError, OSError) as error:
+        return "stored", f"delivery failed: {error}; inspect before retrying"
 
 
 def send(
     ctx: core.Context,
-    who: identity.Caller,
+    who: identity.Caller | Callable[[], identity.Caller],
     to: str,
     text: str,
     on_stopped: Literal["refuse", "resume", "queue"] = "refuse",
     reply_to: str = "",
 ) -> dict[str, object]:
     try:
+        if callable(who):
+            who = who()
         return _send(ctx, who, to, text, on_stopped, reply_to)
     except CcError as error:
-        audit_refusal(ctx, who, to, str(error))
+        audit_refusal(ctx, None if callable(who) else who, to, str(error))
         raise
 
 
-def audit_refusal(ctx: core.Context, who: identity.Caller, to: str, detail: str) -> None:
+def audit_refusal(ctx: core.Context, who: identity.Caller | None, to: str, detail: str) -> None:
     """Record a refused request without touching the target mailbox."""
     with keepalive.crew_events_lock(ctx.paths):
         try:
@@ -349,7 +389,7 @@ def audit_refusal(ctx: core.Context, who: identity.Caller, to: str, detail: str)
                 {
                     "kind": "failure",
                     "at": _now(),
-                    "from": who.uuid or "cli",
+                    "from": (who.uuid or "cli") if who else "unknown",
                     "to": to,
                     "detail": detail,
                 },
@@ -412,14 +452,16 @@ def _send(
                     State.DEAD,
                     State.FAILED,
                 )
-                status, detail = _finish_delivery(ctx, uuid, message, on_stopped, stopped=stopped)
+                status, detail = _safe_finish_delivery(
+                    ctx, uuid, message, on_stopped, stopped=stopped
+                )
         except CcError as error:
             if to != "team":
                 raise
             audit_refusal(ctx, who, uuid, str(error))
             results.append({"id": key, "to": uuid, "status": "failed", "detail": str(error)})
             continue
-        if stopped and on_stopped == "refuse":
+        if stopped and on_stopped == "refuse" and status == "failed":
             msg = (
                 f'{records[uuid].name or uuid} is stopped. Retry with on_stopped="resume" '
                 'to resume it and deliver, or "queue" to deliver at its next start'

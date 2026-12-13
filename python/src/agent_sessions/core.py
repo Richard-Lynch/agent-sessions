@@ -1351,6 +1351,30 @@ def _crew_parent(
     return records, record, parent, depth
 
 
+def _crew_ceiling(ctx: Context, parent: Session, requested: str | None) -> tuple[str, str]:
+    settings = (
+        accounts.claude_paths(ctx.config, ctx.account(parent.account), ctx.paths.home).dir
+        / "settings.json"
+    )
+    saved = saved_options(ctx, parent)
+    if saved.settings_override:
+        msg = "parent uses alternate settings; cannot establish permission ceiling; remove override"
+        raise CcError(msg)
+    if saved.permission in {"", "settings"} and parent.cwd:
+        directory = Path(parent.cwd).expanduser()
+        if any(
+            (folder / ".claude" / filename).exists()
+            for folder in (directory, *directory.parents)
+            for filename in ("settings.json", "settings.local.json")
+        ):
+            msg = (
+                "parent uses project settings; cannot establish permission ceiling; "
+                "set an explicit permission mode"
+            )
+            raise CcError(msg)
+    return permissions.ceiling(saved.permission, requested, settings)
+
+
 def _crew_spawn(
     ctx: Context, caller: "Caller", request: CrewSpawnRequest, event: dict[str, object]
 ) -> CrewSpawnResult:
@@ -1360,13 +1384,7 @@ def _crew_spawn(
     mode = request.permission if request.permission is not None else ctx.config.new.permission
     notes: list[str] = []
     if parent:
-        settings = (
-            accounts.claude_paths(ctx.config, ctx.account(account), ctx.paths.home).dir
-            / "settings.json"
-        )
-        mode, note = permissions.ceiling(
-            saved_options(ctx, parent).permission, request.permission, settings
-        )
+        mode, note = _crew_ceiling(ctx, parent, request.permission)
         if note:
             notes.append(note)
     event["permission"] = mode
@@ -4003,6 +4021,7 @@ class SavedOptions:
     model: str | None = None
     agent: str | None = None
     effort: str | None = None
+    settings_override: bool = False
 
 
 def saved_options(ctx: Context, session: Session) -> SavedOptions:
@@ -4036,7 +4055,14 @@ def saved_options(ctx: Context, session: Session) -> SavedOptions:
                 values[key] = arg[len(flag) + 1 :] or None
     if "--dangerously-skip-permissions" in flags:
         values["permission"] = "danger"
-    return SavedOptions(**values)
+    return SavedOptions(
+        **values,
+        settings_override=any(
+            arg == flag or arg.startswith(flag + "=")
+            for arg in flags
+            for flag in accounts.SETTINGS_FLAGS
+        ),
+    )
 
 
 @dataclass(frozen=True)

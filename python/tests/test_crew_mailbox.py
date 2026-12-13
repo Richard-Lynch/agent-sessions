@@ -15,10 +15,12 @@ from inline_snapshot import snapshot
 from typer.testing import CliRunner
 
 from agent_sessions import cli, config, core, keepalive, sessions
+from agent_sessions.config import Account, Accounts
 from agent_sessions.crew import identity, mailbox
 from agent_sessions.errors import CcError, SourceUnreadableError
 from tests.conftest import FakeClaude, fixture_json
 from tests.test_crew import record
+from tests.test_mcp import refused
 
 
 def _append_many(ctx: core.Context, uuid: str) -> None:
@@ -42,6 +44,41 @@ def setup_mail(
     monkeypatch.setattr(core, "read_sessions", lambda *args, **kwargs: live)
     monkeypatch.setattr(core, "send_message", lambda *args, **kwargs: None)
     return live, ids
+
+
+@pytest.mark.parametrize("via", ["ppid", "env"])
+def test_copied_conversation_cannot_send_or_read(ctx, fake_claude, monkeypatch, via):
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    home = Account("home", "")
+    other = Account("other", "/other")
+    ctx = replace(ctx, config=replace(ctx.config, accounts=Accounts((home, other), "home")))
+    live[1] = replace(live[1], account="other")
+    who = identity.Caller(ids[1], "session", via, live[1] if via == "ppid" else None)
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(identity, "caller", lambda *args: who)
+    with pytest.raises(CcError, match="copied by hand"):
+        mailbox.send(ctx, who, "parent", "hello")
+    result = CliRunner().invoke(cli.app, ["crew", "inbox"])
+    assert result.exit_code != 0
+    assert "copied by hand" in result.output
+    assert "copied by hand" in refused("crew_inbox")
+
+
+def test_delivery_status_failure_returns_stored_id(ctx, fake_claude, monkeypatch):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    original = mailbox._status
+
+    def fail(ctx, uuid, key, status, detail=""):
+        if status == "delivered":
+            msg = "disk full"
+            raise CcError(msg)
+        original(ctx, uuid, key, status, detail)
+
+    monkeypatch.setattr(mailbox, "_status", fail)
+    result = mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "hello")
+    assert result["status"] == "stored"
+    assert "disk full" in str(result["detail"])
+    assert mailbox._messages(ctx, ids[0])[0]["id"] == result["id"]
 
 
 def test_lock_and_corruption(ctx: core.Context) -> None:
@@ -481,7 +518,11 @@ def test_cli_refuses_identity_listing_failure(
 
     monkeypatch.setattr(core, "read_sessions", fail)
     runner = CliRunner()
-    for args in (["crew", "send", "target", "body"], ["crew", "inbox", "target"]):
+    for args in (
+        ["crew", "send", "target", "body"],
+        ["crew", "inbox", "target"],
+        ["crew", "spawn", "work", "--perm", "danger"],
+    ):
         result = runner.invoke(cli.app, args)
         assert result.exit_code != 0
         assert "cannot establish caller identity" in result.output

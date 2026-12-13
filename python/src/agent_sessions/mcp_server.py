@@ -46,7 +46,9 @@ def _guarded[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
     @wraps(fn)
     def run(*args: P.args, **kwargs: P.kwargs) -> R:
         try:
-            token = _caller.set(None if fn.__name__ == "crew_spawn" else identity.caller())
+            token = _caller.set(
+                None if fn.__name__ in {"crew_spawn", "crew_send"} else identity.caller()
+            )
             try:
                 return fn(*args, **kwargs)
             finally:
@@ -407,11 +409,8 @@ def crew_send(
     reply_to: str = "",
 ) -> dict[str, object]:
     """Store a crew message and attempt delivery through the send gate."""
-    who = _caller.get()
-    if who is None:
-        msg = "cannot establish caller identity; retry"
-        raise CcError(msg)
-    return mailbox.send(core.Context.load(), who, to, text, on_stopped, reply_to)
+    ctx = core.Context.load()
+    return mailbox.send(ctx, lambda: identity.caller(ctx), to, text, on_stopped, reply_to)
 
 
 def _inbox_alias(fn: Callable[..., dict[str, object]]) -> Callable[..., dict[str, object]]:
@@ -447,4 +446,5 @@ def crew_inbox(
     if who is None or not who.uuid or who.uuid not in sessions.read(ctx.paths):
         msg = "inbox requires a managed session caller; use ccs crew inbox SESSION"
         raise CcError(msg)
+    mailbox.validate_caller(ctx, sessions.read(ctx.paths), who)
     return mailbox.inbox(ctx, who.uuid, unread_only=unread_only, limit=limit, message_id=message_id)

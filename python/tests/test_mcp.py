@@ -439,6 +439,24 @@ def test_crew_spawn_identity_failures_are_audited(
     assert not any(args and args[0] == "--bg" for args in fake_claude.argvs())
 
 
+@pytest.mark.parametrize("failure", ["invalid", "listing"])
+def test_crew_send_identity_failure_audited(ctx, monkeypatch, failure):
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "invalid" if failure == "invalid" else SID)
+    if failure == "listing":
+
+        def fail(*args, **kwargs):
+            msg = "listing unavailable"
+            raise CcError(msg)
+
+        monkeypatch.setattr(core, "read_sessions", fail)
+    error = refused("crew_send", to="parent", text="hello")
+    event = json.loads((ctx.paths.state_dir / "crew/events.jsonl").read_text())
+    assert event["record_kind"] == "failure"
+    assert event["from"] == "unknown"
+    assert event["detail"] == error
+
+
 # --- parity with the table, the picker and `ccs list --json` (issue #59) ----------------------
 
 

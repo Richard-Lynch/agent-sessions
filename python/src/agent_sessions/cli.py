@@ -1170,7 +1170,8 @@ def crew_spawn_command(
         independent,
     )
     with _reporting():
-        result = core.crew_spawn(core.Context.load(), identity.Caller(None, "cli", "env"), request)
+        ctx = core.Context.load()
+        result = core.crew_spawn(ctx, lambda: identity.caller(ctx), request)
         if json_output:
             data = _started(result.started)
             data["crew"] = result.crew
@@ -1248,6 +1249,8 @@ def crew_inbox_command(session: Annotated[str, typer.Argument()] = "") -> None:
         if who.uuid and who.uuid != uuid:
             msg = "session callers may only read their own inbox; specify your session"
             raise CcError(msg)
+        if who.uuid:
+            mailbox.validate_caller(ctx, sessions.read(ctx.paths), who)
         typer.echo(
             json.dumps(mailbox.inbox(ctx, uuid, unread_only=False, mark_read=False), indent=2)
         )
