@@ -484,6 +484,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#shell-completion-the-cached-zsh-init-file" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Shell completion: the cached zsh init file
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#accounts" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -746,6 +757,17 @@
     <span class="md-ellipsis">
       <span class="md-typeset">
         <code>cc</code> and <code>ccs</code>
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#shell-completion-the-cached-zsh-init-file" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Shell completion: the cached zsh init file
       </span>
     </span>
   </a>
@@ -1551,6 +1573,22 @@ scripts and build tools expect it. If you want to type <code>cc</code>, define i
 <p><code>ccs doctor</code> reports which <code>cc</code> is on PATH. Anything non-interactive (launchd, hotkey tools, Claude's
 Bash tool) should call <code>ccs</code> by absolute path. Hidden short forms exist for typing: <code>ccs a</code>
 (attach), <code>ccs r</code> (resume) and <code>ccs ls</code> (list).</p>
+<h2 id="shell-completion-the-cached-zsh-init-file">Shell completion: the cached zsh init file</h2>
+<p>Every ccs run that keeps the <code>cli_alias</code> commands in sync (see below) also keeps
+<code>~/.cache/ccs/init.zsh</code> (under <code>$XDG_CACHE_HOME</code> when that is set) up to date: zsh completion for
+<code>ccs</code>, <code>cc</code> and each <code>cli_alias</code>, written from ccs's own command tree. It is rewritten only when
+its text would change, and its first line names the ccs version that wrote it (<code># ccs 0.14.0</code>).
+Source it from <code>~/.zshrc</code>, after <code>compinit</code>:</p>
+<div class="highlight"><pre><span></span><code><span class="c1"># ~/.zshrc</span>
+<span class="o">[[</span><span class="w"> </span>-r<span class="w"> </span><span class="si">${</span><span class="nv">XDG_CACHE_HOME</span><span class="k">:-</span><span class="nv">$HOME</span><span class="p">/.cache</span><span class="si">}</span>/ccs/init.zsh<span class="w"> </span><span class="o">]]</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="nb">source</span><span class="w"> </span><span class="si">${</span><span class="nv">XDG_CACHE_HOME</span><span class="k">:-</span><span class="nv">$HOME</span><span class="p">/.cache</span><span class="si">}</span>/ccs/init.zsh
+</code></pre></div>
+<p>Commands, options and paths complete without starting Python. Only a value ccs has to look up (a
+session, an account or pool, a keepalive entry, a folder under <code>[new] code_dir</code>) runs ccs, the
+same way Typer's completion always has. A <code>cli_alias</code> such as <code>cc2</code> completes like <code>claude</code>
+itself, since that is what it runs. <code>ccs shell-init</code> prints the same text, for
+<code>eval "$(ccs shell-init)"</code> or a file of your own. The file is not written under <code>python -m</code>, while
+completing, or for a ccs that PATH does not reach (set <code>[accounts] shim_dir</code>), the same rules the
+<code>cli_alias</code> commands follow; run any <code>ccs</code> command (<code>ccs --version</code> will do) to write it.</p>
 <h2 id="accounts">Accounts</h2>
 <p>An account is a Claude Code config directory someone logged in to. Accounts are fully isolated:
 conversations, transcripts and memory are never shared. By default only configuration is linked
@@ -1736,6 +1774,10 @@ sessions between accounts.</p>
 <tr>
 <td><code>~/.local/state/cc/accounts.json</code></td>
 <td>Each account's pinned login fingerprint (a hash), mode 0600.</td>
+</tr>
+<tr>
+<td><code>~/.cache/ccs/init.zsh</code></td>
+<td>zsh completion for <code>ccs</code>, <code>cc</code> and each <code>cli_alias</code>, kept by every run (<code>$XDG_CACHE_HOME</code> when set).</td>
 </tr>
 </tbody>
 </table>
