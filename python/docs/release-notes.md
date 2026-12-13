@@ -3,6 +3,10 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.26.0 (2026-12-13)
+
+**Crew follow-ups.** Listings show observed parent names after a rename, and doctor checks deep lineage efficiently.
+
 ## 0.25.0 (2026-12-13)
 
 **Crew approvals.** Waiting crew sessions notify their parent; use `ccs crew pending` or MCP `crew_pending` to find requests and attach to answer.

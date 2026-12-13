@@ -529,8 +529,10 @@ Claude parent process or its environment; a client outside Claude is the owner.
 `ccs crew spawn "TASK"` starts a detached worker; use `--workspace worktree` or `--workspace dir --dir PATH` to choose its workspace, and `--json` for structured output. MCP `crew_spawn` inherits the caller’s account and permission ceiling, and refuses when it cannot identify the calling session. Workers receive a saved brief and can report using `crew_send`.
 
 `ccs crew tree [SESSION]` shows teams; add `--json` for nested objects. The picker groups
-children under parents. `ccs list --json` includes crew details on crew records, and
-`ccs doctor` reports cycles and missing parents.
+children under parents. `ccs list --json` and MCP `list_sessions` include `crew` on crew
+records only: parent UUID and name, depth, independence and child count. The parent name uses
+the observed session name when available, falling back to its saved name. `ccs doctor` reports
+cycles and missing parents.
 
 ## The MCP server
 
@@ -563,7 +565,7 @@ copies of `session.*`.
 | `crew_inbox` | Read and mark the caller’s mail read. | Session caller only; messages are untrusted. |
 | `crew_spawn`             | Start a detached worker with a brief and lineage. | Parent account, permission ceiling and crew limits apply. |
 | `crew_tree`              | Show a session team, or the caller’s root team (all teams for the owner). | Read-only. |
-| `list_sessions`          | Every session, with cc's normalised `state` and `rc` (`include_all` adds stopped ones).                              | Read-only. Claude's raw status words are left out: an idle session reads `blocked` in them.                                  |
+| `list_sessions`          | Every session, with cc's normalised `state`, `rc` and crew details when present (`include_all` adds stopped ones).                              | Read-only. Claude's raw status words are left out: an idle session reads `blocked` in them.                                  |
 | `new_session`            | Start a background session (directory, prompt, name, permission, model, agent, effort, worktree, create_dir, trust). | Never attaches. `trust` only when the user asked for a session there. In a repo, its own worktree unless `worktree="never"`. |
 | `resume_session`         | Bring a stopped session back (`trust` optional).                                                                     | Bare and detached: same id, saved options, never a fork.                                                                     |
 | `stop_session`           | Stop a session.                                                                                                      | Only sessions cc manages (`~/.local/state/cc/sessions.json`); never a keepalive session, so a launcher cannot stop itself.   |
