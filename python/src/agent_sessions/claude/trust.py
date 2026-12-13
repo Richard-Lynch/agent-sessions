@@ -5,49 +5,40 @@ Ported from the session launcher's `trust.py`. Approval is a file outside every 
 marker inside a repo would let any cloned repo approve itself. `cc new --trust` appends the folder
 (asking for a session there is the approval). For an approved folder cc sets the documented
 `projects["<path>"].hasTrustDialogAccepted = true` in `~/.claude.json`, where `<path>` is the repo
-root, or the folder itself outside a repo.
+root, or the folder itself outside a repo. A linked git worktree (`.claude/worktrees/<name>`, say)
+is trusted through its main checkout, as claude itself does.
 """
 
 import fnmatch
 import json
 import os
-import subprocess
 import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
 
+from agent_sessions import worktrees
 from agent_sessions.config import Paths, expand
 from agent_sessions.errors import CcError, UntrustedError
+from agent_sessions.worktrees import git, main_root
 
-GIT_TIMEOUT = 10.0
+GIT_TIMEOUT = worktrees.GIT_TIMEOUT  # public since 0.1; the git helper moved to worktrees
 GRANT_ATTEMPTS = 3
 GRANT_SETTLE = 0.5  # seconds: a running session may rewrite ~/.claude.json concurrently
 
 
-def _git(path: Path, *args: str) -> str | None:
-    """Stdout of `git -C path args`, `None` when git says no (or is absent)."""
-    try:
-        done = subprocess.run(
-            ["git", "-C", str(path), *args],  # ruff: ignore[start-process-with-partial-path] git's own PATH lookup is what we want
-            capture_output=True,
-            text=True,
-            timeout=GIT_TIMEOUT,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return done.stdout.strip() if done.returncode == 0 else None
-
-
 def trust_key(path: Path) -> Path:
-    """The path Claude records trust under: the git repo root, else the folder."""
-    top = _git(path, "rev-parse", "--show-toplevel")
-    return Path(top).resolve() if top else path.resolve()
+    """The path Claude checks trust under: the main checkout of the repo, else the folder.
+
+    A linked worktree counts as its main checkout: claude opens one the main checkout trusts, even
+    with an explicit `false` recorded for the worktree itself (checked against claude 2.1.311).
+    """
+    root = main_root(path)
+    return root or path.resolve()
 
 
 def is_repo(path: Path) -> bool:
-    return _git(path, "rev-parse", "--git-dir") is not None
+    return git(path, "rev-parse", "--git-dir") is not None
 
 
 def approved_patterns(paths: Paths) -> list[str]:

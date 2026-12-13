@@ -3,6 +3,16 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.8.0 (2026-12-13)
+
+**Every session gets its own worktree.** `ccs new` (and `ccs`, `ccs DIR`) in a git repository now
+starts the session in its own git worktree, `.claude/worktrees/<name>` on a fresh branch, so
+parallel sessions in one repo never trip over each other's edits. Sessions you start from your
+phone do the same. `ccs list` still shows the repo's name. Use `--no-worktree` for one launch, or
+`[new] worktree = "never"` to keep the old behaviour. Keepalive sessions, `resume` and `adopt` are
+unchanged. Worktrees are left in place when a session ends; `ccs doctor` lists them so they are
+easy to tidy up.
+
 ## 0.7.1 (2026-12-13)
 
 **No more pile of launchers.** After Claude rotated the launcher's debug file, ccs lost sight of

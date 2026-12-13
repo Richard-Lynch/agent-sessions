@@ -20,7 +20,7 @@ import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
-from agent_sessions import core
+from agent_sessions import core, worktrees
 from agent_sessions.claude.process import clean_env
 from agent_sessions.claude.state import TRANSCRIPT_KIND, State
 from agent_sessions.config import PickerConfig
@@ -186,7 +186,7 @@ def _cells(row: core.Row, *, account: bool, now: float) -> list[tuple[str, str]]
     cells = [(name, f"{_BOLD}{name}{_RESET}"), (f"x {word}", state)]
     if account:
         cells.append((s.account, s.account))
-    repo = _fit(Path(s.cwd).name or s.cwd or "?", REPO_WIDTH)
+    repo = _fit(worktrees.repo_label(s.cwd), REPO_WIDTH)
     where = short_where(row.where)
     shown = f"{_DIM}{where}{_RESET}" if where == "bg" else where
     if row.rc == "down":  # Remote Control is down: the phone cannot reach it
@@ -212,7 +212,8 @@ def card(row: core.Row, action: str | None = None) -> list[str]:
     ]
     if s.account:
         lines.append(f"account  {s.account}")
-    lines.extend([f"folder   {s.cwd}", f"id       {s.ref}"])
+    in_worktree = worktrees.claude_worktree_root(Path(s.cwd)) if s.cwd else None
+    lines.extend([f"{'worktree' if in_worktree else 'folder  '} {s.cwd}", f"id       {s.ref}"])
     if row.last:
         lines.extend(["", f"last prompt: {row.last}"])
     lines.append("")

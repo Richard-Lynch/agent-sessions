@@ -16,12 +16,12 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 
-from agent_sessions import __version__, accounts, keepalive, registry
+from agent_sessions import __version__, accounts, keepalive, registry, worktrees
 from agent_sessions.claude import attach_pty, jobs, process_tree, screen, view
 from agent_sessions.claude.argv import NewArgv, permission_args
 from agent_sessions.claude.debug_log import (
@@ -357,7 +357,7 @@ def format_plain(listing: Listing, now: float | None = None) -> str:
             row.rc,
             row.where,
             *((row.session.account,) if listing.account_column else ()),
-            Path(row.session.cwd).name or row.session.cwd or "?",
+            worktrees.repo_label(row.session.cwd),
             age(row.session.started_at_ms, now),
             row.session.ref,
             row.last[:40],
@@ -485,7 +485,7 @@ def _session_detail(session: Session, *, multi: bool, now: float) -> str:
     parts = [
         session.state.value,
         *((session.account,) if multi else ()),
-        Path(session.cwd).name or session.cwd or "?",
+        worktrees.repo_label(session.cwd),
         age(session.started_at_ms, now),
     ]
     return " · ".join(parts)
@@ -633,7 +633,9 @@ class NewRequest:
     model: str | None = None
     agent: str | None = None
     effort: str | None = None
-    worktree: str = ""
+    # A worktree name, "auto" or "never" ("" too); None: `[new] worktree`. Keepalive, resume and
+    # adopt leave it "": only a new session asked for by someone gets one by default (issue #30).
+    worktree: str | None = ""
     trust: bool = True
     extra: tuple[str, ...] = ()
     account: str | None = None  # multi-account mode: `--account`
@@ -938,8 +940,11 @@ def new_session(ctx: Context, request: NewRequest, pacing: Pacing = Pacing()) ->
     if trust_note:
         notes.append(trust_note)
     name = unique_name(request.name or default_name(work_dir), _live_names(ctx))
+    tree = _worktree_plan(ctx, request, work_dir, name)
+    if tree.name:
+        notes.append(f"worktree: {tree.path or tree.name} ({tree.reason})")
     pending = _pending_debug_file(ctx)
-    argv = _session_argv(ctx, request, name, pending)
+    argv = _session_argv(ctx, replace(request, worktree=tree.name), name, pending)
     return _start(
         ctx,
         argv,
@@ -960,9 +965,20 @@ def explain_new(ctx: Context, request: NewRequest) -> list[str]:
     cfg = ctx.config.new
     target = request.dir or (cfg.detached_default_dir if request.detach else ".")
     work_dir, _ = resolve_dir(target, expand(cfg.code_dir, ctx.paths.home), create=False)
+    name = unique_name(request.name or default_name(work_dir), _live_names(ctx))
+    tree = _worktree_plan(ctx, request, work_dir, name)
+    where = f"{tree.name} at {tree.path or '?'} ({tree.reason})" if tree.name else tree.reason
     if not ctx.multi:
-        return ["no [accounts] configured: every session runs on the one Claude login"]
-    return list(choose_account(ctx, request, work_dir).explain)
+        lines = ["no [accounts] configured: every session runs on the one Claude login"]
+    else:
+        lines = list(choose_account(ctx, request, work_dir).explain)
+    return [*lines, f"worktree: {where}"]
+
+
+def _worktree_plan(ctx: Context, request: NewRequest, work_dir: Path, name: str) -> worktrees.Plan:
+    """Issue #30: whether `new` passes `--worktree`, and the name; `None` asks `[new] worktree`."""
+    wanted = ctx.config.new.worktree if request.worktree is None else request.worktree
+    return worktrees.plan(work_dir, wanted or worktrees.NEVER, name)
 
 
 def _start(  # ruff: ignore[too-many-arguments] the one place every start goes through
@@ -1037,7 +1053,7 @@ def _session_argv(ctx: Context, request: NewRequest, name: str, pending: Path) -
         model=cfg.model if request.model is None else request.model,
         agent=cfg.agent if request.agent is None else request.agent,
         effort=cfg.effort if request.effort is None else request.effort,
-        worktree=request.worktree,
+        worktree=request.worktree or "",
         prompt=request.prompt,
         extra=request.extra,
     ).build()
@@ -1632,6 +1648,12 @@ def doctor(ctx: Context) -> Report:
     add(f"cc on PATH: {found or 'none'}", problem=bool(found) and found != "/usr/bin/cc")
     legacy = legacy_targets(reg)
     add(f"legacy tmux: {len(legacy)} Claude session(s) left in panes", problem=bool(legacy))
+    left = worktrees.leftovers(
+        {s.cwd for s in reg.sessions}, {s.cwd for s in reg.sessions if s.live}
+    )
+    add(f"worktrees with no live session: {len(left)} (remove with `git worktree remove`)")
+    for leftover in left:
+        add(f"  {leftover.describe()}")
     add(f"config: {ctx.config.path or 'defaults (no file)'}")
     if ctx.multi:
         for line, bad in _account_doctor_lines(ctx):

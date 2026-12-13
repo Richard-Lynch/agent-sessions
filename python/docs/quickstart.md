@@ -39,6 +39,11 @@ trusts: `ccs new` pre-accepts the trust prompt for the folder you name, since as
 there is the approval. `ccs` with no arguments starts one in the current directory. `ccs -d DIR`
 starts one without attaching.
 
+In a git repository each session gets **its own git worktree**, `.claude/worktrees/<name>` on a
+fresh branch, so two sessions in one repo never edit the same files. `ccs list` still shows the
+repo's name. `--no-worktree` runs in the folder itself; `[new] worktree = "never"` in the config
+makes that the default. Worktrees stay when their session ends: `ccs doctor` lists them.
+
 Press **Ctrl+Z** to detach. The session keeps working, and you land on ccs's agents view:
 pick another session with **enter**, or press **esc** to get back to the shell.
 

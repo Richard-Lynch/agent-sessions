@@ -185,7 +185,8 @@ def test_account_flag_without_accounts_is_refused(ctx: core.Context, work: Path)
     with pytest.raises(CcError, match="need \\[accounts\\]"):
         core.new_session(ctx, core.NewRequest(dir=str(work), detach=True, account="x"), FAST)
     assert core.explain_new(ctx, core.NewRequest(dir=str(work))) == [
-        "no [accounts] configured: every session runs on the one Claude login"
+        "no [accounts] configured: every session runs on the one Claude login",
+        'worktree: off (--no-worktree or [new] worktree = "never")',
     ]
 
 
@@ -235,7 +236,7 @@ def test_a_pool_takes_its_first_account_that_passes(
 ) -> None:
     auth(fake_claude, home, "home", loggedIn=False)
     lines = explain(multi, work, pool="subs")
-    assert lines[-1] == "launches on: sub2"
+    assert "launches on: sub2" in lines
     auth(fake_claude, home, SUB2_DIR, authMethod="api_key")
     with pytest.raises(CcError, match="no account of pool subs can launch"):
         explain(multi, work, pool="subs")
