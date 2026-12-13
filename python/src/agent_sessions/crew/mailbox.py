@@ -263,7 +263,13 @@ def validate_caller(
         s for s in core.read_sessions(ctx, include_all=True) if s.session_id == who.uuid and s.live
     ]
     if who.session is not None:
-        matches = [s for s in matches if s == who.session]
+        matches = [
+            s
+            for s in matches
+            if s.pid == who.session.pid
+            and s.account == who.session.account
+            and s.id == who.session.id
+        ]
     if len(matches) != 1:
         msg = "cannot uniquely identify the live caller session; repair its listing and retry"
         raise CcError(msg)
@@ -272,7 +278,7 @@ def validate_caller(
 
 def _store(
     ctx: core.Context, records: dict[str, sessions.Record], uuid: str, message: dict[str, object]
-) -> None:
+) -> str:
     key = str(message["id"])
     with keepalive.crew_events_lock(ctx.paths):
         recent = []
@@ -306,7 +312,11 @@ def _store(
             msg = f"{detail}; wait before retrying"
             raise CcError(msg)
         _write(ctx, uuid, message)
-        _status(ctx, uuid, key, "stored")
+        try:
+            _status(ctx, uuid, key, "stored")
+        except (CcError, OSError) as error:
+            return f"stored status persistence failed: {error}; inspect before retrying"
+    return ""
 
 
 def _resume(ctx: core.Context, uuid: str) -> None:
@@ -399,6 +409,22 @@ def audit_refusal(ctx: core.Context, who: identity.Caller | None, to: str, detai
             raise CcError(msg) from error
 
 
+def _store_and_deliver(
+    ctx: core.Context,
+    records: dict[str, sessions.Record],
+    uuid: str,
+    message: dict[str, object],
+    on_stopped: str,
+    target: core.Session | None,
+) -> tuple[str, str, bool]:
+    store_error = _store(ctx, records, uuid, message)
+    if store_error:
+        return "stored", store_error, False
+    stopped = target is None or target.state in (State.STOPPED, State.DEAD, State.FAILED)
+    status, detail = _safe_finish_delivery(ctx, uuid, message, on_stopped, stopped=stopped)
+    return status, detail, stopped
+
+
 def _send(
     ctx: core.Context,
     who: identity.Caller,
@@ -445,15 +471,8 @@ def _send(
         }
         try:
             with keepalive.crew_delivery_lock(ctx.paths, uuid):
-                _store(ctx, records, uuid, message)
-                target = by_id.get(uuid)
-                stopped = target is None or target.state in (
-                    State.STOPPED,
-                    State.DEAD,
-                    State.FAILED,
-                )
-                status, detail = _safe_finish_delivery(
-                    ctx, uuid, message, on_stopped, stopped=stopped
+                status, detail, stopped = _store_and_deliver(
+                    ctx, records, uuid, message, on_stopped, by_id.get(uuid)
                 )
         except CcError as error:
             if to != "team":

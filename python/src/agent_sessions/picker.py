@@ -26,7 +26,7 @@ from agent_sessions import core
 from agent_sessions.claude.process import clean_env
 from agent_sessions.claude.state import RECORD_KIND, TRANSCRIPT_KIND, State
 from agent_sessions.config import PickerConfig
-from agent_sessions.registry import NO_PLACEMENT
+from agent_sessions.registry import NO_PLACEMENT, Client
 
 # What the shell may set for fzf; the picker never inherits it.
 AMBIENT_FZF = ("FZF_DEFAULT_OPTS", "FZF_DEFAULT_OPTS_FILE", "FZF_DEFAULT_COMMAND")
@@ -41,14 +41,15 @@ FZF_MINIMUM = "0.42"  # --info=inline-right
 # --id-nth: from this fzf on, a reload keeps the cursor on the same session (field 2, its ref).
 FZF_TRACKS = (0, 71)
 # The card lines whose values make the preview's title, above a live screen.
-TITLE_LABELS = ("state ", "where ", "backend ", "account ")
+TITLE_LABELS = ("state ", "where ", "backend ", "attached ", "account ")
 # The picker's columns (`core.COLUMNS` keys), in its order.
-PICKER_KEYS = ("name", "state", "account", "repo", "where", "age_s")
+PICKER_KEYS = ("name", "state", "account", "repo", "where", "attached", "age_s")
 # Each card label and the `Row.as_dict` field it shows (the parity test checks every one).
 CARD_FIELDS = {
     "state": "state",
     "where": "where",
     "backend": "backend",
+    "attached": "attached",
     "account": "account",
     "worktree": "worktree",
     "folder": "cwd",
@@ -57,8 +58,9 @@ CARD_FIELDS = {
 }
 NAME_WIDTH = 28
 REPO_WIDTH = 22
+ATTACHED_WIDTH = 12  # AGE stays on screen at common widths
 # The picker cuts these columns to a width ("…" marks the cut).
-WIDTHS = {"name": NAME_WIDTH, "repo": REPO_WIDTH}
+WIDTHS = {"name": NAME_WIDTH, "repo": REPO_WIDTH, "attached": ATTACHED_WIDTH}
 
 _RESET = "\x1b[0m"
 _DIM = "\x1b[2m"
@@ -224,7 +226,7 @@ def _drawn(row: core.Row, column: core.Column) -> tuple[str, str]:
     plain = _fit(text, WIDTHS.get(column.key, len(text)))
     if column.key == "name":
         return plain, f"{_BOLD}{plain}{_RESET}"
-    if column.key == "age_s":
+    if column.key == "age_s" or (column.key == "attached" and plain == core.NOBODY):
         return plain, f"{_DIM}{plain}{_RESET}"
     return plain, plain
 
@@ -232,6 +234,13 @@ def _drawn(row: core.Row, column: core.Column) -> tuple[str, str]:
 def _cells(row: core.Row, *, account: bool) -> list[tuple[str, str]]:
     """(plain text, how it is drawn) per column, so widths come from the plain text."""
     return [_drawn(row, column) for column in core.columns(PICKER_KEYS, account=account)]
+
+
+def _attached_line(clients: tuple[Client, ...] | None) -> str:
+    """`iTerm (pid 64658), tmux:cc (pid 1234)`, `nobody`, or that it cannot tell."""
+    if clients is None:
+        return "? (cannot read the attach clients)"
+    return ", ".join(f"{c.where} (pid {c.pid})" for c in clients) or "nobody"
 
 
 def card(row: core.Row, action: str | None = None) -> list[str]:
@@ -249,6 +258,7 @@ def card(row: core.Row, action: str | None = None) -> list[str]:
     ]
     if row.backend:
         lines.append(f"backend  {row.backend}")
+    lines.append(f"attached {_attached_line(row.attached)}")
     if s.account:
         lines.append(f"account  {s.account}")
     lines.extend([f"{'worktree' if row.worktree else 'folder  '} {s.cwd}", f"id       {s.ref}"])

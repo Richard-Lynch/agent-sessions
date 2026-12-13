@@ -81,6 +81,62 @@ def test_delivery_status_failure_returns_stored_id(ctx, fake_claude, monkeypatch
     assert mailbox._messages(ctx, ids[0])[0]["id"] == result["id"]
 
 
+def test_caller_status_change_keeps_identity(ctx, fake_claude, monkeypatch):
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = identity.Caller(ids[1], "session", "ppid", live[1])
+    live[1] = replace(live[1], status="busy", name="renamed")
+    assert mailbox.send(ctx, who, "parent", "hello")["to"] == ids[0]
+
+
+def test_stored_status_audit_failure_returns_id_and_reconciles(ctx, fake_claude, monkeypatch):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    original = mailbox._audit
+
+    def fail(ctx, record):
+        if record.get("status") == "stored":
+            msg = "audit unavailable"
+            raise OSError(msg)
+        original(ctx, record)
+
+    monkeypatch.setattr(mailbox, "_audit", fail)
+    result = mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "hello")
+    assert result["status"] == "stored"
+    assert "audit unavailable" in str(result["detail"])
+    assert mailbox._messages(ctx, ids[0])[0]["id"] == result["id"]
+    monkeypatch.setattr(mailbox, "_audit", original)
+    mailbox.retry(ctx, time.time())
+    events = [
+        json.loads(line)
+        for line in (ctx.paths.state_dir / "crew/events.jsonl").read_text().splitlines()
+    ]
+    assert any(
+        event.get("id") == result["id"] and event.get("status") == "stored" for event in events
+    )
+    assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "delivered"
+
+
+@pytest.mark.parametrize("failure", ["invalid", "listing"])
+def test_cli_send_identity_failure_audited(ctx, monkeypatch, failure):
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setenv(
+        "CLAUDE_CODE_SESSION_ID",
+        "invalid" if failure == "invalid" else "00000000-0000-4000-8000-000000000999",
+    )
+    if failure == "listing":
+
+        def fail(*args, **kwargs):
+            msg = "listing unavailable"
+            raise CcError(msg)
+
+        monkeypatch.setattr(core, "read_sessions", fail)
+    result = CliRunner().invoke(cli.app, ["crew", "send", "parent", "hello"])
+    assert result.exit_code != 0
+    event = json.loads((ctx.paths.state_dir / "crew/events.jsonl").read_text())
+    assert event["record_kind"] == "failure"
+    assert event["from"] == "unknown"
+    assert event["detail"] in result.output
+
+
 def test_lock_and_corruption(ctx: core.Context) -> None:
     key = "00000000-0000-4000-8000-000000000001"
     processes = [multiprocessing.Process(target=_append_many, args=(ctx, key)) for _ in range(4)]

@@ -1208,22 +1208,25 @@ def crew_send_command(
     """Send durable crew mail, reading stdin when TEXT is omitted."""
     with _reporting():
         ctx = core.Context.load()
-        who = identity.caller(ctx)
-        if on_stopped not in ("refuse", "resume", "queue"):
-            msg = "choose refuse, resume or queue"
-            mailbox.audit_refusal(ctx, who, to, msg)
-            raise CcError(msg)
         modes: dict[str, Literal["refuse", "resume", "queue"]] = {
             "refuse": "refuse",
             "resume": "resume",
             "queue": "queue",
         }
-        mode = modes[on_stopped]
+
+        def caller() -> identity.Caller:
+            who = identity.caller(ctx)
+            if on_stopped not in modes:
+                msg = "choose refuse, resume or queue"
+                raise CcError(msg)
+            return who
+
+        mode = modes.get(on_stopped, "refuse")
         typer.echo(
             json.dumps(
                 mailbox.send(
                     ctx,
-                    who,
+                    caller,
                     to,
                     text or sys.stdin.read(),
                     mode,
