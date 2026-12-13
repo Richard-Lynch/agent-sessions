@@ -497,7 +497,7 @@ def test_adopt_asks_then_stops_and_resumes(
     fake_claude.tools.ps_table(
         f"    1     0 /sbin/launchd\n  600     1 someprog\n {pid}   600 claude\n"
     )
-    external = {
+    external: dict[str, object] = {
         "kind": "interactive",
         "sessionId": "00000000-0000-4000-8000-000000000201",
         "name": "ext",

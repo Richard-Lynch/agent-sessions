@@ -111,8 +111,8 @@ ccs list --json     # sessions plus each source's read status
 ccs list --all      # include stopped sessions
 ```
 
-The table shows NAME, STATE, RC, WHERE, REPO, AGE, ID and LAST. **STATE** is cc's normalised
-state:
+The table shows NAME, STATE, RC, BACKEND, WHERE, REPO, AGE, ID and LAST. **STATE** is cc's
+normalised state:
 
 | STATE     | Means                                                                   |
 | --------- | ----------------------------------------------------------------------- |
@@ -126,7 +126,8 @@ state:
 | `unknown` | claude reported something cc does not recognise; `ccs doctor` lists it. |
 
 **RC** is Remote Control's health from the session's debug file (`ok` means the phone can reach
-it). **WHERE** is `background` for a background session, or where an interactive one runs, found
+it). **BACKEND** is where a live session runs (`bg` for Claude Code's background daemon, `ext` for
+one running outside cc), and where `resume` starts a stopped one cc manages (`bg`). **WHERE** is `background` for a background session, or where an interactive one runs, found
 by process ancestry: `VS Code (external)`, `iTerm (external)`, `tmux:<server> (legacy)` or
 `Unknown (external)`. Stopped sessions started more than `[list] show_stopped_days` days ago are left out.
 
@@ -215,7 +216,7 @@ Exit status 3 means the text was typed but delivery could not be confirmed.
 ## Stop, resume and adopt
 
 ```bash
-ccs stop SESSION                    # claude stop; the conversation is kept
+ccs stop SESSION                    # claude stop, then waits until it is gone; conversation kept
 ccs stop SESSION --force            # a keepalive session too: pauses its supervision first
 ccs resume SESSION                  # same id, the options claude saved; attaches
 ccs resume SESSION -d               # do not attach
@@ -226,8 +227,20 @@ ccs resume SESSION --fork -n copy   # a COPY with new options and a new id
 `--trust`. Several stopped sessions sharing a name are listed with their ids; resume one by id.
 A resumed session keeps the folder it ran in (a worktree too); `resume` never makes a new one.
 
+One process per conversation, always:
+
+- `stop` returns only once the session's process is gone and claude lists none for it; when it
+  cannot tell, it says so and exits 3 rather than guessing.
+- `resume` (and every other start) first checks that the conversation is not running anywhere:
+  in the background, in a terminal, on any account. A running one is attached to, or refused.
+- If claude starts a **copy** under a new id instead of resuming, cc stops the copy, keeps both
+  transcripts, and reports both ids; `ccs resume` again tries again.
+- Each conversation has one lifecycle lock (`~/.local/state/cc/locks/<uuid>.lock`), held by
+  `new`, `resume`, `stop`, `restart`, `adopt`, `send`, `rename`, `heal` and the supervisor.
+
 `adopt` moves an interactive session (VS Code, a plain terminal tab, a legacy tmux pane) into a
-background session. It stops exactly that process (SIGTERM, then SIGKILL after 10 s, checking the
+background session. It takes only sessions cc does not manage; a conversation cc started is
+refused, even when someone opened it in a terminal by hand. It stops exactly that process (SIGTERM, then SIGKILL after 10 s, checking the
 process start time before every signal) and runs `claude --bg --resume` in its directory with
 Remote Control on. A tmux pane, its shell and its session are left alone.
 
@@ -402,7 +415,7 @@ tool error with its reason.
 | `list_sessions`          | Every session, with cc's normalised `state` and `rc` (`include_all` adds stopped ones).                              | Read-only. Claude's raw status words are left out: an idle session reads `blocked` in them.                                  |
 | `new_session`            | Start a background session (directory, prompt, name, permission, model, agent, effort, worktree, create_dir, trust). | Never attaches. `trust` only when the user asked for a session there. In a repo, its own worktree unless `worktree="never"`. |
 | `resume_session`         | Bring a stopped session back (`trust` optional).                                                                     | Bare and detached: same id, saved options, never a fork.                                                                     |
-| `stop_session`           | Stop a session.                                                                                                      | Only sessions cc started (`~/.local/state/cc/started.json`); never a keepalive session, so a launcher cannot stop itself.    |
+| `stop_session`           | Stop a session.                                                                                                      | Only sessions cc manages (`~/.local/state/cc/sessions.json`); never a keepalive session, so a launcher cannot stop itself.   |
 | `peek`                   | A session's screen and what the parser saw.                                                                          | Read-only.                                                                                                                   |
 | `send_message`           | Deliver text through the send gate.                                                                                  | No override: never a keepalive session, never one with a terminal attached, never a non-empty input box, no waiting.         |
 | `heal_session`           | Reconnect Remote Control.                                                                                            | Healed only on a fresh heartbeat.                                                                                            |
@@ -571,11 +584,11 @@ sessions between accounts.
 | ---------------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | `~/.config/cc/config.toml`                     | Preferences.                                                                                     |
 | `~/.config/cc/trusted-dirs`                    | Folders approved for background sessions.                                                        |
-| `[logs] dir`, default `~/.local/state/cc/logs` | `<id>.debug.log` per session (Remote Control evidence), `supervise.log`, `supervise-state.json`. |
+| `[logs] dir`, default `~/.local/state/cc/logs` | `<uuid>.debug.log` per conversation (Remote Control evidence; sessions started before 0.9 keep `<id>.debug.log`), `supervise.log`, `supervise-state.json`. |
 | `~/.local/state/cc/keepalive.json`             | Keepalive bindings (key to session id).                                                          |
-| `~/.local/state/cc/started.json`               | Ids of sessions cc started (what MCP `stop_session` may stop).                                   |
+| `~/.local/state/cc/sessions.json`              | One record per conversation cc manages: where `resume` starts it, its folder, name, launch options and account. Never anything about a process. 0.8's `started.json` is folded into it on first use and then only read. |
 | `~/.local/state/cc/paused/<key>`               | A keepalive entry's pause flag.                                                                  |
-| `~/.local/state/cc/locks/`                     | Per-session lifecycle locks, so a stop, restart or resume never races another.                   |
+| `~/.local/state/cc/locks/`                     | One lifecycle lock per conversation (`<uuid>.lock`), so a stop, restart or resume never races another. |
 | `~/.config/cc/overrides.toml`                  | The default override (`ccs account use`); written only by cc, mode 0600.                         |
 | `~/.local/state/cc/accounts.json`              | Each account's pinned login fingerprint (a hash), mode 0600.                                     |
 

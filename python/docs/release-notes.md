@@ -3,6 +3,21 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.9.0 (2026-12-13)
+
+**One process per conversation, checked every time.** `ccs stop` now waits until the session has
+really exited, and every start first checks that the conversation is not already running
+anywhere. That closes the gap that let a quick stop-then-resume start a second copy of the same
+conversation. If claude starts a copy anyway, ccs stops it and tells you both ids.
+
+**`ccs list` gains a BACKEND column** (`bg` for every session today), ready for tmux-backed
+sessions in a later release. `ccs list --json` also says whether ccs manages each session and
+its background job id.
+
+**`adopt` only takes sessions started outside ccs**, and ccs now keeps one record per
+conversation in `~/.local/state/cc/sessions.json` (your old `started.json` is folded in
+automatically). `restart --fresh` carries over every launch option, not just four of them.
+
 ## 0.8.1 (2026-12-13)
 
 **The picker keeps your place.** Stopping, restarting or renaming a session in the picker no
