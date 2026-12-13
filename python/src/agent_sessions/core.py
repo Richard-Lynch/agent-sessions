@@ -53,7 +53,7 @@ from agent_sessions.claude.state import (
     parse_agents,
     sort_key,
 )
-from agent_sessions.claude.trust import ensure_trusted
+from agent_sessions.claude.trust import ensure_trusted, grant, is_repo, is_trusted, trust_key
 from agent_sessions.config import Account, Config, Keepalive, Paths, expand, load_config
 from agent_sessions.dirs import resolve_dir
 from agent_sessions.errors import (
@@ -1685,6 +1685,7 @@ def _launch_tmux(
     server = agents_server(ctx)
     server.panes()  # the server answers (or does not exist yet) before anything starts
     account = launch.account
+    _pin_trust(ctx, launch.work_dir, account)
     debug_log = _tmux_debug_file(ctx, uuid, seen.job if seen else None, account)
     options = launch.options
     if resuming and not options and seen is not None and seen.job is not None:
@@ -1812,6 +1813,18 @@ def read_launch_env(path: Path, pane: dict[str, str] | None = None) -> dict[str,
     env = {str(k): str(v) for k, v in data.items() if k not in PANE_VARIABLES}
     env.update({k: v for k, v in (pane or {}).items() if k in PANE_VARIABLES})
     return env
+
+
+def _pin_trust(ctx: Context, work_dir: Path, account: Account | None) -> None:
+    """Write the folder's trust explicitly before an interactive claude starts in it.
+
+    On first start an interactive claude records its own entry for the folder (false, trusting
+    the parent), which would read as untrusted on the next resume (found validating 0.11.0). The
+    caller already established that the folder is trusted.
+    """
+    folder = trust_key(work_dir)
+    if is_trusted(folder, ctx.paths_for(account), in_repo=is_repo(work_dir)):
+        grant(folder, ctx.paths_for(account))
 
 
 def mint_uuid() -> str:
@@ -2068,6 +2081,7 @@ def resume_session(  # ruff: ignore[too-many-arguments] one keyword per CLI/MCP 
     trust: bool = False,
     pacing: Pacing = Pacing(),
     account: str | None = None,
+    backend: str | None = None,
 ) -> NewResult:
     """Bring a session back: a bare `claude --bg --resume <uuid>` reuses its saved options.
 
@@ -2082,11 +2096,16 @@ def resume_session(  # ruff: ignore[too-many-arguments] one keyword per CLI/MCP 
 
     The conversation's lock is held from the check that it is not running until it is recorded
     (issue #13 §4); a name cc picks (a fork's, a transcript's) is picked under the creation lock.
+    `backend` starts a stopped session cc manages on that backend from now on (`ccs move` moves a
+    running one).
     """
     reg = ctx.read(include_all=True, with_transcripts=True)
     target = resolve_resumable(ref, reg)
     owner = session_account(ctx, target, account)
     if fork is not None:
+        if backend == sessions.TMUX:
+            msg = "a fork starts in the background (bg); `--fork` and `--tmux` cannot be combined"
+            raise CcError(msg)
         with keepalive.creation_lock(ctx.paths):
             request = replace(fork, detach=detach, trust=trust)
             started = _fork(ctx, target, owner, request, pacing)
@@ -2095,8 +2114,35 @@ def resume_session(  # ruff: ignore[too-many-arguments] one keyword per CLI/MCP 
         if not target.background:  # a transcript: cc picks its name
             held.enter_context(keepalive.creation_lock(ctx.paths))
         held.enter_context(keepalive.session_lock(ctx.paths, target.session_id))
+        if backend is not None:
+            _repoint(ctx, target, backend)
         done = _resume_held(ctx, target, owner, detach=detach, trust=trust, pacing=pacing)
     return done if isinstance(done, NewResult) else _finish(ctx, done, pacing)
+
+
+def _repoint(ctx: Context, target: Session, backend: str) -> None:
+    """`resume --tmux|--bg`: where a stopped managed session starts from now on (account kept)."""
+    who = target.name or target.ref
+    if backend not in sessions.BACKENDS:
+        msg = f"backend must be one of {', '.join(sessions.BACKENDS)}, not {backend!r}"
+        raise CcError(msg)
+    record = _record_of(ctx, target.session_id, who)
+    if record is None:
+        msg = f"{who} is not a session cc manages: it resumes on bg (`ccs move` it after)"
+        raise CcError(msg)
+    if record.backend == backend:
+        return
+    if any(b.session_id == target.session_id for b in keepalive.read_bindings(ctx.paths).values()):
+        msg = f"{who} is a keepalive session: it always runs on bg"
+        raise CcError(msg)
+    seen = observe(ctx, target.session_id, ctx.account(target.account))
+    seen.refuse_unsure(who)  # never re-point while it might still be running
+    if seen.running:
+        msg = f"{who} is running ({seen.where.value}); `ccs move {who} --to {backend}` moves it"
+        raise CcError(msg)
+    sessions.update(
+        ctx.paths, target.session_id, lambda r: None if r is None else replace(r, backend=backend)
+    )
 
 
 def resume_held(
@@ -3639,6 +3685,91 @@ def _without_entry_flags(options: tuple[str, ...]) -> tuple[str, ...]:
             continue
         kept.append(word)
     return tuple(kept)
+
+
+# --- move (issue #13 §4) --------------------------------------------------------------------------
+
+
+def move_session(
+    ctx: Context, ref: str, to: str, *, force: bool = False, pacing: Pacing = Pacing()
+) -> NewResult:
+    """Run a conversation on the other backend: `stop` on one, then `start` on the other.
+
+    The uuid, name, folder, launch options and account stay; Remote Control comes back. Under the
+    conversation's lock: refused unless cc manages it and it is not a keepalive session; mid-turn
+    or with a terminal attached only with `force`. Everything the start needs (the account's
+    identity check, the folder's trust, tmux answering) is checked BEFORE the stop, so a refusal
+    leaves it running where it was. `backend` is recorded first: interrupted after that, the
+    session is either still where it was, stopped (`ccs resume` starts it on `to`), or moved.
+    A stopped session is only re-pointed and started.
+    """
+    if to not in sessions.BACKENDS:
+        msg = f"--to must be one of {', '.join(sessions.BACKENDS)}, not {to!r}"
+        raise CcError(msg)
+    reg = ctx.read(include_all=True, with_transcripts=True)
+    target = resolve_resumable(ref, reg)
+    owner = session_account(ctx, target, None)
+    uuid = target.session_id
+    who = target.name or target.ref
+    with keepalive.session_lock(ctx.paths, uuid):
+        record = _record_of(ctx, uuid, who)
+        if record is None:
+            msg = f"{who} is not a session cc manages; `ccs adopt` it first"
+            raise CcError(msg)
+        if any(b.session_id == uuid for b in keepalive.read_bindings(ctx.paths).values()):
+            msg = f"{who} is a keepalive session: it always runs on bg"
+            raise CcError(msg)
+        seen = observe(ctx, uuid, owner)
+        seen.refuse_unsure(who)
+        if seen.where is Where.EXTERNAL:
+            msg = f"{who} runs outside cc; stop it where it runs, then `ccs move` it"
+            raise CcError(msg)
+        if seen.where.value == to:
+            return _already_running(ctx, target, seen, owner, detach=True)
+        if seen.running and not force:
+            _refuse_busy_or_attached(seen, who)
+        _preflight_move(ctx, record, owner, to, who)
+        previous = record.backend
+        sessions.update(ctx.paths, uuid, lambda r: None if r is None else replace(r, backend=to))
+        if seen.running:
+            try:
+                stop_held(ctx, uuid, owner, pacing)
+            except CcError:
+                sessions.update(
+                    ctx.paths, uuid, lambda r: None if r is None else replace(r, backend=previous)
+                )
+                raise
+        done = _resume_held(ctx, target, owner, detach=True, trust=False, pacing=pacing)
+    return done if isinstance(done, NewResult) else _finish(ctx, done, pacing)
+
+
+def _refuse_busy_or_attached(seen: Observed, who: str) -> None:
+    live = seen.live
+    if live is not None and live.state is State.BUSY:
+        msg = f"{who} is mid-turn; wait, or --force moves it anyway"
+        raise CcError(msg)
+    attached = (
+        seen.pane.attached if seen.pane is not None and seen.where is Where.TMUX
+        else len(attached_clients(live)) if live is not None else 0
+    )  # fmt: skip
+    if attached:
+        msg = f"a terminal is attached to {who}; a move closes it. --force moves it anyway"
+        raise CcError(msg)
+
+
+def _preflight_move(
+    ctx: Context, record: sessions.Record, owner: Account | None, to: str, who: str
+) -> None:
+    """What the start on `to` needs, checked before anything stops (issue #13 §4 move step 3)."""
+    work_dir = _work_dir(record.dir, who)
+    if owner is not None:
+        accounts.check_launch(_gate(ctx, owner), owner, work_dir)
+    ensure_trusted(work_dir, ctx.paths_for(owner), approve_now=False, auto=ctx.config.trust.auto)
+    if to == sessions.TMUX:
+        if shutil.which("tmux") is None:
+            msg = f"cannot move {who} to tmux: no tmux on PATH"
+            raise CcError(msg)
+        agents_server(ctx).panes()  # it answers (or does not run yet)
 
 
 @dataclass(frozen=True)

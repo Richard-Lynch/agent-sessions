@@ -484,16 +484,22 @@ def _report_started(result: core.NewResult) -> None:
         )
 
 
+def _shown_id(session: core.Session) -> str:
+    """A bg session's short id; a tmux session's conversation id (it has no short id)."""
+    return session.id or session.session_id
+
+
 def _print_started(result: core.NewResult) -> None:
     """What `new`, `resume` and `adopt` print about the session they started."""
     for note in result.notes:
         typer.echo(note)
     on = f" on {result.account}" if result.account else ""
     typer.echo(
-        f"{result.outcome}: {result.session.name} ({result.session.id}){on} in {result.work_dir}"
+        f"{result.outcome}: {result.session.name} ({_shown_id(result.session)}){on} "
+        f"in {result.work_dir}"
     )
     typer.echo(f"  phone:  {result.link or 'not seen yet; `ccs list` shows RC once it connects'}")
-    typer.echo(f"  attach: ccs attach {result.session.name or result.session.id}")
+    typer.echo(f"  attach: ccs attach {result.session.name or _shown_id(result.session)}")
     typer.echo(f"  debug:  {result.debug_log}")
 
 
@@ -523,8 +529,14 @@ def _resume(  # ruff: ignore[too-many-arguments] one keyword per flag
             help="Must be the session's own account (it never moves).",
         ),
     ] = None,
+    tmux: Annotated[
+        bool, typer.Option("--tmux", help="Resume it in cc's tmux, and from now on.")
+    ] = False,
+    bg: Annotated[
+        bool, typer.Option("--bg", help="Resume it in the background, from now on.")
+    ] = False,
 ) -> None:
-    """Bring a stopped session back under the same id (`claude --bg --resume <uuid>`), then attach.
+    """Bring a stopped session back under the same id, then attach.
 
     A bare resume reuses the options claude saved; `--fork` passes new ones, which makes a copy.
     The folder must be trusted or listed in trusted-dirs; `--trust` approves it.
@@ -532,21 +544,61 @@ def _resume(  # ruff: ignore[too-many-arguments] one keyword per flag
     if not detach and not _has_tty():
         msg = "attaching needs a terminal; pass -d/--detach"
         raise typer.BadParameter(msg)
+    if tmux and bg:
+        msg = "--tmux and --bg cannot be combined; pass one"
+        raise typer.BadParameter(msg)
+    backend = "tmux" if tmux else ("bg" if bg else None)
     session = _pick_session(session, "resume it", stopped=True)
     request = core.NewRequest(name=name, detach=detach, permission=perm) if fork else None
     with _reporting():
         context = core.Context.load()
         # `account` only when given, so the call is 0.1's exactly without accounts.
-        result = (
-            core.resume_session(
-                context, session, detach=detach, fork=request, trust=trust, account=account
-            )
-            if account
-            else core.resume_session(context, session, detach=detach, fork=request, trust=trust)
+        result = core.resume_session(
+            context,
+            session,
+            detach=detach,
+            fork=request,
+            trust=trust,
+            account=account or None,
+            backend=backend,
         )
     _report_started(result)
 
 
+def _move(
+    session: LiveSession = None,
+    *,
+    to: Annotated[str, typer.Option("--to", help="tmux or bg.")] = "",
+    force: Annotated[bool, typer.Option("--force", help="Even mid-turn or attached.")] = False,
+) -> None:
+    """Run a session on the other backend (tmux or bg): the same conversation, name and account.
+
+    It is stopped where it runs and resumed on the other; Remote Control comes back.
+    """
+    if to not in {"tmux", "bg"}:
+        msg = "--to must be tmux or bg"
+        raise typer.BadParameter(msg)
+    session = _pick_session(session, f"move it to {to}")
+    with _reporting():
+        result = core.move_session(core.Context.load(), session, to, force=force)
+    _print_started(result)
+
+
+def _move_to(to: str) -> None:
+    def command(
+        session: LiveSession = None,
+        *,
+        force: Annotated[bool, typer.Option("--force", help="Even mid-turn or attached.")] = False,
+    ) -> None:
+        _move(session, to=to, force=force)
+
+    command.__doc__ = f"Move a session to {to} (`ccs move SESSION --to {to}`)."
+    app.command(to)(command)
+
+
+app.command("move")(_move)
+_move_to("tmux")
+_move_to("bg")
 app.command("resume")(_resume)
 app.command("r", hidden=True)(_resume)
 
@@ -676,7 +728,7 @@ def stop(
     session = _pick_session(session, "stop it")
     with _reporting():
         stopped = core.stop_session(core.Context.load(), session, force=force)
-    typer.echo(f"stopped {stopped.name} ({stopped.id})")
+    typer.echo(f"stopped {stopped.name} ({_shown_id(stopped)})")
 
 
 @app.command()
@@ -1045,7 +1097,8 @@ def send(
     )
     with _reporting():
         result = core.send_message(core.Context.load(), session, request)
-    typer.echo(f"delivered to {result.session.name} ({result.session.id}): {result.confirmed_by}")
+    shown = _shown_id(result.session)
+    typer.echo(f"delivered to {result.session.name} ({shown}): {result.confirmed_by}")
 
 
 @app.command()
@@ -1240,6 +1293,9 @@ COMMANDS = frozenset(
         "mcp",
         "resume",
         "r",
+        "move",
+        "tmux",
+        "bg",
         "adopt",
         "doctor",
         "peek",

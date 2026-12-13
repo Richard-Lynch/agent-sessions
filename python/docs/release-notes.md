@@ -3,7 +3,7 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
-## 0.13.0 (2026-12-13)
+## 0.14.0 (2026-12-13)
 
 **See which terminal is looking at a session.** `ccs list` and the picker gain an ATTACHED column
 next to WHERE. For a background session it shows where each attached terminal runs (`iterm`,
@@ -11,7 +11,7 @@ next to WHERE. For a background session it shows where each attached terminal ru
 same information (with each terminal's pid) is in `ccs list --json` and every MCP result, and
 `ccs send` now says which terminal is in the way when it refuses.
 
-## 0.12.0 (2026-12-13)
+## 0.13.0 (2026-12-13)
 
 **Agents see what you see.** Everything the `ccs list` table and the picker show is now available
 over MCP, and stays that way: the table, the picker, `ccs list --json` and every MCP tool read one
@@ -20,6 +20,13 @@ runs in a worktree, its age in seconds and its id as you type it. Tools that act
 (stop, send, heal, resume, new, peek) now return that session's full row, and `peek` also returns
 the phone link. A stopped session's backend in those results now matches `ccs list`. The table
 and the picker look exactly as before.
+
+## 0.12.0 (2026-12-13)
+
+**Move a session between tmux and the background.** `ccs tmux NAME` moves a running session into
+ccs's tmux server and `ccs bg NAME` moves it back: the same conversation, name, folder and
+account, with Remote Control reconnecting. alt-m does it from the picker. A stopped tmux session
+in a folder trusted through its parent now resumes too.
 
 ## 0.11.0 (2026-12-13)
 

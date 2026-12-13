@@ -6,7 +6,7 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
-## [0.13.0] - 2026-12-13
+## [0.14.0] - 2026-12-13
 
 An ATTACHED column (#58): where each terminal attached to a background session runs.
 
@@ -31,7 +31,7 @@ An ATTACHED column (#58): where each terminal attached to a background session r
   the clients afresh at action time, with the same matcher as the listing
   (`process_tree.attach_clients`).
 
-## [0.12.0] - 2026-12-13
+## [0.13.0] - 2026-12-13
 
 MCP parity by construction (#59): one row model and one serializer feed the `ccs list` table, the
 picker, `ccs list --json`, MCP `list_sessions` and every per-session MCP result.
@@ -49,7 +49,7 @@ picker, `ccs list --json`, MCP `list_sessions` and every per-session MCP result.
 ### Changed
 
 - `core.COLUMNS` is the one column spec: the table's and the picker's headers and cells come from
-  it, reading `Row` fields only. The table and the picker look the same as in 0.11.
+  it, reading `Row` fields only. The table and the picker look the same as in 0.12.
 
 ### Fixed
 
@@ -62,6 +62,30 @@ picker, `ccs list --json`, MCP `list_sessions` and every per-session MCP result.
 - The top-level `id`, `session_id`, `name`, `cwd`, `account` (with `[accounts]`) and `backend`
   of the per-session MCP results (and `peek`'s `state`) are now copies of `session.*`, kept for
   one release; read `session.*`. The top-level `backend` is now the listed one too.
+
+## [0.12.0] - 2026-12-13
+
+`move` between backends (#13, PR 3 of 4). The default stays bg.
+
+### Added
+
+- `ccs move SESSION --to tmux|bg` (and `ccs tmux SESSION`, `ccs bg SESSION`): stop a session cc
+  manages where it runs and resume the same conversation on the other backend, keeping its id,
+  name, folder, launch options and account. Under the conversation's lock; refused for keepalive
+  and unmanaged sessions, and mid-turn or attached unless `--force`. The start's checks (identity,
+  trust, tmux answering) run before the stop, so a refusal leaves it running; a stop that fails
+  puts the recorded backend back; an interrupted move leaves it stopped and resuming on the new
+  backend, which `ccs resume` finishes.
+- `ccs resume --tmux|--bg`: start a stopped managed session on that backend from now on.
+- MCP `move_session(session, to)`, and the picker's **alt-m** (asks first).
+
+### Fixed
+
+- A tmux launch writes the folder's trust explicitly before claude starts: an interactive claude
+  recorded its own untrusted entry for a folder trusted through its parent, and the next resume
+  was refused (found validating 0.11.0).
+- `new`, `resume`, `stop` and `send` print a tmux session's conversation id instead of an empty
+  `()`.
 
 ## [0.11.0] - 2026-12-13
 
