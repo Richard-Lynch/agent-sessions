@@ -64,11 +64,23 @@ def approved_patterns(paths: Paths) -> list[str]:
     return patterns
 
 
+def _matches_parts(k: tuple[str, ...], p: tuple[str, ...]) -> bool:
+    if not p:
+        return not k
+    if p[0] == "**":
+        return any(_matches_parts(k[i:], p[1:]) for i in range(len(k) + 1))
+    return bool(k) and fnmatch.fnmatchcase(k[0], p[0]) and _matches_parts(k[1:], p[1:])
+
+
 def _matches(key: Path, pattern: str) -> bool:
     # Segment by segment, like a shell glob: fnmatch alone lets "*" cross "/", so "~/code/*" would
-    # also approve "~/code/a/vendor/b".
-    k, p = key.parts, Path(pattern).parts
-    return len(k) == len(p) and all(fnmatch.fnmatchcase(a, b) for a, b in zip(k, p, strict=True))
+    # also approve "~/code/a/vendor/b". A whole "**" segment matches any number of them (zero too):
+    # "~/code/**" approves ~/code and everything below it, "/**" every folder.
+    parts: list[str] = []
+    for part in Path(pattern).parts:
+        if not (part == "**" and parts and parts[-1] == "**"):  # "**/**" is "**", and stays fast
+            parts.append(part)
+    return _matches_parts(key.parts, tuple(parts))
 
 
 def is_approved(key: Path, paths: Paths) -> bool:
@@ -159,12 +171,15 @@ def grant(key: Path, paths: Paths, *, attempts: int = GRANT_ATTEMPTS) -> None:
     raise CcError(msg)
 
 
-def ensure_trusted(work_dir: Path, paths: Paths, *, approve_now: bool) -> str | None:
+def ensure_trusted(
+    work_dir: Path, paths: Paths, *, approve_now: bool, auto: bool = False
+) -> str | None:
     """Make sure Claude will open `work_dir` without its trust prompt, or stop here.
 
     Returns a one-line note of what was done (approved and/or trusted), or None when nothing was
     needed. With `approve_now` (the user asked for this session, which is the approval) the folder
-    is recorded in the trusted-dirs file first; otherwise it must already be listed there.
+    is recorded in the trusted-dirs file first; otherwise it must already be listed there, unless
+    `auto` (`[trust] auto`) approves every folder.
     """
     key = trust_key(work_dir)
     if is_trusted(key, paths, in_repo=is_repo(work_dir)):
@@ -172,6 +187,10 @@ def ensure_trusted(work_dir: Path, paths: Paths, *, approve_now: bool) -> str | 
     notes: list[str] = []
     if approve_now and approve(key, paths):
         notes.append(f"approved {key} in {paths.trusted_dirs}")
+    if auto and not is_approved(key, paths):
+        grant(key, paths)
+        notes.append(f"trusted {key} for Claude Code (auto)")
+        return "; ".join(notes)
     if not is_approved(key, paths):
         msg = (
             f"{key} isn't a trusted folder, so `claude --bg` would refuse it (and an interactive "

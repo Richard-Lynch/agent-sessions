@@ -154,3 +154,37 @@ def test_ensure_trusted_when_approved_but_not_yet_granted(paths: Paths, tmp_path
     trust.approve(work.resolve(), paths)
     note = trust.ensure_trusted(work, paths, approve_now=False)
     assert note == f"trusted {work.resolve()} for Claude Code"
+
+
+def test_double_star_approves_any_depth(paths: Paths) -> None:
+    paths.trusted_dirs.parent.mkdir(parents=True)
+    paths.trusted_dirs.write_text("~/code/**\n/srv/**/app\n")
+    code = paths.home / "code"
+    assert trust.is_approved(code, paths)
+    assert trust.is_approved(code / "x", paths)
+    assert trust.is_approved(code / "x" / ".claude" / "worktrees" / "y", paths)
+    assert not trust.is_approved(paths.home / "codex", paths)
+    assert trust.is_approved(Path("/srv/app"), paths)
+    assert trust.is_approved(Path("/srv/a/b/app"), paths)
+    assert not trust.is_approved(Path("/srv/a/b/app/c"), paths)
+    paths.trusted_dirs.write_text("/**\n")
+    assert trust.is_approved(Path("/anything/at/all"), paths)
+
+
+def test_ensure_trusted_auto_grants_without_approving(paths: Paths, tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    key = work.resolve()
+    note = trust.ensure_trusted(work, paths, approve_now=False, auto=True)
+    assert note == f"trusted {key} for Claude Code (auto)"
+    assert trust.is_trusted(key, paths)
+    assert not paths.trusted_dirs.exists()  # auto needs no entry
+    assert trust.ensure_trusted(work, paths, approve_now=False, auto=True) is None
+
+
+def test_repeated_double_star_stays_fast(paths: Paths) -> None:
+    paths.trusted_dirs.parent.mkdir(parents=True)
+    paths.trusted_dirs.write_text("/**/**/**/**/**/**/**/**/**/**/**/**/zz\n")
+    deep = Path("/", *(f"d{i}" for i in range(40)))
+    assert not trust.is_approved(deep, paths)  # exponential without collapsing the run
+    assert trust.is_approved(deep / "zz", paths)

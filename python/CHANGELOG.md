@@ -5,6 +5,24 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.7.0] - 2026-12-13
+
+### Added
+
+- `[trust] auto` (default `false`) (#33). With `true`, cc trusts every folder for Claude Code
+  without a `~/.config/cc/trusted-dirs` entry, for `new`, `resume`, `adopt`, keepalive restarts
+  and the MCP tools. Each grant is noted as `trusted <dir> for Claude Code (auto)`, and nothing is
+  written to trusted-dirs. Trusting a folder lets that repo's hooks, MCP servers and settings load
+  unasked, which is why it stays opt-in.
+- `**` in trusted-dirs: a whole `**` segment matches any number of folders, zero included.
+  `~/code/**` approves `~/code` and every folder and worktree below it; `/**` approves everything.
+  `*` still matches within one folder name.
+
+### Changed
+
+- A `**` line already in trusted-dirs covers more than before: it used to match like `*` (one
+  folder), and now matches any depth, so check existing `**` lines.
+
 ## [0.6.0] - 2026-12-13
 
 ### Added

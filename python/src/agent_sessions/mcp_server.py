@@ -113,7 +113,8 @@ def new_session(  # ruff: ignore[too-many-arguments] one argument per `cc new` f
     config's detached default when omitted). The outcome is `RC connected` only when the bridge
     reported connected AND the phone link was printed; otherwise `RC pending`, with notes. Pass
     `trust=true` only when the user asked for a session in that directory: it pre-accepts
-    Claude's workspace trust and records the folder in `~/.config/cc/trusted-dirs`.
+    Claude's workspace trust and records the folder in `~/.config/cc/trusted-dirs`. With
+    `[trust] auto = true` in the config, every folder is trusted without it.
 
     With several accounts configured, `account` (or `pool`) picks the Claude subscription it runs
     on; otherwise the default override, the repo's `.cc.toml`, `[repos]` and the default decide.
