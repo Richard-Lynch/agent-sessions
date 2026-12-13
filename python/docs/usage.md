@@ -20,7 +20,7 @@ screen. `ccs` drives exactly those commands, and adds:
 - **keepalive** sessions that a supervisor keeps running and reachable from your phone;
 - an MCP server so a Claude session can do the same through typed tools.
 
-A session runs on one of two **backends**. **tmux** (the default since 0.13) is cc's own tmux
+A session runs on one of two **backends**. **tmux** (the default since 0.14) is cc's own tmux
 server (`tmux -L agents`), with one tmux
 session per conversation (`agents-<first 12 hex of its id>`) whose pane runs claude itself; you get
 your own tmux.conf, scrollback and splits there. **bg** is Claude Code's own background
@@ -460,6 +460,17 @@ NAME on` hands it back to the supervisor.
 until it restarts: restart the LaunchAgent (`launchctl kickstart -k gui/$(id -u)/<label>`) and any
 keepalive session whose MCP server you want on the new version (`ccs restart SESSION`).
 
+## Crew
+
+Crew describes sessions that work together. A child has a parent, and a team is a session
+and its descendants. Lineage also includes ancestors and siblings. An independent child is
+exempt from a future cascade stop. A caller is the session invoking MCP, identified from the
+Claude parent process or its environment; a client outside Claude is the owner.
+
+`ccs crew tree [SESSION]` shows teams; add `--json` for nested objects. The picker groups
+children under parents. `ccs list --json` includes crew details on crew records, and
+`ccs doctor` reports cycles and missing parents.
+
 ## The MCP server
 
 ```bash
@@ -476,6 +487,7 @@ tool error with its reason.
 
 | Tool                     | Does                                                                                                                 | Guard                                                                                                                        |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `crew_tree`              | Show a session team, or the caller’s root team (all teams for the owner). | Read-only. |
 | `list_sessions`          | Every session, with cc's normalised `state` and `rc` (`include_all` adds stopped ones).                              | Read-only. Claude's raw status words are left out: an idle session reads `blocked` in them.                                  |
 | `new_session`            | Start a background session (directory, prompt, name, permission, model, agent, effort, worktree, create_dir, trust). | Never attaches. `trust` only when the user asked for a session there. In a repo, its own worktree unless `worktree="never"`. |
 | `resume_session`         | Bring a stopped session back (`trust` optional).                                                                     | Bare and detached: same id, saved options, never a fork.                                                                     |

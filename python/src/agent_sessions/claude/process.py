@@ -33,10 +33,15 @@ _SESSION_ENV = re.compile(
 )
 
 
+def ambient_env() -> dict[str, str]:
+    """This process's environment."""
+    environ = os.environ  # ruff: ignore[banned-api] the child's environment is this one, filtered
+    return dict(environ)
+
+
 def clean_env() -> dict[str, str]:
     """This process's environment without the variables that name a Claude session."""
-    environ = os.environ  # ruff: ignore[banned-api] the child's environment is this one, filtered
-    return {key: value for key, value in environ.items() if not _SESSION_ENV.match(key)}
+    return {key: value for key, value in ambient_env().items() if not _SESSION_ENV.match(key)}
 
 
 @dataclass(frozen=True)

@@ -6,7 +6,7 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
-## [0.13.0] - 2026-12-13
+## [0.14.0] - 2026-12-13
 
 tmux by default (#13, PR 4 of 4).
 
@@ -30,6 +30,13 @@ tmux by default (#13, PR 4 of 4).
 
 - `tests/test_live_tmux.py`: tmux → bg → tmux → bg round trips with the real claude and tmux
   (`make test-live` with `CCS_LIVE_ACCOUNT` and `CCS_LIVE_DIR`; it skips where they are missing).
+
+## [0.13.0] - 2026-12-13
+
+### Added
+
+- Crew lineage in managed session records, listings, the picker, `ccs crew tree`, and MCP `crew_tree`.
+- Caller identity detection and doctor checks for lineage cycles and orphan parents.
 
 ## [0.12.0] - 2026-12-13
 

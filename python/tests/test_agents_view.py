@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from agent_sessions import cli
+from agent_sessions import cli, core, sessions
 from agent_sessions.config import AttachConfig, config_path, parse_config
 from agent_sessions.errors import ConfigError
 from tests.conftest import FakeClaude, fixture_json
@@ -47,10 +47,27 @@ def write_config(text: str) -> None:
 
 
 def test_a_detach_lands_on_the_view_with_the_session_just_left_selected(
-    fake_claude: FakeClaude, tty: None, attached: list[list[str]], execs: list[list[str]]
+    fake_claude: FakeClaude,
+    tty: None,
+    attached: list[list[str]],
+    execs: list[list[str]],
+    ctx: core.Context,
 ) -> None:
     del tty
     fake_claude.agents(fixture_json("agents_live.json"))
+    child = "00000000-0000-4000-8000-00000000000a"
+    parent = "00000000-0000-4000-8000-00000000000d"
+    sessions.update(ctx.paths, parent, lambda _: sessions.Record("bg", "/work", "parent"))
+    sessions.update(
+        ctx.paths,
+        child,
+        lambda _: sessions.Record(
+            "bg",
+            "/work",
+            "child",
+            crew=sessions.Crew(parent, "session", 1, False, "2026-01-01", "task"),
+        ),
+    )
     result = runner.invoke(cli.app, ["attach", "demo"])
     assert result.exit_code == 0, result.output
     claude = str(fake_claude.bin_dir / "claude")
@@ -58,7 +75,7 @@ def test_a_detach_lands_on_the_view_with_the_session_just_left_selected(
     assert execs == []  # ccs stayed, to show the view
     argv = fzf_argv(fake_claude)
     assert "--header=enter attach · ^X stop · esc shell · ? keys" in argv
-    # demo is the fifth row (waiting, busy, then idle ones by recency): the cursor starts there.
+    # The parent sorts after the child before crew grouping; the cursor follows displayed order.
     refs = [line.split("\t")[1] for line in fake_claude.tools.fzf_input().splitlines()[1:]]
     assert f"--bind=load:pos({refs.index(ID) + 1})+unbind(load)" in argv
 
