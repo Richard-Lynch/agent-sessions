@@ -3,7 +3,7 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
-## 0.14.0 (2026-12-13)
+## 0.15.0 (2026-12-13)
 
 **Agents see what you see.** Everything the `ccs list` table and the picker show is now available
 over MCP, and stays that way: the table, the picker, `ccs list --json` and every MCP tool read one
@@ -12,6 +12,23 @@ runs in a worktree, its age in seconds and its id as you type it. Tools that act
 (stop, send, heal, resume, new, peek) now return that session's full row, and `peek` also returns
 the phone link. A stopped session's backend in those results now matches `ccs list`. The table
 and the picker look exactly as before.
+
+## 0.14.0 (2026-12-13)
+
+**ccs starts much faster.** Every command used to load the MCP server first, even though only
+`ccs mcp` needs it; now it loads only there, and `ccs --version`, `ccs list` and the rest start
+several times faster.
+
+**Tab completion without the wait.** ccs now keeps a zsh completion file at
+`~/.cache/ccs/init.zsh` (under `$XDG_CACHE_HOME` when that is set) for `ccs`, `cc` and your
+`cli_alias` commands. Add this to `~/.zshrc` (after `compinit`):
+
+```zsh
+[[ -r ${XDG_CACHE_HOME:-$HOME/.cache}/ccs/init.zsh ]] && source ${XDG_CACHE_HOME:-$HOME/.cache}/ccs/init.zsh
+```
+
+and commands and options complete instantly; only session and account names still ask ccs.
+`ccs shell-init` prints the same file if you would rather `eval` it.
 
 ## 0.13.0 (2026-12-13)
 
