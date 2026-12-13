@@ -1,0 +1,3 @@
+main 4100 /dev/ttys009
+agents-000000000000 4001 /dev/ttys004
+agents-000000000000 4002 /dev/ttys007

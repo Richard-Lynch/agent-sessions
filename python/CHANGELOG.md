@@ -6,6 +6,28 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.29.0] - 2026-12-13
+
+ATTACHED covers sessions on cc's tmux backend (#79).
+
+### Added
+
+- ATTACHED, `--json` `attached` and the MCP `list_sessions` rows now list the terminals attached
+  to a live tmux-backed session's tmux session, each placed by process ancestry like a
+  `claude attach` client (`iterm`, `vscode`, `tmux:<server>`…). They come from one
+  `tmux list-clients` per listing for the whole agents server, and none when no tmux-backed
+  session is live. No server running is nobody attached.
+- A failed read is `?` / `null` and reported as the `tmux clients` source (`ccs list` exits 2).
+- `tmux.Server.clients()` and `tmux.parse_clients()`: the agents server's clients by session
+  name; `registry.Registry.tmux_attached`; `core.tmux_clients(ctx, session)`.
+
+### Changed
+
+- `ccs send` to a tmux-backed session gates on the same `list-clients` read instead of tmux's
+  `session_attached` count. Its refusal names where each terminal runs, and when the clients
+  cannot be read it refuses with "cannot tell whether a terminal is attached (…); --force
+  overrides".
+
 ## [0.28.0] - 2026-12-13
 
 ### Added

@@ -54,6 +54,8 @@ CTRL_Z_BINDING = (
     "send-keys C-z",
 )
 NO_SERVER = ("no server running", "No such file or directory", "error connecting")
+# What each client line holds (`list-clients -F`): a session name may hold spaces, the rest not.
+CLIENT_FORMAT = "#{session_name} #{client_pid} #{client_tty}"
 
 
 class TmuxFailedError(SourceUnreadableError):
@@ -113,6 +115,25 @@ def parse_panes(text: str) -> tuple[Pane, ...]:
             )
         )
     return tuple(panes)
+
+
+@dataclass(frozen=True)
+class Client:
+    """A terminal attached to a session of the agents server, as `list-clients` printed it."""
+
+    pid: int
+    tty: str
+
+
+def parse_clients(text: str) -> dict[str, tuple[Client, ...]]:
+    """`list-clients -F CLIENT_FORMAT` output, by session name (a session with none: absent)."""
+    found: dict[str, list[Client]] = {}
+    for line in text.splitlines():
+        parts = line.rsplit(" ", 2)
+        if len(parts) != len(CLIENT_FORMAT.split()) or not parts[1].isdigit():
+            continue
+        found.setdefault(parts[0], []).append(Client(pid=int(parts[1]), tty=parts[2]))
+    return {name: tuple(clients) for name, clients in found.items()}
 
 
 @dataclass(frozen=True)
@@ -210,6 +231,20 @@ class Server:
         except TmuxFailedError as error:  # tmux's own answer: a socket with no server behind it
             if any(words in str(error) for words in NO_SERVER):
                 return None
+            raise
+
+    def clients(self) -> dict[str, tuple[Client, ...]]:
+        """Every client of the server by session name (issue #79): one call for all sessions.
+
+        No server running is no clients; any other failure raises (unreadable, never "nobody").
+        """
+        if not self.present:
+            return {}
+        try:
+            return parse_clients(self.run("list-clients", "-F", CLIENT_FORMAT))
+        except TmuxFailedError as error:
+            if any(words in str(error) for words in NO_SERVER):
+                return {}
             raise
 
     def session_panes(self, name: str) -> tuple[Pane, ...]:

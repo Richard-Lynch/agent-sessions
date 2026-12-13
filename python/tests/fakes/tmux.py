@@ -10,7 +10,8 @@ detached child, so its pid is the pane's pid, as `exec` makes it in tmux), and `
 a pane dead or gone from whether that process still runs and the `exit-<pid>` file it left.
 `capture-pane` prints `$CCS_FAKE_CLAUDE_DIR/screens/<uuid>.txt` (`.after.txt` once Enter followed
 a paste, `{text}` replaced by what was pasted); `paste-buffer`/`send-keys` append to
-`tmux_typed_<pane id>.txt`.
+`tmux_typed_<pane id>.txt`. `list-clients` prints `tmux_clients.txt` (a recorded output; none
+when missing) and fails as tmux does when `tmux_clients_fail.txt` holds an error.
 """
 
 import json
@@ -232,12 +233,23 @@ def _send_keys(socket_path: Path, root: Path, state: State, rest: list[str]) -> 
     pane["entered"] = rest[-1] == "Enter"
 
 
+def _list_clients(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:
+    del socket_path, state, rest
+    failure = root / "tmux_clients_fail.txt"
+    if failure.exists():
+        sys.stderr.write(failure.read_text())
+        sys.exit(1)
+    recorded = root / "tmux_clients.txt"
+    sys.stdout.write(recorded.read_text() if recorded.exists() else "")
+
+
 def _nothing(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:
     del socket_path, root, state, rest
 
 
 COMMANDS = {
     "list-panes": _list_panes,
+    "list-clients": _list_clients,
     "new-session": _new_session,
     "new-window": _new_window,
     "set-option": _set_option,
