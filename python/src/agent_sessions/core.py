@@ -1661,8 +1661,15 @@ def _launch_env_file(ctx: Context, uuid: str, account: Account | None) -> Path:
     return path
 
 
-def read_launch_env(path: Path) -> dict[str, str]:
-    """`ccs _exec --env-file`: the launch's environment, the file removed once read."""
+# What tmux gives each pane itself: kept from the pane, never taken from the launching terminal.
+PANE_VARIABLES = ("TERM", "TMUX", "TMUX_PANE", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION")
+
+
+def read_launch_env(path: Path, pane: dict[str, str] | None = None) -> dict[str, str]:
+    """`ccs _exec --env-file`: the launch's environment, with the pane's own terminal variables.
+
+    The file is removed once read.
+    """
     try:
         data: object = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
@@ -1673,7 +1680,9 @@ def read_launch_env(path: Path) -> dict[str, str]:
     if not isinstance(data, dict):
         msg = f"the launch environment {path} is not an object"
         raise CcError(msg)
-    return {str(k): str(v) for k, v in data.items()}
+    env = {str(k): str(v) for k, v in data.items() if k not in PANE_VARIABLES}
+    env.update({k: v for k, v in (pane or {}).items() if k in PANE_VARIABLES})
+    return env
 
 
 def mint_uuid() -> str:

@@ -874,7 +874,7 @@ def exec_command(
         raise typer.BadParameter(msg)
     with _reporting():
         env = (
-            core.read_launch_env(env_file)
+            core.read_launch_env(env_file, core.clean_env())
             if env_file is not None
             else core.exec_environment(account or None)
         )

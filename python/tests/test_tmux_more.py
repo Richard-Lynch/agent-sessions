@@ -267,6 +267,14 @@ def test_the_pane_gets_the_launch_environment_not_the_servers(
     start(ctx, agents)
     assert not list((ctx.paths.state_dir / "launch").glob("*.env.json"))  # read once, removed
     env_file = ctx.paths.state_dir / "launch" / "x.env.json"
+    env_file.write_text(json.dumps({"TERM": "caller-term", "TMUX": "/caller,1,0", "KEEP": "1"}))
+    pane = {"TERM": "tmux-256color", "TMUX": "/agents,9,0", "TMUX_PANE": "%3", "OTHER": "x"}
+    assert core.read_launch_env(env_file, pane) == {
+        "KEEP": "1",
+        "TERM": "tmux-256color",
+        "TMUX": "/agents,9,0",
+        "TMUX_PANE": "%3",
+    }
     env_file.write_text("[]")
     with pytest.raises(CcError, match="is not an object"):
         core.read_launch_env(env_file)
