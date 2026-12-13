@@ -31,7 +31,7 @@ from agent_sessions.claude.debug_log import (
     phone_link,
     read_bridge,
 )
-from agent_sessions.claude.process import Claude, Output
+from agent_sessions.claude.process import Claude, Output, clean_env
 from agent_sessions.claude.state import (
     SHORT_ID,
     TRANSCRIPT_KIND,
@@ -1384,6 +1384,24 @@ def _new_argv(ctx: Context, request: NewRequest, name: str, pending: Path) -> Ne
         prompt=request.prompt,
         extra=request.extra,
     )
+
+
+def exec_environment(account: str | None, home: Path | None = None) -> dict[str, str]:
+    """`ccs _exec`'s environment for claude in an agents tmux pane (issue #13 §3, §6A).
+
+    With no `[accounts]`: `clean_env()`, the filter every launch uses. With `--account NAME`:
+    that account's environment (`accounts.account_env`), which drops whatever account variables
+    the long-lived tmux server inherited and sets `CLAUDE_CONFIG_DIR` only for a non-home account.
+    """
+    home = Path.home() if home is None else home
+    config = load_config(home)
+    if config.accounts is None:
+        if account:
+            msg = "--account needs [accounts] in ~/.config/cc/config.toml"
+            raise CcError(msg)
+        return clean_env()
+    found = accounts.get(config, account) if account else config.accounts.home
+    return accounts.account_env(config, found, home)
 
 
 def passthrough_command(

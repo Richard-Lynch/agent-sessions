@@ -11,7 +11,9 @@ Every command has a timeout: a server that does not answer is unreadable ("canno
 `agent_sessions.core.observe` does, from claude's listing, `ps` and these panes together.
 """
 
+import os
 import secrets
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -121,8 +123,36 @@ class Server:
         """A socket exists (the server may still not answer: `panes` says)."""
         return self.socket.is_socket()
 
+    def check_owner(self) -> None:
+        """Refuse a socket directory or socket that is not this user's own (fails closed).
+
+        `-S <path>` skips the checks tmux makes on the directory `-L` resolves: a folder owned by
+        someone else, open to others, or a symlink could hand cc another user's server, which
+        would then run claude with this user's credentials.
+        """
+        directory = self.socket.parent
+        uid = os.getuid()
+        try:
+            folder = directory.lstat()
+            sock = self.socket.lstat() if self.socket.exists() else None
+        except OSError as error:
+            msg = f"cannot read: {directory}: {error}"
+            raise SourceUnreadableError(msg) from error
+        problem = ""
+        if stat.S_ISLNK(folder.st_mode) or not stat.S_ISDIR(folder.st_mode):
+            problem = "is not a plain directory"
+        elif folder.st_uid != uid or folder.st_mode & 0o077:
+            problem = "must be yours alone (mode 0700)"
+        elif sock is not None and sock.st_uid != uid:
+            problem = f"holds a socket {self.name} that is not yours"
+        if problem:
+            msg = f"cannot use tmux socket directory {directory}: it {problem}"
+            raise SourceUnreadableError(msg)
+
     def run(self, *args: str, stdin: str | None = None) -> str:
         """`tmux -S <socket> ARGS…`; a timeout or a failure is unreadable, with tmux's words."""
+        if self.socket.parent.exists():
+            self.check_owner()
         argv = [self.exe, "-S", str(self.socket), *args]
         try:
             done = subprocess.run(

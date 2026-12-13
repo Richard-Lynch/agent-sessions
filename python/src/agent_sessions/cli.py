@@ -816,6 +816,30 @@ def preview_command(
     typer.echo("\n".join(picker.preview(context, ref, card, rows)))
 
 
+@app.command(
+    "_exec",
+    hidden=True,
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
+def exec_command(
+    ctx: typer.Context,
+    account: Annotated[str, typer.Option("--account", help="Run claude as this account.")] = "",
+) -> None:
+    """Inside an agents tmux pane: rebuild the environment, then become claude (issue #13 §3).
+
+    The tmux server's own environment (another account's CLAUDE_CONFIG_DIR, the Claude session it
+    was started from) never reaches claude: the same filter as every other launch, and with
+    `--account` that account's variables.
+    """
+    argv = list(ctx.args)
+    if not argv:
+        msg = "nothing to run: `ccs _exec [--account NAME] -- CLAUDE ARGS…`"
+        raise typer.BadParameter(msg)
+    with _reporting():
+        env = core.exec_environment(account or None)
+    _execve(argv, env)
+
+
 @app.command("_key", hidden=True)
 def key_command(
     verb: Annotated[str, typer.Argument()],
@@ -1185,6 +1209,7 @@ COMMANDS = frozenset(
         "_key",
         "_lines",
         "_help",
+        "_exec",
     }
 )
 

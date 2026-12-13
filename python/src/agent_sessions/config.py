@@ -27,6 +27,8 @@ CLAUDE_PERMISSION_MODES = frozenset(
 )
 PERMISSION_WORDS = CLAUDE_PERMISSION_MODES | {"danger", "settings", ""}
 RESTART_MODES = frozenset({"resume", "fresh"})
+BACKENDS = frozenset({"bg", "tmux"})
+TMUX_SOCKET = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 # What an account may link from the home account's `~/.claude`: configuration only, never
 # transcripts, history, credentials or runtime state (issue #14 §3). The default shares all of it.
 SHAREABLE = (
@@ -80,6 +82,9 @@ class NewDefaults:
     code_dir: str = "~"
     rc_wait: float = 30.0
     worktree: str = "auto"  # "auto": a git worktree per session in a repo (issue #30); or "never"
+    # Where `new` starts a session (issue #13): "bg" (Claude Code's background daemon) or "tmux"
+    # (the agents tmux server). MCP's `new_session` and keepalive always use bg.
+    backend: str = "bg"
 
 
 @dataclass(frozen=True)
@@ -118,6 +123,13 @@ class TrustConfig:
     auto: bool = (
         False  # true: every folder counts as approved (its hooks and settings load unasked)
     )
+
+
+@dataclass(frozen=True)
+class TmuxConfig:
+    """`[tmux]`: the one tmux server tmux-backed sessions run in, for every account."""
+
+    socket: str = "agents"  # `tmux -L <socket>`
 
 
 @dataclass(frozen=True)
@@ -203,6 +215,7 @@ class Config:
     picker: PickerConfig = field(default_factory=PickerConfig)  # new fields last: positional order
     attach: AttachConfig = field(default_factory=AttachConfig)
     trust: TrustConfig = field(default_factory=TrustConfig)
+    tmux: TmuxConfig = field(default_factory=TmuxConfig)
 
 
 def config_path(home: Path) -> Path:
@@ -540,6 +553,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         "picker",
         "attach",
         "trust",
+        "tmux",
         "logs",
         "supervise",
         "keepalive",
@@ -556,6 +570,13 @@ def parse_config(text: str, path: Path | None = None) -> Config:
     check_permission(new.permission, "new.permission")
     if new.worktree not in {"auto", "never"}:
         msg = f'config: new.worktree = {new.worktree!r} must be "auto" or "never"'
+        raise ConfigError(msg)
+    if new.backend not in BACKENDS:
+        msg = f'config: new.backend = {new.backend!r} must be "bg" or "tmux"'
+        raise ConfigError(msg)
+    tmux = _fill(TmuxConfig, _table(data.get("tmux", {}), "tmux"), "tmux")
+    if not TMUX_SOCKET.match(tmux.socket):
+        msg = f"config: tmux.socket = {tmux.socket!r} must be a plain name (letters, digits, - _)"
         raise ConfigError(msg)
     accounts = _accounts(data)
     keepalives = _keepalives(data.get("keepalive", []))
@@ -574,6 +595,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         picker=picker,
         attach=_fill(AttachConfig, _table(data.get("attach", {}), "attach"), "attach"),
         trust=_fill(TrustConfig, _table(data.get("trust", {}), "trust"), "trust"),
+        tmux=tmux,
         logs=_fill(LogsConfig, _table(data.get("logs", {}), "logs"), "logs"),
         supervise=_fill(
             SuperviseConfig, _table(data.get("supervise", {}), "supervise"), "supervise"
