@@ -47,6 +47,7 @@ from agent_sessions.claude.state import (
 )
 from agent_sessions.claude.trust import ensure_trusted, grant, is_repo, is_trusted, trust_key
 from agent_sessions.config import Account, Config, Keepalive, Paths, expand, load_config
+from agent_sessions.crew import lineage
 from agent_sessions.dirs import resolve_dir
 from agent_sessions.errors import (
     CcError,
@@ -168,6 +169,7 @@ class Row:
     backend: str = ""
     managed: bool = False  # its uuid is in sessions.json (on its account)
     bg_id: str = ""  # its background job's short id, live or ended ("" for none)
+    crew: dict[str, object] | None = None
 
     def as_dict(self, *, raw: bool = True) -> dict[str, object]:
         """The row as JSON. `raw=False` leaves out Claude's own `status` and `state` words.
@@ -190,6 +192,8 @@ class Row:
         data["backend"] = self.backend or None
         data["managed"] = self.managed
         data["bg_id"] = self.bg_id or None
+        if self.crew is not None:
+            data["crew"] = self.crew
         return data
 
 
@@ -348,6 +352,17 @@ def _row(
         records, session.session_id, session.account, _home_name(ctx)
     )
     where = reg.placements.get(session.ref, registry.UNPLACED)
+    record = records.get(session.session_id) if records and managed else None
+    crew: dict[str, object] | None = None
+    if record and record.crew and records is not None:
+        parent = record.crew.parent
+        crew = {
+            "parent": parent,
+            "parent_name": records[parent].name if parent in records else None,
+            "depth": record.crew.depth,
+            "independent": record.crew.independent,
+            "children": len(lineage.children_of(records, session.session_id)),
+        }
     return Row(
         session=session,
         rc=_rc(ctx, session, now),
@@ -357,6 +372,7 @@ def _row(
         backend=_backend_of(session, records, managed=managed, where=where),
         managed=managed,
         bg_id=reg.bg_ids.get(session.ref, session.id if session.background else ""),
+        crew=crew,
     )
 
 
@@ -2658,6 +2674,12 @@ def _sessions_lines(ctx: Context, reg: registry.Registry) -> list[tuple[str, boo
     out: list[tuple[str, bool]] = [
         (f"sessions.json: {len(records)} managed conversation(s)", False)
     ]
+    cycles, crew_orphans = lineage.problems(records)
+    out.append((f"crew orphans: {len(crew_orphans)}", bool(crew_orphans)))
+    if crew_orphans:
+        out.append((f"crew orphan parents: {', '.join(crew_orphans)} (see `ccs crew tree`)", True))
+    if cycles:
+        out.append((f"crew lineage cycle: {', '.join(cycles)}", True))
     out.extend(
         (f"sessions.json: {uuid} was recorded on {', '.join(r.conflict)}; refused", True)
         for uuid, r in records.items()
@@ -3717,3 +3739,108 @@ def mcp_install(
     for target in targets:
         ctx.claude_for(target).mcp_add(MCP_SERVER_NAME, command)
     return [f"{' '.join(shown)}  # on {', '.join(t.name for t in targets)}"]
+
+
+def _crew_tree_match(
+    session: str, records: dict[str, sessions.Record], rows: dict[str, Row]
+) -> list[str]:
+    matches = [key for key in records if session == key]
+    if not matches:
+        matches = [key for key, row in rows.items() if session == row.session.id]
+    if not matches:
+        matches = [
+            key
+            for key, record in records.items()
+            if session == (rows[key].session.name if key in rows else record.name)
+        ]
+    if len(matches) != 1:
+        msg = f"{session!r} does not identify one managed session; use its uuid"
+        raise CcError(msg)
+    return matches
+
+
+def crew_tree(ctx: Context, session: str | None = None) -> list[dict[str, object]]:
+    """Managed teams as nested session objects, including stopped conversations."""
+    records = {
+        key: record for key, record in sessions.read(ctx.paths).items() if not record.conflict
+    }
+    listing = list_sessions(ctx, include_all=True, every_age=True)
+    rows = {
+        row.session.session_id: row
+        for row in listing.rows
+        if row.managed and row.session.session_id in records
+    }
+    if session:
+        roots = _crew_tree_match(session, records, rows)
+    else:
+        roots = [key for key in records if lineage.parent_of(records, key) is None]
+    seen: set[str] = set()
+
+    def node(key: str) -> dict[str, object]:
+        record = records[key]
+        row = rows.get(key)
+        return {
+            "session_id": key,
+            "name": row.session.name if row else record.name,
+            "state": row.session.state.value if row else "unknown",
+            "account": row.session.account if row else record.account,
+            "age": age(row.session.started_at_ms, time.time()) if row else "?",
+            "independent": record.crew.independent if record.crew else False,
+            "children": [],
+        }
+
+    result: list[dict[str, object]] = []
+    candidates = roots if session else [*roots, *records]
+    for root in candidates:
+        if root in seen:
+            continue
+        root_node = node(root)
+        result.append(root_node)
+        stack = [(root, root_node)]
+        seen.add(root)
+        while stack:
+            key, current = stack.pop()
+            children: list[dict[str, object]] = []
+            pending = []
+            for child in lineage.children_of(records, key):
+                if child not in seen:
+                    seen.add(child)
+                    child_node = node(child)
+                    children.append(child_node)
+                    pending.append((child, child_node))
+            current["children"] = children
+            stack.extend(reversed(pending))
+    return result
+
+
+def format_crew_tree(trees: list[dict[str, object]]) -> str:
+    """Render nested teams as a terminal tree."""
+    lines: list[str] = []
+
+    stack = [(tree, "", "") for tree in reversed(trees)]
+    while stack:
+        node, prefix, branch = stack.pop()
+        independent = "  independent" if node["independent"] else ""
+        lines.append(
+            f"{prefix}{branch}{node['name'] or '(unnamed)'}  {node['state']}  "
+            f"{node['account'] or '—'}  {node['age']}{independent}"
+        )
+        children = node["children"]
+        if isinstance(children, list):
+            child_prefix = prefix + ("   " if branch == "└─ " else "│  " if branch else "")
+            for index in reversed(range(len(children))):
+                child = children[index]
+                if isinstance(child, dict):
+                    stack.append(
+                        (child, child_prefix, "└─ " if index == len(children) - 1 else "├─ ")
+                    )
+    return "\n".join(lines)
+
+
+def serialize_crew_tree(trees: list[dict[str, object]], *, indent: int | None = None) -> str:
+    """Serialize a tree, refusing clearly when JSON nesting exceeds Python's limit."""
+    try:
+        return json.dumps(trees, indent=indent)
+    except RecursionError as error:
+        msg = "crew tree is too deep to serialize; select a smaller subtree"
+        raise CcError(msg) from error
