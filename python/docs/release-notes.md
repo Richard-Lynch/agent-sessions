@@ -3,6 +3,11 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.5.0 (2026-12-13)
+
+**`ccs new <TAB>` offers your repos.** From any folder, `ccs new my<TAB>` completes the folders
+under `[new] code_dir`. Type a `/`, `~` or `.` and you get ordinary path completion as before.
+
 ## 0.4.0 (2026-12-12)
 
 **Ctrl+Z goes to the agents view.** Detaching from a session ccs attached now lands on ccs's own

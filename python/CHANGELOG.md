@@ -5,6 +5,15 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.5.0] - 2026-12-13
+
+### Added
+
+- `ccs new DIR` completes the folders directly under `[new] code_dir` whose names start with the
+  word typed, the names a bare DIR resolves to (#12). A word with `/`, or starting with `~` or
+  `.`, or matching nothing there, gets the shell's ordinary path completion. `code_dir` comes from
+  the same config `new` reads; completion lists that one directory and runs no git.
+
 ## [0.4.0] - 2026-12-12
 
 ### Added
