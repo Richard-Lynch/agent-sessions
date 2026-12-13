@@ -19,11 +19,10 @@ import re
 import shlex
 import subprocess
 import tempfile
-import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
-from agent_sessions import core, worktrees
+from agent_sessions import core
 from agent_sessions.claude.process import clean_env
 from agent_sessions.claude.state import TRANSCRIPT_KIND, State
 from agent_sessions.config import PickerConfig
@@ -43,6 +42,18 @@ FZF_MINIMUM = "0.42"  # --info=inline-right
 FZF_TRACKS = (0, 71)
 # The card lines whose values make the preview's title, above a live screen.
 TITLE_LABELS = ("state ", "where ", "account ")
+# The picker's columns (`core.COLUMNS` keys), in its order.
+PICKER_KEYS = ("name", "state", "account", "repo", "where", "age_s")
+# Each card label and the `Row.as_dict` field it shows (the parity test checks every one).
+CARD_FIELDS = {
+    "state": "state",
+    "where": "where",
+    "account": "account",
+    "worktree": "worktree",
+    "folder": "cwd",
+    "id": "ref",
+    "last prompt": "last",
+}
 NAME_WIDTH = 28
 REPO_WIDTH = 22
 
@@ -182,32 +193,42 @@ def _fit(text: str, width: int) -> str:
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
-def _cells(row: core.Row, *, account: bool, now: float) -> list[tuple[str, str]]:
-    """(plain text, how it is drawn) per column, so widths come from the plain text."""
+def _drawn(row: core.Row, key: str) -> tuple[str, str]:
+    """(plain text, how it is drawn) for one picker column: the row's field, formatted."""
     s = row.session
-    name = _fit(s.name or "(unnamed)", NAME_WIDTH)
-    state = short_state(s.state)
-    _, word, _ = _STATES[s.state]
-    cells = [(name, f"{_BOLD}{name}{_RESET}"), (f"x {word}", state)]
-    if account:
-        cells.append((s.account, s.account))
-    repo = _fit(worktrees.repo_label(s.cwd), REPO_WIDTH)
-    where = short_where(row.where)
-    shown = f"{_DIM}{where}{_RESET}" if where == "bg" else where
-    if row.rc == "down":  # Remote Control is down: the phone cannot reach it
-        where, shown = f"{where} rc✗".lstrip(), f"{shown} {_RED}rc✗{_RESET}".lstrip()
-    cells.append((repo, repo))
-    cells.append((where, shown))
-    age = core.age(s.started_at_ms, now)
-    cells.append((age, f"{_DIM}{age}{_RESET}"))
-    return cells
+    if key == "name":
+        name = _fit(s.name or "(unnamed)", NAME_WIDTH)
+        return name, f"{_BOLD}{name}{_RESET}"
+    if key == "state":
+        _, word, _ = _STATES[s.state]
+        return f"x {word}", short_state(s.state)
+    if key == "repo":
+        repo = _fit(row.repo, REPO_WIDTH)
+        return repo, repo
+    if key == "where":
+        where = short_where(row.where)
+        shown = f"{_DIM}{where}{_RESET}" if where == "bg" else where
+        if row.rc == "down":  # Remote Control is down: the phone cannot reach it
+            where, shown = f"{where} rc✗".lstrip(), f"{shown} {_RED}rc✗{_RESET}".lstrip()
+        return where, shown
+    if key == "age_s":
+        age = core.format_age(row.age_s)
+        return age, f"{_DIM}{age}{_RESET}"
+    text = next(column.text(row) for column in core.COLUMNS if column.key == key)
+    return text, text
+
+
+def _cells(row: core.Row, *, account: bool) -> list[tuple[str, str]]:
+    """(plain text, how it is drawn) per column, so widths come from the plain text."""
+    return [_drawn(row, column.key) for column in core.columns(PICKER_KEYS, account=account)]
 
 
 def card(row: core.Row, action: str | None = None) -> list[str]:
     """The preview for a session whose screen cannot be shown: what it is and what enter does.
 
     `action` is what enter does when the picker answers a command (`stop it`, `peek`…); without
-    it, enter attaches or resumes, as in `ccs list`.
+    it, enter attaches or resumes, as in `ccs list`. Every labelled line shows a row field
+    (`CARD_FIELDS`).
     """
     s = row.session
     lines = [
@@ -217,8 +238,7 @@ def card(row: core.Row, action: str | None = None) -> list[str]:
     ]
     if s.account:
         lines.append(f"account  {s.account}")
-    in_worktree = worktrees.claude_worktree_root(Path(s.cwd)) if s.cwd else None
-    lines.extend([f"{'worktree' if in_worktree else 'folder  '} {s.cwd}", f"id       {s.ref}"])
+    lines.extend([f"{'worktree' if row.worktree else 'folder  '} {s.cwd}", f"id       {s.ref}"])
     if row.last:
         lines.extend(["", f"last prompt: {row.last}"])
     lines.append("")
@@ -238,19 +258,17 @@ def lines(listing: core.Listing, now: float | None = None, action: str | None = 
     """The column header, then one fzf line per row: drawn row, ref, card, and what to preview.
 
     The last field is `screen` for a live background session (the preview shows its screen) and
-    `card` for any other (the preview shows the card without asking claude).
+    `card` for any other (the preview shows the card without asking claude). AGE is as of the
+    listing's read, or of `now` when given.
     """
-    now = time.time() if now is None else now
+    listing = core.aged(listing, now)
     account = listing.account_column
+    # STATE's cells start with a glyph: "x " makes its header as wide, and is not shown.
     titles = [
-        "NAME",
-        "x STATE",
-        *(["ACCOUNT"] if account else []),
-        "REPO",
-        "WHERE",
-        "AGE",
+        f"x {column.header}" if column.key == "state" else column.header
+        for column in core.columns(PICKER_KEYS, account=account)
     ]
-    table = [_cells(row, account=account, now=now) for row in listing.rows]
+    table = [_cells(row, account=account) for row in listing.rows]
     widths = [
         max([len(title), *(len(cells[i][0]) for cells in table)]) for i, title in enumerate(titles)
     ]

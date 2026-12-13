@@ -19,6 +19,7 @@ from agent_sessions.errors import CcError
 from agent_sessions.mcp_server import server
 from tests.conftest import FIXTURES, FakeClaude
 from tests.test_core_new import CONNECTED, FAST, ID, SID, record
+from tests.test_mcp import about
 from tests.test_transcripts import SID as TRANSCRIPT_SID
 from tests.test_transcripts import write_transcript
 
@@ -787,9 +788,11 @@ def test_mcp_new_session_on_an_account(
     original = core.new_session
     monkeypatch.setattr(core, "new_session", lambda c, r, _p=None: original(c, r, FAST))
     arm_sub2(fake_claude, work)
-    data = call("new_session", directory=str(work), name="t1", account="sub2", trust=True)
-    assert isinstance(data, dict)
-    assert data["account"] == "sub2"
+    rest, row = about(
+        call("new_session", directory=str(work), name="t1", account="sub2", trust=True)
+    )
+    assert rest["name"] == "t1"
+    assert row["account"] == "sub2"
     listed = call("list_sessions")
     assert isinstance(listed, dict)
     del multi
@@ -868,14 +871,9 @@ def test_mcp_stop_needs_the_recorded_account(multi: core.Context, fake_claude: F
     core.sessions.update(multi.paths, SID, lambda _: None)
     core._record_started(multi.paths, session, "sub2", "cli")
     assert core.started_by_cc(multi.paths, session, "sub1")
-    assert call("stop_session", session="t1") == {
-        "id": ID,
-        "session_id": SID,
-        "name": "t1",
-        "backend": "bg",
-        "stopped": True,
-        "account": "sub2",
-    }
+    rest, row = about(call("stop_session", session="t1"))
+    assert rest == {"id": ID, "session_id": SID, "name": "t1", "stopped": True}
+    assert (row["backend"], row["account"]) == ("bg", "sub2")
 
 
 def test_legacy_records_count_as_the_home_account(

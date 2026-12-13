@@ -6,6 +6,36 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.11.0] - 2026-12-13
+
+MCP parity by construction (#59): one row model and one serializer feed the `ccs list` table, the
+picker, `ccs list --json`, MCP `list_sessions` and every per-session MCP result.
+
+### Added
+
+- `ccs list --json` and MCP `list_sessions` rows gain `ref` (the ID column), `repo` (the REPO
+  column, worktree-aware), `worktree` (the card's worktree/folder line) and `age_s` (AGE, in
+  seconds). Every column and card line is now a field.
+- `stop_session`, `send_message`, `heal_session`, `resume_session`, `new_session` and `peek`
+  return the session's `list_sessions` row, read after the action, as `session`. `peek` adds
+  `phone_link` (or null). `ccs peek --json` gives the same shape.
+
+### Changed
+
+- `core.COLUMNS` is the one column spec: the table's and the picker's headers and cells come from
+  it, reading `Row` fields only. The table and the picker look the same as in 0.10.
+
+### Fixed
+
+- A per-session MCP result's `backend` no longer disagrees with `ccs list`: 0.10 said `bg` for
+  any background session, where `ccs list` shows where `resume` starts a stopped managed one.
+
+### Deprecated
+
+- The top-level `id`, `session_id` and `name` of the per-session MCP results (and `peek`'s
+  `state`) are copies of `session.*`, kept for one release. The top-level `backend`, `account`
+  and `cwd` of 0.10 are gone: read `session.backend`, `session.account` and `session.cwd`.
+
 ## [0.10.0] - 2026-12-13
 
 Foundations for a tmux backend (#13, PR 1 of 4). The default and every session stay on bg.

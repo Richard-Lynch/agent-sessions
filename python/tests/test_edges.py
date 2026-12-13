@@ -15,7 +15,7 @@ from agent_sessions.config import Config, Paths, PickerConfig
 from tests.conftest import FakeClaude
 from tests.test_cli import runner
 from tests.test_core_new import FAST, ID, record
-from tests.test_mcp import call
+from tests.test_mcp import about, call
 from tests.test_supervise import K1, configured
 from tests.test_transcripts import write_transcript
 
@@ -205,15 +205,16 @@ def test_mcp_heal_success_shape(monkeypatch: pytest.MonkeyPatch, fake_claude: Fa
     del fake_claude
     healed = core.HealResult(session(), "respawn", healed=True, evidence="heartbeat at 1")
     monkeypatch.setattr(core, "heal_session", lambda *a, **k: healed)
-    assert call("heal_session", session="demo") == {
+    rest, row = about(call("heal_session", session="demo"))
+    assert rest == {
         "id": ID,
         "session_id": "00000000-0000-4000-8000-00000000000a",
         "name": "demo",
-        "backend": "bg",
         "step": "respawn",
         "healed": True,
         "evidence": "heartbeat at 1",
     }
+    assert row["backend"] == "bg"
 
 
 def test_entry_for_matches_by_short_id_too(home: Path) -> None:

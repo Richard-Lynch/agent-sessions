@@ -15,7 +15,7 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import InitVar, asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -145,7 +145,12 @@ RAW_CLAUDE_FIELDS = ("status", "raw_state")
 
 @dataclass(frozen=True)
 class Row:
-    """One session as `cc list` shows it."""
+    """One session as every surface sees it: the table, the picker, `--json` and MCP (issue #59).
+
+    Every fact a surface shows is a field here, computed once, when the row is made (the derived
+    ones from `session` and `now`). The surfaces only format the fields, and `as_dict` is the one
+    serializer, so no column can be missing from `--json` or MCP.
+    """
 
     session: Session
     rc: str
@@ -157,6 +162,19 @@ class Row:
     backend: str = ""
     managed: bool = False  # its uuid is in sessions.json (on its account)
     bg_id: str = ""  # its background job's short id, live or ended ("" for none)
+    now: InitVar[float | None] = None  # when the sources were read (for AGE); None: now
+    repo: str = field(init=False)  # the REPO column: the folder's name, a worktree's repo's
+    worktree: bool = field(init=False)  # it runs in a claude worktree (the card's `worktree`)
+    age_s: int | None = field(init=False)  # seconds since it started (AGE); None when unknown
+
+    def __post_init__(self, now: float | None) -> None:
+        cwd = self.session.cwd
+        started = self.session.started_at_ms
+        now = time.time() if now is None else now
+        in_worktree = bool(cwd) and worktrees.claude_worktree_root(Path(cwd)) is not None
+        object.__setattr__(self, "repo", worktrees.repo_label(cwd))
+        object.__setattr__(self, "worktree", in_worktree)
+        object.__setattr__(self, "age_s", None if started is None else age_seconds(started, now))
 
     def as_dict(self, *, raw: bool = True) -> dict[str, object]:
         """The row as JSON. `raw=False` leaves out Claude's own `status` and `state` words.
@@ -173,13 +191,79 @@ class Row:
             for name in RAW_CLAUDE_FIELDS:
                 data.pop(name, None)
         data["state"] = self.session.state.value
+        data["ref"] = self.session.ref
         data["rc"] = self.rc
         data["where"] = self.where
         data["last"] = self.last
         data["backend"] = self.backend or None
         data["managed"] = self.managed
         data["bg_id"] = self.bg_id or None
+        data["repo"] = self.repo
+        data["worktree"] = self.worktree
+        data["age_s"] = self.age_s
         return data
+
+
+# The top-level fields a per-session MCP result kept from 0.10 (issue #59, decision 4): copies of
+# `session.*`, deprecated, to be dropped in a later release.
+DEPRECATED_RESULT_FIELDS = ("id", "session_id", "name")
+
+
+def session_result(row: Row) -> dict[str, object]:
+    """What a per-session result says about its session: its row, as MCP lists it, as `session`."""
+    data = row.as_dict(raw=False)
+    return {**{name: data[name] for name in DEPRECATED_RESULT_FIELDS}, "session": data}
+
+
+def age_seconds(started_at_ms: int, now: float) -> int:
+    return max(0, int(now - started_at_ms / 1000))
+
+
+def format_age(seconds: int | None) -> str:
+    """`42s`, `5m`, `3h`, `9d`, or `?`."""
+    if seconds is None:
+        return "?"
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds >= size:
+            return f"{seconds // size}{unit}"
+    return f"{seconds}s"
+
+
+@dataclass(frozen=True)
+class Column:
+    """A column of the table and the picker.
+
+    Its header, the `Row.as_dict` key it shows, and the table's text for it (the picker draws
+    the same field its own way).
+    """
+
+    header: str
+    key: str
+    text: Callable[[Row], str]
+
+
+# Every column a surface shows, in the table's order. Each names the field it shows, so a column
+# with no `--json`/MCP field cannot exist (the parity test checks every key).
+COLUMNS: tuple[Column, ...] = (
+    Column("NAME", "name", lambda row: row.session.name or "(unnamed)"),
+    Column("STATE", "state", lambda row: row.session.state.value),
+    Column("RC", "rc", lambda row: row.rc),
+    Column("BACKEND", "backend", lambda row: row.backend or NOT_APPLICABLE),
+    Column("WHERE", "where", lambda row: row.where),
+    Column("ACCOUNT", "account", lambda row: row.session.account),
+    Column("REPO", "repo", lambda row: row.repo),
+    Column("AGE", "age_s", lambda row: format_age(row.age_s)),
+    Column("ID", "ref", lambda row: row.session.ref),
+    Column("LAST", "last", lambda row: row.last[:40]),
+)
+ACCOUNT_KEY = "account"  # the column shown only when there is more than one account
+TABLE_KEYS = tuple(column.key for column in COLUMNS)  # `ccs list --plain` shows every column
+
+
+def columns(keys: tuple[str, ...], *, account: bool) -> tuple[Column, ...]:
+    """The `COLUMNS` that `keys` name, in that order; ACCOUNT only with `account`."""
+    by_key = {column.key: column for column in COLUMNS}
+    return tuple(by_key[key] for key in keys if account or key != ACCOUNT_KEY)
 
 
 @dataclass(frozen=True)
@@ -341,7 +425,27 @@ def _row(
         backend=_backend_of(session, records, managed=managed),
         managed=managed,
         bg_id=reg.bg_ids.get(session.ref, session.id if session.background else ""),
+        now=now,
     )
+
+
+def session_row(ctx: Context, session: Session) -> Row:
+    """`session` as `ccs list --json` shows it now: every source read again (the MCP results).
+
+    The registry's record for the same job (else the same conversation, live first) stands for
+    it, so a session just stopped or started reads as `ccs list` would show it next.
+    """
+    now = time.time()
+    reg = ctx.read(include_all=True, with_transcripts=False)
+    records = _records_tolerant(ctx, {})
+    same = [
+        s
+        for s in reg.sessions
+        if s.account == session.account and s.session_id == session.session_id
+    ]
+    found = [s for s in same if s.id == session.id] or same
+    current = min(found, key=lambda s: (not s.live, -(s.started_at_ms or 0)), default=session)
+    return _row(ctx, reg, current, records, now)
 
 
 def _recent_enough(session: Session, now: float, days: int) -> bool:
@@ -401,46 +505,25 @@ def list_sessions(
 
 def age(started_at_ms: int | None, now: float) -> str:
     """`42s`, `5m`, `3h`, `9d`, or `?`."""
-    if started_at_ms is None:
-        return "?"
-    seconds = max(0, int(now - started_at_ms / 1000))
-    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
-        if seconds >= size:
-            return f"{seconds // size}{unit}"
-    return f"{seconds}s"
+    return format_age(None if started_at_ms is None else age_seconds(started_at_ms, now))
+
+
+def aged(listing: Listing, now: float | None) -> Listing:
+    """`listing` with every row's AGE as of `now` (None: as read)."""
+    if now is None:
+        return listing
+    return replace(listing, rows=tuple(replace(row, now=now) for row in listing.rows))
 
 
 def format_plain(listing: Listing, now: float | None = None) -> str:
-    """The `--plain` table, followed by one line per source that is not `ok`."""
-    now = time.time() if now is None else now
-    header: tuple[str, ...] = (
-        "NAME",
-        "STATE",
-        "RC",
-        "BACKEND",
-        "WHERE",
-        "REPO",
-        "AGE",
-        "ID",
-        "LAST",
-    )
-    if listing.account_column:
-        header = (*header[:5], "ACCOUNT", *header[5:])
-    table = [
-        (
-            row.session.name or "(unnamed)",
-            row.session.state.value,
-            row.rc,
-            row.backend or NOT_APPLICABLE,
-            row.where,
-            *((row.session.account,) if listing.account_column else ()),
-            worktrees.repo_label(row.session.cwd),
-            age(row.session.started_at_ms, now),
-            row.session.ref,
-            row.last[:40],
-        )
-        for row in listing.rows
-    ]
+    """The `--plain` table, followed by one line per source that is not `ok`.
+
+    AGE is as of the listing's read, or of `now` when given.
+    """
+    listing = aged(listing, now)
+    shown = columns(TABLE_KEYS, account=listing.account_column)
+    header = tuple(column.header for column in shown)
+    table = [tuple(column.text(row) for column in shown) for row in listing.rows]
     lines: list[str] = []
     if table:
         widths = [max(len(cells[i]) for cells in (header, *table)) for i in range(len(header))]
@@ -2308,13 +2391,32 @@ class Peek:
     raw: str
     view: view.View
 
+    @property
+    def phone_link(self) -> str | None:
+        """The Remote Control link `claude logs` printed, if it did."""
+        return phone_link(self.raw)
+
     def as_dict(self) -> dict[str, object]:
+        """0.10's shape, kept for API compatibility: `result` is what `peek --json` and MCP give."""
         return {
             "id": self.session.id,
             "name": self.session.name,
             "state": self.session.state.value,
             "rows": list(self.rows),
             "view": self.view.as_dict(),
+        }
+
+    def result(self, row: Row) -> dict[str, object]:
+        """The screen, with `row` (the session's row, `session_row`) as `session`.
+
+        The top-level `state` is a deprecated copy of `session.state`, like the id fields.
+        """
+        return {
+            **session_result(row),
+            "state": row.session.state.value,
+            "rows": list(self.rows),
+            "view": self.view.as_dict(),
+            "phone_link": self.phone_link,
         }
 
 

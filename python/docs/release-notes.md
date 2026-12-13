@@ -3,6 +3,16 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.11.0 (2026-12-13)
+
+**Agents see what you see.** Everything the `ccs list` table and the picker show is now available
+over MCP, and stays that way: the table, the picker, `ccs list --json` and every MCP tool read one
+shared row per session. `ccs list --json` and `list_sessions` gain the repo, whether the session
+runs in a worktree, its age in seconds and its id as you type it. Tools that act on one session
+(stop, send, heal, resume, new, peek) now return that session's full row, and `peek` also returns
+the phone link. A stopped session's backend in those results now matches `ccs list`. The table
+and the picker look exactly as before.
+
 ## 0.10.0 (2026-12-13)
 
 **One process per conversation, checked every time.** `ccs stop` now waits until the session has

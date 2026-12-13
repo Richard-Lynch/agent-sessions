@@ -9,11 +9,13 @@ import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
-from agent_sessions import core, keepalive
+from agent_sessions import core, keepalive, picker
+from agent_sessions.cli import app
 from agent_sessions.config import config_path
 from agent_sessions.mcp_server import server
 from tests.conftest import FakeClaude, fixture_json
-from tests.test_core_new import CONNECTED, ID, SID, record
+from tests.test_cli import runner
+from tests.test_core_new import CONNECTED, ID, LINK, SID, record
 
 RAW_CLAUDE_KEYS = {"raw_state", "status"}
 
@@ -38,6 +40,15 @@ def call(tool: str, **arguments: object) -> object:
     data = asyncio.run(run())
     assert raw_keys(data) == set(), f"{tool} exposes {raw_keys(data)}"
     return data
+
+
+def about(data: object) -> tuple[dict[str, object], dict[str, object]]:
+    """A per-session result split: its own fields, and its `session` row."""
+    assert isinstance(data, dict)
+    rest = {str(k): v for k, v in data.items()}
+    row = rest.pop("session")
+    assert isinstance(row, dict)
+    return rest, {str(k): v for k, v in row.items()}
 
 
 def refused(tool: str, **arguments: object) -> str:
@@ -165,14 +176,14 @@ def test_stop_session_guards(fake_claude: FakeClaude, home: Path) -> None:
     )
     assert not any(a[0] == "stop" for a in fake_claude.argvs())
     core._record_started(ctx.paths, core.resolve("busy-one", sessions))
-    data = call("stop_session", session="busy-one")
-    assert data == {
+    rest, row = about(call("stop_session", session="busy-one"))
+    assert rest == {
         "id": "0b0b0b0b",
         "session_id": "00000000-0000-4000-8000-00000000000b",
         "name": "busy-one",
-        "backend": "bg",
         "stopped": True,
     }
+    assert (row["ref"], row["backend"], row["managed"]) == ("0b0b0b0b", "bg", True)
     assert ["stop", "0b0b0b0b"] in fake_claude.argvs()
     assert "no session named 'nothing'" in refused("stop_session", session="nothing")
 
@@ -271,3 +282,110 @@ def test_mcp_install_registers_the_absolute_ccs_path(
         "mcp",
     ]
     del tmp_path
+
+
+# --- parity with the table, the picker and `ccs list --json` (issue #59) ----------------------
+
+
+def rows_of(data: object) -> list[dict[str, object]]:
+    assert isinstance(data, dict)
+    sessions = data["sessions"]
+    assert isinstance(sessions, list)
+    return [{str(k): v for k, v in row.items()} for row in sessions if isinstance(row, dict)]
+
+
+def same_row(cli: dict[str, object], mcp: dict[str, object]) -> None:
+    """Equal apart from Claude's raw words (CLI only) and AGE's second ticking in between."""
+    cli = {k: v for k, v in cli.items() if k not in core.RAW_CLAUDE_FIELDS}
+    mcp = dict(mcp)
+    ages = cli.pop("age_s"), mcp.pop("age_s")
+    assert cli == mcp
+    if None in ages:
+        assert ages == (None, None)
+    else:
+        assert all(isinstance(age, int) for age in ages)
+        assert abs(int(str(ages[0])) - int(str(ages[1]))) <= 1
+
+
+def test_list_sessions_rows_are_the_ccs_list_json_rows(fake_claude: FakeClaude) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    cli = rows_of(json.loads(runner.invoke(app, ["list", "--json"]).output))
+    mcp = rows_of(call("list_sessions"))
+    assert len(cli) == len(mcp) > 1
+    for cli_row, mcp_row in zip(cli, mcp, strict=True):
+        same_row(cli_row, mcp_row)
+
+
+SHOWN = {c.key for c in core.COLUMNS} | set(picker.CARD_FIELDS.values())
+
+
+def test_every_column_and_card_line_is_a_row_field() -> None:
+    session = core.parse_agents(json.dumps([record("t1")]))[0]
+    row = core.Row(session=session, rc="ok", where="background", multi=True)
+    assert set(row.as_dict(raw=False)) >= SHOWN
+    assert {c.key for c in core.COLUMNS} >= set(picker.PICKER_KEYS)
+
+
+def test_every_per_session_result_carries_the_listed_row(
+    fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch, home: Path
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.logs(ID, "idle\n")
+    ctx = core.Context.load(home)
+    demo = core.resolve("demo", core.read_sessions(ctx, include_all=False))
+    core._record_started(ctx.paths, demo)
+    started = core.NewResult(demo, Path(demo.cwd), Path("d.log"), "started", None, (), None)
+    monkeypatch.setattr(core, "new_session", lambda *_a, **_k: started)
+    monkeypatch.setattr(core, "resume_session", lambda *_a, **_k: started)
+    healed = core.HealResult(demo, "none needed", healed=True, evidence="")
+    monkeypatch.setattr(core, "heal_session", lambda *_a, **_k: healed)
+    screen = core.peek(ctx, "demo").view
+    sent = core.SendResult(demo, "hi", screen, screen, "queued")
+    monkeypatch.setattr(core, "send_message", lambda *_a, **_k: sent)
+    config_path(home).parent.mkdir(parents=True)
+    config_path(home).write_text("[list]\nshow_stopped_days = 100000\n")  # the fixture is old
+    single = SHOWN - {core.ACCOUNT_KEY}  # one account: no ACCOUNT column, no `account` field
+    calls: list[tuple[str, dict[str, object]]] = [
+        ("peek", {"session": "demo"}),
+        ("heal_session", {"session": "demo"}),
+        ("send_message", {"session": "demo", "text": "hi"}),
+        ("new_session", {}),
+        ("resume_session", {"session": "demo"}),
+        ("stop_session", {"session": "demo"}),
+    ]
+    for tool, arguments in calls:
+        rest, row = about(call(tool, **arguments))
+        assert set(row) >= single, tool
+        assert (rest["id"], rest["name"]) == (ID, "demo"), tool
+        listed = rows_of(json.loads(runner.invoke(app, ["list", "--all", "--json"]).output))
+        same_row(next(r for r in listed if r["ref"] == ID), row)
+
+
+def test_peek_carries_the_phone_link(fake_claude: FakeClaude) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.logs(ID, "idle\n")
+    rest, _ = about(call("peek", session="demo"))
+    assert rest["phone_link"] is None
+    fake_claude.logs(ID, f"Remote Control: {LINK}\n")
+    rest, _ = about(call("peek", session="demo"))
+    assert rest["phone_link"] == LINK
+
+
+def test_a_stopped_sessions_backend_is_the_listed_one(
+    fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch, home: Path
+) -> None:
+    """0.10 said `bg` for any background session; `ccs list` says where `resume` starts it."""
+    fake_claude.agents([record("t1")])
+    fake_claude.agents([record("t1", pid=None, state="stopped")], include_all=True)
+    ctx = core.Context.load(home)
+    ctx.paths.sessions_file.parent.mkdir(parents=True, exist_ok=True)
+    entry = {"backend": "tmux", "dir": "/home/user/project", "name": "t1", "since": ""}
+    ctx.paths.sessions_file.write_text(json.dumps({SID: entry}))
+    config_path(home).parent.mkdir(parents=True, exist_ok=True)
+    config_path(home).write_text("[list]\nshow_stopped_days = 100000\n")  # the fixture is old
+    target = core.resolve("t1", core.read_sessions(ctx, include_all=False))
+    monkeypatch.setattr(core, "stop_session", lambda *_a, **_k: target)
+    _, row = about(call("stop_session", session="t1"))
+    assert (row["state"], row["backend"]) == ("stopped", "tmux")
+    listed = rows_of(json.loads(runner.invoke(app, ["list", "--all", "--json"]).output))
+    same_row(next(r for r in listed if r["session_id"] == SID), row)
