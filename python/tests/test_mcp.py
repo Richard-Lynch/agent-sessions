@@ -85,9 +85,12 @@ def test_tool_list_is_the_agent_facing_set() -> None:
     assert asyncio.run(names()) == [
         "accounts_status",
         "clear_default_override",
+        "crew_detach",
         "crew_inbox",
+        "crew_resume",
         "crew_send",
         "crew_spawn",
+        "crew_stop",
         "crew_tree",
         "heal_session",
         "keepalive_status",
@@ -195,6 +198,10 @@ def test_stop_session_guards(fake_claude: FakeClaude, home: Path) -> None:
         "backend": "bg",
         "sources": {},
         "stopped": True,
+        "stopped_sessions": ["00000000-0000-4000-8000-00000000000b"],
+        "skipped_independent": [],
+        "skipped": [],
+        "failed": [],
     }
     assert (row["ref"], row["backend"], row["managed"]) == ("0b0b0b0b", "bg", True)
     assert ["stop", "0b0b0b0b"] in fake_claude.argvs()

@@ -56,6 +56,13 @@ def test_bare_resume_keeps_the_id_and_passes_no_flags(
     assert result.session.id == ID
     assert result.session.live
     assert result.outcome == "RC connected"
+    event = json.loads((ctx.paths.state_dir / "crew/events.jsonl").read_text())
+    assert (event["kind"], event["session"], event["by"], event["cascade_root"]) == (
+        "resume",
+        SID,
+        "cli",
+        SID,
+    )
     bg = next(argv for argv in fake_claude.argvs() if argv[0] == "--bg")
     assert bg == ["--bg", "--resume", SID]  # bare: the saved options do the rest
     assert fake_claude.bg_call()["cwd"] == str(tmp_path.resolve())

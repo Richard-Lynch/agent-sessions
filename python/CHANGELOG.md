@@ -6,6 +6,12 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.22.0] - 2026-12-13
+
+### Added
+
+- Cascade stops through attached crew, with scoped stop, resume and detach tools and orphan reporting.
+
 ## [0.21.0] - 2026-12-13
 
 Three times for every session (#57): when it started, when the agent last replied and when a
