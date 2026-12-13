@@ -233,7 +233,7 @@ wheels = [
 
 [[package]]
 name = "code-is-magic-agent-sessions"
-version = "0.8.1"
+version = "0.9.0"
 source = { editable = "." }
 default-groups = ["dev", "docs"]
 dependencies = [

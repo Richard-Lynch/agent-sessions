@@ -17,3 +17,5 @@ ignore = [
 # The view parser is about Claude Code's prompt glyph U+276F (❯): naming it is the point.
 "src/agent_sessions/claude/view.py" = ["RUF001", "RUF002", "RUF003"]
 "tests/test_view.py" = ["RUF001", "RUF002", "RUF003"]
+# The cli_alias sync must stay out of shell completion, which Typer signals in the environment.
+"src/agent_sessions/aliases.py" = ["TID251"]

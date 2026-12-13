@@ -3,6 +3,13 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.9.0 (2026-12-13)
+
+**A command per account.** Add `cli_alias = "cc2"` to an account in `config.toml` and a `cc2`
+command appears next to `ccs`: `cc2` starts Claude Code on that account, with any arguments you
+give it. There is nothing to install or rerun; ccs keeps these commands in line with the config
+every time it runs, and never touches a file it did not create. `ccs account aliases` shows them.
+
 ## 0.8.1 (2026-12-13)
 
 **The picker keeps your place.** Stopping, restarting or renaming a session in the picker no

@@ -39,7 +39,9 @@ SHAREABLE = (
     "plugins",
 )
 ACCOUNT_NAME = re.compile(r"\A[a-z0-9][a-z0-9_-]*\Z")
-RESERVED_NAMES = frozenset({"default", "share"})  # keys of [accounts] itself
+RESERVED_NAMES = frozenset({"default", "share", "shim_dir"})  # keys of [accounts] itself
+# A `cli_alias`: a command name safe to write as a file and to type, never `ccs` itself.
+CLI_ALIAS = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 # The picker's verbs and their keys (`[picker] keys` rebinds them; "" unbinds one). Where the
 # issue's key is fzf's own (ctrl-p moves up, ctrl-h deletes), the nearest free one is used.
 PICKER_KEYS = {
@@ -155,6 +157,7 @@ class Account:
     config_dir: str  # as written; "" is the home account (CLAUDE_CONFIG_DIR unset)
     label: str = ""
     repo_selectable: bool = True
+    cli_alias: str = ""  # a command on PATH that runs `ccs claude --account NAME` (new fields last)
 
     @property
     def home(self) -> bool:
@@ -170,6 +173,7 @@ class Accounts:
     share: tuple[str, ...] = SHAREABLE
     pools: tuple[tuple[str, tuple[str, ...]], ...] = ()
     repos: tuple[tuple[str, str], ...] = ()  # (glob, account or pool), in file order
+    shim_dir: str = ""  # where the `cli_alias` shims go; "" = beside the running ccs
 
     @property
     def home(self) -> Account:
@@ -327,7 +331,7 @@ def _account(name: str, raw: object) -> Account:
     where = f"accounts.{name}"
     _check_name(name, "account")
     table = _table(raw, where)
-    known = {"config_dir", "label", "repo_selectable"}
+    known = {"config_dir", "label", "repo_selectable", "cli_alias"}
     unknown = sorted(set(table) - known)
     if unknown:
         msg = f"config: unknown key {where}.{unknown[0]} (known: {', '.join(sorted(known))})"
@@ -347,7 +351,38 @@ def _account(name: str, raw: object) -> Account:
         config_dir=config_dir,
         label=_str_value(table.get("label", ""), f"{where}.label"),
         repo_selectable=selectable,
+        cli_alias=_cli_alias(table.get("cli_alias", ""), f"{where}.cli_alias"),
     )
+
+
+def _cli_alias(raw: object, where: str) -> str:
+    alias = _str_value(raw, where)
+    if alias and (not CLI_ALIAS.match(alias) or alias == "ccs"):
+        msg = (
+            f"config: {where} = {alias!r} is not a usable command name (letters, digits, '.', "
+            "'-' and '_', starting with a letter or digit; not ccs)"
+        )
+        raise ConfigError(msg)
+    return alias
+
+
+def _check_aliases(accounts: list[Account]) -> None:
+    seen: dict[str, str] = {}
+    for account in accounts:
+        alias = account.cli_alias
+        if alias in seen:
+            msg = f"config: cli_alias {alias!r} is set on both {seen[alias]} and {account.name}"
+            raise ConfigError(msg)
+        if alias:
+            seen[alias] = account.name
+
+
+def _shim_dir(raw: object) -> str:
+    value = _str_value(raw, "accounts.shim_dir")
+    if value and not value.startswith(("/", "~/")):
+        msg = f"config: accounts.shim_dir must be absolute or start with ~/ (got {value!r})"
+        raise ConfigError(msg)
+    return value
 
 
 def _share(raw: object) -> tuple[str, ...]:
@@ -411,7 +446,10 @@ def _accounts(data: dict[str, object]) -> Accounts | None:
                 raise ConfigError(msg)
             continue
         if not isinstance(value, dict):
-            msg = f"config: unknown key accounts.{key} (known: default, share, [accounts.NAME])"
+            msg = (
+                f"config: unknown key accounts.{key} "
+                "(known: default, share, shim_dir, [accounts.NAME])"
+            )
             raise ConfigError(msg)
         accounts.append(_account(key, value))
     homes = [a.name for a in accounts if a.home]
@@ -421,6 +459,7 @@ def _accounts(data: dict[str, object]) -> Accounts | None:
             f"found {len(homes)}{': ' + ', '.join(homes) if homes else ''}"
         )
         raise ConfigError(msg)
+    _check_aliases(accounts)
     pools = _pools(data.get("pools", {}), tuple(accounts))
     names = {a.name for a in accounts} | {p for p, _ in pools}
     default = _str_value(raw.get("default", homes[0]), "accounts.default")
@@ -433,6 +472,7 @@ def _accounts(data: dict[str, object]) -> Accounts | None:
         share=_share(raw["share"]) if "share" in raw else SHAREABLE,
         pools=pools,
         repos=_repos(data.get("repos", {}), names),
+        shim_dir=_shim_dir(raw.get("shim_dir", "")),
     )
 
 
