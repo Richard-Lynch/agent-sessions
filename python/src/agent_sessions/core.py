@@ -2490,7 +2490,11 @@ def send_message_held(
     """`send_message` for a caller holding the session's lock (heal, rename, the supervisor).
 
     The keepalive refusal and `wait_idle` are the caller's; the gate and the confirmation are here.
+    A conversation whose record is a conflict, or whose sessions.json cannot be read, is refused
+    like every other lifecycle action (issue #13 §1).
     """
+    if session.session_id:
+        _record_of(ctx, session.session_id, session.name or session.id)
     _gate_state(session)
     others = attached_clients(session)
     if others and not request.force:

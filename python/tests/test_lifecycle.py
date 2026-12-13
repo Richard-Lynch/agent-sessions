@@ -130,6 +130,10 @@ def test_lifecycle_refuses_a_conflict_record(
     fake_claude.agents([record("t1")])
     with pytest.raises(CcError, match="recorded on sub1, sub2"):
         core.stop_session(ctx, "t1", pacing=FAST)
+    with pytest.raises(CcError, match="recorded on sub1, sub2"):
+        core.send_message(ctx, "t1", core.SendRequest(text="hi"), FAST)
+    with pytest.raises(CcError, match="recorded on sub1, sub2"):
+        core.rename_session(ctx, "t1", "new", FAST)
     fake_claude.agents([], include_all=False)
     fake_claude.agents([stopped_at(tmp_path)], include_all=True)
     with pytest.raises(CcError, match="recorded on sub1, sub2"):
