@@ -493,7 +493,7 @@ and its descendants. Lineage also includes ancestors and siblings. An independen
 exempt from a future cascade stop. A caller is the session invoking MCP, identified from the
 Claude parent process or its environment; a client outside Claude is the owner.
 
-`ccs crew spawn "TASK"` starts a detached worker; use `--workspace worktree` or `--workspace dir --dir PATH` to choose its workspace, and `--json` for structured output. MCP `crew_spawn` inherits the caller’s account and permission ceiling. Workers receive a saved brief; reporting with `crew_send` arrives with the forthcoming mailbox feature.
+`ccs crew spawn "TASK"` starts a detached worker; use `--workspace worktree` or `--workspace dir --dir PATH` to choose its workspace, and `--json` for structured output. MCP `crew_spawn` inherits the caller’s account and permission ceiling, and refuses when it cannot identify the calling session. Workers receive a saved brief; reporting with `crew_send` arrives with the forthcoming mailbox feature.
 
 `ccs crew tree [SESSION]` shows teams; add `--json` for nested objects. The picker groups
 children under parents. `ccs list --json` includes crew details on crew records, and

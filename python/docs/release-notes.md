@@ -11,6 +11,13 @@ as `busy` in `ccs list`, the picker, `ccs list --json` and MCP, and the new `age
 `agents   N running` line on the picker's card) says how many are running. You can still send it
 a message straight away, as before.
 
+## 0.18.1 (2026-12-13)
+
+**Security fix for crew spawning.** MCP `crew_spawn` now refuses when it cannot tell which session
+is calling, instead of starting a worker with no permission limit. A session that can be
+identified still gets workers capped at its own permission mode, and `ccs crew spawn` from your
+terminal works as before.
+
 ## 0.18.0 (2026-12-13)
 
 **See which terminal is looking at a session.** `ccs list` and the picker gain an ATTACHED column

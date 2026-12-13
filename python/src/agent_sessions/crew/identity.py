@@ -15,8 +15,10 @@ from agent_sessions.errors import CcError
 
 @dataclass(frozen=True)
 class Caller:
+    """Who asked. Only the CLI command builds origin "cli"; `caller()` never returns it."""
+
     uuid: str | None
-    origin: Literal["session", "cli"]
+    origin: Literal["session", "cli", "unknown"]
     via: Literal["ppid", "env"]
     session: Session | None = None
 
@@ -61,4 +63,4 @@ def caller(ctx: core.Context | None = None) -> Caller:
         )
     if found:
         return Caller(found, "session", "ppid", observed)
-    return Caller(env, "session" if env else "cli", "env")
+    return Caller(env, "session" if env else "unknown", "env")

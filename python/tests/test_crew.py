@@ -195,7 +195,7 @@ def test_caller(
     monkeypatch.setattr(identity.os, "getppid", lambda: -1)
     assert identity.caller(ctx).uuid == other
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
-    assert identity.caller(ctx).origin == "cli"
+    assert identity.caller(ctx).origin == "unknown"
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "bad")
     with pytest.raises(CcError, match="not a uuid"):
         identity.caller(ctx)

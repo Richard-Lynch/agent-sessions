@@ -31,6 +31,18 @@ A session idle while its background subagents run shows as busy (#65).
 - The send gate, `--wait-idle`, heal and restart keep reading Claude's own state, so a session
   busy with subagents still takes a message as an idle one does.
 
+## [0.18.1] - 2026-12-13
+
+### Security
+
+- MCP `crew_spawn` fails closed when it cannot identify the calling session (#85). The child's
+  permission ceiling comes from its parent session, so a caller with no session (no
+  `CLAUDE_CODE_SESSION_ID` and no live session behind the MCP server's parent process) used to
+  spawn uncapped, `danger` included; it is now refused with `cannot identify the calling session;
+  refusing to spawn`, the refusal is audited and nothing starts. An identified caller stays capped
+  at its own mode. `ccs crew spawn` from a terminal (the owner) is unchanged. Caller identity over
+  MCP never reports the `cli` origin any more: an unidentified caller is `unknown`.
+
 ## [0.18.0] - 2026-12-13
 
 An ATTACHED column (#58): where each terminal attached to a background session runs.
