@@ -346,6 +346,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#backends-bg-and-tmux" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Backends: bg and tmux
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#start-sessions" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -593,6 +604,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#backends-bg-and-tmux" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Backends: bg and tmux
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#start-sessions" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -819,8 +841,41 @@ screen. <code>ccs</code> drives exactly those commands, and adds:</p>
 <li><strong>keepalive</strong> sessions that a supervisor keeps running and reachable from your phone;</li>
 <li>an MCP server so a Claude session can do the same through typed tools.</li>
 </ul>
-<p>Nothing runs inside tmux. Sessions left in old tmux panes are listed as <code>tmux:&lt;server&gt; (legacy)</code>
-and can be moved into background sessions with <code>ccs adopt</code>.</p>
+<p>A session runs on one of two <strong>backends</strong>. <strong>bg</strong> (the default for now) is Claude Code's own
+background daemon, as above. <strong>tmux</strong> is cc's own tmux server (<code>tmux -L agents</code>), with one tmux
+session per conversation (<code>agents-&lt;first 12 hex of its id&gt;</code>) whose pane runs claude itself; you get
+your own tmux.conf, scrollback and splits there. Both have Remote Control on, both are listed,
+attached, peeked, messaged, stopped and resumed the same way. See <a href="#backends-bg-and-tmux">Backends</a>.</p>
+<p>Sessions left in other tmux servers' panes are listed as <code>tmux:&lt;server&gt; (legacy)</code> and can be moved
+into background sessions with <code>ccs adopt</code>.</p>
+<h2 id="backends-bg-and-tmux">Backends: bg and tmux</h2>
+<div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>new<span class="w"> </span>--tmux<span class="w"> </span>~/code/my-repo<span class="w">   </span><span class="c1"># in cc's tmux server, then `tmux attach` to it</span>
+ccs<span class="w"> </span>new<span class="w"> </span>--bg<span class="w"> </span>~/code/my-repo<span class="w">     </span><span class="c1"># in Claude Code's background daemon, then `claude attach`</span>
+</code></pre></div>
+<p><code>[new] backend</code> (<code>"bg"</code> or <code>"tmux"</code>) picks the default; <code>--tmux</code>/<code>--bg</code> pick for one session.
+Without tmux on PATH a configured <code>tmux</code> falls back to bg with a note (an explicit <code>--tmux</code> is
+refused). MCP <code>new_session</code> always defaults to bg (a session started from the phone is driven from
+the phone); its <code>backend</code> argument takes <code>"tmux"</code>. Keepalive sessions always run on bg.</p>
+<p>What differs on tmux:</p>
+<ul>
+<li><strong>Attach</strong> runs <code>tmux attach</code> to the session (<code>tmux switch-client</code> when you are already inside
+  cc's tmux server). Inside another tmux server it refuses rather than nest; <code>ccs attach --nest</code>
+  nests anyway. <strong>prefix+d detaches</strong> and lands on the agents view, as Ctrl+Z does for bg. In a
+  cc pane <strong>Ctrl+Z detaches too</strong> (cc binds it on its own server, for cc's panes only), because
+  in a pane Ctrl+Z would otherwise freeze claude until it got SIGCONT.</li>
+<li><strong>The pane is claude.</strong> cc runs <code>ccs _exec</code>, which rebuilds the environment (the account's,
+  never the tmux server's) and becomes claude. If claude exits with an error the pane stays, showing
+  its last screen (<code>remain-on-exit failed</code>); <code>ccs peek</code> shows it, and <code>ccs stop</code> or a resume clears
+  it. A clean <code>/exit</code> closes the pane. Panes and windows you add are yours: cc never touches them.</li>
+<li><strong>peek</strong> reads the pane's screen (<code>tmux capture-pane</code>); <strong>send</strong> pastes into it (bracketed, so a
+  newline never submits early) and refuses while a client is attached unless <code>--force</code>.</li>
+<li><strong>heal</strong> is bg-only: <code>ccs restart SESSION</code> restarts a tmux session (a stop, then a resume in a
+  new pane), and Remote Control reconnects.</li>
+<li><code>ccs list</code> shows BACKEND <code>tmux</code> and WHERE <code>tmux</code>. A stopped tmux session stays listed (from
+  <code>~/.local/state/cc/sessions.json</code>), resumable; its WHERE in the picker is <code>→tmux</code>.</li>
+</ul>
+<p><code>[tmux] socket</code> (default <code>"agents"</code>) names the server; one server holds every account's sessions,
+each claude running as its own account.</p>
 <h2 id="start-sessions">Start sessions</h2>
 <div class="highlight"><pre><span></span><code>ccs<span class="w">                         </span><span class="c1"># new session in the current directory, attached</span>
 ccs<span class="w"> </span>~/code/my-repo<span class="w">          </span><span class="c1"># same as `ccs new ~/code/my-repo`</span>
@@ -885,6 +940,10 @@ ccs<span class="w"> </span>new<span class="w"> </span>~/code/my-repo<span class=
 <tr>
 <td><code>--force-settings</code></td>
 <td>With <code>[accounts]</code>: allow <code>--settings</code>/<code>--setting-sources</code> in the raw arguments.</td>
+</tr>
+<tr>
+<td><code>--tmux</code>, <code>--bg</code></td>
+<td>Run it in cc's tmux server, or in Claude Code's background daemon (default: <code>[new] backend</code>).</td>
 </tr>
 </tbody>
 </table>
@@ -1123,7 +1182,8 @@ child to make this work. With <code>[attach] view = false</code>, or without fzf
 <code>claude attach</code> and Ctrl+Z returns to the shell, as before. Claude's own agents view (<code>←</code> in a
 session) is unchanged.</p>
 <p><code>peek</code> options: <code>-n</code>, <code>--lines</code> (rows from the bottom, default 40), <code>--raw</code> (the bytes
-<code>claude logs</code> printed), <code>--json</code>.</p>
+<code>claude logs</code> printed, or the pane's captured screen on tmux), <code>--json</code>. <code>attach</code> takes <code>--nest</code>
+for a tmux session from inside another tmux server.</p>
 <p><code>send</code> attaches privately, waits for a prompt it recognises, requires the input box to be
 <strong>empty</strong> (it never clears what someone else typed), types the text as a bracketed paste, presses
 Enter, confirms that the box emptied and the session went busy (or the text shows as queued), and
@@ -1252,6 +1312,10 @@ does not know, or a value of the wrong type, is an error rather than silently ig
 <span class="n">code_dir</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"~/code"</span><span class="w">           </span><span class="c1"># where a bare name or owner/repo resolves (default "~")</span>
 <span class="n">rc_wait</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">30.0</span><span class="w">                </span><span class="c1"># seconds `new` waits for Remote Control to connect</span>
 <span class="n">worktree</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"auto"</span><span class="w">             </span><span class="c1"># "auto": each session in a repo gets its own git worktree; "never"</span>
+<span class="n">backend</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"bg"</span><span class="w">                </span><span class="c1"># where `new` starts a session: "bg" or "tmux" (MCP and keepalive: bg)</span>
+
+<span class="k">[tmux]</span>
+<span class="n">socket</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"agents"</span><span class="w">             </span><span class="c1"># cc's tmux server (`tmux -L agents`), shared by every account</span>
 
 <span class="k">[list]</span>
 <span class="n">show_stopped_days</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">14</span><span class="w">        </span><span class="c1"># hide stopped sessions started more than this many days ago</span>
