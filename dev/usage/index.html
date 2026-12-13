@@ -1488,7 +1488,7 @@ keepalive session whose MCP server you want on the new version (<code>ccs restar
 and its descendants. Lineage also includes ancestors and siblings. An independent child is
 exempt from a future cascade stop. A caller is the session invoking MCP, identified from the
 Claude parent process or its environment; a client outside Claude is the owner.</p>
-<p><code>ccs crew spawn "TASK"</code> starts a detached worker; use <code>--workspace worktree</code> or <code>--workspace dir --dir PATH</code> to choose its workspace, and <code>--json</code> for structured output. MCP <code>crew_spawn</code> inherits the caller’s account and permission ceiling. Workers receive a saved brief; reporting with <code>crew_send</code> arrives with the forthcoming mailbox feature.</p>
+<p><code>ccs crew spawn "TASK"</code> starts a detached worker; use <code>--workspace worktree</code> or <code>--workspace dir --dir PATH</code> to choose its workspace, and <code>--json</code> for structured output. MCP <code>crew_spawn</code> inherits the caller’s account and permission ceiling, and refuses when it cannot identify the calling session. Workers receive a saved brief; reporting with <code>crew_send</code> arrives with the forthcoming mailbox feature.</p>
 <p><code>ccs crew tree [SESSION]</code> shows teams; add <code>--json</code> for nested objects. The picker groups
 children under parents. <code>ccs list --json</code> includes crew details on crew records, and
 <code>ccs doctor</code> reports cycles and missing parents.</p>
