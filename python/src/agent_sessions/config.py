@@ -149,6 +149,13 @@ class SuperviseConfig:
 
 
 @dataclass(frozen=True)
+class CrewConfig:
+    """`[crew]` mailbox limits."""
+
+    max_sends_per_minute: int = 30
+
+
+@dataclass(frozen=True)
 class Keepalive:
     """One `[[keepalive]]` entry: a session `ccs supervise` keeps alive."""
 
@@ -217,6 +224,7 @@ class Config:
     attach: AttachConfig = field(default_factory=AttachConfig)
     trust: TrustConfig = field(default_factory=TrustConfig)
     tmux: TmuxConfig = field(default_factory=TmuxConfig)
+    crew: CrewConfig = field(default_factory=CrewConfig)
 
 
 def config_path(home: Path) -> Path:
@@ -254,6 +262,7 @@ def _fill[
         TmuxConfig,
         LogsConfig,
         SuperviseConfig,
+        CrewConfig,
         Keepalive,
     )
 ](cls: type[T], raw: dict[str, object], where: str) -> T:
@@ -558,6 +567,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         "tmux",
         "logs",
         "supervise",
+        "crew",
         "keepalive",
         "accounts",
         "pools",
@@ -586,6 +596,10 @@ def parse_config(text: str, path: Path | None = None) -> Config:
     picker_table = dict(_table(data.get("picker", {}), "picker"))
     keys = _picker_keys(picker_table.pop("keys", {}))
     picker = replace(_fill(PickerConfig, picker_table, "picker"), keys=keys)
+    crew = _fill(CrewConfig, _table(data.get("crew", {}), "crew"), "crew")
+    if crew.max_sends_per_minute < 1:
+        msg = "config: crew.max_sends_per_minute must be positive"
+        raise ConfigError(msg)
     try:
         shlex.split(picker.options)
     except ValueError as error:
@@ -604,6 +618,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         ),
         keepalive=keepalives,
         accounts=accounts,
+        crew=crew,
         path=path,
     )
 

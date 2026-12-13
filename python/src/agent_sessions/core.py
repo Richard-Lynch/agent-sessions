@@ -2592,7 +2592,10 @@ def _supervisor_line(ctx: Context) -> tuple[str, bool]:
     try:
         data = json.loads(state.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return "supervisor: never ran (no state file)", bool(ctx.config.keepalive)
+        return (
+            "supervisor: never ran (no state file); pending crew mail will not be delivered",
+            bool(ctx.config.keepalive),
+        )
     except ValueError:
         return f"supervisor: {state} is not JSON", True
     at = data.get("at") if isinstance(data, dict) else None
@@ -2604,7 +2607,11 @@ def _supervisor_line(ctx: Context) -> tuple[str, bool]:
     )
     if age is None:
         return "supervisor: state file has no timestamp", True
-    return f"supervisor: last tick {age:.0f}s ago ({summary})", age > 4 * 15
+    return (
+        f"supervisor: last tick {age:.0f}s ago ({summary})"
+        + ("; pending crew mail will not be delivered while stopped" if age > 4 * 15 else ""),
+        age > 4 * 15,
+    )
 
 
 def _unknown_label(s: Session) -> str:

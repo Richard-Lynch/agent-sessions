@@ -9,8 +9,10 @@ import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
-from agent_sessions import core, keepalive
+from agent_sessions import core, keepalive, sessions
 from agent_sessions.config import config_path
+from agent_sessions.crew import identity, mailbox
+from agent_sessions.errors import CcError
 from agent_sessions.mcp_server import server
 from tests.conftest import FakeClaude, fixture_json
 from tests.test_core_new import CONNECTED, ID, SID, record
@@ -69,6 +71,8 @@ def test_tool_list_is_the_agent_facing_set() -> None:
     assert asyncio.run(names()) == [
         "accounts_status",
         "clear_default_override",
+        "crew_inbox",
+        "crew_send",
         "crew_tree",
         "heal_session",
         "keepalive_status",
@@ -271,3 +275,61 @@ def test_mcp_install_registers_the_absolute_ccs_path(
         "mcp",
     ]
     del tmp_path
+
+
+def test_send_message_labels_session_caller(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    row = core.read_sessions(ctx, include_all=False)[0]
+    sessions.update(
+        ctx.paths, row.session_id, lambda _: sessions.Record(backend="bg", dir="/work", name="name")
+    )
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(
+        identity, "caller", lambda: identity.Caller(row.session_id, "session", "env")
+    )
+    labels: list[str] = []
+
+    def capture(ctx: core.Context, session: str, request: core.SendRequest) -> core.SendResult:
+        labels.append(request.label)
+        msg = "captured"
+        raise CcError(msg)
+
+    monkeypatch.setattr(core, "send_message", capture)
+    assert "captured" in refused("send_message", session="target", text="hello")
+    assert labels == ["name"]
+
+
+def test_crew_inbox_id_parameter(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    row = core.read_sessions(ctx, include_all=False)[0]
+    sessions.update(
+        ctx.paths, row.session_id, lambda _: sessions.Record(backend="bg", dir="/work", name="name")
+    )
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(
+        identity, "caller", lambda: identity.Caller(row.session_id, "session", "env")
+    )
+    with keepalive.crew_events_lock(ctx.paths):
+        for key in ("12345678-aaaa", "87654321-bbbb"):
+            mailbox._write(
+                ctx,
+                row.session_id,
+                {
+                    "kind": "message",
+                    "id": key,
+                    "at": "2026-01-01T00:00:00+00:00",
+                    "from": "cli",
+                    "from_name": "cli",
+                    "to": row.session_id,
+                    "body": key,
+                },
+            )
+    messages = mailbox._messages(ctx, row.session_id)
+    result = call("crew_inbox", id="12345678")
+    assert result == {"messages": [messages[0]]}
+    remaining = call("crew_inbox")
+    assert remaining == {"messages": [messages[1]]}

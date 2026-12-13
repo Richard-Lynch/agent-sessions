@@ -32,6 +32,34 @@ def _validate_audit(content: bytes, path: str) -> None:
             raise CcError(msg)
 
 
+def append_audit_locked(ctx: core.Context, event: dict[str, object]) -> None:
+    """Append a validated audit record while holding the crew events lock."""
+    path = ctx.paths.state_dir / "crew" / "events.jsonl"
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.parent.chmod(0o700)
+        fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(os.dup(fd), "rb") as audit:
+                _validate_audit(audit.read(), str(path))
+            data = (json.dumps(event, ensure_ascii=False) + "\n").encode()
+            if os.write(fd, data) != len(data):
+                msg = "short write"
+                raise OSError(msg)
+        finally:
+            os.close(fd)
+    except OSError as error:
+        msg = f"cannot write crew audit at {path}: {error}; repair its permissions and retry"
+        raise CcError(msg) from error
+
+
+def write_audit(ctx: core.Context, event: dict[str, object]) -> None:
+    """Lock and append an audit record."""
+    with keepalive.crew_events_lock(ctx.paths):
+        append_audit_locked(ctx, event)
+
+
 def caller(ctx: core.Context | None = None) -> Caller:
     env = ambient_env().get("CLAUDE_CODE_SESSION_ID")
     if env is not None:
@@ -54,37 +82,15 @@ def caller(ctx: core.Context | None = None) -> Caller:
         msg = f"cannot establish caller identity: {error}; repair the account listings and retry"
         raise CcError(msg) from error
     if found and env and found != env and ctx is not None:
-        directory = ctx.paths.state_dir / "crew"
-        path = directory / "events.jsonl"
-        try:
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            directory.chmod(0o700)
-            with keepalive.crew_events_lock(ctx.paths):
-                fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_RDWR, 0o600)
-                try:
-                    os.fchmod(fd, 0o600)
-                    with os.fdopen(os.dup(fd), "rb") as audit:
-                        content = audit.read()
-                    _validate_audit(content, str(path))
-                    os.write(
-                        fd,
-                        (
-                            json.dumps(
-                                {
-                                    "event": "identity-mismatch",
-                                    "ppid": found,
-                                    "env": env,
-                                    "at": datetime.now(tz=UTC).isoformat(),
-                                }
-                            )
-                            + "\n"
-                        ).encode(),
-                    )
-                finally:
-                    os.close(fd)
-        except OSError as error:
-            msg = f"cannot write crew audit at {path}: {error}; repair its permissions and retry"
-            raise CcError(msg) from error
+        write_audit(
+            ctx,
+            {
+                "event": "identity-mismatch",
+                "ppid": found,
+                "env": env,
+                "at": datetime.now(tz=UTC).isoformat(),
+            },
+        )
     if found:
         return Caller(found, "session", "ppid")
     return Caller(env, "session" if env else "cli", "env")

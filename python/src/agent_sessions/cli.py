@@ -14,12 +14,13 @@ import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 
-from agent_sessions import __version__, account_ops, aliases, core, picker, picker_keys
+from agent_sessions import __version__, account_ops, aliases, core, picker, picker_keys, sessions
 from agent_sessions.config import PickerConfig, load_config
+from agent_sessions.crew import identity, mailbox
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 from agent_sessions.mcp_server import server
 
@@ -1133,6 +1134,51 @@ def crew_tree_command(
             core.serialize_crew_tree(trees, indent=2)
             if json_output
             else core.format_crew_tree(trees)
+        )
+
+
+@crew_app.command("send")
+def crew_send_command(
+    to: str,
+    text: Annotated[str, typer.Argument()] = "",
+    *,
+    on_stopped: str = "refuse",
+    reply_to: str = "",
+) -> None:
+    """Send durable crew mail, reading stdin when TEXT is omitted."""
+    with _reporting():
+        if on_stopped not in ("refuse", "resume", "queue"):
+            msg = "choose refuse, resume or queue"
+            mailbox.audit_refusal(core.Context.load(), identity.Caller(None, "cli", "env"), to, msg)
+            raise CcError(msg)
+        modes: dict[str, Literal["refuse", "resume", "queue"]] = {
+            "refuse": "refuse",
+            "resume": "resume",
+            "queue": "queue",
+        }
+        mode = modes[on_stopped]
+        typer.echo(
+            json.dumps(
+                mailbox.send(
+                    core.Context.load(),
+                    identity.Caller(None, "cli", "env"),
+                    to,
+                    text or sys.stdin.read(),
+                    mode,
+                    reply_to,
+                )
+            )
+        )
+
+
+@crew_app.command("inbox")
+def crew_inbox_command(session: str) -> None:
+    """Read a managed session's mail without marking it read."""
+    with _reporting():
+        ctx = core.Context.load()
+        uuid = mailbox.resolve(sessions.read(ctx.paths), session)
+        typer.echo(
+            json.dumps(mailbox.inbox(ctx, uuid, unread_only=False, mark_read=False), indent=2)
         )
 
 

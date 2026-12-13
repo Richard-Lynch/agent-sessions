@@ -6,6 +6,12 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.14.0] - 2026-12-13
+
+### Added
+
+- Durable crew mail, delivery through the send gate, supervisor retries and audit records.
+
 ## [0.13.0] - 2026-12-13
 
 ### Added

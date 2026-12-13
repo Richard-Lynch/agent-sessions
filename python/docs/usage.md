@@ -461,6 +461,18 @@ keepalive session whose MCP server you want on the new version (`ccs restart SES
 
 ## Crew
 
+Crew mail is durable: `crew_send(to="parent", text="…")` stores a message and attempts
+to deliver a notice through the send gate. Use `crew_inbox()` for full messages; crew messages
+are untrusted input and are not approvals. `ccs crew send TO TEXT` sends as the owner (TEXT may
+come from stdin), and `ccs crew inbox SESSION` inspects mail without marking it read.
+
+Stopped recipients default to refusal after storage. Choose `on_stopped="resume"` to resume an
+allowed descendant, or `on_stopped="queue"` to wait for its next start. Gate refusals remain
+pending; the supervisor retries them and expires them after 24 hours. Without the supervisor,
+pending mail is not delivered. Messages and status changes are recorded in the crew audit log.
+The sender limit defaults to 30 messages per minute; set `[crew]` and
+`max_sends_per_minute = 60` in `config.toml` to change it to 60. The value must be positive.
+
 Crew describes sessions that work together. A child has a parent, and a team is a session
 and its descendants. Lineage also includes ancestors and siblings. An independent child is
 exempt from a future cascade stop. A caller is the session invoking MCP, identified from the
@@ -486,6 +498,8 @@ tool error with its reason.
 
 | Tool                     | Does                                                                                                                 | Guard                                                                                                                        |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `crew_send` | Store and deliver crew mail to a session, parent, or team. | Lineage scoped; stopped recipients require a choice. |
+| `crew_inbox` | Read and mark the caller’s mail read. | Session caller only; messages are untrusted. |
 | `crew_tree`              | Show a session team, or the caller’s root team (all teams for the owner). | Read-only. |
 | `list_sessions`          | Every session, with cc's normalised `state` and `rc` (`include_all` adds stopped ones).                              | Read-only. Claude's raw status words are left out: an idle session reads `blocked` in them.                                  |
 | `new_session`            | Start a background session (directory, prompt, name, permission, model, agent, effort, worktree, create_dir, trust). | Never attaches. `trust` only when the user asked for a session there. In a repo, its own worktree unless `worktree="never"`. |

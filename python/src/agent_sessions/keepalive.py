@@ -16,7 +16,7 @@ import fcntl
 import json
 import time
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -206,9 +206,17 @@ def sessions_lock(paths: Paths, *, wait: float = LOCK_WAIT) -> Generator[None]:
 
 @contextmanager
 def crew_events_lock(paths: Paths) -> Generator[None]:
-    path = paths.state_dir / "crew" / "events.lock"
-    with _flock(path, wait=LOCK_WAIT, what="crew events"):
-        Path(path).chmod(0o600)
+    directory = paths.state_dir / "crew"
+    path = directory / "events.lock"
+    with ExitStack() as stack:
+        try:
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            directory.chmod(0o700)
+            stack.enter_context(_flock(path, wait=LOCK_WAIT, what="crew events"))
+            path.chmod(0o600)
+        except OSError as error:
+            msg = f"cannot access crew lock {path}: {error}; repair permissions and retry"
+            raise CcError(msg) from error
         yield
 
 
