@@ -1074,7 +1074,7 @@ normalised state:</p>
 </tr>
 <tr>
 <td><code>busy</code></td>
-<td>Working on a turn. A message sent now is queued by claude.</td>
+<td>Working on a turn, or idle while its background subagents run (below).</td>
 </tr>
 <tr>
 <td><code>waiting</code></td>
@@ -1102,6 +1102,14 @@ normalised state:</p>
 </tr>
 </tbody>
 </table>
+<p>A session whose main thread is idle while background subagents it started (the Agent tool) still
+run shows as <code>busy</code>, so a coordinator waiting on its streams never reads as "nothing happening".
+How many run is the <code>agents</code> field of <code>ccs list --json</code> and MCP, and an <code>agents   N running</code> line
+on the picker's card. cc counts them from Claude's transcript folder
+(<code>&lt;projects&gt;/&lt;folder&gt;/&lt;uuid&gt;/subagents/*.meta.json</code>): a background subagent without <code>finished</code>,
+whose transcript was written since the session's process started; a teammate counts only while
+its transcript moved in the last 5 minutes. <code>send</code> still goes by Claude's own state, so such a
+session takes a message straight away (it starts a turn), like any idle one.</p>
 <p><strong>RC</strong> is Remote Control's health from the session's debug file (<code>ok</code> means the phone can reach
 it). <strong>BACKEND</strong> is where a live session runs (<code>bg</code> for Claude Code's background daemon, <code>ext</code> for
 one running outside cc), and where <code>resume</code> starts a stopped one cc manages (<code>bg</code>). <strong>WHERE</strong> is <code>background</code> for a background session, or where an interactive one runs, found
@@ -1118,10 +1126,10 @@ none when no background session is live. Stopped sessions started more than
 picker show: <code>name</code>, <code>state</code>, <code>rc</code>, <code>backend</code>, <code>where</code>, <code>repo</code> (the REPO column), <code>worktree</code>
 (true in a claude worktree), <code>age_s</code> (AGE in seconds; <code>null</code> when unknown), <code>ref</code> (the ID
 column), <code>attached</code> (<code>[{"pid": 64658, "where": "iTerm"}]</code>, sorted by pid; <code>[]</code> for nobody,
-<code>null</code> when unreadable), <code>last</code>, <code>cwd</code>, <code>managed</code>, <code>bg_id</code> (and <code>account</code> with <code>[accounts]</code>),
-plus Claude's own <code>status</code> and <code>raw_state</code> words. MCP's <code>list_sessions</code> gives exactly the same
-rows without those two raw words, and every per-session MCP tool returns its session's row as
-<code>session</code>.</p>
+<code>null</code> when unreadable), <code>last</code>, <code>cwd</code>, <code>managed</code>, <code>bg_id</code>, <code>agents</code> (background subagents
+running now; 0 for none) (and <code>account</code> with <code>[accounts]</code>), plus Claude's own <code>status</code> and
+<code>raw_state</code> words. MCP's <code>list_sessions</code> gives exactly the same rows without those two raw words,
+and every per-session MCP tool returns its session's row as <code>session</code>.</p>
 <p>In the picker, <strong>enter</strong> attaches (or resumes a stopped session), and every other session verb
 has a key, so most session work happens without leaving it. <strong>?</strong> shows them all in the preview
 pane (press it again for the session); the header keeps only <code>enter attach · ^X stop · ? keys</code>.</p>

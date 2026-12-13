@@ -311,6 +311,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#0190-2026-12-13" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        0.19.0 (2026-12-13)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#0181-2026-12-13" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -627,6 +638,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#0190-2026-12-13" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        0.19.0 (2026-12-13)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#0181-2026-12-13" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -891,6 +913,12 @@
 <h1 id="release-notes">Release notes</h1>
 <p>The plain-language version. The <a href="https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md">CHANGELOG</a>
 has every detail and is what each GitHub release is built from.</p>
+<h2 id="0190-2026-12-13">0.19.0 (2026-12-13)</h2>
+<p><strong>Busy means busy, subagents included.</strong> A session that handed its work to background subagents
+and is waiting on them could read <code>idle</code>, which looked like nothing was happening. It now shows
+as <code>busy</code> in <code>ccs list</code>, the picker, <code>ccs list --json</code> and MCP, and the new <code>agents</code> field (and an
+<code>agents   N running</code> line on the picker's card) says how many are running. You can still send it
+a message straight away, as before.</p>
 <h2 id="0181-2026-12-13">0.18.1 (2026-12-13)</h2>
 <p><strong>Security fix for crew spawning.</strong> MCP <code>crew_spawn</code> now refuses when it cannot tell which session
 is calling, instead of starting a worker with no permission limit. A session that can be
