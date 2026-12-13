@@ -6,6 +6,14 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.22.0] - 2026-12-13
+
+### Added
+
+- With `[accounts]`, every claude cc starts (new, resume, attach, `ccs claude`, keepalive) has
+  `CCS_ACCOUNT=<account name>` in its environment, the home account included (#67). An inherited
+  `CCS_ACCOUNT` is replaced, and removed when `[accounts]` is absent.
+
 ## [0.21.0] - 2026-12-13
 
 Three times for every session (#57): when it started, when the agent last replied and when a

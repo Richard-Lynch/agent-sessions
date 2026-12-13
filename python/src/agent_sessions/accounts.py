@@ -7,6 +7,7 @@ An account is a launch context: a Claude Code config directory someone logged in
 - `account_env` / `adjust_env`: the environment of every claude cc starts. In multi-account mode
   the caller's own `CLAUDE_CONFIG_DIR` (and the other variables that name an identity) are dropped,
   and set again only for a non-home account, so the account never depends on who called cc.
+  `CCS_ACCOUNT` names the chosen account (home included); it is never set without `[accounts]`.
 - `claude_paths`: the account's directory, global config file (trust lives there), `projects/`
   and `jobs/`.
 - The identity check: `claude auth status --json`, run in the launch's exact environment and
@@ -43,7 +44,7 @@ from agent_sessions.errors import CcError, ConfigError, SourceUnreadableError
 
 # Variables that name the CALLER's identity: never passed on in multi-account mode.
 _IDENTITY_ENV = re.compile(
-    r"\A(CLAUDE_CONFIG_DIR|CLAUDE_SECURESTORAGE_CONFIG_DIR|CLAUDE_CODE_ACCOUNT_\w+)\Z"
+    r"\A(CCS_ACCOUNT|CLAUDE_CONFIG_DIR|CLAUDE_SECURESTORAGE_CONFIG_DIR|CLAUDE_CODE_ACCOUNT_\w+)\Z"
 )
 # Credentials that would bill something other than the account's login. A launch with one set is
 # refused early, by name (never its value); the identity check is the guarantee, this the message.
@@ -125,6 +126,7 @@ def adjust_env(
     if config.accounts is None or account is None:
         return dict(base)
     env = {key: value for key, value in base.items() if not _IDENTITY_ENV.match(key)}
+    env["CCS_ACCOUNT"] = account.name
     if not account.home:
         env["CLAUDE_CONFIG_DIR"] = config_dir(account, home)
     return env
@@ -138,11 +140,14 @@ def account_env(config: Config, account: Account | None, home: Path) -> dict[str
 def inherited_env(config: Config, account: Account | None, home: Path) -> dict[str, str] | None:
     """For an exec (`attach`, `cc claude`): the inherited environment, account variables adjusted.
 
-    `None` (exec unchanged) with no `[accounts]`.
+    `None` (exec unchanged) with no `[accounts]`, unless a stale `CCS_ACCOUNT` is inherited: that
+    one is dropped, since nothing names an account.
     """
-    if config.accounts is None or account is None:
-        return None
     environ = os.environ  # ruff: ignore[banned-api] an exec inherits this environment by design
+    if config.accounts is None or account is None:
+        if "CCS_ACCOUNT" not in environ:
+            return None
+        return {key: value for key, value in environ.items() if key != "CCS_ACCOUNT"}
     return adjust_env(environ, config, account, home)
 
 
