@@ -323,6 +323,24 @@ def test_autosync_skips_a_ccs_off_path(
     assert sorted(p.name for p in (home / "bin").iterdir()) == ["cc1", "cc2"]
 
 
+def test_path_entries_with_a_tilde_count(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bin_dir = home / ".local" / "bin"
+    bin_dir.mkdir(parents=True)
+    exe = bin_dir / "ccs"
+    exe.write_bytes(ccs.read_bytes())
+    exe.chmod(0o755)
+    write_config(home)
+    monkeypatch.setenv("PATH", "~/.local/bin:/usr/bin:/bin")  # as zsh leaves a quoted ~
+    assert aliases.autosync(home, str(exe)) == []
+    assert (bin_dir / "cc1").exists()
+    monkeypatch.setattr(sys, "argv", [str(exe)])
+    result = runner.invoke(cli.app, ["account", "aliases"])
+    assert result.exit_code == 0, result.output
+    assert "!!" not in result.output
+
+
 def test_autosync_is_quiet_about_a_bad_config(home: Path, ccs: Path) -> None:
     write_config(home, "[nope]\n")
     assert aliases.autosync(home, str(ccs)) == []

@@ -239,9 +239,20 @@ def autosync(home: Path | None = None, argv0: str | None = None) -> list[str]:
         return [f"cli_alias: {error}"]
 
 
-def _on_path(directory: Path) -> bool:
+def _path_dirs() -> list[Path]:
+    """PATH's directories, `~` expanded as a shell would have (zsh leaves it in PATH as written)."""
     entries = os.environ.get("PATH", "").split(os.pathsep)
-    return any(entry and Path(entry).absolute() == directory for entry in entries)
+    return [Path(entry).expanduser().absolute() for entry in entries if entry]
+
+
+def _on_path(directory: Path) -> bool:
+    return directory in _path_dirs()
+
+
+def _which(command: str) -> Path | None:
+    """The file PATH runs for `command`: `shutil.which`, over `~`-expanded entries."""
+    found = shutil.which(command, path=os.pathsep.join(str(d) for d in _path_dirs()))
+    return None if found is None else Path(found)
 
 
 def format_shims(shims: list[Shim]) -> str:
@@ -257,9 +268,9 @@ def format_shims(shims: list[Shim]) -> str:
     ]
     for shim in shims:
         if shim.account and shim.status in {"ok", "written"}:
-            found = shutil.which(shim.alias)
+            found = _which(shim.alias)
             if found is None:
                 lines.append(f"!! {shim.alias}: {shim.path.parent} is not on PATH")
-            elif Path(found) != shim.path:
+            elif found != shim.path:
                 lines.append(f"!! {shim.alias}: PATH finds {found} first")
     return "\n".join(lines)

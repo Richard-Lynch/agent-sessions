@@ -498,6 +498,11 @@ stderr. A shim no longer configured is removed only when it came from this confi
 execs this ccs (or a ccs that no longer exists), so another install's shims, or a run with another
 `HOME`, leave yours alone. A problem never stops the command you ran.
 
+Two things follow from this. Changing `shim_dir` leaves the shims in the old folder: ccs writes
+the new ones but never sweeps the old folder, so delete the old shims by hand. And an exact,
+unedited copy of a shim counts as ccs's own, wherever it is: copy and edit it if you want to keep
+one ccs will not manage.
+
 ```bash
 ccs account aliases           # each alias, its account, status and shim; writes what is missing
 ccs account aliases --check   # change nothing; exit 3 when a shim is missing, outdated or stale
