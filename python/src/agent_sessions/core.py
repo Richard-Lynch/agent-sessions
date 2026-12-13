@@ -7,6 +7,7 @@ it at a fake `claude` and a scratch home, and returns data the wrappers print.
 from __future__ import annotations
 
 import contextlib
+import importlib
 import json
 import os
 import re
@@ -639,6 +640,8 @@ def _approvals(
     sources: dict[str, str],
     caller: Caller | None,
 ) -> dict[str, str]:
+    if caller is not None and caller.origin == "unknown":
+        return {}
     if records is not None:
         try:
             return {
@@ -3366,11 +3369,21 @@ def doctor(ctx: Context) -> Report:
     add(f"worktrees with no live session: {len(left)} (remove with `git worktree remove`)")
     for leftover in left:
         add(f"  {leftover.describe()}")
+    for line, bad in _room_doctor_lines(ctx):
+        add(line, problem=bad)
     add(f"config: {ctx.config.path or 'defaults (no file)'}")
     if ctx.multi:
         for line, bad in _account_doctor_lines(ctx):
             add(line, problem=bad)
     return Report(lines=tuple(lines), problems=tuple(problems))
+
+
+def _room_doctor_lines(ctx: Context) -> list[tuple[str, bool]]:
+    rooms = importlib.import_module("agent_sessions.crew.rooms")
+    try:
+        return [(f"empty room older than 7 days: {room}", False) for room in rooms.empty_old(ctx)]
+    except CcError as error:
+        return [(f"rooms: {error}", True)]
 
 
 ORPHANS_SHOWN = 5

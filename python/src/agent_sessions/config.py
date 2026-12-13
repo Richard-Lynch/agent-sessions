@@ -155,6 +155,7 @@ class CrewConfig:
     max_sends_per_minute: int = 30
     max_depth: int = 5
     max_children: int = 50
+    max_room_members: int = 50
     base_ref: str = "upstream-default"
 
 
@@ -608,7 +609,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
     except ValueError as error:
         msg = f"config: picker.options must be shell-quoted fzf options: {error}"
         raise ConfigError(msg) from error
-    if crew.max_depth < 1 or crew.max_children < 1:
+    if crew.max_depth < 1 or crew.max_children < 1 or crew.max_room_members < 1:
         msg = "config: crew limits must be positive"
         raise ConfigError(msg)
     return Config(

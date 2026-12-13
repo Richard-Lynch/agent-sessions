@@ -270,7 +270,7 @@ def test_mcp_results_and_wait(
     result = call("crew_wait", kind="session", id=ids[1], until="idle", timeout_s=1)
     assert isinstance(result, dict)
     assert result["outcome"] == "satisfied"
-    assert "rooms are not available" in refused("crew_wait", kind="room", id="x")
+    assert "join the room" in refused("crew_wait", kind="room", id="x")
 
 
 def test_mcp_wait_reports_progress(

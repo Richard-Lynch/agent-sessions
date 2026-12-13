@@ -3,6 +3,10 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.28.0 (2026-12-13)
+
+**Crew rooms.** Join named open channels, send room mail, and wait for activity.
+
 ## 0.27.0 (2026-12-13)
 
 **Every attached terminal counts.** A terminal attached by the session's full id

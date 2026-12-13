@@ -6,6 +6,12 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.28.0] - 2026-12-13
+
+### Added
+
+- Named open crew rooms with membership, fan-out, history and waiting.
+
 ## [0.27.0] - 2026-12-13
 
 Attached terminals are found however they attached, and "cannot tell" never reads as "nobody"
