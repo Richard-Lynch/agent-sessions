@@ -1,5 +1,7 @@
 """Durable crew mail and delivery through the normal send gate."""
 
+from __future__ import annotations
+
 import json
 import os
 import time
@@ -218,6 +220,8 @@ def _notice(message: dict[str, object]) -> str:
     sender = safe(str(message["from_name"]))[:300]
     header = f"[crew mail {key} from {sender}] "
     displayed = safe(body)
+    if message.get("from") == "cc":
+        return header + displayed
     if (
         not any(c in body for c in "\n\r\u0085\u2028\u2029")
         and len(header + displayed) <= NOTICE_LIMIT
@@ -597,3 +601,17 @@ def _retry_recipient(
             continue
         with keepalive.crew_events_lock(ctx.paths):
             _status(ctx, uuid, str(message["id"]), status, detail)
+
+
+def append_record(path: Path, record: dict[str, object]) -> None:
+    """Append a durable crew record while holding the events lock."""
+    _append(path, record)
+
+
+def queue_system_message(ctx: core.Context, uuid: str, message: dict[str, object]) -> None:
+    """Queue a system notice while holding the events lock."""
+    existing = next((m for m in _messages(ctx, uuid) if m["id"] == message["id"]), None)
+    if existing is None:
+        _write(ctx, uuid, message)
+    if existing is None or not existing.get("delivery_status"):
+        _status(ctx, uuid, str(message["id"]), "pending")

@@ -502,6 +502,8 @@ keepalive session whose MCP server you want on the new version (`ccs restart SES
 
 ## Crew
 
+The supervisor detects waiting crew sessions and sends approval requests to their parent. Use `ccs crew pending` (or `--json`) or MCP `crew_pending` to see open requests and attach to answer them. Requests resolve when the session leaves waiting and expire after 24 hours.
+
 Use `crew_replies(session, n=1)` or `ccs crew replies SESSION -n 3` to read recent assistant turns. `crew_wait(kind, id, until, mode, timeout_s)` waits for idle, replies or mail and reports a timeout with partial results. `crew_events` returns a cursor for scoped audit events; `ccs crew log --follow` follows the log. Rooms are not yet available.
 
 Stopping a session cascades to attached descendants, deepest first; independent subtrees survive. Use `ccs stop --no-cascade` to stop only the target. MCP `crew_stop`, `crew_resume`, and `crew_detach` act on your descendants; detach makes a child independent from its parent. Doctor reports crew orphans.
@@ -552,12 +554,11 @@ copies of `session.*`.
 
 | Tool                     | Does                                                                                                                 | Guard                                                                                                                        |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `crew_pending` | List open approval requests. | Lineage scoped. |
 | `crew_replies` | Read recent assistant replies. | Lineage scoped. |
 | `crew_wait` | Wait for session or team activity. | Lineage scoped; timeout is reported. |
 | `crew_events` | Read crew events with a cursor. | Lineage scoped. |
-
 | `crew_stop`, `crew_resume`, `crew_detach` | Stop, resume, or detach a descendant from its parent. | Scoped to descendants; the owner can act on managed sessions. |
-
 | `crew_send` | Store and deliver crew mail to a session, parent, or team. | Lineage scoped; stopped recipients require a choice. |
 | `crew_inbox` | Read and mark the caller’s mail read. | Session caller only; messages are untrusted. |
 | `crew_spawn`             | Start a detached worker with a brief and lineage. | Parent account, permission ceiling and crew limits apply. |

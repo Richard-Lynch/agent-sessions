@@ -3,6 +3,10 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.25.0 (2026-12-13)
+
+**Crew approvals.** Waiting crew sessions notify their parent; use `ccs crew pending` or MCP `crew_pending` to find requests and attach to answer.
+
 ## 0.24.0 (2026-12-13)
 
 **Which account am I on?** With `[accounts]`, every claude cc starts now has `CCS_ACCOUNT` set to its account's name (the home account too), so hooks, scripts and statuslines can tell. Without `[accounts]` it is never set.

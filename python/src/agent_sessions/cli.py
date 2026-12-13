@@ -14,6 +14,7 @@ import sys
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -32,7 +33,7 @@ from agent_sessions import (
 )
 from agent_sessions._output import _started
 from agent_sessions.config import PickerConfig, load_config
-from agent_sessions.crew import identity, mailbox, results
+from agent_sessions.crew import escalation, identity, mailbox, results
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 
 EXIT_ERROR = 1
@@ -180,7 +181,8 @@ def _agents_view(ctx: core.Context, fzf: str, current: str) -> core.AttachTarget
     """
     while True:
         with _reporting():
-            listing = core.list_sessions(ctx)
+            caller = identity.caller(ctx)
+            listing = core.list_sessions(ctx, caller=caller)
         for name, status in listing.sources.items():
             if status != "ok":
                 typer.echo(f"({name}) {status}", err=True)
@@ -191,7 +193,7 @@ def _agents_view(ctx: core.Context, fzf: str, current: str) -> core.AttachTarget
                 ctx.config.picker,
                 ccs=_ccs_command(),
                 view=current,
-                scope=_scope(ctx),
+                scope=replace(_scope(ctx), caller=caller),
             )
         if picked is None:
             return None
@@ -866,9 +868,13 @@ def run_picker(
     return None if picked is None else (picked.key, picked.ref)
 
 
-def _picked(ctx: core.Context, listing: core.Listing, fzf: str, scope: picker.Scope) -> None:
+def _picked(
+    ctx: core.Context, listing: core.Listing, fzf: str, scope: picker.Scope, caller: identity.Caller
+) -> None:
     with _reporting():
-        picked = picker.pick(listing, fzf, ctx.config.picker, ccs=_ccs_command(), scope=scope)
+        picked = picker.pick(
+            listing, fzf, ctx.config.picker, ccs=_ccs_command(), scope=replace(scope, caller=caller)
+        )
     if picked is None:
         return
     row = next((r for r in listing.rows if r.session.ref == picked.ref), None)
@@ -898,7 +904,8 @@ def _pick_session(session: str | None, action: str, *, stopped: bool = False) ->
     scope = picker.Scope(pick="stopped" if stopped else "live", action=action)
     with _reporting():
         context = core.Context.load()
-        listing = picker.relist(context, scope)
+        caller = identity.caller(context)
+        listing = picker.relist(context, scope, caller)
     for name, status in listing.sources.items():
         if status != "ok":  # what could not be read may hold the session wanted
             typer.echo(f"({name}) {status}", err=True)
@@ -906,7 +913,13 @@ def _pick_session(session: str | None, action: str, *, stopped: bool = False) ->
         typer.echo(f"no {'stopped' if stopped else 'live'} session to pick", err=True)
         raise typer.Exit(EXIT_ERROR)
     with _reporting():
-        picked = picker.pick(listing, fzf, context.config.picker, ccs=_ccs_command(), scope=scope)
+        picked = picker.pick(
+            listing,
+            fzf,
+            context.config.picker,
+            ccs=_ccs_command(),
+            scope=replace(scope, caller=caller),
+        )
     if picked is None:
         raise typer.Exit(EXIT_ERROR)
     return picked.ref
@@ -997,7 +1010,7 @@ def lines_command(
     scope = picker.rescope(state, toggle_all=toggle_all, account=account)
     try:
         ctx = core.Context.load()
-        listing = picker.relist(ctx, scope)
+        listing = picker.relist(ctx, scope, identity.caller(ctx))
     except CcError as error:
         typer.echo(f"error: {error}\t\t\t")  # in the header line's place, where fzf shows it
         return
@@ -1033,7 +1046,10 @@ def _list(
     """
     with _reporting():
         context = core.Context.load()
-        listing = core.list_sessions(context, include_all=include_all, account=account)
+        caller = identity.caller(context)
+        listing = core.list_sessions(
+            context, include_all=include_all, account=account, caller=caller
+        )
     fzf = _fzf()
     if as_json:
         typer.echo(json.dumps(listing.as_dict(), indent=2))
@@ -1043,7 +1059,9 @@ def _list(
                 typer.echo(f"({name}) {status}")
         for notice in listing.notices:
             typer.echo(notice)
-        _picked(context, listing, fzf, _scope(context, include_all=include_all, account=account))
+        _picked(
+            context, listing, fzf, _scope(context, include_all=include_all, account=account), caller
+        )
         return
     else:
         typer.echo(core.format_plain(listing))
@@ -1091,7 +1109,11 @@ def peek_command(
     with _reporting():
         ctx = core.Context.load()
         result = core.peek(ctx, session, lines=lines)
-        read = core.session_row(ctx, result.session) if as_json and not raw else None
+        read = (
+            core.session_row(ctx, result.session, identity.caller(ctx))
+            if as_json and not raw
+            else None
+        )
     if raw:
         sys.stdout.write(result.raw)
     elif read is not None:
@@ -1158,6 +1180,27 @@ app.add_typer(mcp_app, name="mcp")
 
 crew_app = typer.Typer(help="Inspect crew lineage.")
 app.add_typer(crew_app, name="crew")
+
+
+@crew_app.command("pending")
+def crew_pending_command(
+    *,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """List open crew approvals."""
+    with _reporting():
+        ctx = core.Context.load()
+        items = escalation.pending(ctx, identity.caller(ctx))
+        if json_output:
+            typer.echo(json.dumps(items, indent=2))
+        else:
+            for item in items:
+                typer.echo(
+                    f"{item['name']}  parent: {item['parent'] or '-'}  age: {item['age']}\n"
+                    f"{item['request']}\n{item['attach_cmd']}"
+                )
+            if not items:
+                typer.echo("no pending approvals")
 
 
 @crew_app.command("spawn")
