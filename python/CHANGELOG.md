@@ -6,7 +6,7 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
-## [0.9.0] - 2026-12-13
+## [0.10.0] - 2026-12-13
 
 Foundations for a tmux backend (#13, PR 1 of 4). The default and every session stay on bg.
 
@@ -44,10 +44,35 @@ Foundations for a tmux backend (#13, PR 1 of 4). The default and every session s
 - `adopt` takes only sessions cc does not manage.
 - `restart --fresh` passes the session's full launch options (its record's, else the job's saved
   flags minus identity flags), not only permission, model, agent and effort.
-- The debug file is `<uuid>.debug.log`; a job started before 0.9 keeps its `<id>.debug.log`.
+- The debug file is `<uuid>.debug.log`; a job started before 0.10 keeps its `<id>.debug.log`.
 - `ccs list` and resolution show one row per conversation: an ended job and a live process of
   the same conversation are one row, the live one, and the job's short id still names it.
 - Claude's `--tmux` is refused in `-- ARGS` like the other flags cc sets itself.
+
+## [0.9.0] - 2026-12-13
+
+### Added
+
+- `cli_alias` on `[accounts.NAME]`: a command on PATH per account. `cli_alias = "cc2"` makes
+  `cc2 ARGS` run `ccs claude --account sub2 ARGS` (identity check and account environment as
+  always), through a two-line `sh` shim that execs ccs by its absolute path. An alias is a safe
+  command name, unique across accounts, and not `ccs`.
+- Every ccs run keeps the shims in sync with the config: missing ones written, changed ones
+  rewritten (atomically, mode 0755), ones no longer configured removed, nothing written when
+  nothing changed. They go beside the running ccs, or in the new `[accounts] shim_dir`; without
+  `shim_dir`, a ccs whose directory is off PATH (the uv tool venv `ccs mcp` runs from) writes
+  none, and `ccs mcp` never syncs. Only a file of exactly a shim's three-line shape is rewritten
+  or removed; anything else is a collision, reported in one line on stderr while the command runs
+  on. A stale shim is removed only when it names this config file and execs this ccs (or a ccs
+  that is gone), so another install or another `HOME` never sweeps it.
+- `ccs account aliases` lists each alias, its account, status and shim, and warns when PATH does
+  not find a shim or finds another command first; `--check` changes nothing and exits 3 when
+  anything is out of sync.
+- `ccs account ls --json` and MCP `accounts_status` carry each account's `cli_alias`.
+
+### Changed
+
+- `shim_dir` is reserved as an account name, like `default` and `share`.
 
 ## [0.8.1] - 2026-12-13
 

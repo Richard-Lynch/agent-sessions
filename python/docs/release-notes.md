@@ -3,7 +3,7 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
-## 0.9.0 (2026-12-13)
+## 0.10.0 (2026-12-13)
 
 **One process per conversation, checked every time.** `ccs stop` now waits until the session has
 really exited, and every start first checks that the conversation is not already running
@@ -17,6 +17,13 @@ its background job id.
 **`adopt` only takes sessions started outside ccs**, and ccs now keeps one record per
 conversation in `~/.local/state/cc/sessions.json` (your old `started.json` is folded in
 automatically). `restart --fresh` carries over every launch option, not just four of them.
+
+## 0.9.0 (2026-12-13)
+
+**A command per account.** Add `cli_alias = "cc2"` to an account in `config.toml` and a `cc2`
+command appears next to `ccs`: `cc2` starts Claude Code on that account, with any arguments you
+give it. There is nothing to install or rerun; ccs keeps these commands in line with the config
+every time it runs, and never touches a file it did not create. `ccs account aliases` shows them.
 
 ## 0.8.1 (2026-12-13)
 

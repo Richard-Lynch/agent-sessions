@@ -421,7 +421,7 @@ tool error with its reason.
 | `heal_session`           | Reconnect Remote Control.                                                                                            | Healed only on a fresh heartbeat.                                                                                            |
 | `keepalive_status`       | Each `[[keepalive]]` entry's key, name, binding and paused flag.                                                     | Read-only.                                                                                                                   |
 | `version`                | The installed version.                                                                                               | Read-only.                                                                                                                   |
-| `accounts_status`        | Each account's login state, fingerprint check, live sessions and problems, and the default override.                 | Read-only. No email, org or credential.                                                                                      |
+| `accounts_status`        | Each account's login state, fingerprint check, live sessions, problems and `cli_alias`, and the default override.    | Read-only. No email, org or credential.                                                                                      |
 | `set_default_override`   | Send new sessions to an account or pool (`for_minutes` or `until`; neither: until cleared).                          | Validated like `ccs account use`; recorded as set from MCP. Never moves a running session.                                   |
 | `clear_default_override` | Remove the default override.                                                                                         |                                                                                                                              |
 
@@ -461,13 +461,16 @@ is read. To configure accounts in `~/.config/cc/config.toml`:
 [accounts]
 default = "sub1"             # optional; defaults to the home account
 # share = [...]             # optional; defaults to all seven configuration names
+# shim_dir = "~/bin"        # optional; where cli_alias commands go (default: beside ccs)
 
 [accounts.sub1]
 config_dir = ""              # home: your existing ~/.claude login
 label = "Max, personal"
+cli_alias = "cc1"            # optional; `cc1 ARGS` runs `ccs claude --account sub1 ARGS`
 
 [accounts.sub2]
 config_dir = "~/.claude-sub2"
+cli_alias = "cc2"
 # repo_selectable = false
 
 [pools.subs]
@@ -485,7 +488,43 @@ account = "sub1"             # optional; defaults to home; an account, not a poo
 Exactly one account has `config_dir = ""`, the home account. Other directories must be absolute
 or start with `~/`, with no trailing slash, `//`, `.` or `..` path segments. They must be physically
 distinct and not nested. Account and pool names share one namespace and must match
-`[a-z0-9][a-z0-9_-]*`; `default` and `share` are reserved.
+`[a-z0-9][a-z0-9_-]*`; `default`, `share` and `shim_dir` are reserved.
+
+### A command per account: `cli_alias`
+
+`cli_alias = "cc2"` on `[accounts.sub2]` puts a `cc2` command on PATH: `cc2 ARGS...` is
+`ccs claude --account sub2 ARGS...`, so the identity check and the account's environment apply as
+always. Each alias is a small `sh` script (a shim) that execs ccs by its absolute path. Aliases use
+letters, digits, `.`, `-` and `_`, start with a letter or digit, are unique across accounts, and
+cannot be `ccs`.
+
+There is nothing to run: every ccs command first brings the shims in line with the config. It
+writes missing ones, rewrites changed ones and removes ones no longer configured, and touches no
+file when nothing changed. Shims go in the directory of the ccs that ran (`~/.local/bin` for a
+`uv tool` install), or in `[accounts] shim_dir`. Without `shim_dir`, a ccs whose directory is not
+on PATH writes none (so `ccs mcp`, which runs from the uv tool's own folder, never does).
+
+ccs only rewrites or removes a file that is exactly a shim as it writes them: three lines, the
+marker comment naming the account and the config file, and the `exec` line. Anything else with an
+alias's name, a symlink, or an edited copy is a collision, left alone and reported in one line on
+stderr. A shim no longer configured is removed only when it came from this config file and
+execs this ccs (or a ccs that no longer exists), so another install's shims, or a run with another
+`HOME`, leave yours alone. A problem never stops the command you ran.
+
+Two things follow from this. Changing `shim_dir` leaves the shims in the old folder: ccs writes
+the new ones but never sweeps the old folder, so delete the old shims by hand. And an exact,
+unedited copy of a shim counts as ccs's own, wherever it is: copy and edit it if you want to keep
+one ccs will not manage.
+
+```bash
+ccs account aliases           # each alias, its account, status and shim; writes what is missing
+ccs account aliases --check   # change nothing; exit 3 when a shim is missing, outdated or stale
+```
+
+Statuses are `ok`, `written`, `removed` (a stale shim), `collision` and `error: ...`; with
+`--check`, `missing`, `outdated` and `stale` instead of writing. It also warns when PATH does not
+find a shim, or finds another command of that name first. `ccs account ls --json` and MCP
+`accounts_status` show each account's `cli_alias`.
 
 ### Set up another account
 
@@ -584,7 +623,7 @@ sessions between accounts.
 | ---------------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | `~/.config/cc/config.toml`                     | Preferences.                                                                                     |
 | `~/.config/cc/trusted-dirs`                    | Folders approved for background sessions.                                                        |
-| `[logs] dir`, default `~/.local/state/cc/logs` | `<uuid>.debug.log` per conversation (Remote Control evidence; sessions started before 0.9 keep `<id>.debug.log`), `supervise.log`, `supervise-state.json`. |
+| `[logs] dir`, default `~/.local/state/cc/logs` | `<uuid>.debug.log` per conversation (Remote Control evidence; sessions started before 0.10 keep `<id>.debug.log`), `supervise.log`, `supervise-state.json`. |
 | `~/.local/state/cc/keepalive.json`             | Keepalive bindings (key to session id).                                                          |
 | `~/.local/state/cc/sessions.json`              | One record per conversation cc manages: where `resume` starts it, its folder, name, launch options and account. Never anything about a process. 0.8's `started.json` is folded into it on first use and then only read. |
 | `~/.local/state/cc/paused/<key>`               | A keepalive entry's pause flag.                                                                  |
