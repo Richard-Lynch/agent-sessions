@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_sessions import worktrees
 from agent_sessions.claude import trust
 from agent_sessions.config import Config, Paths
 from agent_sessions.errors import CcError
@@ -39,7 +40,7 @@ def test_git_absent_means_not_a_repo(tmp_path: Path, monkeypatch: pytest.MonkeyP
         del args, kwargs
         raise OSError
 
-    monkeypatch.setattr(trust.subprocess, "run", boom)
+    monkeypatch.setattr(worktrees.subprocess, "run", boom)
     assert trust.trust_key(tmp_path) == tmp_path.resolve()
     assert not trust.is_repo(tmp_path)
 

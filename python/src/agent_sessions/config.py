@@ -77,6 +77,7 @@ class NewDefaults:
     detached_default_dir: str = "~"
     code_dir: str = "~"
     rc_wait: float = 30.0
+    worktree: str = "auto"  # "auto": a git worktree per session in a repo (issue #30); or "never"
 
 
 @dataclass(frozen=True)
@@ -513,6 +514,9 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         raise ConfigError(msg)
     new = _fill(NewDefaults, _table(data.get("new", {}), "new"), "new")
     check_permission(new.permission, "new.permission")
+    if new.worktree not in {"auto", "never"}:
+        msg = f'config: new.worktree = {new.worktree!r} must be "auto" or "never"'
+        raise ConfigError(msg)
     accounts = _accounts(data)
     keepalives = _keepalives(data.get("keepalive", []))
     _check_keepalive_accounts(keepalives, accounts)

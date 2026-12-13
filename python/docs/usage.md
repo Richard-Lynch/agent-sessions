@@ -41,13 +41,14 @@ ccs new ~/code/my-repo -- --add-dir ~/code/other   # raw claude arguments after 
 | `-n`, `--name`                         | Session name. Default `<dir>-<HHMM>`.                                                                                              |
 | `-d`, `--detach`                       | Start it and do not attach. With no DIR, a detached session goes to `[new] detached_default_dir`.                                  |
 | `--create-dir`                         | Create DIR if it is missing.                                                                                                       |
-| `-w`, `--worktree NAME`                | `claude --worktree NAME`.                                                                                                          |
+| `-w`, `--worktree NAME`                | Name the session's git worktree (`claude --worktree NAME`). See [Worktrees](#a-git-worktree-per-session).                          |
+| `--no-worktree`                        | Run in DIR itself, not in a new git worktree, for this launch.                                                                     |
 | `-m`, `--model`, `--agent`, `--effort` | Passed to claude; defaults from `[new]`.                                                                                           |
 | `--perm MODE`                          | `claude --permission-mode MODE`, or `danger` (`--dangerously-skip-permissions`) or `settings` (no flag: claude's settings decide). |
 | `--danger`                             | Shorthand for `--perm danger`.                                                                                                     |
 | `--trust` / `--no-trust`               | Pre-accept workspace trust for DIR. On by default for `new`.                                                                       |
 | `--account NAME`, `--pool NAME`        | With `[accounts]`: the account (or pool) it runs on. See [Accounts](#accounts).                                                    |
-| `--explain`                            | With `[accounts]`: print which rule picks the account and what it outranked; start nothing.                                        |
+| `--explain`                            | Print which rule picks the account (with `[accounts]`) and whether a worktree is used, and its name; start nothing.                |
 | `--force-settings`                     | With `[accounts]`: allow `--settings`/`--setting-sources` in the raw arguments.                                                    |
 
 The flags cc sets itself (`--bg`, `--resume`, `--continue`, `--session-id`, `--print`,
@@ -58,6 +59,33 @@ forms) are refused after `--`; use cc's own options for those.
 `new` reports an honest outcome: **started**, **RC pending**, or **RC connected** with the phone
 link once Remote Control's bridge reports connected. It waits up to `[new] rc_wait` seconds for
 that.
+
+### A git worktree per session
+
+In a git repository, `new` starts each session **in its own git worktree**, so parallel sessions
+in one repo never edit the same checkout. ccs passes Claude's own `--worktree NAME`: Claude
+creates `<repo>/.claude/worktrees/NAME` on a fresh branch `worktree-NAME` and owns it from then on.
+NAME is the session's name (`-n`, or the default `<dir>-<HHMM>`) made safe for a branch name; if
+that worktree or branch already exists, `-2`, `-3`… is appended. `new` prints the path.
+
+- **Not in a repo, or already in a worktree** under `.claude/worktrees/`: the session runs in the
+  folder itself, as before.
+- **`-w NAME`** names the worktree; **`--no-worktree`** turns it off for one launch;
+  **`[new] worktree = "never"`** turns it off everywhere (the default is `"auto"`).
+- **Never for** keepalive sessions (the supervisor's fresh starts), `adopt` and `resume`. A resumed
+  session keeps the folder it ran in.
+- **The MCP `new_session`** follows the same rules; its `worktree` argument takes `"auto"`,
+  `"never"` or a name.
+- **Trust** is the repo's: Claude opens a worktree of a repo it trusts, so approving the repo
+  (what `new --trust` does) covers every worktree in it.
+- **Listing:** REPO shows the repo's name (`agent-sessions`, not the worktree folder's), and the
+  picker card shows the worktree's path.
+- **Cleanup is manual.** When the session ends the worktree stays. `ccs doctor` lists the
+  worktrees under `.claude/worktrees/` that no live session runs in, clean or dirty and how far
+  ahead of `main`; remove one with `git worktree remove PATH` (and its branch with
+  `git branch -D worktree-NAME`).
+- **Devcontainer repos** (template-core) need nothing special: a worktree builds its own
+  devcontainer on its first `make`.
 
 **Workspace trust.** A background session cannot show Claude's "do you trust this folder" prompt,
 so it refuses an untrusted folder. cc keeps one approvals file, `~/.config/cc/trusted-dirs` (one
@@ -193,6 +221,7 @@ ccs resume SESSION --fork -n copy   # a COPY with new options and a new id
 
 `resume` options: `-d`, `--detach`; `--fork`; `-n`, `--name` and `--perm` (with `--fork`);
 `--trust`. Several stopped sessions sharing a name are listed with their ids; resume one by id.
+A resumed session keeps the folder it ran in (a worktree too); `resume` never makes a new one.
 
 `adopt` moves an interactive session (VS Code, a plain terminal tab, a legacy tmux pane) into a
 background session. It stops exactly that process (SIGTERM, then SIGKILL after 10 s, checking the
@@ -245,6 +274,7 @@ effort = ""
 detached_default_dir = "~"    # where `ccs -d` with no DIR starts a session
 code_dir = "~/code"           # where a bare name or owner/repo resolves (default "~")
 rc_wait = 30.0                # seconds `new` waits for Remote Control to connect
+worktree = "auto"             # "auto": each session in a repo gets its own git worktree; "never"
 
 [list]
 show_stopped_days = 14        # hide stopped sessions started more than this many days ago
@@ -364,20 +394,20 @@ in the `permissions.allow` list of `~/.claude/settings.json`.
 Each tool is a thin layer over the same function the CLI calls. A refusal reaches the agent as a
 tool error with its reason.
 
-| Tool                     | Does                                                                                                                 | Guard                                                                                                                     |
-| ------------------------ | -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `list_sessions`          | Every session, with cc's normalised `state` and `rc` (`include_all` adds stopped ones).                              | Read-only. Claude's raw status words are left out: an idle session reads `blocked` in them.                               |
-| `new_session`            | Start a background session (directory, prompt, name, permission, model, agent, effort, worktree, create_dir, trust). | Never attaches. `trust` only when the user asked for a session there.                                                     |
-| `resume_session`         | Bring a stopped session back (`trust` optional).                                                                     | Bare and detached: same id, saved options, never a fork.                                                                  |
-| `stop_session`           | Stop a session.                                                                                                      | Only sessions cc started (`~/.local/state/cc/started.json`); never a keepalive session, so a launcher cannot stop itself. |
-| `peek`                   | A session's screen and what the parser saw.                                                                          | Read-only.                                                                                                                |
-| `send_message`           | Deliver text through the send gate.                                                                                  | No override: never a keepalive session, never one with a terminal attached, never a non-empty input box, no waiting.      |
-| `heal_session`           | Reconnect Remote Control.                                                                                            | Healed only on a fresh heartbeat.                                                                                         |
-| `keepalive_status`       | Each `[[keepalive]]` entry's key, name, binding and paused flag.                                                     | Read-only.                                                                                                                |
-| `version`                | The installed version.                                                                                               | Read-only.                                                                                                                |
-| `accounts_status`        | Each account's login state, fingerprint check, live sessions and problems, and the default override.                 | Read-only. No email, org or credential.                                                                                   |
-| `set_default_override`   | Send new sessions to an account or pool (`for_minutes` or `until`; neither: until cleared).                          | Validated like `ccs account use`; recorded as set from MCP. Never moves a running session.                                |
-| `clear_default_override` | Remove the default override.                                                                                         |                                                                                                                           |
+| Tool                     | Does                                                                                                                 | Guard                                                                                                                        |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `list_sessions`          | Every session, with cc's normalised `state` and `rc` (`include_all` adds stopped ones).                              | Read-only. Claude's raw status words are left out: an idle session reads `blocked` in them.                                  |
+| `new_session`            | Start a background session (directory, prompt, name, permission, model, agent, effort, worktree, create_dir, trust). | Never attaches. `trust` only when the user asked for a session there. In a repo, its own worktree unless `worktree="never"`. |
+| `resume_session`         | Bring a stopped session back (`trust` optional).                                                                     | Bare and detached: same id, saved options, never a fork.                                                                     |
+| `stop_session`           | Stop a session.                                                                                                      | Only sessions cc started (`~/.local/state/cc/started.json`); never a keepalive session, so a launcher cannot stop itself.    |
+| `peek`                   | A session's screen and what the parser saw.                                                                          | Read-only.                                                                                                                   |
+| `send_message`           | Deliver text through the send gate.                                                                                  | No override: never a keepalive session, never one with a terminal attached, never a non-empty input box, no waiting.         |
+| `heal_session`           | Reconnect Remote Control.                                                                                            | Healed only on a fresh heartbeat.                                                                                            |
+| `keepalive_status`       | Each `[[keepalive]]` entry's key, name, binding and paused flag.                                                     | Read-only.                                                                                                                   |
+| `version`                | The installed version.                                                                                               | Read-only.                                                                                                                   |
+| `accounts_status`        | Each account's login state, fingerprint check, live sessions and problems, and the default override.                 | Read-only. No email, org or credential.                                                                                      |
+| `set_default_override`   | Send new sessions to an account or pool (`for_minutes` or `until`; neither: until cleared).                          | Validated like `ccs account use`; recorded as set from MCP. Never moves a running session.                                   |
+| `clear_default_override` | Remove the default override.                                                                                         |                                                                                                                              |
 
 Attaching, the picker, `claude` passthrough, and the CLI-only overrides (`--force`, `--wait-idle`,
 `--fork`, `rename`, `restart`, `keep`, `adopt`) are deliberately not tools.
@@ -555,7 +585,8 @@ ccs doctor
 prints, one line each: the `ccs` and `claude` versions, whether Claude's daemon is running, each
 source cc reads (`claude agents --json`, the process table, each legacy tmux server, transcripts),
 status values cc does not recognise, keepalive bindings, the supervisor's last pass, which `cc` is
-on PATH, Claude sessions left in legacy panes, and the config file in use. A problem line starts
+on PATH, Claude sessions left in legacy panes, the worktrees under `.claude/worktrees/` that no
+live session runs in (clean or dirty, and how far ahead of `main`), and the config file in use. A problem line starts
 with `!!` and the exit status is 3 when there is one.
 
 | Symptom                                                    | Look at                                                                                                                                     |

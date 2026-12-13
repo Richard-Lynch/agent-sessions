@@ -119,6 +119,10 @@ def new_session(  # ruff: ignore[too-many-arguments] one argument per `cc new` f
     With several accounts configured, `account` (or `pool`) picks the Claude subscription it runs
     on; otherwise the default override, the repo's `.cc.toml`, `[repos]` and the default decide.
     The session appears in the phone app of the account it runs on.
+
+    In a git repository the session runs in its own git worktree (`.claude/worktrees/<name>`,
+    on a fresh branch) unless `[new] worktree = "never"`. `worktree` overrides that: `"auto"`,
+    `"never"` or a name for the worktree ("" or left out: the config decides).
     """
     request = core.NewRequest(
         dir=directory,
@@ -130,7 +134,7 @@ def new_session(  # ruff: ignore[too-many-arguments] one argument per `cc new` f
         model=model,
         agent=agent,
         effort=effort,
-        worktree=worktree,
+        worktree=worktree or None,
         trust=trust,
         account=account,
         pool=pool,

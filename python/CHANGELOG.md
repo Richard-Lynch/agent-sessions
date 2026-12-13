@@ -1,9 +1,39 @@
 <!-- Seeded by template-core: yours. -->
+
 # Changelog
 
 Releasing is merging a PR that bumps `[project].version` and adds its section here: the release
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
+
+## [0.8.0] - 2026-12-13
+
+### Added
+
+- `new` starts each session in its own git worktree by default (#30). When DIR is in a git
+  repository and not already under `.claude/worktrees/`, cc passes `claude --worktree NAME`, so
+  Claude creates `<repo>/.claude/worktrees/NAME` on a fresh branch `worktree-NAME`. NAME is the
+  session's name made safe for a branch, with `-2`, `-3`… when that worktree or branch exists.
+  `new` notes the path, and `--explain` says whether a worktree is used and its name.
+- `[new] worktree = "auto" | "never"` (default `"auto"`) and `ccs new --no-worktree`. `-w NAME`
+  still names the worktree.
+- MCP `new_session` follows the same rule; its `worktree` argument takes `"auto"`, `"never"` or a
+  name.
+- `ccs doctor` lists the worktrees under `.claude/worktrees/` (of repos sessions ran in) that no
+  live session runs in, with clean or dirty and commits ahead of `main`. Removal stays manual.
+
+### Changed
+
+- REPO in `ccs list` and completion shows the repo's name for a session in a claude worktree, not
+  the worktree folder's; the picker card labels the path `worktree`.
+- Trust for a linked git worktree is checked and granted on its main checkout, as Claude itself
+  does (verified against claude 2.1.311: a worktree of a trusted repo opens even with an explicit
+  `false` for the worktree). `resume` of a worktree session no longer asks to approve the worktree.
+
+### Unchanged
+
+- Keepalive sessions (the supervisor's fresh starts), `adopt`, `resume` and `resume --fork` never
+  get a worktree, and nothing outside a git repository changes.
 
 ## [0.7.1] - 2026-12-13
 
@@ -167,7 +197,7 @@ does.
 - Choosing the account of a new session: `--account`/`--pool` > `ccs account use` (the default
   override, `--for`/`--until`/`--clear`, in `~/.config/cc/overrides.toml`) > the repo's `.cc.toml`
   > `[repos]` > `[accounts] default`. `ccs new --explain` says which rule won. A pool takes its
-  first account that passes the identity check.
+  > first account that passes the identity check.
 - A session keeps its account for life: resume, attach, stop, peek, send, heal and restart use the
   session's own account, `started.json` records it, and `resume --account OTHER` is refused.
 - `ccs list` shows an ACCOUNT column, `--account` filters, and the footer names the override and
@@ -186,7 +216,7 @@ does.
 ### Fixed
 
 - `ccs adopt` (and the `--all-legacy` drain) stopped a session and only THEN found that `claude
-  --bg --resume` refused its folder ("Workspace not trusted"), leaving the conversation stopped.
+--bg --resume` refused its folder ("Workspace not trusted"), leaving the conversation stopped.
   `adopt` and `resume` now check workspace trust before they stop or start anything: a folder
   listed in `~/.config/cc/trusted-dirs` is granted first, and an unapproved one is refused with the
   session still running. The drain records that refusal as `pending: …` in the manifest, so
@@ -225,7 +255,7 @@ does.
   entries, each of which must name `key` and `permission`.
 - MCP: `list_sessions`, read-only.
 - The registry (spec §6): interactive sessions placed by process ancestry only (`VS Code
-  (external)`, `iTerm (external)`, `tmux:<server> (legacy)`, `Unknown (external)`), never by
+(external)`, `iTerm (external)`, `tmux:<server> (legacy)`, `Unknown (external)`), never by
   environment variables; legacy tmux servers read from `$TMUX_TMPDIR`/`/private/tmp/tmux-<uid>`
   with a 2 s timeout each and `cannot read` as a state of its own; transcripts of sessions cc did
   not start (head and tail bytes only, cached on path/mtime/size) listed as `stopped` with
@@ -250,7 +280,7 @@ does.
 - `ccs send NAME [MSG] [--wait-idle SECS] [--as LABEL] [--no-enter] [--force]`: the gate (idle or
   busy only; waiting, shell, stopped and unknown refused with the reason; keepalive sessions and
   sessions with another terminal attached refused unless `--force`), then a private `claude
-  attach` pty: wait for a recognised prompt, require an EMPTY input box (never cleared), type as
+attach` pty: wait for a recognised prompt, require an EMPTY input box (never cleared), type as
   a bracketed paste, Enter, confirm (input empty again and the status busy, or the text shown as
   queued), Ctrl+Z. Exit 3 when typed but not confirmed.
 - `ccs rename NAME NEW`: `/rename NEW` through the send gate; refused for keepalive sessions.
@@ -269,7 +299,7 @@ does.
   the pause flag before stopping a keepalive session, and the supervisor re-reads the flag after
   taking the lock.
 - `ccs heal NAME` (healed only on a fresh heartbeat, else exit 3), `ccs restart NAME [--force]
-  [--fresh]`, `ccs keep NAME [on|off]`, `ccs stop --force`. `send`, `rename` and `doctor` now
+[--fresh]`, `ccs keep NAME [on|off]`, `ccs stop --force`. `send`, `rename` and `doctor` now
   judge keepalive sessions by their binding, never their name; `doctor` reports the supervisor's
   last tick.
 - `ccs mcp` serves the full agent-facing tool set over stdio, each a thin layer over the same core

@@ -218,7 +218,7 @@ def _start_picked(
         if not session.cwd:
             msg = f"{session.name or session.ref} has no folder recorded"
             raise CcError(msg)
-        return core.new_session(ctx, core.NewRequest(dir=session.cwd))
+        return core.new_session(ctx, core.NewRequest(dir=session.cwd, worktree=None))
     if picked.verb == "adopt":
         found = core.resolve_adoptable(str(session.pid or session.ref), ctx.read())
         typer.echo(f"adopt {session.name or session.pid}: pid {session.pid} in {found.where}")
@@ -352,7 +352,13 @@ def new(  # ruff: ignore[too-many-arguments] one keyword per flag, packed into a
     create_dir: Annotated[
         bool, typer.Option("--create-dir", help="Create DIR if missing.")
     ] = False,
-    worktree: Annotated[str, typer.Option("--worktree", "-w", help="claude --worktree NAME.")] = "",
+    worktree: Annotated[
+        str, typer.Option("--worktree", "-w", help="Name the session's git worktree.")
+    ] = "",
+    no_worktree: Annotated[
+        bool,
+        typer.Option("--no-worktree", help="Run in DIR itself, not in a new git worktree."),
+    ] = False,
     model: Annotated[str | None, typer.Option("--model", "-m")] = None,
     agent: Annotated[str | None, typer.Option("--agent")] = None,
     effort: Annotated[str | None, typer.Option("--effort")] = None,
@@ -398,11 +404,18 @@ def new(  # ruff: ignore[too-many-arguments] one keyword per flag, packed into a
     if perm and danger:
         msg = "--perm and --danger cannot be combined; pass one"
         raise typer.BadParameter(msg)
+    if worktree and no_worktree:
+        msg = "--worktree and --no-worktree cannot be combined; pass one"
+        raise typer.BadParameter(msg)
+    # None: `[new] worktree` decides (issue #30).
+    tree: str | None = "never" if no_worktree else worktree or None
     dir_word, prompt_text, extra = _split_words(dir_word, prompt, ctx.args)
     if explain:
         request = core.NewRequest(
             dir=dir_word,
+            name=name,
             detach=detach,
+            worktree=tree,
             account=account,
             pool=pool,
             extra=extra,
@@ -425,7 +438,7 @@ def new(  # ruff: ignore[too-many-arguments] one keyword per flag, packed into a
         model=model,
         agent=agent,
         effort=effort,
-        worktree=worktree,
+        worktree=tree,
         trust=trust,
         extra=extra,
         account=account,
