@@ -158,20 +158,21 @@ def test_the_card_gives_the_times_as_local_times(
 def test_the_list_width_leaves_out_a_side_preview_and_the_frame() -> None:
     assert picker.list_width(PickerConfig(), None) is None
     side = PickerConfig(preview_window="right,60%,border-left")
-    assert picker.list_width(side, 200) == 200 - 120 - picker.LIST_CHROME
-    assert picker.list_width(PickerConfig(preview_window="right:60%:border-left"), 200) == 75
-    assert picker.list_width(PickerConfig(preview_window="left,50"), 200) == 150 - 5
+    assert picker.list_width(side, 200) == 200 - 121 - picker.LIST_CHROME
+    assert picker.list_width(PickerConfig(preview_window="right:60%:border-left"), 200) == 74
+    assert picker.list_width(PickerConfig(preview_window="right:60%:noborder"), 200) == 75
+    assert picker.list_width(PickerConfig(preview_window="left,50"), 200) == 149 - 5
     assert picker.list_width(PickerConfig(preview_window="down,40%"), 200) == 195
     assert picker.list_width(PickerConfig(preview_window="up:40%:wrap"), 200) == 195
     assert picker.list_width(PickerConfig(preview_window="right,60%,hidden"), 200) == 195
     assert picker.list_width(PickerConfig(preview=False), 200) == 195
-    assert picker.list_width(PickerConfig(preview_window="right"), 100) == 50 - 5
+    assert picker.list_width(PickerConfig(preview_window="right"), 100) == 49 - 5
     # The alternative layout: taken when the side preview would be narrower than its limit.
     responsive = PickerConfig(preview_window="right,50%,border-left,<100(down,40%)")
-    assert picker.list_width(responsive, 300) == 150 - 5  # a 150-column preview: no switch
+    assert picker.list_width(responsive, 300) == 149 - 5  # a 150-column preview: no switch
     assert picker.list_width(responsive, 160) == 155  # an 80-column preview: below the list
     smaller = PickerConfig(preview_window="right:60%:<120(right:30%)")
-    assert picker.list_width(smaller, 150) == 150 - 45 - 5
+    assert picker.list_width(smaller, 150) == 150 - 46 - 5
     assert picker.list_width(PickerConfig(preview_window="down,<80(right,50%)"), 100) == 95
 
 

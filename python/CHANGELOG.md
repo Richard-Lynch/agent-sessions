@@ -27,7 +27,7 @@ person last sent it a message.
 - `transcripts.Transcript` gains `last_agent_at` and `last_user_at`, read from the tail of the
   transcript and, when the tail has neither, further back: up to 1 MiB on a first read, and only
   the bytes added since on later ones (a time not among them is kept). `transcripts.lookup` finds
-  and caches the transcripts of given sessions (and which have none, for an hour); `list` uses it
+  and caches the transcripts of given sessions (and which have none, for 5 minutes); `list` uses it
   for the sessions it shows.
 
 ### Changed

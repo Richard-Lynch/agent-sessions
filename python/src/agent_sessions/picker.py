@@ -87,6 +87,7 @@ WIDTHS = {"name": NAME_WIDTH, "repo": REPO_WIDTH, "attached": ATTACHED_WIDTH}
 LIST_CHROME = 5
 PREVIEW_SIDES = frozenset({"left", "right"})
 PREVIEW_POSITIONS = PREVIEW_SIDES | {"up", "down", "top", "bottom"}
+NO_BORDER = frozenset({"noborder", "border-none"})
 # `--preview-window`'s alternative layout: `<80(down,40%)`, used below that many columns.
 _ALTERNATIVE = re.compile(r"<(\d+)\(([^)]*)\)")
 _SIZE = re.compile(r"\d+%?")
@@ -404,12 +405,17 @@ def _preview_parts(text: str) -> list[str]:
 
 
 def _preview_columns(parts: list[str], columns: int) -> int:
-    """How many columns a preview takes beside the list: 0 above, below or hidden."""
+    """How many columns a preview takes beside the list, its border's one included.
+
+    0 when it is above, below or hidden.
+    """
     position = next((p for p in reversed(parts) if p in PREVIEW_POSITIONS), "right")
     if position not in PREVIEW_SIDES or "hidden" in parts:
         return 0
     size = next((p for p in reversed(parts) if _SIZE.fullmatch(p)), "50%")
-    return columns * int(size[:-1]) // 100 if size.endswith("%") else int(size)
+    body = columns * int(size[:-1]) // 100 if size.endswith("%") else int(size)
+    border = 0 if any(p in NO_BORDER for p in parts) else 1  # the line between list and preview
+    return body + border
 
 
 def list_width(settings: PickerConfig, columns: int | None) -> int | None:

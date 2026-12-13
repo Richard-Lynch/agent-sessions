@@ -1,6 +1,7 @@
 """Transcripts: head and tail bytes only, cached on (path, mtime, size)."""
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -401,7 +402,10 @@ def test_a_conversation_with_no_transcript_is_not_searched_for_again(
     assert transcripts.lookup(projects, cache, {gone: "/x"}, now=1000.0) == {}
     assert transcripts.lookup(projects, cache, {gone: "/x"}, now=1001.0) == {}
     assert len(globs) == 1  # the second list did not search every folder
-    assert transcripts.lookup(projects, cache, {gone: "/x"}, now=1000.0 + 3600) == {}
+    assert (
+        transcripts.lookup(projects, cache, {gone: "/x"}, now=1000.0 + transcripts.MISSING_TTL)
+        == {}
+    )
     assert len(globs) == 2  # after MISSING_TTL it is searched again
     # Its transcript appears under the encoded cwd: found at once, and no longer missing.
     (projects / "-x").mkdir()
@@ -412,10 +416,52 @@ def test_a_conversation_with_no_transcript_is_not_searched_for_again(
     assert transcripts.lookup(projects, cache, {gone: "/elsewhere"}, now=4603.0)
 
 
-def test_a_bad_missing_table_is_ignored(tmp_path: Path) -> None:
+def test_a_bad_or_stale_missing_table_is_pruned(tmp_path: Path) -> None:
     cache = tmp_path / "transcripts.json"
-    cache.write_text(json.dumps({"version": 3, "entries": {}, "missing": {"a": "x", "b": 1}}))
+    fresh = time.time()
+    missing = {"a": "x", "b": 1, "c": fresh}  # not a time; long expired; recent
+    cache.write_text(json.dumps({"version": transcripts.CACHE_VERSION, "missing": missing}))
     projects = tmp_path / "projects"
     write_transcript(projects)
     transcripts.scan(projects, cache)
-    assert json.loads(cache.read_text())["missing"] == {"b": 1.0}
+    assert json.loads(cache.read_text())["missing"] == {"c": fresh}
+
+
+def test_a_line_cut_by_the_earlier_read_is_read_whole_later(tmp_path: Path) -> None:
+    """The earlier read caught Claude half-way through writing the newest prompt."""
+    projects = tmp_path / "projects"
+    cache = tmp_path / "transcripts.json"
+    folder = projects / "-p"
+    folder.mkdir(parents=True)
+    path = folder / f"{SID}.jsonl"
+    prompt = user(7, "the newest prompt", promptSource="typed")
+    _grow(path, [user(1, promptSource="typed"), agent(2, "text")])
+    with path.open("a") as out:
+        out.write(prompt[: len(prompt) // 2])  # cut inside the prompt's line
+    first = transcripts.lookup(projects, cache, {SID: "/p"})[SID]
+    assert first.last_user_at == stamp(1)
+    assert first.covered < first.size  # the cut line is not covered
+    with path.open("a") as out:
+        out.write(prompt[len(prompt) // 2 :] + "\n")
+    _grow(path, _padding(80))  # more than a 64 KiB tail of tool calls after it
+    assert path.stat().st_size - first.size > 64 * 1024
+    later = transcripts.lookup(projects, cache, {SID: "/p"})[SID]
+    assert (later.last_agent_at, later.last_user_at) == (stamp(2), stamp(7))
+    assert later.covered == later.size
+
+
+def test_a_file_replaced_under_the_same_path_is_read_afresh(tmp_path: Path) -> None:
+    projects = tmp_path / "projects"
+    cache = tmp_path / "transcripts.json"
+    folder = projects / "-p"
+    folder.mkdir(parents=True)
+    path = folder / f"{SID}.jsonl"
+    _grow(path, [user(1, promptSource="typed"), agent(2, "text")])
+    first = transcripts.lookup(projects, cache, {SID: "/p"})[SID]
+    assert first.last_user_at == stamp(1)
+    other = folder / "other.tmp"
+    _grow(other, [agent(3, "text"), *_padding(2)])  # larger, and no prompt at all
+    other.replace(path)
+    again = transcripts.lookup(projects, cache, {SID: "/p"})[SID]
+    assert again.inode != first.inode
+    assert (again.last_agent_at, again.last_user_at) == (stamp(3), "")  # nothing kept

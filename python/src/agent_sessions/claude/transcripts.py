@@ -16,7 +16,7 @@ import os
 import re
 import tempfile
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import BinaryIO
 
@@ -26,7 +26,7 @@ HEAD_BYTES = 64 * 1024
 TAIL_BYTES = 64 * 1024
 # How far back from the end a first read looks for the agent's and the user's last messages.
 BACK_BYTES = 1024 * 1024
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 # A person's prompt: typed at the prompt, or queued while the agent worked. Text `ccs send` types
 # into a session is one of these too.
 USER_PROMPT_SOURCES = frozenset({"typed", "queued"})
@@ -35,7 +35,7 @@ HUMAN_ORIGIN = "human"
 # The model Claude names on a reply it made up itself (an API error), not the agent's.
 SYNTHETIC_MODEL = "<synthetic>"
 # How long a conversation with no transcript anywhere is not searched for again (`lookup`).
-MISSING_TTL = 3600.0
+MISSING_TTL = 300.0
 _TIMESTAMP_RE = re.compile(r'"timestamp":\s*"([^"]+)"')
 _NOT_ALNUM = re.compile(r"[^A-Za-z0-9]")
 
@@ -55,6 +55,10 @@ class Transcript:
     size: int
     last_agent_at: str = ""  # ISO timestamp of the agent's last reply with text, or ""
     last_user_at: str = ""  # ISO timestamp of the user's last prompt, or ""
+    inode: int = 0  # the file's inode: a file replaced under the same path is read afresh
+    # Just past the last newline the read saw: a later read of the grown file starts here, so a
+    # line Claude was half-way through writing is read whole next time. 0: start afresh.
+    covered: int = 0
 
 
 @dataclass(frozen=True)
@@ -204,15 +208,16 @@ def parse_transcript(
         size=stat.st_size,
         last_agent_at=last_agent_at,
         last_user_at=last_user_at,
+        inode=stat.st_ino,
     )
 
 
 def read_transcript(path: Path, before: Transcript | None = None) -> Transcript:
     """The head and the tail, and further back for the message times; never the whole file.
 
-    `before` is what an earlier read of the same, since grown, file found: only the bytes added
-    after it are searched for the message times, and a time not among them is kept from it. With
-    no `before` the search goes back `BACK_BYTES` from the end.
+    `before` is what an earlier read of the same, since grown, file found: only the bytes after
+    the last whole line it saw (`covered`) are searched for the message times, and a time not
+    among them is kept from it. Otherwise the search goes back `BACK_BYTES` from the end.
     """
     with path.open("rb") as handle:
         head = handle.read(HEAD_BYTES)
@@ -224,12 +229,22 @@ def read_transcript(path: Path, before: Transcript | None = None) -> Transcript:
         else:
             tail_start = 0
             tail = head + handle.read()
-        grown = before is not None and before.size <= size
-        floor = before.size if before is not None and grown else max(0, size - BACK_BYTES)
-        agent, user = _times_back(handle, tail, tail_start, floor)
-    if before is not None and grown:
-        agent, user = agent or before.last_agent_at, user or before.last_user_at
-    return parse_transcript(path, head, tail, (agent, user))
+        inode = os.fstat(handle.fileno()).st_ino
+        grown = _grown_from(before, inode, size)
+        floor = grown.covered if grown else max(0, size - BACK_BYTES)
+        agent, user = _times_back(handle, tail, tail_start, min(floor, size))
+    if grown:
+        agent, user = agent or grown.last_agent_at, user or grown.last_user_at
+    last_newline = tail.rfind(b"\n")
+    covered = tail_start + last_newline + 1 if last_newline >= 0 else floor
+    return replace(parse_transcript(path, head, tail, (agent, user)), covered=covered)
+
+
+def _grown_from(before: Transcript | None, inode: int, size: int) -> Transcript | None:
+    """`before`, when the file now is the same one, grown (or as it was); else None."""
+    if before is None or not before.covered or before.inode != inode or before.size > size:
+        return None
+    return before
 
 
 def _load_cache(cache: Path) -> Cache:
@@ -253,6 +268,12 @@ def _load_cache(cache: Path) -> Cache:
 
 def _entry(transcript: Transcript) -> dict[str, object]:
     return {**asdict(transcript)}
+
+
+def _recent(missing: dict[str, float], now: float | None = None) -> dict[str, float]:
+    """The `missing` entries still within `MISSING_TTL` (the others would be searched anyway)."""
+    now = time.time() if now is None else now
+    return {sid: at for sid, at in missing.items() if now - at < MISSING_TTL}
 
 
 def _save_cache(cache: Path, content: Cache) -> None:
@@ -290,7 +311,12 @@ def _cached_or_read(path: Path, cached: Cache) -> tuple[Transcript | None, bool]
         return None, False
     entry = cached.entries.get(str(path))
     before = _transcript_of(entry) if entry else None
-    if before is not None and before.mtime == stat.st_mtime and before.size == stat.st_size:
+    if (
+        before is not None
+        and before.mtime == stat.st_mtime
+        and before.size == stat.st_size
+        and before.inode == stat.st_ino
+    ):
         return before, False
     try:
         return read_transcript(path, before), True
@@ -315,7 +341,7 @@ def scan(projects_dir: Path, cache: Path) -> tuple[list[Transcript], int]:
         reread += was_read
         if transcript is not None:
             found.append(transcript)
-    _save_cache(cache, Cache({t.path: _entry(t) for t in found}, cached.missing))
+    _save_cache(cache, Cache({t.path: _entry(t) for t in found}, _recent(cached.missing)))
     return found, reread
 
 
@@ -381,5 +407,5 @@ def lookup(
             cached.entries[transcript.path] = _entry(transcript)
             changed = True
     if changed:
-        _save_cache(cache, cached)
+        _save_cache(cache, Cache(cached.entries, _recent(cached.missing, now)))
     return found
