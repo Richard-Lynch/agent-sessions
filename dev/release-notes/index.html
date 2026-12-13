@@ -311,6 +311,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#0100-2026-12-13" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        0.10.0 (2026-12-13)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#090-2026-12-13" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -517,6 +528,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#0100-2026-12-13" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        0.10.0 (2026-12-13)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#090-2026-12-13" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -671,6 +693,17 @@
 <h1 id="release-notes">Release notes</h1>
 <p>The plain-language version. The <a href="https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md">CHANGELOG</a>
 has every detail and is what each GitHub release is built from.</p>
+<h2 id="0100-2026-12-13">0.10.0 (2026-12-13)</h2>
+<p><strong>One process per conversation, checked every time.</strong> <code>ccs stop</code> now waits until the session has
+really exited, and every start first checks that the conversation is not already running
+anywhere. That closes the gap that let a quick stop-then-resume start a second copy of the same
+conversation. If claude starts a copy anyway, ccs stops it and tells you both ids.</p>
+<p><strong><code>ccs list</code> gains a BACKEND column</strong> (<code>bg</code> for every session today), ready for tmux-backed
+sessions in a later release. <code>ccs list --json</code> also says whether ccs manages each session and
+its background job id.</p>
+<p><strong><code>adopt</code> only takes sessions started outside ccs</strong>, and ccs now keeps one record per
+conversation in <code>~/.local/state/cc/sessions.json</code> (your old <code>started.json</code> is folded in
+automatically). <code>restart --fresh</code> carries over every launch option, not just four of them.</p>
 <h2 id="090-2026-12-13">0.9.0 (2026-12-13)</h2>
 <p><strong>A command per account.</strong> Add <code>cli_alias = "cc2"</code> to an account in <code>config.toml</code> and a <code>cc2</code>
 command appears next to <code>ccs</code>: <code>cc2</code> starts Claude Code on that account, with any arguments you

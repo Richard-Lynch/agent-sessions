@@ -940,8 +940,8 @@ ccs<span class="w"> </span>list<span class="w"> </span>--plain<span class="w">  
 ccs<span class="w"> </span>list<span class="w"> </span>--json<span class="w">     </span><span class="c1"># sessions plus each source's read status</span>
 ccs<span class="w"> </span>list<span class="w"> </span>--all<span class="w">      </span><span class="c1"># include stopped sessions</span>
 </code></pre></div>
-<p>The table shows NAME, STATE, RC, WHERE, REPO, AGE, ID and LAST. <strong>STATE</strong> is cc's normalised
-state:</p>
+<p>The table shows NAME, STATE, RC, BACKEND, WHERE, REPO, AGE, ID and LAST. <strong>STATE</strong> is cc's
+normalised state:</p>
 <table>
 <thead>
 <tr>
@@ -985,7 +985,8 @@ state:</p>
 </tbody>
 </table>
 <p><strong>RC</strong> is Remote Control's health from the session's debug file (<code>ok</code> means the phone can reach
-it). <strong>WHERE</strong> is <code>background</code> for a background session, or where an interactive one runs, found
+it). <strong>BACKEND</strong> is where a live session runs (<code>bg</code> for Claude Code's background daemon, <code>ext</code> for
+one running outside cc), and where <code>resume</code> starts a stopped one cc manages (<code>bg</code>). <strong>WHERE</strong> is <code>background</code> for a background session, or where an interactive one runs, found
 by process ancestry: <code>VS Code (external)</code>, <code>iTerm (external)</code>, <code>tmux:&lt;server&gt; (legacy)</code> or
 <code>Unknown (external)</code>. Stopped sessions started more than <code>[list] show_stopped_days</code> days ago are left out.</p>
 <p>In the picker, <strong>enter</strong> attaches (or resumes a stopped session), and every other session verb
@@ -1157,7 +1158,7 @@ refused with the reason, and so are keepalive sessions and sessions with another
 <p>Exit status 3 means the text was typed but delivery could not be confirmed.</p>
 <p><code>rename</code> types <code>/rename NEW</code> through the same gate and is refused for keepalive sessions.</p>
 <h2 id="stop-resume-and-adopt">Stop, resume and adopt</h2>
-<div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>stop<span class="w"> </span>SESSION<span class="w">                    </span><span class="c1"># claude stop; the conversation is kept</span>
+<div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>stop<span class="w"> </span>SESSION<span class="w">                    </span><span class="c1"># claude stop, then waits until it is gone; conversation kept</span>
 ccs<span class="w"> </span>stop<span class="w"> </span>SESSION<span class="w"> </span>--force<span class="w">            </span><span class="c1"># a keepalive session too: pauses its supervision first</span>
 ccs<span class="w"> </span>resume<span class="w"> </span>SESSION<span class="w">                  </span><span class="c1"># same id, the options claude saved; attaches</span>
 ccs<span class="w"> </span>resume<span class="w"> </span>SESSION<span class="w"> </span>-d<span class="w">               </span><span class="c1"># do not attach</span>
@@ -1166,8 +1167,20 @@ ccs<span class="w"> </span>resume<span class="w"> </span>SESSION<span class="w">
 <p><code>resume</code> options: <code>-d</code>, <code>--detach</code>; <code>--fork</code>; <code>-n</code>, <code>--name</code> and <code>--perm</code> (with <code>--fork</code>);
 <code>--trust</code>. Several stopped sessions sharing a name are listed with their ids; resume one by id.
 A resumed session keeps the folder it ran in (a worktree too); <code>resume</code> never makes a new one.</p>
+<p>One process per conversation, always:</p>
+<ul>
+<li><code>stop</code> returns only once the session's process is gone and claude lists none for it; when it
+  cannot tell, it says so and exits 3 rather than guessing.</li>
+<li><code>resume</code> (and every other start) first checks that the conversation is not running anywhere:
+  in the background, in a terminal, on any account. A running one is attached to, or refused.</li>
+<li>If claude starts a <strong>copy</strong> under a new id instead of resuming, cc stops the copy, keeps both
+  transcripts, and reports both ids; <code>ccs resume</code> again tries again.</li>
+<li>Each conversation has one lifecycle lock (<code>~/.local/state/cc/locks/&lt;uuid&gt;.lock</code>), held by
+  <code>new</code>, <code>resume</code>, <code>stop</code>, <code>restart</code>, <code>adopt</code>, <code>send</code>, <code>rename</code>, <code>heal</code> and the supervisor.</li>
+</ul>
 <p><code>adopt</code> moves an interactive session (VS Code, a plain terminal tab, a legacy tmux pane) into a
-background session. It stops exactly that process (SIGTERM, then SIGKILL after 10 s, checking the
+background session. It takes only sessions cc does not manage; a conversation cc started is
+refused, even when someone opened it in a terminal by hand. It stops exactly that process (SIGTERM, then SIGKILL after 10 s, checking the
 process start time before every signal) and runs <code>claude --bg --resume</code> in its directory with
 Remote Control on. A tmux pane, its shell and its session are left alone.</p>
 <div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>adopt<span class="w"> </span>NAME_OR_PID<span class="w">               </span><span class="c1"># asks first; -y skips the question</span>
@@ -1367,7 +1380,7 @@ tool error with its reason.</p>
 <tr>
 <td><code>stop_session</code></td>
 <td>Stop a session.</td>
-<td>Only sessions cc started (<code>~/.local/state/cc/started.json</code>); never a keepalive session, so a launcher cannot stop itself.</td>
+<td>Only sessions cc manages (<code>~/.local/state/cc/sessions.json</code>); never a keepalive session, so a launcher cannot stop itself.</td>
 </tr>
 <tr>
 <td><code>peek</code></td>
@@ -1585,15 +1598,15 @@ sessions between accounts.</p>
 </tr>
 <tr>
 <td><code>[logs] dir</code>, default <code>~/.local/state/cc/logs</code></td>
-<td><code>&lt;id&gt;.debug.log</code> per session (Remote Control evidence), <code>supervise.log</code>, <code>supervise-state.json</code>.</td>
+<td><code>&lt;uuid&gt;.debug.log</code> per conversation (Remote Control evidence; sessions started before 0.10 keep <code>&lt;id&gt;.debug.log</code>), <code>supervise.log</code>, <code>supervise-state.json</code>.</td>
 </tr>
 <tr>
 <td><code>~/.local/state/cc/keepalive.json</code></td>
 <td>Keepalive bindings (key to session id).</td>
 </tr>
 <tr>
-<td><code>~/.local/state/cc/started.json</code></td>
-<td>Ids of sessions cc started (what MCP <code>stop_session</code> may stop).</td>
+<td><code>~/.local/state/cc/sessions.json</code></td>
+<td>One record per conversation cc manages: where <code>resume</code> starts it, its folder, name, launch options and account. Never anything about a process. 0.8's <code>started.json</code> is folded into it on first use and then only read.</td>
 </tr>
 <tr>
 <td><code>~/.local/state/cc/paused/&lt;key&gt;</code></td>
@@ -1601,7 +1614,7 @@ sessions between accounts.</p>
 </tr>
 <tr>
 <td><code>~/.local/state/cc/locks/</code></td>
-<td>Per-session lifecycle locks, so a stop, restart or resume never races another.</td>
+<td>One lifecycle lock per conversation (<code>&lt;uuid&gt;.lock</code>), so a stop, restart or resume never races another.</td>
 </tr>
 <tr>
 <td><code>~/.config/cc/overrides.toml</code></td>
