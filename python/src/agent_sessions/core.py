@@ -1589,9 +1589,14 @@ def _launch_tmux(
         chosen_by=launch.chosen_by,
     )
     sessions.commit(ctx.paths, uuid, seen_record, keep_argv=resuming)
-    pane = server.start(
-        name, launch.work_dir, wrapper, uuid=uuid, account=account.name if account else ""
-    )
+    try:
+        pane = server.start(
+            name, launch.work_dir, wrapper, uuid=uuid, account=account.name if account else ""
+        )
+    except CcError:
+        if not resuming:  # no pane, no claude: nothing to manage
+            sessions.update(ctx.paths, uuid, lambda _: None)
+        raise
     try:
         session = _registered(ctx, server, pane, uuid, account, pacing)
     except _DiedError:
@@ -2843,7 +2848,13 @@ def peek(ctx: Context, ref: str, *, lines: int = 40) -> Peek:
 
     bg: `claude logs`. tmux: the pane's own screen (`capture-pane`), a dead pane's last one too.
     """
-    session = resolve_session(ctx, ref, read_sessions(ctx, include_all=False))
+    try:
+        session = resolve_session(ctx, ref, read_sessions(ctx, include_all=False))
+    except CcError:
+        stopped = _stopped_tmux(ctx, ref)  # a dead pane keeps its last screen: the crash evidence
+        if stopped is None:
+            raise
+        return _peek_pane(ctx, stopped, lines)
     if not session.background:
         return _peek_pane(ctx, session, lines)
     raw = ctx.claude_for(session.account).logs(session.id)
@@ -2851,6 +2862,13 @@ def peek(ctx: Context, ref: str, *, lines: int = 40) -> Peek:
     rows = rendered.rows()
     parsed = view.parse_view(rows, rendered.faint())
     return Peek(session=session, rows=tuple(rows[-lines:]), raw=raw, view=parsed)
+
+
+def _stopped_tmux(ctx: Context, ref: str) -> Session | None:
+    """A stopped tmux session cc manages, by name, uuid or `agents-<hex>` (from sessions.json)."""
+    rows = registry.record_sessions(_records_or_none(ctx.paths), [], _home_name(ctx))
+    found = [s for s in rows if ref in {s.name, s.session_id, tmux.session_name(s.session_id)}]
+    return found[0] if len(found) == 1 else None
 
 
 def _pane_of(ctx: Context, session: Session) -> tmux.Pane:

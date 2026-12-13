@@ -200,3 +200,34 @@ def test_a_claude_that_registers_late_stays_managed(
         time.sleep(0.1)  # the pane's python is still starting claude
     assert core.observe(ctx, UUID).where is core.Where.TMUX
     del fake_claude
+
+
+def test_a_crashed_pane_keeps_its_last_screen_for_peek(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    path = fake_claude.tools.root / "tmuxstate.json"
+    data = json.loads(path.read_text())
+    for pane in data["panes"]:
+        core.os.kill(pane["pid"], 9)
+        pane.update(dead=True, status=1)
+    path.write_text(json.dumps(data))
+    for listed in (fake_claude.root / "interactive").glob("*.json"):
+        listed.unlink()
+    peeked = core.peek(ctx, "t1")
+    assert peeked.session.session_id == UUID
+    assert peeked.view.kind == "idle prompt"
+
+
+def test_a_pane_that_cannot_be_made_leaves_no_record(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refused(*_a: object, **_k: object) -> str:
+        msg = "tmux new-session on agents exited 1: refused"
+        raise SourceUnreadableError(msg)
+
+    monkeypatch.setattr(core.tmux.Server, "start", refused)
+    with pytest.raises(SourceUnreadableError, match="refused"):
+        start(ctx, agents)
+    assert UUID not in sessions.read(ctx.paths)
+    del fake_claude
