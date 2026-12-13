@@ -17,7 +17,7 @@ import uuid as uuids
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import InitVar, asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -173,22 +173,23 @@ class Row:
     backend: str = ""
     managed: bool = False  # its uuid is in sessions.json (on its account)
     bg_id: str = ""  # its background job's short id, live or ended ("" for none)
-    # Seconds since it started (AGE); None when unknown. Set from `now` when that is given, else
-    # kept as passed, so `replace(row, rc=...)` never re-ages a row behind its caller's back.
-    age_s: int | None = None
-    now: InitVar[float | None] = None  # when the sources were read: AGE is computed for it
+    # When the sources were read; AGE is as of then (None: unknown). A field, not an InitVar, so
+    # `replace(row, rc=...)` keeps it and never re-ages a row behind its caller's back.
+    now: float | None = field(default=None, repr=False, compare=False)
     repo: str = field(init=False)  # the REPO column: the folder's name, a worktree's repo's
     worktree: bool = field(init=False)  # it runs in a claude worktree (the card's `worktree`)
+    age_s: int | None = field(init=False)  # seconds since it started (AGE); None when unknown
 
-    def __post_init__(self, now: float | None) -> None:
+    def __post_init__(self) -> None:
         cwd = self.session.cwd
         started = self.session.started_at_ms
         in_worktree = bool(cwd) and worktrees.claude_worktree_root(Path(cwd)) is not None
         object.__setattr__(self, "repo", worktrees.repo_label(cwd))
         object.__setattr__(self, "worktree", in_worktree)
-        if now is not None:
-            age = None if started is None else age_seconds(started, now)
-            object.__setattr__(self, "age_s", age)
+        age = None
+        if started is not None and self.now is not None:
+            age = age_seconds(started, self.now)
+        object.__setattr__(self, "age_s", age)
 
     def as_dict(self, *, raw: bool = True) -> dict[str, object]:
         """The row as JSON. `raw=False` leaves out Claude's own `status` and `state` words.
@@ -3033,7 +3034,10 @@ class Peek:
         return phone_link(self.raw)
 
     def as_dict(self) -> dict[str, object]:
-        """0.10's shape, kept for API compatibility: `result` is what `peek --json` and MCP give."""
+        """Deprecated: 0.10's shape, kept one release for API compatibility; use `result`.
+
+        `result` is what `ccs peek --json` and MCP give.
+        """
         return {
             "id": self.session.id,
             "name": self.session.name,

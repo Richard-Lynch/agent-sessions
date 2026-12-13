@@ -19,7 +19,9 @@ from agent_sessions.claude import screen, tmux, view
 from agent_sessions.config import config_path
 from agent_sessions.errors import CcError, SourceUnreadableError
 from tests.conftest import FakeClaude, screen_fixture
+from tests.test_cli import runner
 from tests.test_core_new import CONNECTED, LINK
+from tests.test_mcp import about, call, rows_of, same_row
 
 UUID = "00000000-0000-4000-8000-0000000000e1"
 NAME = tmux.session_name(UUID)
@@ -344,3 +346,19 @@ def test_a_socket_directory_that_is_not_yours_alone_is_refused(tmp_path: Path) -
     link.symlink_to(folder)
     with pytest.raises(SourceUnreadableError, match="not a plain directory"):
         tmux.Server(link / "agents").check_owner()
+
+
+def test_a_tmux_row_is_the_same_in_list_json_mcp_and_per_session_results(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    """Parity (issue #59) for a session on tmux: its BACKEND comes from the row everywhere."""
+    start(ctx, agents)
+    listed = rows_of(json.loads(runner.invoke(cli.app, ["list", "--json"]).output))
+    cli_row = next(r for r in listed if r["session_id"] == UUID)
+    mcp_row = next(r for r in rows_of(call("list_sessions")) if r["session_id"] == UUID)
+    same_row(cli_row, mcp_row)
+    assert (mcp_row["backend"], mcp_row["where"]) == ("tmux", "tmux")
+    rest, row = about(call("peek", session="t1"))
+    same_row(cli_row, row)
+    assert rest["backend"] == "tmux"
+    del fake_claude

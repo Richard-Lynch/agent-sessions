@@ -37,6 +37,8 @@ picker, `ccs list --json`, MCP `list_sessions` and every per-session MCP result.
 - The top-level `id`, `session_id`, `name`, `cwd`, `account` (with `[accounts]`) and `backend`
   of the per-session MCP results (and `peek`'s `state`) are now copies of `session.*`, kept for
   one release; read `session.*`. The top-level `backend` is now the listed one too.
+- `core.Peek.as_dict()` (0.10's peek shape, without the session row) is kept one release for
+  API compatibility; use `Peek.result(row, sources)`.
 
 ## [0.12.0] - 2026-12-13
 

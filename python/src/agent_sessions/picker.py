@@ -57,6 +57,8 @@ CARD_FIELDS = {
 }
 NAME_WIDTH = 28
 REPO_WIDTH = 22
+# The picker cuts these columns to a width ("…" marks the cut).
+WIDTHS = {"name": NAME_WIDTH, "repo": REPO_WIDTH}
 
 _RESET = "\x1b[0m"
 _DIM = "\x1b[2m"
@@ -200,37 +202,36 @@ def _fit(text: str, width: int) -> str:
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
-def _drawn(row: core.Row, key: str) -> tuple[str, str]:
+def _where_cell(row: core.Row) -> tuple[str, str]:
+    where = short_where(row.where)
+    if not row.session.live and row.managed and row.backend:  # where `resume` will start it
+        where = f"→{row.backend}"
+    dim = where in {"bg", "tmux"} or where.startswith("→")
+    shown = f"{_DIM}{where}{_RESET}" if dim else where
+    if row.rc == "down":  # Remote Control is down: the phone cannot reach it
+        where, shown = f"{where} rc✗".lstrip(), f"{shown} {_RED}rc✗{_RESET}".lstrip()
+    return where, shown
+
+
+def _drawn(row: core.Row, column: core.Column) -> tuple[str, str]:
     """(plain text, how it is drawn) for one picker column: the row's field, formatted."""
-    s = row.session
-    if key == "name":
-        name = _fit(s.name or "(unnamed)", NAME_WIDTH)
-        return name, f"{_BOLD}{name}{_RESET}"
-    if key == "state":
-        _, word, _ = _STATES[s.state]
-        return f"x {word}", short_state(s.state)
-    if key == "repo":
-        repo = _fit(row.repo, REPO_WIDTH)
-        return repo, repo
-    if key == "where":
-        where = short_where(row.where)
-        if not s.live and row.managed and row.backend:  # where `resume` will start it
-            where = f"→{row.backend}"
-        dim = where in {"bg", "tmux"} or where.startswith("→")
-        shown = f"{_DIM}{where}{_RESET}" if dim else where
-        if row.rc == "down":  # Remote Control is down: the phone cannot reach it
-            where, shown = f"{where} rc✗".lstrip(), f"{shown} {_RED}rc✗{_RESET}".lstrip()
-        return where, shown
-    if key == "age_s":
-        age = core.format_age(row.age_s)
-        return age, f"{_DIM}{age}{_RESET}"
-    text = next(column.text(row) for column in core.COLUMNS if column.key == key)
-    return text, text
+    if column.key == "state":
+        _, word, _ = _STATES[row.session.state]
+        return f"x {word}", short_state(row.session.state)
+    if column.key == "where":
+        return _where_cell(row)
+    text = column.text(row)
+    plain = _fit(text, WIDTHS.get(column.key, len(text)))
+    if column.key == "name":
+        return plain, f"{_BOLD}{plain}{_RESET}"
+    if column.key == "age_s":
+        return plain, f"{_DIM}{plain}{_RESET}"
+    return plain, plain
 
 
 def _cells(row: core.Row, *, account: bool) -> list[tuple[str, str]]:
     """(plain text, how it is drawn) per column, so widths come from the plain text."""
-    return [_drawn(row, column.key) for column in core.columns(PICKER_KEYS, account=account)]
+    return [_drawn(row, column) for column in core.columns(PICKER_KEYS, account=account)]
 
 
 def card(row: core.Row, action: str | None = None) -> list[str]:
