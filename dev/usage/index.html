@@ -1020,12 +1020,12 @@ pane (press it again for the session); the header keeps only <code>enter attach 
 </tr>
 <tr>
 <td>alt-y</td>
-<td>copy the phone link (else the id) with pbcopy, wl-copy or xclip</td>
+<td>copy the phone link (else the id) with pbcopy, wl-copy or xclip, and say what was copied</td>
 <td>back in the picker</td>
 </tr>
 <tr>
 <td>ctrl-o</td>
-<td>open the folder (<code>open</code>, or <code>xdg-open</code>)</td>
+<td>open the folder (<code>open</code>, or <code>xdg-open</code>), and say which</td>
 <td>back in the picker</td>
 </tr>
 <tr>
@@ -1070,6 +1070,8 @@ pane (press it again for the session); the header keeps only <code>enter attach 
 </tr>
 </tbody>
 </table>
+<p>After a reload the cursor stays on the session it was on, even when rows above it came or went
+(fzf 0.71+, which can track a row by its session; an older fzf keeps the row number instead).</p>
 <p>The issue that asked for these suggested ctrl-h, ctrl-p, ctrl-e, ctrl-f, ctrl-a, ctrl-n, ctrl-y
 and ctrl-k; those are fzf's own (backspace, moving, editing the query), so the nearest free keys
 are used instead. Rebind any verb in <code>[picker] keys</code> (below), or unbind it with <code>""</code>. When a
