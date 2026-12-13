@@ -155,6 +155,32 @@ def test_repo_label_is_the_repo_for_a_claude_worktree() -> None:
     assert worktrees.repo_label("") == "?"
 
 
+def test_a_separate_git_dir_still_finds_the_checkout(tmp_path: Path) -> None:
+    work = tmp_path / "sep"
+    work.mkdir()
+    run_git("init", "-q", "--separate-git-dir", str(tmp_path / "sep.git"), str(work))
+    run_git(
+        "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+        "--allow-empty", "-m", "init",
+    )  # fmt: skip
+    linked = tmp_path / "sep-linked"
+    run_git("-C", str(work), "worktree", "add", "-q", "-b", "l", str(linked))
+    assert worktrees.main_root(work) == work.resolve()
+    # From the linked one nothing records where the main checkout is: its own top, not the git dir.
+    assert worktrees.main_root(linked) == linked.resolve()
+    assert trust.trust_key(linked) == linked.resolve()
+
+
+def test_from_a_linked_checkout_the_worktree_goes_there_past_the_main_ones(
+    repo: Path, tmp_path: Path
+) -> None:
+    linked = tmp_path / "linked"
+    run_git("-C", str(repo), "worktree", "add", "-q", "-b", "side", str(linked))
+    (repo / ".claude" / "worktrees" / "t1").mkdir(parents=True)  # taken in the main checkout
+    plan = worktrees.plan(linked, worktrees.AUTO, "t1")
+    assert (plan.name, plan.path) == ("t1-2", linked.resolve() / ".claude" / "worktrees" / "t1-2")
+
+
 def test_a_linked_worktree_is_trusted_through_its_main_checkout(repo: Path) -> None:
     inside = add_worktree(repo, "w")
     assert trust.trust_key(inside) == repo

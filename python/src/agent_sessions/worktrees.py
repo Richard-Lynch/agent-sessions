@@ -36,14 +36,27 @@ def git(path: Path, *args: str) -> str | None:
 
 
 def main_root(path: Path) -> Path | None:
-    """The main checkout of the repo `path` is in (from a linked worktree too); None outside."""
-    common = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if common is None:
+    """The main checkout of the repo `path` is in (from a linked worktree too); None outside.
+
+    Git lists the main worktree first, whatever the layout (a submodule too). A bare repo has no
+    main checkout, and a `--separate-git-dir` one seen from a linked worktree lists the git dir
+    (nothing records the checkout): then it is the checkout `path` is in.
+    """
+    listing = git(path, "worktree", "list", "--porcelain")
+    if listing is None:
         return None
-    common_dir = Path(common)
-    if common_dir.name == ".git":
-        return common_dir.parent.resolve()
-    top = git(path, "rev-parse", "--show-toplevel")  # a bare repo's worktree, say
+    main = listing.split("\n\n", 1)[0].splitlines()
+    if main and main[0].startswith("worktree ") and "bare" not in main:
+        found = Path(main[0].removeprefix("worktree ")).resolve()
+        common = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if not common or found != Path(common).resolve():
+            return found
+    return checkout_root(path)
+
+
+def checkout_root(path: Path) -> Path | None:
+    """The top of the checkout `path` is in (a linked worktree's own); None outside a repo."""
+    top = git(path, "rev-parse", "--show-toplevel")
     return Path(top).resolve() if top else None
 
 
@@ -74,20 +87,22 @@ def safe_name(name: str) -> str:
     return safe or "session"
 
 
-def _taken(root: Path, name: str) -> bool:
-    if (root.joinpath(*WORKTREES) / name).exists():
+def _taken(roots: tuple[Path, ...], name: str) -> bool:
+    if any((root.joinpath(*WORKTREES) / name).exists() for root in roots):
         return True
-    return (
-        git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{BRANCH_PREFIX}{name}")
-        is not None
-    )
+    branch = f"refs/heads/{BRANCH_PREFIX}{name}"  # branches are shared by every checkout
+    return git(roots[0], "rev-parse", "--verify", "--quiet", branch) is not None
 
 
-def auto_name(root: Path, session_name: str) -> str:
-    """The session's name made safe, with `-2`, `-3`… past a worktree or branch already there."""
+def auto_name(root: Path, session_name: str, *others: Path) -> str:
+    """The session's name made safe, with `-2`, `-3`… past a worktree or branch already there.
+
+    `root` is the checkout claude creates the worktree in; `others` are also checked (the main
+    checkout, when launching from a linked one).
+    """
     base = safe_name(session_name)
     name, n = base, 2
-    while _taken(root, name):
+    while _taken((root, *others), name):
         name, n = f"{base}-{n}", n + 1
     return name
 
@@ -108,16 +123,18 @@ def plan(work_dir: Path, wanted: str, session_name: str) -> Plan:
     """
     if wanted == NEVER:
         return Plan("", None, 'off (--no-worktree or [new] worktree = "never")')
-    root = main_root(work_dir)
+    # Claude creates the worktree in the checkout it is launched from (a linked one's own top).
+    top = checkout_root(work_dir)
     if wanted != AUTO:
-        path = root.joinpath(*WORKTREES, wanted) if root else None
+        path = top.joinpath(*WORKTREES, wanted) if top else None
         return Plan(wanted, path, "named with -w")
-    if root is None:
+    if top is None:
         return Plan("", None, "none: not in a git repository")
     if claude_worktree_root(work_dir.resolve()) is not None:
         return Plan("", None, "none: already in a worktree under .claude/worktrees/")
-    name = auto_name(root, session_name)
-    return Plan(name, root.joinpath(*WORKTREES, name), "auto: the folder is in a git repository")
+    main = main_root(work_dir)
+    name = auto_name(top, session_name, *((main,) if main and main != top else ()))
+    return Plan(name, top.joinpath(*WORKTREES, name), "auto: the folder is in a git repository")
 
 
 @dataclass(frozen=True)
