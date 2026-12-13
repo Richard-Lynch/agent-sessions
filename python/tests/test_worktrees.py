@@ -350,33 +350,29 @@ def test_picker_card_shows_the_worktree_and_the_row_the_repo() -> None:
 
 @pytest.mark.live
 def test_real_claude_opens_a_worktree_of_a_trusted_repo(tmp_path: Path) -> None:
-    """`claude --bg --worktree` in a repo trusted (only) at its root starts, inside the worktree.
+    """`ccs new` in a repo trusted only at its root starts, on the real claude, inside a worktree.
 
-    Needs a logged-in Claude: CCS_LIVE_CLAUDE (the binary) and CCS_LIVE_CONFIG_DIR (its config
-    dir). It records trust for a scratch repo in that config's `.claude.json` and removes it after.
+    Needs the installed `ccs` and a logged-in account: CCS_LIVE_CCS (the `ccs` to run) and
+    CCS_LIVE_ACCOUNT (an `[accounts]` name in the real config). The launch goes through ccs, never
+    a hand-set CLAUDE_CONFIG_DIR. Trust for the scratch repo is recorded in that account's
+    `.claude.json` (not in trusted-dirs) and removed afterwards.
     """
-    env = require_env("CCS_LIVE_CLAUDE", "CCS_LIVE_CONFIG_DIR")
-    config_dir = Path(env["CCS_LIVE_CONFIG_DIR"])
+    env = require_env("CCS_LIVE_CCS", "CCS_LIVE_ACCOUNT")
+    ccs, name = env["CCS_LIVE_CCS"], env["CCS_LIVE_ACCOUNT"]
+    ctx = core.Context.load()
+    paths = ctx.paths_for(ctx.account(name))
     repo = make_repo(tmp_path / "live-repo")
-
-    class LivePaths:
-        claude_json = config_dir / ".claude.json"
-
-    trust.grant(trust.trust_key(repo), LivePaths)  # pyrefly: ignore[bad-argument-type] only claude_json is read
-    claude = [env["CCS_LIVE_CLAUDE"]]
-    child_env = {"PATH": f"{Path(GIT).parent}:/usr/bin:/bin", "HOME": str(Path.home())}
-    child_env["CLAUDE_CONFIG_DIR"] = str(config_dir)
+    trust.grant(trust.trust_key(repo), paths)  # the repo only: claude must accept the worktree
     try:
         done = subprocess.run(
-            [*claude, "--bg", "--worktree", "live", "--name", "ccs-live-worktree"],
-            cwd=repo, env=child_env, capture_output=True, text=True, timeout=120, check=False,
+            [ccs, "new", str(repo), "-d", "--no-trust", "--account", name, "-n", "ccs-live-wt"],
+            capture_output=True, text=True, timeout=180, check=False,
         )  # fmt: skip
         assert done.returncode == 0, done.stdout + done.stderr
-        assert (repo / ".claude" / "worktrees" / "live").is_dir()
-        short = done.stdout.split("·")[1].strip()
-        subprocess.run([*claude, "stop", short], env=child_env, timeout=60, check=False)
+        assert (repo / ".claude" / "worktrees" / "ccs-live-wt").is_dir()
+        subprocess.run([ccs, "stop", "ccs-live-wt"], timeout=60, check=False)
     finally:
-        data = json.loads(LivePaths.claude_json.read_text(encoding="utf-8"))
+        data = json.loads(paths.claude_json.read_text(encoding="utf-8"))
         for key in [k for k in data.get("projects", {}) if k.startswith(str(repo))]:
             del data["projects"][key]
-        LivePaths.claude_json.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        paths.claude_json.write_text(json.dumps(data, indent=2), encoding="utf-8")
