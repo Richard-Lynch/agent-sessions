@@ -4,7 +4,7 @@ Everything `ccs` does, grouped by task. `ccs --help` and `ccs COMMAND --help` ar
 this page explains how the pieces fit. A SESSION argument is a session's name or id. Shell
 completion offers the ones the command can act on (live ones for `attach`, stopped ones for
 `resume`), each with its state, account, repo and age; account, pool and keepalive arguments
-complete too. Leave SESSION out on a terminal with fzf and a picker opens for it: `ccs peek`,
+complete too, and `ccs new DIR` completes the folders under `[new] code_dir`. Leave SESSION out on a terminal with fzf and a picker opens for it: `ccs peek`,
 `ccs attach`, `ccs stop`, `ccs send`, `ccs heal`, `ccs restart` and `ccs resume` all do this.
 
 ## How it works

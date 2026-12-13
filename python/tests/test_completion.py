@@ -4,8 +4,9 @@ from pathlib import Path
 from typing import Never
 
 import pytest
+from typer.testing import CliRunner
 
-from agent_sessions import core
+from agent_sessions import cli, core
 from agent_sessions.config import Config, parse_config
 from agent_sessions.errors import ConfigError
 from tests.conftest import FakeClaude, fixture_json
@@ -165,3 +166,64 @@ permission = "auto"
     assert core.keepalive_candidates("cc", load=lambda: config_of(entries)) == [
         ("cc-launcher", "keepalive launcher · ~/code")
     ]
+
+
+@pytest.fixture
+def code_dir(home: Path) -> Path:
+    """`[new] code_dir = "~/code"` holding two repos, a hidden folder and a plain file."""
+    config = home / ".config" / "cc" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text('[new]\ncode_dir = "~/code"\n')
+    code = home / "code"
+    for name in ("alpha", "beta", ".cache"):
+        (code / name).mkdir(parents=True)
+    (code / "notes.txt").write_text("")
+    return code
+
+
+def test_dir_candidates_offer_folders_under_code_dir(code_dir: Path) -> None:
+    assert core.dir_candidates("") == [("alpha", "~/code/alpha"), ("beta", "~/code/beta")]
+    assert core.dir_candidates("a") == [("alpha", "~/code/alpha")]
+    assert code_dir.exists()
+
+
+def test_dir_candidates_leave_paths_and_misses_to_the_shell(code_dir: Path) -> None:
+    for word in ("./", ".", "~/co", "alpha/", "/usr", "zzz", "notes"):
+        assert core.dir_candidates(word) == [], word
+    (code_dir.parent / ".config" / "cc" / "config.toml").write_text("[new\n")  # not valid TOML
+    assert core.dir_candidates("a") == []
+
+
+def test_dir_candidates_skip_a_name_that_exists_here(
+    code_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    here = tmp_path / "here"
+    (here / "alpha").mkdir(parents=True)
+    monkeypatch.chdir(here)
+    assert core.dir_candidates("") == [("beta", "~/code/beta")]  # `new alpha` means ./alpha
+    assert code_dir.exists()
+
+
+def test_dir_candidates_without_code_dir(home: Path) -> None:
+    config = home / ".config" / "cc" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text('[new]\ncode_dir = "~/missing"\n')
+    assert core.dir_candidates("") == []
+
+
+def zsh_complete(words: str, monkeypatch: pytest.MonkeyPatch) -> str:
+    """What `ccs` prints for zsh when TAB is pressed after `words`."""
+    monkeypatch.setenv("_CCS_COMPLETE", "complete_zsh")
+    monkeypatch.setenv("_TYPER_COMPLETE_ARGS", words)
+    return CliRunner().invoke(cli.app, [], prog_name="ccs").output
+
+
+def test_new_dir_completes_code_dir_names_then_paths(
+    code_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert code_dir.exists()
+    found = zsh_complete("ccs new a", monkeypatch)
+    assert '"alpha"' in found
+    assert "beta" not in found
+    assert zsh_complete("ccs new ./", monkeypatch).strip() == "_files"
+    assert zsh_complete("ccs new zzz", monkeypatch).strip() == "_files"

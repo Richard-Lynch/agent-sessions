@@ -217,6 +217,10 @@ def _complete_keepalive(incomplete: str) -> list[tuple[str, str]]:
     return core.keepalive_candidates(incomplete)
 
 
+def _complete_dir(incomplete: str) -> list[tuple[str, str]]:
+    return core.dir_candidates(incomplete)
+
+
 SessionRef = Annotated[
     str, typer.Argument(help="A session's name or id.", autocompletion=_complete_live)
 ]
@@ -292,7 +296,9 @@ def new(  # ruff: ignore[too-many-arguments] one keyword per flag, packed into a
     dir_word: Annotated[
         str | None,
         typer.Argument(
-            metavar="[DIR]", help="A path, a name under [new] code_dir, owner/repo or a git URL."
+            metavar="[DIR]",
+            help="A path, a name under [new] code_dir, owner/repo or a git URL.",
+            autocompletion=_complete_dir,
         ),
     ] = None,
     prompt: Annotated[str | None, typer.Argument(metavar="[PROMPT]", help="First message.")] = None,
