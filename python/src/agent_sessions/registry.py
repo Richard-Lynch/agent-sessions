@@ -51,10 +51,10 @@ class Registry:
     # one's, so a stopped job's short id still names the conversation (issue #13 §5 REF).
     aliases: dict[str, str] = field(default_factory=dict)
     bg_ids: dict[str, str] = field(default_factory=dict)  # kept ref → its conversation's job id
+    managed: frozenset[str] = frozenset()  # the uuids sessions.json records (issue #13 §1)
     # A live background session's ref → its attach clients (none: absent); None when they could
     # not be read, which must never look like "nobody attached".
     attached: dict[str, tuple[Client, ...]] | None = field(default_factory=dict)
-    managed: frozenset[str] = frozenset()  # the uuids sessions.json records (issue #13 §1)
 
     @property
     def unreadable(self) -> dict[str, str]:
