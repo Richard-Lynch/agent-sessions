@@ -372,7 +372,7 @@ def test_picker_account_rows_order_indent_and_position(
         )
     duplicate = replace(rows[0], session=replace(rows[0].session, account="b"), managed=False)
     listing = replace(base, rows=(rows[1], duplicate, *rows[2:], rows[0]))
-    ordered, cells = picker._crew_cells(listing, account=True, now=0)
+    ordered, cells = picker._crew_cells(listing, account=True)
     assert len(ordered) == 9
     assert ordered[:2] == rows[:2]
     assert duplicate in ordered

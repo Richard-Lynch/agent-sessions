@@ -20,7 +20,7 @@ screen. `ccs` drives exactly those commands, and adds:
 - **keepalive** sessions that a supervisor keeps running and reachable from your phone;
 - an MCP server so a Claude session can do the same through typed tools.
 
-A session runs on one of two **backends**. **tmux** (the default since 0.15) is cc's own tmux
+A session runs on one of two **backends**. **tmux** (the default since 0.16) is cc's own tmux
 server (`tmux -L agents`), with one tmux
 session per conversation (`agents-<first 12 hex of its id>`) whose pane runs claude itself; you get
 your own tmux.conf, scrollback and splits there. **bg** is Claude Code's own background
@@ -189,6 +189,13 @@ it). **BACKEND** is where a live session runs (`bg` for Claude Code's background
 one running outside cc), and where `resume` starts a stopped one cc manages (`bg`). **WHERE** is `background` for a background session, or where an interactive one runs, found
 by process ancestry: `VS Code (external)`, `iTerm (external)`, `tmux:<server> (legacy)` or
 `Unknown (external)`. Stopped sessions started more than `[list] show_stopped_days` days ago are left out.
+
+`ccs list --json` gives each session as one row with a field for every column the table and the
+picker show: `name`, `state`, `rc`, `backend`, `where`, `repo` (the REPO column), `worktree`
+(true in a claude worktree), `age_s` (AGE in seconds; `null` when unknown), `ref` (the ID
+column), `last`, `cwd`, `managed`, `bg_id` (and `account` with `[accounts]`), plus Claude's
+own `status` and `raw_state` words. MCP's `list_sessions` gives exactly the same rows without
+those two raw words, and every per-session MCP tool returns its session's row as `session`.
 
 In the picker, **enter** attaches (or resumes a stopped session), and every other session verb
 has a key, so most session work happens without leaving it. **?** shows them all in the preview
@@ -483,7 +490,13 @@ with permission mode `settings` or in auto mode needs allow rules for them, for 
 in the `permissions.allow` list of `~/.claude/settings.json`.
 
 Each tool is a thin layer over the same function the CLI calls. A refusal reaches the agent as a
-tool error with its reason.
+tool error with its reason. Every tool that acts on one session (`stop_session`, `peek`,
+`send_message`, `heal_session`, `resume_session`, `new_session`, `move_session`) returns
+that session's `list_sessions` row, read after the action, as `session`; `peek` adds the
+`phone_link` (or
+`null`), and `sources` lists any source the re-read could not read (`{}` when all answered).
+Their top-level `id`, `session_id`, `name`, `cwd`, `account` and `backend` are deprecated
+copies of `session.*`.
 
 | Tool                     | Does                                                                                                                 | Guard                                                                                                                        |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |

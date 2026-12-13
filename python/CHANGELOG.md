@@ -6,7 +6,7 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
-## [0.15.0] - 2026-12-13
+## [0.16.0] - 2026-12-13
 
 tmux by default (#13, PR 4 of 4).
 
@@ -30,6 +30,40 @@ tmux by default (#13, PR 4 of 4).
 
 - `tests/test_live_tmux.py`: tmux → bg → tmux → bg round trips with the real claude and tmux
   (`make test-live` with `CCS_LIVE_ACCOUNT` and `CCS_LIVE_DIR`; it skips where they are missing).
+
+## [0.15.0] - 2026-12-13
+
+MCP parity by construction (#59): one row model and one serializer feed the `ccs list` table, the
+picker, `ccs list --json`, MCP `list_sessions` and every per-session MCP result.
+
+### Added
+
+- `ccs list --json` and MCP `list_sessions` rows gain `ref` (the ID column), `repo` (the REPO
+  column, worktree-aware), `worktree` (the card's worktree/folder line) and `age_s` (AGE, in
+  seconds). Every column and card line is now a field.
+- `stop_session`, `send_message`, `heal_session`, `resume_session`, `new_session` and `peek`
+  return the session's `list_sessions` row, read after the action, as `session`, and that
+  re-read's unreadable `sources` (`{}` when every source answered). `peek` adds `phone_link` (or
+  null). `ccs peek --json` gives the same shape.
+
+### Changed
+
+- `core.COLUMNS` is the one column spec: the table's and the picker's headers and cells come from
+  it, reading `Row` fields only. The table and the picker look the same as in 0.14.
+
+### Fixed
+
+- A per-session MCP result's `backend` no longer disagrees with `ccs list`: it was guessed from
+  the session's kind (`bg` for any background session), where `ccs list` shows where `resume`
+  starts a stopped managed one (`tmux`, say).
+
+### Deprecated
+
+- The top-level `id`, `session_id`, `name`, `cwd`, `account` (with `[accounts]`) and `backend`
+  of the per-session MCP results (and `peek`'s `state`) are now copies of `session.*`, kept for
+  one release; read `session.*`. The top-level `backend` is now the listed one too.
+- `core.Peek.as_dict()` (0.10's peek shape, without the session row) is kept one release for
+  API compatibility; use `Peek.result(row, sources)`.
 
 ## [0.14.0] - 2026-12-13
 

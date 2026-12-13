@@ -1051,11 +1051,13 @@ def peek_command(
     """The session's screen without attaching: `claude logs`, rendered."""
     session = _pick_session(session, "show its screen")
     with _reporting():
-        result = core.peek(core.Context.load(), session, lines=lines)
+        ctx = core.Context.load()
+        result = core.peek(ctx, session, lines=lines)
+        read = core.session_row(ctx, result.session) if as_json and not raw else None
     if raw:
         sys.stdout.write(result.raw)
-    elif as_json:
-        typer.echo(json.dumps(result.as_dict(), indent=2))
+    elif read is not None:
+        typer.echo(json.dumps(result.result(*read), indent=2))
     else:
         typer.echo("\n".join(result.rows))
 

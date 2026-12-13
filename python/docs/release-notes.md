@@ -3,7 +3,7 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
-## 0.15.0 (2026-12-13)
+## 0.16.0 (2026-12-13)
 
 **tmux is now the default.** `ccs` and `ccs new` start your sessions in ccs's own tmux server:
 your tmux.conf and scrollback, prefix+d or Ctrl+Z back to the agents view, and Remote Control on
@@ -11,6 +11,16 @@ your phone as before. Want the old way? `ccs new --bg`, or `[new] backend = "bg"
 `config.toml`. Sessions you start from the phone and the launcher stay in the background, and
 `ccs bg NAME` / `ccs tmux NAME` move any session between the two. Also fixed: resuming a session
 in a folder trusted through its parent no longer says the folder isn't trusted.
+
+## 0.15.0 (2026-12-13)
+
+**Agents see what you see.** Everything the `ccs list` table and the picker show is now available
+over MCP, and stays that way: the table, the picker, `ccs list --json` and every MCP tool read one
+shared row per session. `ccs list --json` and `list_sessions` gain the repo, whether the session
+runs in a worktree, its age in seconds and its id as you type it. Tools that act on one session
+(stop, send, heal, resume, new, peek) now return that session's full row, and `peek` also returns
+the phone link. A stopped session's backend in those results now matches `ccs list`. The table
+and the picker look exactly as before.
 
 ## 0.14.0 (2026-12-13)
 
