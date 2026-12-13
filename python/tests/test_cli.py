@@ -59,8 +59,8 @@ def fast_resume(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         core,
         "resume_session",
-        lambda ctx, ref, *, detach, fork=None, trust=False, pacing=pacing: original(
-            ctx, ref, detach=detach, fork=fork, trust=trust, pacing=pacing
+        lambda ctx, ref, *, detach, fork=None, trust=False, pacing=pacing, **more: original(
+            ctx, ref, detach=detach, fork=fork, trust=trust, pacing=pacing, **more
         ),
     )
 

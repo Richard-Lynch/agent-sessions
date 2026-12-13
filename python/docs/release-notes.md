@@ -3,6 +3,13 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.12.0 (2026-12-13)
+
+**Move a session between tmux and the background.** `ccs tmux NAME` moves a running session into
+ccs's tmux server and `ccs bg NAME` moves it back: the same conversation, name, folder and
+account, with Remote Control reconnecting. alt-m does it from the picker. A stopped tmux session
+in a folder trusted through its parent now resumes too.
+
 ## 0.11.0 (2026-12-13)
 
 **Sessions in tmux, if you want them.** `ccs new --tmux` starts a session in ccs's own tmux

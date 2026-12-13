@@ -6,6 +6,30 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.12.0] - 2026-12-13
+
+`move` between backends (#13, PR 3 of 4). The default stays bg.
+
+### Added
+
+- `ccs move SESSION --to tmux|bg` (and `ccs tmux SESSION`, `ccs bg SESSION`): stop a session cc
+  manages where it runs and resume the same conversation on the other backend, keeping its id,
+  name, folder, launch options and account. Under the conversation's lock; refused for keepalive
+  and unmanaged sessions, and mid-turn or attached unless `--force`. The start's checks (identity,
+  trust, tmux answering) run before the stop, so a refusal leaves it running; a stop that fails
+  puts the recorded backend back; an interrupted move leaves it stopped and resuming on the new
+  backend, which `ccs resume` finishes.
+- `ccs resume --tmux|--bg`: start a stopped managed session on that backend from now on.
+- MCP `move_session(session, to)`, and the picker's **alt-m** (asks first).
+
+### Fixed
+
+- A tmux launch writes the folder's trust explicitly before claude starts: an interactive claude
+  recorded its own untrusted entry for a folder trusted through its parent, and the next resume
+  was refused (found validating 0.11.0).
+- `new`, `resume`, `stop` and `send` print a tmux session's conversation id instead of an empty
+  `()`.
+
 ## [0.11.0] - 2026-12-13
 
 The tmux backend, opt in (#13, PR 2 of 4). The default stays bg.

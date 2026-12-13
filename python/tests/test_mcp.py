@@ -72,6 +72,7 @@ def test_tool_list_is_the_agent_facing_set() -> None:
         "heal_session",
         "keepalive_status",
         "list_sessions",
+        "move_session",
         "new_session",
         "peek",
         "resume_session",

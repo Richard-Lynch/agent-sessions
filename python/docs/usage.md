@@ -59,6 +59,24 @@ What differs on tmux:
 - `ccs list` shows BACKEND `tmux` and WHERE `tmux`. A stopped tmux session stays listed (from
   `~/.local/state/cc/sessions.json`), resumable; its WHERE in the picker is `→tmux`.
 
+**Move a session between them** without losing anything:
+
+```bash
+ccs move SESSION --to tmux      # or `ccs tmux SESSION`; `ccs bg SESSION` goes back
+ccs resume SESSION --tmux       # a stopped session: resume it there, and from now on
+```
+
+A move stops the session where it runs and resumes the same conversation on the other backend:
+same id, name, folder, launch options and account, and Remote Control comes back. It is refused
+for a keepalive session (always bg), for a session cc does not manage (`ccs adopt` it first), and
+mid-turn or with a terminal attached unless `--force`. What the start needs (the account's login,
+the folder's trust, tmux answering) is checked before anything stops, so a refusal leaves the
+session running where it was. If ccs is interrupted mid-move the session is either still where it
+was, or stopped and recorded to resume on the new backend: `ccs resume SESSION` finishes it.
+Settings changed inside the session (`/model`, `/effort`) do not carry across a move; the launch
+options do. In the picker, **alt-m** moves the selected session to the other backend (it asks
+first); MCP has `move_session`.
+
 `[tmux] socket` (default `"agents"`) names the server; one server holds every account's sessions,
 each claude running as its own account.
 

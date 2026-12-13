@@ -66,7 +66,7 @@ _STATES: dict[State, tuple[str, str, str]] = {
 # Verbs that end the picker (fzf --expect): ccs starts a session, then attaches to it.
 EXIT_VERBS = ("fork", "adopt", "new")
 # Verbs run inside fzf that change the listing: it is reloaded after them.
-CHANGE_VERBS = ("stop", "restart", "heal", "send", "rename", "keep")
+CHANGE_VERBS = ("stop", "restart", "heal", "send", "rename", "keep", "move")
 # Verbs run inside fzf that only show something.
 SHOW_VERBS = ("peek", "copy", "open")
 # What a left-out session's picker binds: nothing that acts on a session.
@@ -86,6 +86,7 @@ DESCRIPTIONS = {
     "all": "show or hide stopped sessions",
     "reload": "reload the list",
     "keep": "keepalive on or off",
+    "move": "move to the other backend: tmux ↔ bg (asks first)",
     "help": "these keys",
     "preview": "hide or show the preview",
 }
