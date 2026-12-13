@@ -1126,10 +1126,15 @@ by process ancestry: <code>VS Code (external)</code>, <code>iTerm (external)</co
 (each <code>claude attach</code> client, by short id, full session uuid or name, including a claude run by
 node or bun) runs, placed the same way: <code>iterm</code>, <code>vscode</code>, <code>terminal</code>,
 <code>ghostty</code>, <code>wezterm</code>, <code>tmux:&lt;server&gt;</code>, or <code>?</code> when no rule places it, joined with <code>+</code> and each
-place once (<code>iterm+tmux:cc</code>). It is <code>-</code> when nobody is attached (always, for interactive and
-stopped sessions), and <code>?</code> when the clients cannot be read: that is reported as the
-<code>attach clients</code> source and <code>ccs list</code> exits 2. Finding them costs one <code>ps</code> per listing, and
-none when no background session is live. Stopped sessions started more than
+place once (<code>iterm+tmux:cc</code>). For a session on cc's tmux backend (<code>ccs new --tmux</code>) it says
+the same of each terminal attached to its tmux session on the agents server (<code>tmux attach</code>, or
+the picker's enter). It is <code>-</code> when nobody is attached (always, for other interactive sessions
+and stopped ones), and <code>?</code> when the clients cannot be read: that is reported as the
+<code>attach clients</code> (or <code>tmux clients</code>) source and <code>ccs list</code> exits 2. Finding them costs one <code>ps</code>
+per listing (none when no background session is live) and one <code>tmux list-clients</code> for the whole
+agents server (none when no tmux-backed session is live; no server running is nobody attached).
+<code>ccs send</code> to a tmux-backed session uses the same read: it refuses while a terminal is attached,
+or when the clients cannot be read, unless <code>--force</code>. Stopped sessions started more than
 <code>[list] show_stopped_days</code> days ago are left out.</p>
 <p><code>ccs list --json</code> gives each session as one row with a field for every column the table and the
 picker show: <code>name</code>, <code>state</code>, <code>rc</code>, <code>backend</code>, <code>where</code>, <code>repo</code> (the REPO column), <code>worktree</code>
