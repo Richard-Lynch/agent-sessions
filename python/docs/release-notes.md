@@ -3,7 +3,7 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
-## 0.6.0 (2026-12-13)
+## 0.7.0 (2026-12-13)
 
 **Trust every folder, if you want to.** Set `[trust] auto = true` in `config.toml` and ccs no
 longer refuses folders you have not approved: new, resumed and adopted sessions, keepalive
@@ -12,6 +12,14 @@ trusted repo's hooks and settings run without asking.
 
 **Trust a whole tree.** A `**` line in `~/.config/cc/trusted-dirs`, such as `~/code/**`, approves
 every folder and worktree below it.
+
+## 0.6.0 (2026-12-13)
+
+**A key for everything in the picker.** Restart, heal, send, rename, peek, fork, adopt, start a
+new session in the same folder, copy the phone link, open the folder, keepalive on/off, show
+stopped sessions or one account's: each has a key in `ccs list` and the agents view, so you rarely
+need to leave it. Press **?** to see them all. Stop and restart ask first, and ctrl-x now keeps
+you in the picker. Change any key in `[picker] keys`.
 
 ## 0.5.0 (2026-12-13)
 

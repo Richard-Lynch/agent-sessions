@@ -5,7 +5,7 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
-## [0.6.0] - 2026-12-13
+## [0.7.0] - 2026-12-13
 
 ### Added
 
@@ -22,6 +22,35 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [Sem
 
 - A `**` line already in trusted-dirs covers more than before: it used to match like `*` (one
   folder), and now matches any depth, so check existing `**` lines.
+
+## [0.6.0] - 2026-12-13
+
+### Added
+
+- A picker key for every session verb (#24), so most session work happens without leaving it:
+  ctrl-x stop and ctrl-r restart (each asks y/N first), alt-h heal, ctrl-s send, alt-e rename,
+  alt-k keepalive on/off, alt-p peek in `less`, alt-y copy the phone link (else the id), ctrl-o
+  open the folder, ctrl-alt-f fork, ctrl-alt-a adopt (asks first), alt-n new session in the same
+  folder, alt-a show or hide stopped sessions, alt-1… one account's sessions (alt-0 all; with two
+  or more accounts), and f5 reload. Fork, adopt and new end the picker and attach to the new
+  session, as enter does; the others run inside fzf (`ccs _key`) and the list reloads after any
+  that changes it (`ccs _lines`). The keys work in `ccs list` and in the agents view. A picker for
+  a SESSION left out binds only peek, copy, reload, help and the preview toggle.
+- `?` shows every key in the preview pane (again: the session). Without a preview, the header
+  lists every key.
+- `[picker] keys` rebinds a verb (`keys = { stop = "alt-s" }`) or unbinds it (`""`). An unknown
+  verb, a key bound twice, or one of the picker's own keys (enter, esc, alt-0…alt-9) is a config
+  error.
+
+### Changed
+
+- ctrl-x (stop) no longer ends the picker: it asks, stops, and reloads the list. Stopping a
+  keepalive session from the picker is refused with `ccs stop`'s message.
+- The issue's ctrl-h, ctrl-p, ctrl-e, ctrl-f, ctrl-a, ctrl-n, ctrl-y and ctrl-k are fzf's own
+  (backspace, moving, editing the query), so heal, peek, rename, fork, adopt, new, copy and
+  keepalive use the nearest free keys (alt-h, alt-p, alt-e, ctrl-alt-f, ctrl-alt-a, alt-n, alt-y,
+  alt-k).
+- The header reads `enter attach · ^X stop · ? keys` (ctrl-/ still toggles the preview).
 
 ## [0.5.0] - 2026-12-13
 

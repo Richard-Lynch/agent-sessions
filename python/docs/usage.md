@@ -102,8 +102,38 @@ it). **WHERE** is `background` for a background session, or where an interactive
 by process ancestry: `VS Code (external)`, `iTerm (external)`, `tmux:<server> (legacy)` or
 `Unknown (external)`. Stopped sessions started more than `[list] show_stopped_days` days ago are left out.
 
-In the picker, **enter** attaches (or resumes a stopped session), **ctrl-x** stops the selected
-session and **ctrl-/** hides or shows the preview. The rows are abbreviated (`● idle`, `◐ busy`,
+In the picker, **enter** attaches (or resumes a stopped session), and every other session verb
+has a key, so most session work happens without leaving it. **?** shows them all in the preview
+pane (press it again for the session); the header keeps only `enter attach · ^X stop · ? keys`.
+
+| Key           | Does                                                                                        | Then               |
+| ------------- | ------------------------------------------------------------------------------------------- | ------------------ |
+| enter         | attach (a stopped session: resume it, then attach)                                          | attached           |
+| ctrl-x        | stop, after a y/N (a keepalive session is refused, as `ccs stop` refuses it)                | the list, reloaded |
+| ctrl-r        | restart (`claude respawn`), after a y/N                                                     | the list, reloaded |
+| alt-h         | heal: reconnect Remote Control                                                              | the list, reloaded |
+| ctrl-s        | send a message (asked for in the terminal)                                                  | the list, reloaded |
+| alt-e         | rename (the new name is asked for)                                                          | the list, reloaded |
+| alt-k         | keepalive on or off, for a keepalive session                                                | the list, reloaded |
+| alt-p         | peek: the whole screen in `less`                                                            | back in the picker |
+| alt-y         | copy the phone link (else the id) with pbcopy, wl-copy or xclip                             | back in the picker |
+| ctrl-o        | open the folder (`open`, or `xdg-open`)                                                     | back in the picker |
+| ctrl-alt-f    | fork: a copy (`resume --fork`)                                                              | attached to it     |
+| ctrl-alt-a    | adopt a session running outside cc, after a y/N                                             | attached to it     |
+| alt-n         | a new session in the same folder                                                            | attached to it     |
+| alt-a         | show or hide stopped sessions (`--all`)                                                     | the list, reloaded |
+| alt-1, alt-2… | only the first, second… account's sessions; alt-0 every account (with two or more accounts) | the list, reloaded |
+| f5            | reload (the list goes stale in a picker left open)                                          | the list, reloaded |
+| ctrl-/        | hide or show the preview                                                                    |                    |
+| ?             | these keys, in the preview                                                                  |                    |
+
+The issue that asked for these suggested ctrl-h, ctrl-p, ctrl-e, ctrl-f, ctrl-a, ctrl-n, ctrl-y
+and ctrl-k; those are fzf's own (backspace, moving, editing the query), so the nearest free keys
+are used instead. Rebind any verb in `[picker] keys` (below), or unbind it with `""`. When a
+SESSION is left out of a command, its picker binds only alt-p, alt-y, f5, ctrl-/ and ?: enter
+does that command.
+
+The rows are abbreviated (`● idle`, `◐ busy`,
 `○ stop`; WHERE `bg`, `vscode`; `rc✗` when Remote Control is down). The preview shows a live
 background session's screen (as `ccs peek` renders it) and, for any other session, what it is and
 what enter would do. fzf runs with cc's own options and `[picker]` only: `FZF_DEFAULT_OPTS` and
@@ -125,8 +155,8 @@ ccs rename SESSION NEW
 **The agents view.** When ccs attached you (`ccs attach`, `ccs`, `ccs new`, `ccs resume`, or
 enter in the picker), Claude's **Ctrl+Z** detach doesn't drop you at the shell: it lands on ccs's
 own view of every session, with the cursor on the one you just left. There, **enter** attaches
-the selected session (resuming a stopped one), **ctrl-x** stops it, and **esc** goes back to the
-shell. The session you left keeps running, Remote Control included. ccs runs `claude attach` as a
+the selected session (resuming a stopped one), every picker key above works, and **esc** goes
+back to the shell. The session you left keeps running, Remote Control included. ccs runs `claude attach` as a
 child to make this work. With `[attach] view = false`, or without fzf, ccs hands the terminal to
 `claude attach` and Ctrl+Z returns to the shell, as before. Claude's own agents view (`←` in a
 session) is unchanged.
@@ -224,6 +254,10 @@ height = "90%"                # fzf --height
 preview = true                # the preview pane
 preview_window = "right,60%,border-left"   # fzf --preview-window, e.g. "down,50%"
 options = ""                  # more fzf options, shell-quoted; they come last, so they win
+keys = {}                     # rebind a verb, e.g. { stop = "alt-s", open = "" } ("" unbinds it);
+                              # verbs: stop restart heal peek send rename fork adopt new copy open
+                              # all reload keep help preview. An unknown verb, a key bound twice,
+                              # or enter, esc or alt-0…alt-9 (the picker's own) is a config error
 
 [attach]
 view = true                   # Ctrl+Z from a session ccs attached lands on the agents view
@@ -330,20 +364,20 @@ in the `permissions.allow` list of `~/.claude/settings.json`.
 Each tool is a thin layer over the same function the CLI calls. A refusal reaches the agent as a
 tool error with its reason.
 
-| Tool               | Does                                                                                                                 | Guard                                                                                                                     |
-| ------------------ | -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `list_sessions`    | Every session, with cc's normalised `state` and `rc` (`include_all` adds stopped ones).                              | Read-only. Claude's raw status words are left out: an idle session reads `blocked` in them.                               |
-| `new_session`      | Start a background session (directory, prompt, name, permission, model, agent, effort, worktree, create_dir, trust). | Never attaches. `trust` only when the user asked for a session there.                                                     |
-| `resume_session`   | Bring a stopped session back (`trust` optional).                                                                     | Bare and detached: same id, saved options, never a fork.                                                                  |
-| `stop_session`     | Stop a session.                                                                                                      | Only sessions cc started (`~/.local/state/cc/started.json`); never a keepalive session, so a launcher cannot stop itself. |
-| `peek`             | A session's screen and what the parser saw.                                                                          | Read-only.                                                                                                                |
-| `send_message`     | Deliver text through the send gate.                                                                                  | No override: never a keepalive session, never one with a terminal attached, never a non-empty input box, no waiting.      |
-| `heal_session`     | Reconnect Remote Control.                                                                                            | Healed only on a fresh heartbeat.                                                                                         |
-| `keepalive_status` | Each `[[keepalive]]` entry's key, name, binding and paused flag.                                                     | Read-only.                                                                                                                |
-| `version`          | The installed version.                                                                                               | Read-only.                                                                                                                |
-| `accounts_status`  | Each account's login state, fingerprint check, live sessions and problems, and the default override.                 | Read-only. No email, org or credential.                                                                                   |
-| `set_default_override`| Send new sessions to an account or pool (`for_minutes` or `until`; neither: until cleared).                          | Validated like `ccs account use`; recorded as set from MCP. Never moves a running session.                                |
-| `clear_default_override`| Remove the default override.                                                                                         |                                                                                                                           |
+| Tool                     | Does                                                                                                                 | Guard                                                                                                                     |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `list_sessions`          | Every session, with cc's normalised `state` and `rc` (`include_all` adds stopped ones).                              | Read-only. Claude's raw status words are left out: an idle session reads `blocked` in them.                               |
+| `new_session`            | Start a background session (directory, prompt, name, permission, model, agent, effort, worktree, create_dir, trust). | Never attaches. `trust` only when the user asked for a session there.                                                     |
+| `resume_session`         | Bring a stopped session back (`trust` optional).                                                                     | Bare and detached: same id, saved options, never a fork.                                                                  |
+| `stop_session`           | Stop a session.                                                                                                      | Only sessions cc started (`~/.local/state/cc/started.json`); never a keepalive session, so a launcher cannot stop itself. |
+| `peek`                   | A session's screen and what the parser saw.                                                                          | Read-only.                                                                                                                |
+| `send_message`           | Deliver text through the send gate.                                                                                  | No override: never a keepalive session, never one with a terminal attached, never a non-empty input box, no waiting.      |
+| `heal_session`           | Reconnect Remote Control.                                                                                            | Healed only on a fresh heartbeat.                                                                                         |
+| `keepalive_status`       | Each `[[keepalive]]` entry's key, name, binding and paused flag.                                                     | Read-only.                                                                                                                |
+| `version`                | The installed version.                                                                                               | Read-only.                                                                                                                |
+| `accounts_status`        | Each account's login state, fingerprint check, live sessions and problems, and the default override.                 | Read-only. No email, org or credential.                                                                                   |
+| `set_default_override`   | Send new sessions to an account or pool (`for_minutes` or `until`; neither: until cleared).                          | Validated like `ccs account use`; recorded as set from MCP. Never moves a running session.                                |
+| `clear_default_override` | Remove the default override.                                                                                         |                                                                                                                           |
 
 Attaching, the picker, `claude` passthrough, and the CLI-only overrides (`--force`, `--wait-idle`,
 `--fork`, `rename`, `restart`, `keep`, `adopt`) are deliberately not tools.

@@ -13,7 +13,7 @@ refused. Only their structure is checked here; `agent_sessions.accounts` does ev
 import re
 import shlex
 import tomllib
-from dataclasses import MISSING, dataclass, field, fields
+from dataclasses import MISSING, dataclass, field, fields, replace
 from pathlib import Path
 from typing import get_type_hints
 
@@ -40,6 +40,30 @@ SHAREABLE = (
 )
 ACCOUNT_NAME = re.compile(r"\A[a-z0-9][a-z0-9_-]*\Z")
 RESERVED_NAMES = frozenset({"default", "share"})  # keys of [accounts] itself
+# The picker's verbs and their keys (`[picker] keys` rebinds them; "" unbinds one). Where the
+# issue's key is fzf's own (ctrl-p moves up, ctrl-h deletes), the nearest free one is used.
+PICKER_KEYS = {
+    "stop": "ctrl-x",
+    "restart": "ctrl-r",
+    "heal": "alt-h",
+    "peek": "alt-p",
+    "send": "ctrl-s",
+    "rename": "alt-e",
+    "fork": "ctrl-alt-f",
+    "adopt": "ctrl-alt-a",
+    "new": "alt-n",
+    "copy": "alt-y",
+    "open": "ctrl-o",
+    "all": "alt-a",
+    "reload": "f5",
+    "keep": "alt-k",
+    "help": "?",
+    "preview": "ctrl-/",
+}
+# Keys the picker keeps for itself: enter picks, esc leaves, alt-0…alt-9 choose an account.
+RESERVED_KEYS = frozenset({"enter", "esc", *(f"alt-{n}" for n in range(10))})
+# A key fzf can bind, and nothing that would break `--bind=KEY:ACTION`.
+PICKER_KEY = re.compile(r"\A[^\s,:()+]+\Z")
 
 
 @dataclass(frozen=True)
@@ -70,6 +94,11 @@ class PickerConfig:
     preview: bool = True
     preview_window: str = "right,60%,border-left"  # fzf --preview-window
     options: str = ""  # more fzf options, shell-quoted, after cc's own (so they win)
+    keys: tuple[tuple[str, str], ...] = ()  # (verb, key) rebindings over PICKER_KEYS
+
+    def key_map(self) -> dict[str, str]:
+        """Every verb's key, `keys` over the defaults; an unbound verb maps to ""."""
+        return {**PICKER_KEYS, **dict(self.keys)}
 
 
 @dataclass(frozen=True)
@@ -431,6 +460,32 @@ def _check_keepalive_accounts(entries: tuple[Keepalive, ...], accounts: Accounts
             raise ConfigError(msg)
 
 
+def _picker_keys(raw: object) -> tuple[tuple[str, str], ...]:
+    """`[picker] keys`: known verbs, usable keys, and no key bound twice."""
+    keys: list[tuple[str, str]] = []
+    for verb, value in _table(raw, "picker.keys").items():
+        if verb not in PICKER_KEYS:
+            known = ", ".join(sorted(PICKER_KEYS))
+            msg = f"config: unknown verb picker.keys.{verb} (known: {known})"
+            raise ConfigError(msg)
+        key = _str_value(value, f"picker.keys.{verb}")
+        if key and not PICKER_KEY.match(key):
+            msg = f"config: picker.keys.{verb} = {key!r} is not an fzf key (e.g. ctrl-x, alt-h, f5)"
+            raise ConfigError(msg)
+        if key.lower() in RESERVED_KEYS:
+            msg = f"config: picker.keys.{verb} = {key!r} is the picker's own key"
+            raise ConfigError(msg)
+        keys.append((verb, key))
+    bound: dict[str, str] = {}
+    for verb, key in {**PICKER_KEYS, **dict(keys)}.items():
+        if key.lower() in bound:  # `CTRL-X` and `ctrl-x` are one key
+            msg = f"config: picker.keys: {key!r} is bound to both {bound[key.lower()]} and {verb}"
+            raise ConfigError(msg)
+        if key:
+            bound[key.lower()] = verb
+    return tuple(keys)
+
+
 def parse_config(text: str, path: Path | None = None) -> Config:
     """Parse the file's text; `path` is only for messages."""
     try:
@@ -461,7 +516,9 @@ def parse_config(text: str, path: Path | None = None) -> Config:
     accounts = _accounts(data)
     keepalives = _keepalives(data.get("keepalive", []))
     _check_keepalive_accounts(keepalives, accounts)
-    picker = _fill(PickerConfig, _table(data.get("picker", {}), "picker"), "picker")
+    picker_table = dict(_table(data.get("picker", {}), "picker"))
+    keys = _picker_keys(picker_table.pop("keys", {}))
+    picker = replace(_fill(PickerConfig, picker_table, "picker"), keys=keys)
     try:
         shlex.split(picker.options)
     except ValueError as error:
