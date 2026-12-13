@@ -181,6 +181,20 @@ def test_from_a_linked_checkout_the_worktree_goes_there_past_the_main_ones(
     assert (plan.name, plan.path) == ("t1-2", linked.resolve() / ".claude" / "worktrees" / "t1-2")
 
 
+def test_no_worktree_before_the_first_commit(tmp_path: Path) -> None:
+    empty = tmp_path / "empty"
+    run_git("init", "-q", str(empty))
+    plan = worktrees.plan(empty, worktrees.AUTO, "x")
+    assert (plan.name, plan.reason) == ("", "none: the repository has no commit yet")
+
+
+def test_leftovers_under_a_linked_checkout(repo: Path, tmp_path: Path) -> None:
+    linked = tmp_path / "linked"
+    run_git("-C", str(repo), "worktree", "add", "-q", "-b", "side", str(linked))
+    left = add_worktree(linked.resolve(), "old")
+    assert [f.path for f in worktrees.leftovers({str(linked)}, {str(linked)})] == [left]
+
+
 def test_a_linked_worktree_is_trusted_through_its_main_checkout(repo: Path) -> None:
     inside = add_worktree(repo, "w")
     assert trust.trust_key(inside) == repo

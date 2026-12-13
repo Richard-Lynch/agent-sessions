@@ -68,8 +68,8 @@ creates `<repo>/.claude/worktrees/NAME` on a fresh branch `worktree-NAME` and ow
 NAME is the session's name (`-n`, or the default `<dir>-<HHMM>`) made safe for a branch name; if
 that worktree or branch already exists, `-2`, `-3`… is appended. `new` prints the path.
 
-- **Not in a repo, or already in a worktree** under `.claude/worktrees/`: the session runs in the
-  folder itself, as before.
+- **Not in a repo, a repo with no commit yet (git cannot branch it), or already in a worktree**
+  under `.claude/worktrees/`: the session runs in the folder itself, as before.
 - **`-w NAME`** names the worktree (any name but `auto` and `never`); **`--no-worktree`** turns it off for one launch;
   **`[new] worktree = "never"`** turns it off everywhere (the default is `"auto"`).
 - **Never for** keepalive sessions (the supervisor's fresh starts), `adopt` and `resume`. A resumed

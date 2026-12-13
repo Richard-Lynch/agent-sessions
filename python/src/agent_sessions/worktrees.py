@@ -132,6 +132,8 @@ def plan(work_dir: Path, wanted: str, session_name: str) -> Plan:
         return Plan("", None, "none: not in a git repository")
     if claude_worktree_root(work_dir.resolve()) is not None:
         return Plan("", None, "none: already in a worktree under .claude/worktrees/")
+    if git(top, "rev-parse", "--verify", "--quiet", "HEAD") is None:
+        return Plan("", None, "none: the repository has no commit yet")
     main = main_root(work_dir)
     name = auto_name(top, session_name, *((main,) if main and main != top else ()))
     return Plan(name, top.joinpath(*WORKTREES, name), "auto: the folder is in a git repository")
@@ -187,8 +189,9 @@ def leftovers(cwds: set[str], live: set[str]) -> list[Leftover]:
             continue
         path = Path(cwd)
         root = claude_worktree_root(path)
-        if root is None and path.is_dir():  # a session in a subfolder: its repo's root
-            root = main_root(path)
+        if root is None and path.is_dir():
+            # A session in a subfolder or a linked checkout: that checkout's top and the main one.
+            roots.update(r for r in (checkout_root(path), main_root(path)) if r)
         roots.add(root or path)
     live_paths = [Path(c).resolve() for c in live if c]
     found: list[Leftover] = []
