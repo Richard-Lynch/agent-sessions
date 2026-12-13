@@ -749,7 +749,7 @@
 this page explains how the pieces fit. A SESSION argument is a session's name or id. Shell
 completion offers the ones the command can act on (live ones for <code>attach</code>, stopped ones for
 <code>resume</code>), each with its state, account, repo and age; account, pool and keepalive arguments
-complete too. Leave SESSION out on a terminal with fzf and a picker opens for it: <code>ccs peek</code>,
+complete too, and <code>ccs new DIR</code> completes the folders under <code>[new] code_dir</code>. Leave SESSION out on a terminal with fzf and a picker opens for it: <code>ccs peek</code>,
 <code>ccs attach</code>, <code>ccs stop</code>, <code>ccs send</code>, <code>ccs heal</code>, <code>ccs restart</code> and <code>ccs resume</code> all do this.</p>
 <h2 id="how-it-works">How it works</h2>
 <p>A Claude Code background session (<code>claude --bg</code>) is held by Claude's own daemon. <code>claude attach</code>
