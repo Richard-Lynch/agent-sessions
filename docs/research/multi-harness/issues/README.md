@@ -11,7 +11,7 @@ the gates decide.
 | --- | -------------------------------- | ---------- | ----------------------------------------- | ---------- | ---- |
 | 1   | `EPIC-multi-harness.md`          | Epic       | Decision 1 and 2 in the report            | —          | —    |
 | 2   | `N1-mcp-unidentified-caller.md`  | Spec fix   | No                                        | —          | S    |
-| 3   | `N3-codex-read-and-quota.md`     | Feature    | No                                        | #59 helps  | M    |
+| 3   | `N3-codex-read-and-quota.md`     | Feature    | No                                        | G1 (connection); #59 helps | M    |
 | 4   | `N4-quota-model.md`              | Spec       | Review of the model                       | N3         | M    |
 | 5   | `G1-codex-daemon-live-checks.md` | Experiment | Permission to run live Codex sessions     | —          | S    |
 | 6   | `G2-pi-live-checks.md`           | Experiment | Permission to install pi and run it       | —          | S    |

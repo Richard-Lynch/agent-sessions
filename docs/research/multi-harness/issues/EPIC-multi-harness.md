@@ -46,7 +46,7 @@ The build itself. After the gates: if B, the real spec (nine items listed in the
 
 ## Done when
 
-1. Every gate has a written result in `docs/research/multi-harness/gates/`.
+1. Every mandatory gate (G1 to G5) has a written result in `docs/research/multi-harness/gates/`; G6 is optional and may be recorded as skipped.
 2. The owner has chosen B or D with those results in hand.
 3. N1, N3 and N4 are merged.
 4. The follow-up epic for the chosen design is filed.
