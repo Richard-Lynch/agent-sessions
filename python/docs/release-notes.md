@@ -3,6 +3,10 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.22.0 (2026-12-13)
+
+**Crew results and waiting.** Read replies, wait for sessions or teams, and follow the crew event log.
+
 ## 0.20.0 (2026-12-13)
 
 **Crew mailbox.** Send durable messages with `crew_send` or `ccs crew send`, and read them with `crew_inbox` or `ccs crew inbox`. The supervisor retries queued delivery.

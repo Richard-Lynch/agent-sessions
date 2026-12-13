@@ -11,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -31,7 +32,7 @@ from agent_sessions import (
 )
 from agent_sessions._output import _started
 from agent_sessions.config import PickerConfig, load_config
-from agent_sessions.crew import identity, mailbox
+from agent_sessions.crew import identity, mailbox, results
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 
 EXIT_ERROR = 1
@@ -1264,6 +1265,48 @@ def crew_inbox_command(session: Annotated[str, typer.Argument()] = "") -> None:
         typer.echo(
             json.dumps(mailbox.inbox(ctx, uuid, unread_only=False, mark_read=False), indent=2)
         )
+
+
+@crew_app.command("replies")
+def crew_replies_command(
+    session: str,
+    n: Annotated[int, typer.Option("-n")] = 1,
+    *,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Show the last assistant replies."""
+    with _reporting():
+        ctx = core.Context.load()
+        data = results.replies(ctx, identity.caller(ctx), session, n)
+        if json_output:
+            typer.echo(json.dumps(data, indent=2))
+        else:
+            for reply in data["replies"]:
+                typer.echo(reply["text"])
+
+
+@crew_app.command("log")
+def crew_log_command(
+    *,
+    follow: bool = False,
+    since: str = "",
+    kind: Annotated[list[str] | None, typer.Option("--kind")] = None,
+) -> None:
+    """Read or follow crew audit events."""
+    with _reporting():
+        ctx = core.Context.load()
+        who = identity.caller(ctx)
+        while True:
+            page = results.events(ctx, who, since, kind)
+            for event in page["events"]:
+                typer.echo(json.dumps(event))
+            previous = since
+            since = str(page["cursor"])
+            if not follow:
+                if since == previous or not page["events"]:
+                    break
+            elif since == previous:
+                time.sleep(2)
 
 
 @mcp_app.callback()

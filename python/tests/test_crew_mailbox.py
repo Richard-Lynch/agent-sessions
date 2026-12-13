@@ -837,3 +837,16 @@ def test_retry_skips_locked_recipient_and_secures_paths(
     assert delivery.stat().st_mode & 0o777 == 0o700
     assert lock.stat().st_mode & 0o777 == 0o600
     assert (delivery / f"{ids[1]}.lock").stat().st_mode & 0o777 == 0o600
+
+
+def test_reconcile_accepts_legacy_audit_and_adds_session_to_new_status(ctx):
+    uuid = "00000000-0000-4000-8000-000000000001"
+    record: dict[str, object] = {"kind": "status", "id": "old", "at": "now", "status": "stored"}
+    mailbox._append(mailbox._path(ctx, uuid), record)
+    audit_path = ctx.paths.state_dir / "crew" / "events.jsonl"
+    mailbox._append(audit_path, mailbox._audit_record(record))
+    with keepalive.crew_events_lock(ctx.paths):
+        mailbox._status(ctx, uuid, "new", "stored")
+    events = [json.loads(line) for line in audit_path.read_text().splitlines()]
+    assert len(events) == 2
+    assert events[1]["session"] == uuid

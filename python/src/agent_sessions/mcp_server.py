@@ -22,18 +22,19 @@ carries the session's `list_sessions` row as `session` (issue #59) and the re-re
 deprecated copies.
 """
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from functools import wraps
 from inspect import signature
 from typing import Literal
 
+from fastmcp import Context as MCPContext
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
 from agent_sessions import __version__, account_ops, core, keepalive, sessions
 from agent_sessions.claude.state import Session
-from agent_sessions.crew import identity, lineage, mailbox
+from agent_sessions.crew import identity, lineage, mailbox, results
 from agent_sessions.errors import CcError
 
 server: FastMCP = FastMCP("agent-sessions")
@@ -462,3 +463,72 @@ def crew_inbox(
         raise CcError(msg)
     mailbox.validate_caller(ctx, sessions.read(ctx.paths), who)
     return mailbox.inbox(ctx, who.uuid, unread_only=unread_only, limit=limit, message_id=message_id)
+
+
+@server.tool
+@_guarded
+def crew_replies(session: str, n: int = 1) -> dict[str, object]:
+    """Read the last assistant turns in a session's transcript."""
+    who = _caller.get()
+    if who is None:
+        msg = "cannot establish caller identity; retry"
+        raise CcError(msg)
+    return dict(results.replies(core.Context.load(), who, session, n))
+
+
+@server.tool
+@_guarded
+def crew_events(
+    since: str = "", kinds: list[str] | None = None, limit: int = 100
+) -> dict[str, object]:
+    """Read scoped crew events after a byte cursor."""
+    who = _caller.get()
+    if who is None:
+        msg = "cannot establish caller identity; retry"
+        raise CcError(msg)
+    return dict(results.events(core.Context.load(), who, since, kinds, limit))
+
+
+def _wait_alias(fn: Callable[..., Awaitable[object]]) -> Callable[..., Awaitable[object]]:
+    sig = signature(fn)
+
+    @wraps(fn)
+    async def wrapped(**kwargs: object) -> object:
+        if "id" in kwargs:
+            kwargs["session_ref"] = kwargs.pop("id")
+        result = fn(**kwargs)
+        return await result
+
+    vars(wrapped)["__signature__"] = sig.replace(
+        parameters=[
+            p.replace(name="id") if p.name == "session_ref" else p for p in sig.parameters.values()
+        ]
+    )
+    wrapped.__annotations__ = {
+        ("id" if key == "session_ref" else key): value for key, value in fn.__annotations__.items()
+    }
+    return wrapped
+
+
+@server.tool
+@_wait_alias
+async def crew_wait(
+    kind: Literal["session", "team", "room"],
+    session_ref: str,
+    ctx: MCPContext,
+    until: Literal["idle", "reply", "message", "any"] = "any",
+    mode: Literal["any", "all"] = "any",
+    timeout_s: int = 300,
+) -> dict[str, object]:
+    """Wait for a session or team, reporting progress until satisfied or timed out."""
+    try:
+        context = core.Context.load()
+        who = identity.caller(context)
+        return await results.wait(
+            context,
+            who,
+            results.WaitRequest(kind, session_ref, until, mode, timeout_s),
+            ctx.report_progress,
+        )
+    except CcError as error:
+        raise ToolError(str(error)) from error
