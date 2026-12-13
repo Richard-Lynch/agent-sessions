@@ -100,3 +100,19 @@ def test_a_socket_that_is_someone_elses_is_refused(
         monkeypatch.setattr(tmux.os, "getuid", lambda: uid + 1)
         with pytest.raises(SourceUnreadableError, match="must be yours alone"):
             server.check_owner()
+
+
+def test_the_first_start_makes_the_socket_directory_private(
+    fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("CCS_FAKE_PS_REAL", "1")
+    folder = tmp_path / "fresh-login" / "tmux-501"
+    server = tmux.Server(folder / "agents")
+    pane = server.start("agents-x", tmp_path, ["/bin/sleep", "30"], uuid="u")
+    try:
+        assert folder.stat().st_mode & 0o777 == 0o700
+        assert pane.startswith("%")
+    finally:
+        for found in server.panes() or ():
+            os.kill(found.pid, 9)
+    del fake_claude

@@ -162,6 +162,18 @@ class Server:
             msg = f"cannot use tmux socket directory {directory}: it {problem}"
             raise SourceUnreadableError(msg)
 
+    def make_dir(self) -> None:
+        """The socket directory, made private (0700) when missing: `-S` never creates it.
+
+        On a fresh login no tmux server has made `tmux-<uid>` yet; tmux's own `-L` would.
+        """
+        try:
+            self.socket.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as error:
+            msg = f"cannot read: cannot make {self.socket.parent}: {error}"
+            raise SourceUnreadableError(msg) from error
+        self.check_owner()
+
     def run(self, *args: str, stdin: str | None = None) -> str:
         """`tmux -S <socket> ARGS…`; a timeout or a failure is unreadable, with tmux's words."""
         if self.socket.parent.exists():
@@ -215,6 +227,7 @@ class Server:
         (`remain-on-exit failed`), carries `@agents_uuid` and, with accounts, its session carries
         `@agents_account` (hints for people; cc never reads them to decide anything).
         """
+        self.make_dir()
         where = ("-c", str(directory), "-P", "-F", "#{pane_id}", "--", *argv)
         if self.has_session(name):
             pane = self.run("new-window", "-t", window_of(name), *where).strip()
