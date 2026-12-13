@@ -10,10 +10,15 @@ has every detail and is what each GitHub release is built from.
 several times faster.
 
 **Tab completion without the wait.** ccs now keeps a zsh completion file at
-`~/.cache/ccs/init.zsh` for `ccs`, `cc` and your `cli_alias` commands. Add
-`[[ -r ~/.cache/ccs/init.zsh ]] && source ~/.cache/ccs/init.zsh` to `~/.zshrc` (after
-`compinit`) and commands and options complete instantly; only session and account names still ask
-ccs. `ccs shell-init` prints the same file if you would rather `eval` it.
+`~/.cache/ccs/init.zsh` (under `$XDG_CACHE_HOME` when that is set) for `ccs`, `cc` and your
+`cli_alias` commands. Add this to `~/.zshrc` (after `compinit`):
+
+```zsh
+[[ -r ${XDG_CACHE_HOME:-$HOME/.cache}/ccs/init.zsh ]] && source ${XDG_CACHE_HOME:-$HOME/.cache}/ccs/init.zsh
+```
+
+and commands and options complete instantly; only session and account names still ask ccs.
+`ccs shell-init` prints the same file if you would rather `eval` it.
 
 ## 0.11.0 (2026-12-13)
 

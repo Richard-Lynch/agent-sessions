@@ -500,7 +500,7 @@ Source it from `~/.zshrc`, after `compinit`:
 
 ```zsh
 # ~/.zshrc
-[[ -r ~/.cache/ccs/init.zsh ]] && source ~/.cache/ccs/init.zsh
+[[ -r ${XDG_CACHE_HOME:-$HOME/.cache}/ccs/init.zsh ]] && source ${XDG_CACHE_HOME:-$HOME/.cache}/ccs/init.zsh
 ```
 
 Commands, options and paths complete without starting Python. Only a value ccs has to look up (a

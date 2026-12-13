@@ -5,8 +5,11 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Annotated
 
 import pytest
+import typer
+from typer.core import TyperGroup
 from typer.testing import CliRunner
 
 import agent_sessions
@@ -110,6 +113,40 @@ def test_only_dynamic_values_ask_ccs() -> None:
     assert ":ACCOUNT:->dynamic'" in text  # --account: ask ccs
     assert ":MANIFEST:_files'" in text  # a path: zsh itself
     assert ":NAME: '" in text  # a free word: nothing to offer
+
+
+def test_the_header_names_the_file_where_xdg_puts_it() -> None:
+    sourced = "${XDG_CACHE_HOME:-$HOME/.cache}/ccs/init.zsh"
+    assert f"# compinit: [[ -r {sourced} ]] && source {sourced}" in rendered().splitlines()
+    assert "~/.cache" not in rendered()
+
+
+def test_typers_own_completion_installers_are_not_offered() -> None:
+    text = rendered()
+    assert "--install-completion" not in text
+    assert "--show-completion" not in text
+    assert "'--help[Show this message and exit.]'" in text
+
+
+def test_a_directory_only_path_completes_directories() -> None:
+    demo = typer.Typer()
+
+    @demo.command()
+    def run(
+        into: Annotated[Path, typer.Option(file_okay=False)],
+        manifest: Annotated[Path, typer.Option()],
+    ) -> None:
+        """Nothing."""
+
+    @demo.command()
+    def other() -> None:
+        """Nothing."""
+
+    tree = typer.main.get_command(demo)
+    assert isinstance(tree, TyperGroup)
+    text = shell_init.render(tree, "/opt/bin/ccs", (), "9.9.9")
+    assert ":INTO:_path_files -/'" in text
+    assert ":MANIFEST:_files'" in text
 
 
 def test_ccs_cc_and_each_alias_are_registered() -> None:

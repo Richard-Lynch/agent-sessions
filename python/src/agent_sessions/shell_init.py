@@ -29,6 +29,10 @@ MODE = 0o644
 
 _ROOT = f"_{NAME}_cmd"
 _DYNAMIC = f"_{NAME}_dynamic"
+# The file as `.zshrc` names it: the place `cache_path` picks, spelled in zsh.
+_SOURCED = f"${{XDG_CACHE_HOME:-$HOME/.cache}}/{NAME}/{FILE}"
+# Typer's own completion installers set up the slow completion this file replaces: not offered.
+_SKIPPED_OPTIONS = frozenset({"--install-completion", "--show-completion"})
 
 
 def cache_path(home: Path) -> Path:
@@ -52,7 +56,7 @@ def render(root: TyperGroup, executable: str, aliases: Iterable[str], version: s
     parts = [
         stamp(version),
         f"# Written by {NAME} on every run that changes it; edit nothing here. In ~/.zshrc, after",
-        f"# compinit: [[ -r ~/.cache/{NAME}/{FILE} ]] && source ~/.cache/{NAME}/{FILE}",
+        f"# compinit: [[ -r {_SOURCED} ]] && source {_SOURCED}",
         "",
         _dynamic_function(executable),
         _entry_function(),
@@ -211,6 +215,8 @@ def _option_specs(command: TyperGroup | TyperCommand) -> list[str]:
     for param in command.params:
         if not isinstance(param, TyperOption) or param.hidden:
             continue
+        if _SKIPPED_OPTIONS.intersection(param.opts):
+            continue
         names = [*param.opts, *param.secondary_opts]
         exclusive = "*" if param.multiple else f"({' '.join(names)})"
         summary = _summary(param.help)
@@ -249,14 +255,14 @@ def _metavar(param: TyperArgument | TyperOption) -> str:
 
 
 def _action(param: TyperArgument | TyperOption) -> str:
-    """How zsh completes the value: ask ccs (dynamic), files, a fixed choice, or nothing."""
+    """How zsh completes the value: ask ccs (dynamic), paths, a fixed choice, or nothing."""
     described = param.type_descriptor
     if described.parameter_info.autocompletion is not None:
         return "->dynamic"
     if described.choices:
         return "(" + " ".join(_escape_word(str(c)) for c in described.choices) + ")"
-    if described.is_path:
-        return "_files"
+    if described.is_path:  # a directory-only path (`file_okay=False`) offers only directories
+        return "_files" if described.parameter_info.file_okay else "_path_files -/"
     return " "
 
 

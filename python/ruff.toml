@@ -19,8 +19,8 @@ ignore = [
 "tests/test_view.py" = ["RUF001", "RUF002", "RUF003"]
 # The cli_alias sync must stay out of shell completion, which Typer signals in the environment.
 "src/agent_sessions/aliases.py" = ["TID251"]
-# The zsh init file goes under $XDG_CACHE_HOME, and stays out of completion the same way.
+# The zsh init file goes under $XDG_CACHE_HOME, which it reads from the environment.
 "src/agent_sessions/shell_init.py" = ["TID251"]
-# Startup time (#45): a command that needs a heavy module (the MCP server, the supervisor loop, the
-# account and picker-key operations) imports it itself, so `ccs --version` or a TAB never pays.
+# Startup time (#45): the commands that need a heavy module (`ccs mcp` the MCP server, the
+# supervisor its loop) import it themselves, so `ccs --version` or a TAB never pays for it.
 "src/agent_sessions/cli.py" = ["PLC0415"]
