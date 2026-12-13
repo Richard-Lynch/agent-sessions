@@ -3,6 +3,10 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.17.0 (2026-12-13)
+
+**Delegate work to crew sessions.** Use `ccs crew spawn` or MCP `crew_spawn` to start a detached worker with a brief and lineage.
+
 ## 0.16.0 (2026-12-13)
 
 **tmux is now the default.** `ccs` and `ccs new` start your sessions in ccs's own tmux server:

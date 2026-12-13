@@ -6,6 +6,12 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.17.0] - 2026-12-13
+
+### Added
+
+- Delegate work with `ccs crew spawn` and MCP `crew_spawn`, with limits, permission ceilings, workspaces, briefs and audit events.
+
 ## [0.16.0] - 2026-12-13
 
 tmux by default (#13, PR 4 of 4).

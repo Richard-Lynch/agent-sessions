@@ -14,13 +14,15 @@ import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 from typer.core import TyperGroup
 
 from agent_sessions import __version__, account_ops, aliases, core, picker, picker_keys, shell_init
+from agent_sessions._output import _started
 from agent_sessions.config import PickerConfig, load_config
+from agent_sessions.crew import identity
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 
 EXIT_ERROR = 1
@@ -339,7 +341,7 @@ def _split_words(
 
 
 @app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
-def new(  # ruff: ignore[too-many-arguments] one keyword per flag, packed into a NewRequest
+def new(
     ctx: typer.Context,
     dir_word: Annotated[
         str | None,
@@ -503,7 +505,7 @@ def _print_started(result: core.NewResult) -> None:
     typer.echo(f"  debug:  {result.debug_log}")
 
 
-def _resume(  # ruff: ignore[too-many-arguments] one keyword per flag
+def _resume(
     session: StoppedSession = None,
     *,
     detach: Annotated[bool, typer.Option("--detach", "-d", help="Do not attach.")] = False,
@@ -604,7 +606,7 @@ app.command("r", hidden=True)(_resume)
 
 
 @app.command()
-def adopt(  # ruff: ignore[too-many-arguments] one keyword per flag
+def adopt(
     ctx: typer.Context,
     target: Annotated[
         str | None,
@@ -1120,6 +1122,53 @@ app.add_typer(mcp_app, name="mcp")
 
 crew_app = typer.Typer(help="Inspect crew lineage.")
 app.add_typer(crew_app, name="crew")
+
+
+@crew_app.command("spawn")
+def crew_spawn_command(
+    task: str,
+    *,
+    name: Annotated[str, typer.Option("--name")] = "",
+    done_when: Annotated[str, typer.Option("--done-when")] = "",
+    context: Annotated[str, typer.Option("--context")] = "",
+    deliver: Annotated[str, typer.Option("--deliver")] = "",
+    workspace: Annotated[
+        Literal["parent", "worktree", "dir"], typer.Option("--workspace")
+    ] = "parent",
+    base: Annotated[str, typer.Option("--base")] = "",
+    directory: Annotated[str, typer.Option("--dir")] = "",
+    perm: Annotated[str | None, typer.Option("--perm")] = None,
+    model: Annotated[str | None, typer.Option("--model")] = None,
+    effort: Annotated[str | None, typer.Option("--effort")] = None,
+    agent: Annotated[str | None, typer.Option("--agent")] = None,
+    independent: Annotated[bool, typer.Option("--independent")] = False,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Delegate TASK to a detached crew session."""
+    request = core.CrewSpawnRequest(
+        task,
+        name,
+        done_when,
+        context,
+        deliver,
+        workspace,
+        base,
+        directory,
+        perm,
+        model,
+        effort,
+        agent,
+        independent,
+    )
+    with _reporting():
+        result = core.crew_spawn(core.Context.load(), identity.Caller(None, "cli", "env"), request)
+        if json_output:
+            data = _started(result.started)
+            data["crew"] = result.crew
+            typer.echo(json.dumps(data, indent=2))
+        else:
+            _print_started(result.started)
+            typer.echo(f"  brief:  {result.crew['brief_path']}")
 
 
 @crew_app.command("tree")
