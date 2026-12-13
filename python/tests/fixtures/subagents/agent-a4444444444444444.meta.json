@@ -1,0 +1,11 @@
+{
+  "agentType": "Explore",
+  "isBuiltIn": true,
+  "parentAgentId": "a1111111111111111",
+  "description": "Find the call sites",
+  "toolUseId": "toolu_00000000000000000000004",
+  "spawnDepth": 2,
+  "requestShape": "foreground",
+  "requestNonInteractive": true,
+  "finished": true
+}

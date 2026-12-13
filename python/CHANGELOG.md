@@ -6,6 +6,28 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.19.0] - 2026-12-13
+
+A session idle while its background subagents run shows as busy (#65). 0.19.0 is the next free
+version when this was opened (main is 0.17.0, PR #82 claims 0.18.0); it is re-picked at merge.
+
+### Added
+
+- `ccs list --json`, MCP `list_sessions` and every per-session MCP result's `session` row gain
+  `agents`: how many background subagents the session runs now (0 for none). The picker's card
+  shows `agents   N running` when there are any.
+- The `subagents` source (`subagents [<account>]` with `[accounts]`) in a listing's `sources`:
+  Claude's per-subagent meta files under its transcripts folder, read for live sessions only.
+
+### Changed
+
+- STATE (the table, the picker, `--json` and MCP alike, from the shared row) is `busy` for a
+  session whose own status is `idle` while background subagents it started still run, and such a
+  session sorts among the busy ones. No new state word. `Row.state` is that state;
+  `Row.session.state` stays Claude's own.
+- The send gate, `--wait-idle`, heal and restart keep reading Claude's own state, so a session
+  busy with subagents still takes a message as an idle one does.
+
 ## [0.17.0] - 2026-12-13
 
 ### Added

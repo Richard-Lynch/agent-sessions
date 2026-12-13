@@ -1,0 +1,65 @@
+[
+  {
+    "pid": 11046,
+    "id": "4d4d4d4d",
+    "cwd": "/home/user/project/.claude/worktrees/coordinator",
+    "kind": "background",
+    "startedAt": 1797170421460,
+    "sessionId": "00000000-0000-4000-8000-000000006501",
+    "name": "coordinator",
+    "status": "idle",
+    "state": "done"
+  },
+  {
+    "pid": 58028,
+    "id": "e1e1e1e1",
+    "cwd": "/home/user/infra",
+    "kind": "background",
+    "startedAt": 1797180270360,
+    "sessionId": "00000000-0000-4000-8000-000000006502",
+    "name": "truly-idle",
+    "status": "idle",
+    "state": "blocked"
+  },
+  {
+    "pid": 61294,
+    "id": "25252525",
+    "cwd": "/home/user/dotfiles",
+    "kind": "background",
+    "startedAt": 1797171863187,
+    "sessionId": "00000000-0000-4000-8000-000000006503",
+    "name": "mid-turn",
+    "status": "busy",
+    "state": "working"
+  },
+  {
+    "pid": 1169,
+    "id": "c8c8c8c8",
+    "cwd": "/home/user/ansible",
+    "kind": "background",
+    "startedAt": 1797170399093,
+    "sessionId": "00000000-0000-4000-8000-000000006504",
+    "name": "asking",
+    "status": "waiting",
+    "waitingFor": "permission prompt",
+    "state": "blocked"
+  },
+  {
+    "pid": 16369,
+    "cwd": "/home/user/research",
+    "kind": "interactive",
+    "startedAt": 1797169085203,
+    "sessionId": "00000000-0000-4000-8000-000000006505",
+    "name": "teammates-idle",
+    "status": "idle"
+  },
+  {
+    "id": "b2b2b2b2",
+    "cwd": "/home/user/planning",
+    "kind": "background",
+    "startedAt": 1797180278281,
+    "sessionId": "00000000-0000-4000-8000-000000006506",
+    "name": "gone",
+    "state": "blocked"
+  }
+]
