@@ -1526,7 +1526,9 @@ identity: inside a session it sends with that session's scope; otherwise it send
 TEXT may come from stdin, and <code>ccs crew inbox SESSION</code> inspects mail without marking it read.</p>
 <p>Stopped recipients default to refusal after storage. Choose <code>on_stopped="resume"</code> to resume an
 allowed descendant, or <code>on_stopped="queue"</code> to wait for its next start. Gate refusals remain
-pending; the supervisor retries them and expires them after 24 hours. Without the supervisor,
+pending; the supervisor retries them and expires them after 24 hours. If a paste is unconfirmed,
+the supervisor checks the recipient transcript for the notice and does not paste it again.
+The message remains available in the inbox; do not send it again. Read mail is not pasted. Without the supervisor,
 pending mail is not delivered. Messages and status changes are recorded in the crew audit log.
 The sender limit defaults to 30 messages per minute; set <code>[crew]</code> and
 <code>max_sends_per_minute = 60</code> in <code>config.toml</code> to change it to 60. The value must be positive.</p>
@@ -1592,7 +1594,7 @@ copies of <code>session.*</code>.</p>
 <tr>
 <td><code>crew_send</code></td>
 <td>Store and deliver crew mail to a session, parent, or team.</td>
-<td>Lineage scoped; stopped recipients require a choice.</td>
+<td>Lineage scoped; unconfirmed notices remain in the inbox without another paste.</td>
 </tr>
 <tr>
 <td><code>crew_room_join</code>, <code>crew_room_leave</code></td>
