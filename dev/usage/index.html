@@ -874,6 +874,20 @@ the phone); its <code>backend</code> argument takes <code>"tmux"</code>. Keepali
 <li><code>ccs list</code> shows BACKEND <code>tmux</code> and WHERE <code>tmux</code>. A stopped tmux session stays listed (from
   <code>~/.local/state/cc/sessions.json</code>), resumable; its WHERE in the picker is <code>→tmux</code>.</li>
 </ul>
+<p><strong>Move a session between them</strong> without losing anything:</p>
+<div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>move<span class="w"> </span>SESSION<span class="w"> </span>--to<span class="w"> </span>tmux<span class="w">      </span><span class="c1"># or `ccs tmux SESSION`; `ccs bg SESSION` goes back</span>
+ccs<span class="w"> </span>resume<span class="w"> </span>SESSION<span class="w"> </span>--tmux<span class="w">       </span><span class="c1"># a stopped session: resume it there, and from now on</span>
+</code></pre></div>
+<p>A move stops the session where it runs and resumes the same conversation on the other backend:
+same id, name, folder, launch options and account, and Remote Control comes back. It is refused
+for a keepalive session (always bg), for a session cc does not manage (<code>ccs adopt</code> it first), and
+mid-turn or with a terminal attached unless <code>--force</code>. What the start needs (the account's login,
+the folder's trust, tmux answering) is checked before anything stops, so a refusal leaves the
+session running where it was. If ccs is interrupted mid-move the session is either still where it
+was, or stopped and recorded to resume on the new backend: <code>ccs resume SESSION</code> finishes it.
+Settings changed inside the session (<code>/model</code>, <code>/effort</code>) do not carry across a move; the launch
+options do. In the picker, <strong>alt-m</strong> moves the selected session to the other backend (it asks
+first); MCP has <code>move_session</code>.</p>
 <p><code>[tmux] socket</code> (default <code>"agents"</code>) names the server; one server holds every account's sessions,
 each claude running as its own account.</p>
 <h2 id="start-sessions">Start sessions</h2>
