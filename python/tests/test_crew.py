@@ -63,6 +63,29 @@ def test_cycles_and_orphans() -> None:
     assert lineage.descendants_of(records, "a") == ["b"]
     assert lineage.ancestors_of(records, "a") == ["b"]
     assert lineage.parent_of(records, "c") is None
+    assert lineage.children_of(records, "missing") == []
+    assert lineage.descendants_of(records, "missing") == []
+    assert not lineage.in_lineage(records, "missing", "c")
+    assert not lineage.in_lineage(records, "c", "missing")
+    assert not lineage.in_lineage(records, "missing", "missing")
+
+
+def test_tree_resolves_ids_before_names_and_uses_live_names(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    live = fixture_json("agents_live.json")
+    fake_claude.agents(live)
+    fake_claude.agents(live, include_all=True)
+    first, second = [row.session for row in core.list_sessions(ctx).rows[:2]]
+    sessions.update(ctx.paths, first.session_id, lambda _: replace(record(), name="old-name"))
+    sessions.update(
+        ctx.paths, second.session_id, lambda _: replace(record(), name=first.session_id)
+    )
+    assert core.crew_tree(ctx, first.session_id)[0]["session_id"] == first.session_id
+    assert core.crew_tree(ctx, first.id)[0]["session_id"] == first.session_id
+    assert core.crew_tree(ctx, first.name)[0]["session_id"] == first.session_id
+    with pytest.raises(CcError, match="does not identify"):
+        core.crew_tree(ctx, "old-name")
 
 
 def test_records_tree_listing_and_doctor(ctx: core.Context, fake_claude: FakeClaude) -> None:
@@ -218,6 +241,22 @@ def test_identity_audit_permissions_and_failure(
     monkeypatch.setattr(identity.os, "open", fail)
     with pytest.raises(CcError, match=r"events.jsonl.*denied.*repair"):
         identity.caller(ctx)
+
+
+@pytest.mark.parametrize("content", [b'{"event": invalid}\n', b'{"event": "partial"}'])
+def test_identity_refuses_corrupt_audit(
+    content: bytes, ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    target = core.read_sessions(ctx, include_all=False)[0]
+    monkeypatch.setattr(identity.os, "getppid", lambda: target.pid)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "00000000-0000-4000-8000-000000000999")
+    path = ctx.paths.state_dir / "crew" / "events.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(content)
+    with pytest.raises(CcError, match=r"unreadable.*repair"):
+        identity.caller(ctx)
+    assert path.read_bytes() == content
 
 
 def test_missing_parent_and_task_round_trip(ctx: core.Context) -> None:

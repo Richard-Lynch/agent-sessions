@@ -3610,21 +3610,31 @@ def mcp_install(
     return [f"{' '.join(shown)}  # on {', '.join(t.name for t in targets)}"]
 
 
+def _crew_tree_match(
+    session: str, records: dict[str, sessions.Record], rows: dict[str, Row]
+) -> list[str]:
+    matches = [key for key in records if session == key]
+    if not matches:
+        matches = [key for key, row in rows.items() if session == row.session.id]
+    if not matches:
+        matches = [
+            key
+            for key, record in records.items()
+            if session == (rows[key].session.name if key in rows else record.name)
+        ]
+    if len(matches) != 1:
+        msg = f"{session!r} does not identify one managed session; use its uuid"
+        raise CcError(msg)
+    return matches
+
+
 def crew_tree(ctx: Context, session: str | None = None) -> list[dict[str, object]]:
     """Managed teams as nested session objects, including stopped conversations."""
     records = sessions.read(ctx.paths)
     listing = list_sessions(ctx, include_all=True, every_age=True)
     rows = {row.session.session_id: row for row in listing.rows if row.managed}
     if session:
-        matches = [
-            key
-            for key, record in records.items()
-            if session in {key, record.name} or (key in rows and session == rows[key].session.id)
-        ]
-        if len(matches) != 1:
-            msg = f"{session!r} does not identify one managed session; use its uuid"
-            raise CcError(msg)
-        roots = matches
+        roots = _crew_tree_match(session, records, rows)
     else:
         roots = [key for key in records if lineage.parent_of(records, key) is None]
     seen: set[str] = set()

@@ -10,6 +10,8 @@ def parent_of(records: dict[str, Record], uuid: str) -> str | None:
 
 
 def children_of(records: dict[str, Record], uuid: str) -> list[str]:
+    if uuid not in records:
+        return []
     return [key for key, record in records.items() if record.crew and record.crew.parent == uuid]
 
 
@@ -48,6 +50,8 @@ def team_of(records: dict[str, Record], uuid: str) -> list[str]:
 
 
 def in_lineage(records: dict[str, Record], caller: str, target: str) -> bool:
+    if caller not in records or target not in records:
+        return False
     return target in [
         caller,
         *ancestors_of(records, caller),

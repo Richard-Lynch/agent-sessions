@@ -19,6 +19,19 @@ class Caller:
     via: Literal["ppid", "env"]
 
 
+def _validate_audit(content: bytes, path: str) -> None:
+    msg = f"crew audit at {path} is unreadable; repair it and retry"
+    if content and not content.endswith(b"\n"):
+        raise CcError(msg)
+    for line in content.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError as error:
+            raise CcError(msg) from error
+        if not isinstance(event, dict):
+            raise CcError(msg)
+
+
 def caller(ctx: core.Context | None = None) -> Caller:
     env = ambient_env().get("CLAUDE_CODE_SESSION_ID")
     if env is not None:
@@ -47,9 +60,12 @@ def caller(ctx: core.Context | None = None) -> Caller:
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             directory.chmod(0o700)
             with keepalive.crew_events_lock(ctx.paths):
-                fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+                fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_RDWR, 0o600)
                 try:
                     os.fchmod(fd, 0o600)
+                    with os.fdopen(os.dup(fd), "rb") as audit:
+                        content = audit.read()
+                    _validate_audit(content, str(path))
                     os.write(
                         fd,
                         (
