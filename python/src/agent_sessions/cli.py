@@ -407,6 +407,9 @@ def new(  # ruff: ignore[too-many-arguments] one keyword per flag, packed into a
     if worktree and no_worktree:
         msg = "--worktree and --no-worktree cannot be combined; pass one"
         raise typer.BadParameter(msg)
+    if worktree in {"auto", "never"}:
+        msg = f"-w {worktree}: `auto` and `never` are reserved; name the worktree something else"
+        raise typer.BadParameter(msg)
     # None: `[new] worktree` decides (issue #30).
     tree: str | None = "never" if no_worktree else worktree or None
     dir_word, prompt_text, extra = _split_words(dir_word, prompt, ctx.args)

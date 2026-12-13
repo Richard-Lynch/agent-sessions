@@ -70,7 +70,7 @@ that worktree or branch already exists, `-2`, `-3`… is appended. `new` prints 
 
 - **Not in a repo, or already in a worktree** under `.claude/worktrees/`: the session runs in the
   folder itself, as before.
-- **`-w NAME`** names the worktree; **`--no-worktree`** turns it off for one launch;
+- **`-w NAME`** names the worktree (any name but `auto` and `never`); **`--no-worktree`** turns it off for one launch;
   **`[new] worktree = "never"`** turns it off everywhere (the default is `"auto"`).
 - **Never for** keepalive sessions (the supervisor's fresh starts), `adopt` and `resume`. A resumed
   session keeps the folder it ran in.

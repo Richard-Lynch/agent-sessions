@@ -242,6 +242,10 @@ def test_the_cli_and_mcp_pass_the_worktree_choice(monkeypatch: pytest.MonkeyPatc
     assert seen == [None, "mine", "never"]
     both = runner.invoke(cli.app, ["new", "-d", ".", "-w", "x", "--no-worktree"])
     assert "cannot be combined" in both.output
+    for reserved in ("auto", "never"):
+        refused = runner.invoke(cli.app, ["new", "-d", ".", "-w", reserved])
+        assert "reserved" in refused.output
+    assert seen == [None, "mine", "never"]  # neither reached new_session
 
     async def mcp(arguments: dict[str, object]) -> None:
         async with Client(server) as client:
@@ -270,6 +274,17 @@ def test_leftover_worktrees_say_clean_or_dirty_and_ahead(repo: Path) -> None:
     assert [f.path for f in found] == [clean, dirty]
     assert found[0].describe().endswith("(clean, not ahead of main)")
     assert found[1].describe().endswith("(dirty, 1 commit(s) ahead of main)")
+
+
+def test_leftovers_from_subfolders_and_live_sessions_in_them(repo: Path) -> None:
+    sub = repo / "pkg"
+    sub.mkdir()
+    gone = add_worktree(repo, "gone")
+    busy = add_worktree(repo, "busy")
+    (busy / "deep").mkdir()
+    # Only a session in a subfolder of the repo, and a live one below a worktree's root.
+    found = worktrees.leftovers({str(sub), str(busy / "deep")}, {str(busy / "deep")})
+    assert [f.path for f in found] == [gone]
 
 
 def test_picker_card_shows_the_worktree_and_the_row_the_repo() -> None:

@@ -155,17 +155,22 @@ def leftovers(cwds: set[str], live: set[str]) -> list[Leftover]:
     """
     roots: set[Path] = set()
     for cwd in cwds:
-        if cwd:
-            path = Path(cwd)
-            roots.add(claude_worktree_root(path) or path)
-    live_paths = {Path(c).resolve() for c in live if c}
+        if not cwd:
+            continue
+        path = Path(cwd)
+        root = claude_worktree_root(path)
+        if root is None and path.is_dir():  # a session in a subfolder: its repo's root
+            root = main_root(path)
+        roots.add(root or path)
+    live_paths = [Path(c).resolve() for c in live if c]
     found: list[Leftover] = []
     for root in sorted(roots):
         folder = root.joinpath(*WORKTREES)
         if not folder.is_dir():
             continue
         for path in sorted(p for p in folder.iterdir() if p.is_dir()):
-            if path.resolve() in live_paths:
+            here = path.resolve()
+            if any(cwd == here or here in cwd.parents for cwd in live_paths):
                 continue
             status = git(path, "status", "--porcelain")
             found.append(Leftover(path, None if status is None else bool(status), _ahead(path)))
