@@ -809,8 +809,12 @@ def key_command(
     if verb not in picker_keys.VERBS:
         msg = f"not a picker verb: {verb} (known: {', '.join(picker_keys.VERBS)})"
         raise typer.BadParameter(msg)
-    with picker_keys.open_terminal() as terminal:
-        picker_keys.run(verb, ref, terminal, core.Context.load)
+    try:
+        with picker_keys.open_terminal() as terminal:
+            picker_keys.run(verb, ref, terminal, core.Context.load)
+    except OSError as error:  # no terminal to talk on: fzf shows nothing either way
+        typer.echo(f"error: no terminal: {error}", err=True)
+        raise typer.Exit(EXIT_ERROR) from error
 
 
 @app.command("_lines", hidden=True)

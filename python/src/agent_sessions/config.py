@@ -461,17 +461,17 @@ def _picker_keys(raw: object) -> tuple[tuple[str, str], ...]:
         if key and not PICKER_KEY.match(key):
             msg = f"config: picker.keys.{verb} = {key!r} is not an fzf key (e.g. ctrl-x, alt-h, f5)"
             raise ConfigError(msg)
-        if key in RESERVED_KEYS:
+        if key.lower() in RESERVED_KEYS:
             msg = f"config: picker.keys.{verb} = {key!r} is the picker's own key"
             raise ConfigError(msg)
         keys.append((verb, key))
     bound: dict[str, str] = {}
     for verb, key in {**PICKER_KEYS, **dict(keys)}.items():
-        if key in bound:
-            msg = f"config: picker.keys: {key!r} is bound to both {bound[key]} and {verb}"
+        if key.lower() in bound:  # `CTRL-X` and `ctrl-x` are one key
+            msg = f"config: picker.keys: {key!r} is bound to both {bound[key.lower()]} and {verb}"
             raise ConfigError(msg)
         if key:
-            bound[key] = verb
+            bound[key.lower()] = verb
     return tuple(keys)
 
 

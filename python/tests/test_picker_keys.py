@@ -182,6 +182,10 @@ def test_picker_keys_are_checked() -> None:
         parse_config('[picker]\nkeys = { stop = "ctrl-r" }\n')
     with pytest.raises(ConfigError, match="is the picker's own key"):
         parse_config('[picker]\nkeys = { stop = "enter" }\n')
+    with pytest.raises(ConfigError, match="is the picker's own key"):
+        parse_config('[picker]\nkeys = { stop = "ESC" }\n')
+    with pytest.raises(ConfigError, match="'ctrl-r' is bound to both stop and restart"):
+        parse_config('[picker]\nkeys = { stop = "CTRL-R" }\n')
     with pytest.raises(ConfigError, match="is not an fzf key"):
         parse_config('[picker]\nkeys = { stop = "ctrl-x:abort" }\n')
     with pytest.raises(ConfigError, match=r"picker\.keys\.stop must be str"):

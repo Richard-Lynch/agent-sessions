@@ -50,9 +50,13 @@ class Terminal:
 
 @contextmanager
 def open_terminal() -> Generator[Terminal]:
-    """The controlling terminal (tests swap this out)."""
-    with Path("/dev/tty").open("r+", encoding="utf-8") as tty:
-        yield Terminal(read=tty, write=tty)
+    """The controlling terminal (tests swap this out).
+
+    Two handles: a tty cannot seek, so Linux refuses one opened "r+" in text mode.
+    """
+    tty = Path("/dev/tty")
+    with tty.open(encoding="utf-8") as read, tty.open("w", encoding="utf-8") as write:
+        yield Terminal(read=read, write=write)
 
 
 def _who(session: Session) -> str:
