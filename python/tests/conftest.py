@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 from hypothesis import settings
 
-from agent_sessions import core
+from agent_sessions import config, core
 from agent_sessions.claude import trust
 
 # Profiles: `standard` by default. Pick another on the command line: `make test
@@ -44,6 +44,16 @@ def pytest_configure(config: pytest.Config) -> None:
     ``config.addinivalue_line("markers", "name: what it means")``, and a dependency's warning you
     accept as a "filterwarnings" line naming its module.
     """
+
+
+@pytest.fixture(autouse=True)
+def bg_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The package default is tmux (issue #13); a test starts on bg unless it asks for tmux."""
+    init = config.NewDefaults.__init__
+    names = init.__code__.co_varnames[1 : init.__code__.co_argcount]
+    defaults = list(init.__defaults__ or ())
+    defaults[names.index("backend") - (len(names) - len(defaults))] = "bg"
+    monkeypatch.setattr(init, "__defaults__", tuple(defaults))
 
 
 @pytest.fixture

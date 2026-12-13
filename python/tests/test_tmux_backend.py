@@ -5,6 +5,7 @@ registers itself as an interactive session for as long as it runs (`tests/fake_c
 """
 
 import contextlib
+import dataclasses
 import json
 import os
 import signal
@@ -16,7 +17,7 @@ from typer.testing import CliRunner
 
 from agent_sessions import cli, core, mcp_server, picker, sessions
 from agent_sessions.claude import screen, tmux, view
-from agent_sessions.config import config_path
+from agent_sessions.config import NewDefaults, config_path
 from agent_sessions.errors import CcError, SourceUnreadableError
 from tests.conftest import FakeClaude, screen_fixture
 from tests.test_core_new import CONNECTED, LINK
@@ -344,3 +345,22 @@ def test_a_socket_directory_that_is_not_yours_alone_is_refused(tmp_path: Path) -
     link.symlink_to(folder)
     with pytest.raises(SourceUnreadableError, match="not a plain directory"):
         tmux.Server(link / "agents").check_owner()
+
+
+def test_the_package_default_is_tmux() -> None:
+    field = next(f for f in dataclasses.fields(NewDefaults) if f.name == "backend")
+    assert field.default == "tmux"
+
+
+def test_keepalive_and_a_bg_restart_stay_on_bg_whatever_the_default(
+    home: Path, fake_claude: FakeClaude, agents: Path
+) -> None:
+    config_path(home).parent.mkdir(parents=True, exist_ok=True)
+    config_path(home).write_text('[new]\nbackend = "tmux"\n')
+    ctx = core.Context.load(home, tmux_dir=fake_claude.tools.tmux_dir)
+    session = core.parse_agents(json.dumps([{"kind": "background", "id": "0a0a0a0a",
+        "sessionId": UUID, "name": "t1", "cwd": str(agents)}]))[0]  # fmt: skip
+    assert core._replacement(ctx, session, None).backend == "bg"
+    notes: list[str] = []
+    assert core._backend_for(ctx, core.NewRequest(), notes) == "tmux"
+    assert core._backend_for(ctx, core.NewRequest(backend="bg"), notes) == "bg"

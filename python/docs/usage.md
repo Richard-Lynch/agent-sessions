@@ -20,10 +20,11 @@ screen. `ccs` drives exactly those commands, and adds:
 - **keepalive** sessions that a supervisor keeps running and reachable from your phone;
 - an MCP server so a Claude session can do the same through typed tools.
 
-A session runs on one of two **backends**. **bg** (the default for now) is Claude Code's own
-background daemon, as above. **tmux** is cc's own tmux server (`tmux -L agents`), with one tmux
+A session runs on one of two **backends**. **tmux** (the default since 0.13) is cc's own tmux
+server (`tmux -L agents`), with one tmux
 session per conversation (`agents-<first 12 hex of its id>`) whose pane runs claude itself; you get
-your own tmux.conf, scrollback and splits there. Both have Remote Control on, both are listed,
+your own tmux.conf, scrollback and splits there. **bg** is Claude Code's own background
+daemon, as above (MCP and keepalive sessions always use it). Both have Remote Control on, both are listed,
 attached, peeked, messaged, stopped and resumed the same way. See [Backends](#backends-bg-and-tmux).
 
 Sessions left in other tmux servers' panes are listed as `tmux:<server> (legacy)` and can be moved
@@ -36,8 +37,8 @@ ccs new --tmux ~/code/my-repo   # in cc's tmux server, then `tmux attach` to it
 ccs new --bg ~/code/my-repo     # in Claude Code's background daemon, then `claude attach`
 ```
 
-`[new] backend` (`"bg"` or `"tmux"`) picks the default; `--tmux`/`--bg` pick for one session.
-Without tmux on PATH a configured `tmux` falls back to bg with a note (an explicit `--tmux` is
+`[new] backend` (`"tmux"`, the default, or `"bg"`) picks where `ccs`/`ccs new` start a session;
+`--tmux`/`--bg` pick for one session. Without tmux on PATH the default falls back to bg with a note (an explicit `--tmux` is
 refused). MCP `new_session` always defaults to bg (a session started from the phone is driven from
 the phone); its `backend` argument takes `"tmux"`. Keepalive sessions always run on bg.
 
@@ -350,7 +351,7 @@ detached_default_dir = "~"    # where `ccs -d` with no DIR starts a session
 code_dir = "~/code"           # where a bare name or owner/repo resolves (default "~")
 rc_wait = 30.0                # seconds `new` waits for Remote Control to connect
 worktree = "auto"             # "auto": each session in a repo gets its own git worktree; "never"
-backend = "bg"                # where `new` starts a session: "bg" or "tmux" (MCP and keepalive: bg)
+backend = "tmux"              # where `new` starts a session: "tmux" or "bg" (MCP and keepalive: bg)
 
 [tmux]
 socket = "agents"             # cc's tmux server (`tmux -L agents`), shared by every account
