@@ -25,9 +25,10 @@ AUTH_TIMEOUT = 20.0
 
 # Variables that identify the *calling* Claude Code session. A child that inherits them believes it
 # is nested inside the parent and can attach to the wrong Remote Control bridge or messaging socket
-# (ported from new_session.py).
+# (ported from new_session.py). `CLAUDE_JOB_DIR` names the calling background job: an interactive
+# claude that inherits it takes that job's name (spike S, issue #13).
 _SESSION_ENV = re.compile(
-    r"^(CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT"
+    r"^(CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_JOB_DIR"
     r"|CLAUDE_CODE_(ENTRYPOINT|EXECPATH|SESSION_\w+|SESSION|BRIDGE_\w+|MESSAGING_\w+|CHILD_SESSION))$"
 )
 

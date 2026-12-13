@@ -1,0 +1,301 @@
+"""The `agents` tmux server (issue #13 §3): the one tmux server cc runs tmux-backed sessions in.
+
+One server for every account (`[tmux] socket`, default `agents`), with the user's own tmux.conf. A
+session is `agents-<first 12 hex of its uuid>`; cc targets it as `=agents-<hex>` (exact) or by a
+pane id it read moments before, never by a bare name. cc owns one pane per session: the one whose
+process is claude (`ccs _exec` execs it, so the pane's pid IS claude's) and tagged `@agents_uuid`.
+The user's other panes and windows are never touched.
+
+Every command has a timeout: a server that does not answer is unreadable ("cannot tell"), never
+"not running". A missing socket is "not running". Nothing here decides anything about a session:
+`agent_sessions.core.observe` does, from claude's listing, `ps` and these panes together.
+"""
+
+import contextlib
+import os
+import secrets
+import stat
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from agent_sessions.claude import legacy_tmux
+from agent_sessions.errors import SourceUnreadableError
+
+TIMEOUT = 3.0
+PREFIX = "agents-"
+UUID_OPTION = "@agents_uuid"
+ACCOUNT_OPTION = "@agents_account"
+BUFFER_PREFIX = "agents-send-"
+# What each pane line holds, tab-separated (`list-panes -a -F`).
+PANE_FIELDS = (
+    "#{pane_id}",
+    "#{pane_pid}",
+    "#{pane_dead}",
+    "#{pane_dead_status}",
+    "#{session_attached}",
+    "#{@agents_uuid}",
+    "#{pane_width}",
+    "#{pane_height}",
+    "#{session_name}",
+)
+PANE_FORMAT = "\t".join(PANE_FIELDS)
+# In a cc pane, Ctrl+Z detaches the client (a ccs-run `tmux attach` then lands on the agents view)
+# instead of suspending claude, which would freeze the pane (spike Z, issue #13 §6B). In any other
+# pane on the server it is passed through unchanged.
+CTRL_Z_BINDING = (
+    "bind-key",
+    "-n",
+    "C-z",
+    "if-shell",
+    "-F",
+    f"#{{{UUID_OPTION}}}",
+    "detach-client",
+    "send-keys C-z",
+)
+NO_SERVER = ("no server running", "No such file or directory", "error connecting")
+
+
+class TmuxFailedError(SourceUnreadableError):
+    """tmux ran and exited non-zero: its own words are in the message (never a timeout)."""
+
+
+def window_of(name: str) -> str:
+    """The exact target for a command that takes a window or pane (`set-option`, `new-window`).
+
+    tmux 3.7b matches `=name` exactly only where a session is expected (`has-session`, `attach`);
+    where a window or pane is, it needs the trailing colon: `=name:` (found on the real server).
+    """
+    return f"={name}:"
+
+
+def session_name(uuid: str) -> str:
+    """`agents-<first 12 hex of the uuid>`: no `.`, `:` or glob characters; unique."""
+    return PREFIX + uuid.replace("-", "")[:12]
+
+
+@dataclass(frozen=True)
+class Pane:
+    """One pane of the agents server, as `list-panes` printed it."""
+
+    id: str  # `%N`
+    pid: int
+    dead: bool  # its program exited and `remain-on-exit` kept it
+    dead_status: int | None
+    attached: int  # clients attached to its session
+    uuid: str  # its `@agents_uuid` tag ("" for a pane cc did not start)
+    width: int
+    height: int
+    session: str
+
+
+def _int(text: str) -> int | None:
+    return int(text) if text.lstrip("-").isdigit() else None
+
+
+def parse_panes(text: str) -> tuple[Pane, ...]:
+    panes: list[Pane] = []
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) != len(PANE_FIELDS) or not parts[1].isdigit():
+            continue
+        panes.append(
+            Pane(
+                id=parts[0],
+                pid=int(parts[1]),
+                dead=parts[2] == "1",
+                dead_status=_int(parts[3]),
+                attached=_int(parts[4]) or 0,
+                uuid=parts[5],
+                width=_int(parts[6]) or 80,
+                height=_int(parts[7]) or 24,
+                session=parts[8],
+            )
+        )
+    return tuple(panes)
+
+
+@dataclass(frozen=True)
+class Server:
+    """The agents server at `socket`: every command `tmux -S <socket> …`, with a timeout."""
+
+    socket: Path
+    exe: str = "tmux"
+    timeout: float = TIMEOUT
+
+    @classmethod
+    def named(cls, name: str, directory: Path | None = None, exe: str = "tmux") -> "Server":
+        """The server `tmux -L <name>` talks to: `<name>` in tmux's socket directory."""
+        return cls((directory or legacy_tmux.socket_dir()) / name, exe, TIMEOUT)
+
+    @property
+    def name(self) -> str:
+        return self.socket.name
+
+    @property
+    def present(self) -> bool:
+        """A socket exists (the server may still not answer: `panes` says)."""
+        return self.socket.is_socket()
+
+    def check_owner(self) -> None:
+        """Refuse a socket directory or socket that is not this user's own (fails closed).
+
+        `-S <path>` skips the checks tmux makes on the directory `-L` resolves: a folder owned by
+        someone else, open to others, or a symlink could hand cc another user's server, which
+        would then run claude with this user's credentials.
+        """
+        directory = self.socket.parent
+        uid = os.getuid()
+        try:
+            folder = directory.lstat()
+            sock = self.socket.lstat() if self.socket.exists() else None
+        except OSError as error:
+            msg = f"cannot read: {directory}: {error}"
+            raise SourceUnreadableError(msg) from error
+        problem = ""
+        if stat.S_ISLNK(folder.st_mode) or not stat.S_ISDIR(folder.st_mode):
+            problem = "is not a plain directory"
+        elif folder.st_uid != uid or folder.st_mode & 0o077:
+            problem = "must be yours alone (mode 0700)"
+        elif sock is not None and sock.st_uid != uid:
+            problem = f"holds a socket {self.name} that is not yours"
+        if problem:
+            msg = f"cannot use tmux socket directory {directory}: it {problem}"
+            raise SourceUnreadableError(msg)
+
+    def make_dir(self) -> None:
+        """The socket directory, made private (0700) when missing: `-S` never creates it.
+
+        On a fresh login no tmux server has made `tmux-<uid>` yet; tmux's own `-L` would.
+        """
+        try:
+            self.socket.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as error:
+            msg = f"cannot read: cannot make {self.socket.parent}: {error}"
+            raise SourceUnreadableError(msg) from error
+        self.check_owner()
+
+    def run(self, *args: str, stdin: str | None = None) -> str:
+        """`tmux -S <socket> ARGS…`; a timeout or a failure is unreadable, with tmux's words."""
+        if self.socket.parent.exists():
+            self.check_owner()
+        argv = [self.exe, "-S", str(self.socket), *args]
+        try:
+            done = subprocess.run(
+                argv,
+                input=stdin,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as error:
+            msg = f"cannot read: tmux server {self.name} did not answer in {self.timeout:g} s"
+            raise SourceUnreadableError(msg) from error
+        except OSError as error:
+            msg = f"cannot read: `{self.exe}` could not be run: {error}"
+            raise SourceUnreadableError(msg) from error
+        if done.returncode != 0:
+            detail = (done.stderr.strip() or done.stdout.strip())[-500:]
+            msg = f"tmux {args[0]} on {self.name} exited {done.returncode}: {detail or 'no output'}"
+            raise TmuxFailedError(msg)
+        return done.stdout
+
+    def panes(self) -> tuple[Pane, ...] | None:
+        """Every pane on the server; None when no server runs (no socket, or a dead one)."""
+        if not self.present:
+            return None
+        try:
+            return parse_panes(self.run("list-panes", "-a", "-F", PANE_FORMAT))
+        except TmuxFailedError as error:  # tmux's own answer: a socket with no server behind it
+            if any(words in str(error) for words in NO_SERVER):
+                return None
+            raise
+
+    def session_panes(self, name: str) -> tuple[Pane, ...]:
+        """The panes of session `name` (none when it, or the server, does not exist)."""
+        return tuple(p for p in self.panes() or () if p.session == name)
+
+    def has_session(self, name: str) -> bool:
+        return bool(self.session_panes(name))
+
+    def start(
+        self, name: str, directory: Path, argv: list[str], *, uuid: str, account: str = ""
+    ) -> str:
+        """Run `argv` in a new pane of session `name` (made when missing); its pane id.
+
+        Raises only when no pane was made.
+
+        argv is executed directly, without `sh -c`. The pane keeps a failed program's last screen
+        (`remain-on-exit failed`), carries `@agents_uuid` and, with accounts, its session carries
+        `@agents_account` (hints for people; cc never reads them to decide anything).
+        """
+        self.make_dir()
+        # The pane's options go in the same command sequence as the start: a claude that exits at
+        # once would otherwise close its pane before they arrive, losing the screen that says why.
+        where = (
+            *("-c", str(directory), "-P", "-F", "#{pane_id}", "--", *argv),
+            *(";", "set-option", "-p", "remain-on-exit", "failed"),
+            *(";", "set-option", "-p", UUID_OPTION, uuid),
+        )
+        if self.has_session(name):
+            pane = self.run("new-window", "-t", window_of(name), *where).strip()
+        else:
+            pane = self.run("new-session", "-d", "-s", name, *where).strip()
+        # Once the pane exists, nothing may fail the start: claude is running in it. The account
+        # hint and the Ctrl+Z binding are best effort (the binding is set again at every start).
+        with contextlib.suppress(SourceUnreadableError):
+            if account:
+                self.run("set-option", "-t", window_of(name), ACCOUNT_OPTION, account)
+            self.run(*CTRL_Z_BINDING)
+        return pane
+
+    def kill_if_dead(self, pane: str) -> None:
+        """Remove `pane` only if it is still dead when tmux evaluates it (never a live pane)."""
+        self.run("if-shell", "-F", "-t", pane, "#{pane_dead}", f"kill-pane -t {pane}")
+
+    def capture(self, pane: str, *, start: str = "-", escapes: bool = False) -> str:
+        """The pane's screen from line `start` (`-`: the whole scrollback), wrapped lines joined."""
+        flags = ["-p", "-J", "-t", pane, "-S", start]
+        if escapes:
+            flags.insert(1, "-e")
+        return self.run("capture-pane", *flags)
+
+    def paste(self, pane: str, text: str, *, enter: bool) -> None:
+        """Bracketed paste through a uniquely named buffer, then Enter unless `enter` is False.
+
+        tmux sanitises control characters in a paste by default, and the brackets keep an
+        embedded newline from submitting early (issue #13 §3 Send).
+        """
+        buffer = f"{BUFFER_PREFIX}{secrets.token_hex(4)}"
+        self.run("load-buffer", "-b", buffer, "-", stdin=text)
+        self.run("paste-buffer", "-p", "-r", "-d", "-b", buffer, "-t", pane)
+        if enter:
+            self.run("send-keys", "-t", pane, "Enter")
+
+    def select(self, pane: str) -> None:
+        self.run("select-window", "-t", pane)
+        self.run("select-pane", "-t", pane)
+
+    def attach_argv(self, name: str) -> list[str]:
+        return [self.exe, "-S", str(self.socket), "attach-session", "-t", f"={name}"]
+
+    def switch_argv(self, name: str) -> list[str]:
+        return [self.exe, "-S", str(self.socket), "switch-client", "-t", f"={name}"]
+
+
+def inside(tmux_env: str | None, server: Server) -> bool | None:
+    """Is this terminal a client of `server`? None when it is in no (live) tmux at all.
+
+    `$TMUX` is `<socket path>,<pid>,<session>`; a socket that no longer exists counts as unset.
+    A client can only be switched by the server that owns it (`man tmux`, switch-client).
+    """
+    if not tmux_env:
+        return None
+    path = Path(tmux_env.split(",", 1)[0])
+    if not path.is_socket():
+        return None
+    try:
+        return path.resolve() == server.socket.resolve()
+    except OSError:
+        return False

@@ -3,7 +3,7 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
-## 0.11.0 (2026-12-13)
+## 0.12.0 (2026-12-13)
 
 **Agents see what you see.** Everything the `ccs list` table and the picker show is now available
 over MCP, and stays that way: the table, the picker, `ccs list --json` and every MCP tool read one
@@ -12,6 +12,14 @@ runs in a worktree, its age in seconds and its id as you type it. Tools that act
 (stop, send, heal, resume, new, peek) now return that session's full row, and `peek` also returns
 the phone link. A stopped session's backend in those results now matches `ccs list`. The table
 and the picker look exactly as before.
+
+## 0.11.0 (2026-12-13)
+
+**Sessions in tmux, if you want them.** `ccs new --tmux` starts a session in ccs's own tmux
+server instead of Claude Code's background daemon: your tmux.conf, scrollback and splits, with
+Remote Control on as always. prefix+d (or Ctrl+Z) takes you back to the agents view; `ccs list`,
+peek, send, stop and resume work the same on both. Set `[new] backend = "tmux"` to make it your
+default. Sessions started from your phone and the launcher stay in the background.
 
 ## 0.10.0 (2026-12-13)
 

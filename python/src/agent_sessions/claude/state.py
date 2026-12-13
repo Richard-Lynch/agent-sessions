@@ -47,6 +47,8 @@ SORT_ORDER = {
 ENDED_STATES = {"stopped": State.STOPPED, "failed": State.FAILED, "exited": State.FAILED}
 # A row cc builds from a transcript (spec §6): a stopped interactive session cc did not start.
 TRANSCRIPT_KIND = "transcript"
+# A row cc builds from sessions.json (issue #13 §1): a stopped tmux session claude no longer lists.
+RECORD_KIND = "record"
 
 
 @dataclass(frozen=True)
@@ -93,7 +95,7 @@ def normalise(session: Session) -> State:
         return _from_status(session.status)
     if session.kind == "interactive":
         return _from_status(session.status)
-    if session.kind == TRANSCRIPT_KIND:
+    if session.kind in {TRANSCRIPT_KIND, RECORD_KIND}:
         return State.STOPPED
     return State.UNKNOWN
 

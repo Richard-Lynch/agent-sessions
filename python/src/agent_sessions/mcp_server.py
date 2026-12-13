@@ -113,8 +113,9 @@ def new_session(  # ruff: ignore[too-many-arguments] one argument per `cc new` f
     trust: bool = False,
     account: str | None = None,
     pool: str | None = None,
+    backend: str = "bg",
 ) -> dict[str, object]:
-    """Start a background Claude Code session with Remote Control on; never attaches.
+    """Start a Claude Code session with Remote Control on; never attaches.
 
     `directory` is a path, a repo name under `[new] code_dir`, `owner/repo` or a git URL (the
     config's detached default when omitted). The outcome is `RC connected` only when the bridge
@@ -130,6 +131,10 @@ def new_session(  # ruff: ignore[too-many-arguments] one argument per `cc new` f
     In a git repository the session runs in its own git worktree (`.claude/worktrees/<name>`,
     on a fresh branch) unless `[new] worktree = "never"`. `worktree` overrides that: `"auto"`,
     `"never"` or a name for the worktree ("" or left out: the config decides).
+
+    `backend` is `"bg"` (the default, whatever `[new] backend` says: a session started from the
+    phone is driven from the phone, with `claude logs` and respawn) or `"tmux"` (cc's tmux server,
+    for someone who will attach at a terminal).
     """
     request = core.NewRequest(
         dir=directory,
@@ -145,6 +150,7 @@ def new_session(  # ruff: ignore[too-many-arguments] one argument per `cc new` f
         trust=trust,
         account=account,
         pool=pool,
+        backend=backend,
     )
     ctx = core.Context.load()
     return _started(ctx, core.new_session(ctx, request))
@@ -178,7 +184,7 @@ def stop_session(session: str) -> dict[str, object]:
     not start itself: those are someone's terminal.
     """
     ctx = core.Context.load()
-    target = core.resolve(session, core.read_sessions(ctx, include_all=False))
+    target = core.resolve_session(ctx, session, core.read_sessions(ctx, include_all=False))
     entry = core.keepalive_entry(ctx, target)
     if entry is not None:
         who = target.name or target.id

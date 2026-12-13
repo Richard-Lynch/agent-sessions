@@ -527,7 +527,7 @@ def test_a_resume_that_comes_back_as_a_copy_is_stopped_not_bound(
         id=COPY_ID,
         sessionId=COPY_SID,
         cwd=str(tmp_path),
-        startedAt=int(datetime.now(tz=UTC).timestamp() * 1000) + 1000,
+        startedAt=int(datetime.now(tz=UTC).timestamp() * 1000) + 600_000,  # after any launch
     )
     fake_claude.agents([])
     fake_claude.agents([dead], include_all=True, before_start=True)
@@ -587,7 +587,7 @@ def test_a_same_named_session_in_another_folder_is_not_taken_as_the_copy(
         id=COPY_ID,
         sessionId=COPY_SID,
         cwd="/elsewhere",
-        startedAt=int(datetime.now(tz=UTC).timestamp() * 1000) + 1000,
+        startedAt=int(datetime.now(tz=UTC).timestamp() * 1000) + 600_000,  # after any launch
     )
     fake_claude.agents([])
     fake_claude.agents([dead], include_all=True, call=1)
