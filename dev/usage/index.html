@@ -354,6 +354,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Start sessions">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#a-git-worktree-per-session" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A git worktree per session
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -572,6 +589,23 @@
       </span>
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="Start sessions">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#a-git-worktree-per-session" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A git worktree per session
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -796,7 +830,11 @@ ccs<span class="w"> </span>new<span class="w"> </span>~/code/my-repo<span class=
 </tr>
 <tr>
 <td><code>-w</code>, <code>--worktree NAME</code></td>
-<td><code>claude --worktree NAME</code>.</td>
+<td>Name the session's git worktree (<code>claude --worktree NAME</code>). See <a href="#a-git-worktree-per-session">Worktrees</a>.</td>
+</tr>
+<tr>
+<td><code>--no-worktree</code></td>
+<td>Run in DIR itself, not in a new git worktree, for this launch.</td>
 </tr>
 <tr>
 <td><code>-m</code>, <code>--model</code>, <code>--agent</code>, <code>--effort</code></td>
@@ -820,7 +858,7 @@ ccs<span class="w"> </span>new<span class="w"> </span>~/code/my-repo<span class=
 </tr>
 <tr>
 <td><code>--explain</code></td>
-<td>With <code>[accounts]</code>: print which rule picks the account and what it outranked; start nothing.</td>
+<td>Print which rule picks the account (with <code>[accounts]</code>) and whether a worktree is used, and its name; start nothing.</td>
 </tr>
 <tr>
 <td><code>--force-settings</code></td>
@@ -835,6 +873,32 @@ forms) are refused after <code>--</code>; use cc's own options for those.</p>
 <p><code>new</code> reports an honest outcome: <strong>started</strong>, <strong>RC pending</strong>, or <strong>RC connected</strong> with the phone
 link once Remote Control's bridge reports connected. It waits up to <code>[new] rc_wait</code> seconds for
 that.</p>
+<h3 id="a-git-worktree-per-session">A git worktree per session</h3>
+<p>In a git repository, <code>new</code> starts each session <strong>in its own git worktree</strong>, so parallel sessions
+in one repo never edit the same checkout. ccs passes Claude's own <code>--worktree NAME</code>: Claude
+creates <code>&lt;repo&gt;/.claude/worktrees/NAME</code> on a fresh branch <code>worktree-NAME</code> and owns it from then on.
+NAME is the session's name (<code>-n</code>, or the default <code>&lt;dir&gt;-&lt;HHMM&gt;</code>) made safe for a branch name; if
+that worktree or branch already exists, <code>-2</code>, <code>-3</code>… is appended. <code>new</code> prints the path.</p>
+<ul>
+<li><strong>Not in a repo, a repo with no commit yet (git cannot branch it), or already in a worktree</strong>
+  under <code>.claude/worktrees/</code>: the session runs in the folder itself, as before.</li>
+<li><strong><code>-w NAME</code></strong> names the worktree (any name but <code>auto</code> and <code>never</code>); <strong><code>--no-worktree</code></strong> turns it off for one launch;
+  <strong><code>[new] worktree = "never"</code></strong> turns it off everywhere (the default is <code>"auto"</code>).</li>
+<li><strong>Never for</strong> keepalive sessions (the supervisor's fresh starts), <code>adopt</code> and <code>resume</code>. A resumed
+  session keeps the folder it ran in.</li>
+<li><strong>The MCP <code>new_session</code></strong> follows the same rules; its <code>worktree</code> argument takes <code>"auto"</code>,
+  <code>"never"</code> or a name.</li>
+<li><strong>Trust</strong> is the repo's: Claude opens a worktree of a repo it trusts, so approving the repo
+  (what <code>new --trust</code> does) covers every worktree in it.</li>
+<li><strong>Listing:</strong> REPO shows the repo's name (<code>agent-sessions</code>, not the worktree folder's), and the
+  picker card shows the worktree's path.</li>
+<li><strong>Cleanup is manual.</strong> When the session ends the worktree stays. <code>ccs doctor</code> lists the
+  worktrees under <code>.claude/worktrees/</code> that no live session runs in, clean or dirty and how far
+  ahead of <code>main</code>; remove one with <code>git worktree remove PATH</code> (and its branch with
+  <code>git branch -D worktree-NAME</code>).</li>
+<li><strong>Devcontainer repos</strong> (template-core) need nothing special: a worktree builds its own
+  devcontainer on its first <code>make</code>.</li>
+</ul>
 <p><strong>Workspace trust.</strong> A background session cannot show Claude's "do you trust this folder" prompt,
 so it refuses an untrusted folder. cc keeps one approvals file, <code>~/.config/cc/trusted-dirs</code> (one
 absolute path or glob per line, <code>~</code> expanded, <code>#</code> comments, for example <code>~/code/*</code>). <code>*</code> matches
@@ -1076,7 +1140,8 @@ ccs<span class="w"> </span>resume<span class="w"> </span>SESSION<span class="w">
 ccs<span class="w"> </span>resume<span class="w"> </span>SESSION<span class="w"> </span>--fork<span class="w"> </span>-n<span class="w"> </span>copy<span class="w">   </span><span class="c1"># a COPY with new options and a new id</span>
 </code></pre></div>
 <p><code>resume</code> options: <code>-d</code>, <code>--detach</code>; <code>--fork</code>; <code>-n</code>, <code>--name</code> and <code>--perm</code> (with <code>--fork</code>);
-<code>--trust</code>. Several stopped sessions sharing a name are listed with their ids; resume one by id.</p>
+<code>--trust</code>. Several stopped sessions sharing a name are listed with their ids; resume one by id.
+A resumed session keeps the folder it ran in (a worktree too); <code>resume</code> never makes a new one.</p>
 <p><code>adopt</code> moves an interactive session (VS Code, a plain terminal tab, a legacy tmux pane) into a
 background session. It stops exactly that process (SIGTERM, then SIGKILL after 10 s, checking the
 process start time before every signal) and runs <code>claude --bg --resume</code> in its directory with
@@ -1149,6 +1214,7 @@ does not know, or a value of the wrong type, is an error rather than silently ig
 <span class="n">detached_default_dir</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"~"</span><span class="w">    </span><span class="c1"># where `ccs -d` with no DIR starts a session</span>
 <span class="n">code_dir</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"~/code"</span><span class="w">           </span><span class="c1"># where a bare name or owner/repo resolves (default "~")</span>
 <span class="n">rc_wait</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">30.0</span><span class="w">                </span><span class="c1"># seconds `new` waits for Remote Control to connect</span>
+<span class="n">worktree</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"auto"</span><span class="w">             </span><span class="c1"># "auto": each session in a repo gets its own git worktree; "never"</span>
 
 <span class="k">[list]</span>
 <span class="n">show_stopped_days</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">14</span><span class="w">        </span><span class="c1"># hide stopped sessions started more than this many days ago</span>
@@ -1267,7 +1333,7 @@ tool error with its reason.</p>
 <tr>
 <td><code>new_session</code></td>
 <td>Start a background session (directory, prompt, name, permission, model, agent, effort, worktree, create_dir, trust).</td>
-<td>Never attaches. <code>trust</code> only when the user asked for a session there.</td>
+<td>Never attaches. <code>trust</code> only when the user asked for a session there. In a repo, its own worktree unless <code>worktree="never"</code>.</td>
 </tr>
 <tr>
 <td><code>resume_session</code></td>
@@ -1498,7 +1564,8 @@ sessions between accounts.</p>
 <p>prints, one line each: the <code>ccs</code> and <code>claude</code> versions, whether Claude's daemon is running, each
 source cc reads (<code>claude agents --json</code>, the process table, each legacy tmux server, transcripts),
 status values cc does not recognise, keepalive bindings, the supervisor's last pass, which <code>cc</code> is
-on PATH, Claude sessions left in legacy panes, and the config file in use. A problem line starts
+on PATH, Claude sessions left in legacy panes, the worktrees under <code>.claude/worktrees/</code> that no
+live session runs in (clean or dirty, and how far ahead of <code>main</code>), and the config file in use. A problem line starts
 with <code>!!</code> and the exit status is 3 when there is one.</p>
 <table>
 <thead>
