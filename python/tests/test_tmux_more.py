@@ -72,6 +72,19 @@ def test_doctor_names_a_dead_pane_and_a_suspended_claude(
     assert any(line.endswith("died, exit 1") for line in lines)
 
 
+def test_tmux_error_during_paste_is_unconfirmed(ctx, fake_claude, agents, monkeypatch):
+    start(ctx, agents)
+    (fake_claude.root / "screens" / f"{UUID}.txt").write_text(capture_of("real_idle"))
+
+    def broken_paste(self, pane, text, *, enter):
+        msg = "send-keys failed after paste"
+        raise CcError(msg)
+
+    monkeypatch.setattr(core.tmux.Server, "paste", broken_paste)
+    with pytest.raises(core.NotConfirmedError, match="typing may have started"):
+        core.send_message(ctx, "t1", core.SendRequest(text="hello"), PACE)
+
+
 def test_send_refuses_a_screen_it_cannot_read_or_a_box_with_text(
     ctx: core.Context, fake_claude: FakeClaude, agents: Path
 ) -> None:

@@ -9,7 +9,6 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import BinaryIO, TypedDict
 
 from agent_sessions import core, keepalive, registry, sessions
@@ -42,23 +41,6 @@ def _scope(
         msg = "outside your lineage; request access to the session"
         raise CcError(msg)
     return target
-
-
-def _transcript(ctx: core.Context, record: sessions.Record, uuid: str) -> Path | None:
-    account = ctx.account(record.account)
-    if record.account and account is None:
-        msg = "session account is unavailable; repair account configuration"
-        raise CcError(msg)
-    projects = ctx.lister(account).projects_dir if account else ctx.paths.projects_dir
-    try:
-        paths = list(projects.glob(f"*/{uuid}.jsonl"))
-    except OSError as error:
-        msg = f"cannot read transcripts: {error}; repair permissions"
-        raise CcError(msg) from error
-    if len(paths) > 1:
-        msg = "multiple transcripts for session; resolve the duplicate"
-        raise CcError(msg)
-    return paths[0] if paths else None
 
 
 def _turns(
@@ -141,7 +123,7 @@ def _replies(
 def _read_reply(
     ctx: core.Context, records: dict[str, sessions.Record], uuid: str, n: int
 ) -> tuple[ReplyPage, int | None, bool, int | None, dict[str, object] | None]:
-    path = _transcript(ctx, records[uuid], uuid)
+    path = identity.transcript(ctx, records[uuid], uuid)
     if path is None:
         return {"replies": []}, None, False, None, None
     try:

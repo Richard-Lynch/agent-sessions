@@ -79,6 +79,19 @@ def test_send_to_an_idle_session_is_confirmed_by_the_busy_turn(
     assert ["stop", ID] not in fake_claude.argvs()
 
 
+def test_attach_error_during_paste_is_unconfirmed(ctx, fake_claude, monkeypatch):
+    fake_claude.agents([record("demo")])
+    fake_claude.screen(ID, "real_idle")
+
+    def broken_paste(self, text):
+        msg = "client went away while typing"
+        raise CcError(msg)
+
+    monkeypatch.setattr(core.attach_pty.Attachment, "paste", broken_paste)
+    with pytest.raises(NotConfirmedError, match="typing may have started"):
+        core.send_message(ctx, "demo", core.SendRequest(text="hello"), FAST)
+
+
 def test_send_to_a_busy_session_is_queued(ctx: core.Context, fake_claude: FakeClaude) -> None:
     fake_claude.agents([record("busy-one", id="0b0b0b0b", status="busy", state="working")])
     fake_claude.screen("0b0b0b0b", "real_midturn_bash", after="queued")
