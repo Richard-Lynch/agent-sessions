@@ -4,6 +4,8 @@ Each one takes a `Context` (the `claude` executable, the preferences, the paths)
 it at a fake `claude` and a scratch home, and returns data the wrappers print.
 """
 
+from __future__ import annotations
+
 import contextlib
 import json
 import os
@@ -58,7 +60,7 @@ from agent_sessions.claude.state import (
 )
 from agent_sessions.claude.trust import ensure_trusted, grant, is_repo, is_trusted, trust_key
 from agent_sessions.config import Account, Config, Keepalive, Paths, expand, load_config
-from agent_sessions.crew import brief, events, lineage, permissions, workspace
+from agent_sessions.crew import brief, escalation, events, lineage, permissions, workspace
 
 if TYPE_CHECKING:
     from agent_sessions.crew.identity import Caller
@@ -92,7 +94,7 @@ class Context:
     tmux_dir: Path | None = None  # None: tmux's own socket directory for this uid
 
     @classmethod
-    def load(cls, home: Path | None = None, tmux_dir: Path | None = None) -> "Context":
+    def load(cls, home: Path | None = None, tmux_dir: Path | None = None) -> Context:
         """The real thing: `claude` on PATH, `~/.config/cc/config.toml`, paths under `home`."""
         home = home or Path.home()
         config = load_config(home)
@@ -199,6 +201,7 @@ class Row:
     managed: bool = False  # its uuid is in sessions.json (on its account)
     bg_id: str = ""  # its background job's short id, live or ended ("" for none)
     crew: dict[str, object] | None = None
+    escalation: str = ""
     agents: int = 0  # background subagents running now (issue #65); 0 for none
     # From its transcript (issue #57): the agent's last reply with text, and the last message a
     # person typed or queued (`ccs send` too); ISO 8601, "" when unknown.
@@ -264,6 +267,8 @@ class Row:
         data["bg_id"] = self.bg_id or None
         if self.crew is not None:
             data["crew"] = self.crew
+        if self.escalation:
+            data["escalation"] = self.escalation
         data["repo"] = self.repo
         data["worktree"] = self.worktree
         data["age_s"] = self.age_s
@@ -358,7 +363,7 @@ class Column:
 # with no `--json`/MCP field cannot exist (the parity test checks every key).
 COLUMNS: tuple[Column, ...] = (
     Column("NAME", "name", lambda row: row.session.name or "(unnamed)"),
-    Column("STATE", "state", lambda row: row.state.value),
+    Column("STATE", "state", lambda row: row.state.value + ("*" if row.escalation else "")),
     Column("RC", "rc", lambda row: row.rc),
     Column("BACKEND", "backend", lambda row: row.backend or NOT_APPLICABLE),
     Column("WHERE", "where", lambda row: row.where),
@@ -584,7 +589,9 @@ def _with_message_times(
     return replace(reg, messages={**registry.message_times(listers, wanted), **reg.messages})
 
 
-def session_row(ctx: Context, session: Session) -> tuple[Row, dict[str, str]]:
+def session_row(
+    ctx: Context, session: Session, caller: Caller | None = None
+) -> tuple[Row, dict[str, str]]:
     """`session` as `ccs list --json` shows it now, and how each source's read went.
 
     Every source is read again: a full `--all` listing without transcripts (every account's
@@ -604,7 +611,28 @@ def session_row(ctx: Context, session: Session) -> tuple[Row, dict[str, str]]:
     by_uuid = [s for s in mine if session.session_id and s.session_id == session.session_id]
     found = by_job or by_uuid
     current = min(found, key=lambda s: (not s.live, -(s.started_at_ms or 0)), default=session)
-    return _row(ctx, _with_message_times(ctx, reg, [current]), current, records, now), sources
+    approvals = _approvals(ctx, records, sources, caller)
+    return replace(
+        _row(ctx, _with_message_times(ctx, reg, [current]), current, records, now),
+        escalation=approvals.get(current.session_id, ""),
+    ), sources
+
+
+def _approvals(
+    ctx: Context,
+    records: dict[str, sessions.Record] | None,
+    sources: dict[str, str],
+    caller: Caller | None,
+) -> dict[str, str]:
+    if records is not None:
+        try:
+            return {
+                str(item["session"]): str(item["request"])
+                for item in escalation.pending(ctx, caller)
+            }
+        except CcError as error:
+            sources["crew escalations"] = str(error)
+    return {}
 
 
 def _recent_enough(session: Session, now: float, days: int) -> bool:
@@ -620,6 +648,7 @@ def list_sessions(
     now: float | None = None,
     account: str = "",
     every_age: bool = False,
+    caller: Caller | None = None,
 ) -> Listing:
     """Spec §4.5: every session, sorted waiting → busy → idle → failed → stopped, then by recency.
 
@@ -649,7 +678,16 @@ def list_sessions(
         if (every_age or _recent_enough(s, now, days)) and (not account or s.account == account)
     ]
     reg = _with_message_times(ctx, reg, shown)
-    rows = tuple(sorted((_row(ctx, reg, s, records, now) for s in shown), key=row_sort_key))
+    approvals = _approvals(ctx, records, reg.sources, caller)
+    rows = tuple(
+        sorted(
+            (
+                replace(_row(ctx, reg, s, records, now), escalation=approvals.get(s.session_id, ""))
+                for s in shown
+            ),
+            key=row_sort_key,
+        )
+    )
     if not ctx.multi:
         return Listing(rows=rows, sources=reg.sources)
     override, override_lines = _override_line(ctx)
@@ -864,7 +902,7 @@ def stop_session(
     ref: str,
     *,
     force: bool = False,
-    pacing: "Pacing | None" = None,
+    pacing: Pacing | None = None,
     result: StopResult | None = None,
 ) -> Session:
     """Stop descendants first, then the target; preserve the target's historical return value."""
@@ -876,7 +914,7 @@ def stop_session(
 
 
 def _stop_session_locked(
-    ctx: Context, ref: str, *, force: bool, pacing: "Pacing | None", outcome: StopResult
+    ctx: Context, ref: str, *, force: bool, pacing: Pacing | None, outcome: StopResult
 ) -> Session:
     with audit_lifecycle_failure(ctx, "stop-failed", ref, outcome.by):
         found = read_sessions(ctx, include_all=False)
@@ -913,7 +951,7 @@ def _cascade(
     target: Session,
     found: list[Session],
     outcome: StopResult,
-    pacing: "Pacing | None",
+    pacing: Pacing | None,
 ) -> None:
     root = target.session_id or target.id
     ordered = _cascade_order(ctx, root, outcome)
@@ -976,7 +1014,7 @@ def _cascade_order(ctx: Context, root: str, outcome: StopResult) -> list[str]:
     return ordered
 
 
-def _stop_one(ctx: Context, session: Session, *, force: bool, pacing: "Pacing | None") -> None:
+def _stop_one(ctx: Context, session: Session, *, force: bool, pacing: Pacing | None) -> None:
     entry = keepalive_entry(ctx, session)
     if entry is not None:
         if not force:
@@ -990,7 +1028,7 @@ def _stop_one(ctx: Context, session: Session, *, force: bool, pacing: "Pacing | 
         stop_held(ctx, session.session_id, ctx.account(session.account), pacing or Pacing())
 
 
-def crew_target(ctx: Context, caller: "Caller", ref: str) -> str:
+def crew_target(ctx: Context, caller: Caller, ref: str) -> str:
     """Resolve and authorize a managed descendant without widening scope on errors."""
     records = sessions.read(ctx.paths)
     reg = ctx.read(include_all=True, with_transcripts=True)
@@ -1007,7 +1045,7 @@ def crew_target(ctx: Context, caller: "Caller", ref: str) -> str:
     return uuid
 
 
-def crew_detach(ctx: Context, caller: "Caller", ref: str) -> str:
+def crew_detach(ctx: Context, caller: Caller, ref: str) -> str:
     by = caller.uuid or "cli"
     uuid = ref
     try:
@@ -1451,7 +1489,7 @@ def _with_pane_attach(ctx: Context, result: NewResult) -> NewResult:
 
 
 def _wait_for_rc_pane(
-    ctx: Context, started: "Started", pacing: Pacing
+    ctx: Context, started: Started, pacing: Pacing
 ) -> tuple[str, str | None, list[str]]:
     """RC on tmux (§3): the link from this pane's screen, connected from this launch's lines.
 
@@ -1556,7 +1594,7 @@ class CrewSpawnResult:
 
 
 def crew_spawn(
-    ctx: Context, caller: "Caller | Callable[[], Caller]", request: CrewSpawnRequest
+    ctx: Context, caller: Caller | Callable[[], Caller], request: CrewSpawnRequest
 ) -> CrewSpawnResult:
     """Start a delegated session and record its outcome in the crew audit."""
     event: dict[str, object] = {
@@ -1595,7 +1633,7 @@ def crew_spawn(
 
 
 def _crew_parent(
-    ctx: Context, caller: "Caller", event: dict[str, object] | None = None
+    ctx: Context, caller: Caller, event: dict[str, object] | None = None
 ) -> tuple[dict[str, sessions.Record], sessions.Record | None, Session | None, int]:
     records = sessions.read(ctx.paths)
     record = _record_of(ctx, caller.uuid, "caller") if caller.uuid else None
@@ -1677,7 +1715,7 @@ def _crew_ceiling(ctx: Context, parent: Session, requested: str | None) -> tuple
 
 
 def _crew_spawn(
-    ctx: Context, caller: "Caller", request: CrewSpawnRequest, event: dict[str, object]
+    ctx: Context, caller: Caller, request: CrewSpawnRequest, event: dict[str, object]
 ) -> CrewSpawnResult:
     _records, parent_record, parent, depth = _crew_parent(ctx, caller, event)
     event["depth"] = depth
@@ -1798,7 +1836,7 @@ def new_session_held(ctx: Context, request: NewRequest, pacing: Pacing = Pacing(
     return _finish(ctx, _launch(ctx, launch, notes, pacing), pacing)
 
 
-def _plan_new(ctx: Context, request: NewRequest, *, unique: bool) -> tuple["Launch", list[str]]:
+def _plan_new(ctx: Context, request: NewRequest, *, unique: bool) -> tuple[Launch, list[str]]:
     cfg = ctx.config.new
     target = request.dir or (cfg.detached_default_dir if request.detach else ".")
     work_dir, notes = resolve_dir(

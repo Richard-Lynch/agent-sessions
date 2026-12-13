@@ -33,6 +33,12 @@ Attached terminals are found however they attached, and "cannot tell" never read
 - `errors.AttachUnknownError` (a `SourceUnreadableError`), raised by `core.attached_clients`
   when the command lines cannot be read.
 
+## [0.25.0] - 2026-12-13
+
+### Added
+
+- Crew approval escalations, parent notifications, and pending listings.
+
 ## [0.24.0] - 2026-12-13
 
 ### Added

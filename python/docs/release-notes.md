@@ -12,6 +12,10 @@ ccs cannot read the process list, `send`, `restart`, `heal` and `move` stop and 
 assuming nobody is looking; `--force` goes ahead. The supervisor plays it safe and types
 `/remote-control` rather than respawn.
 
+## 0.25.0 (2026-12-13)
+
+**Crew approvals.** Waiting crew sessions notify their parent; use `ccs crew pending` or MCP `crew_pending` to find requests and attach to answer.
+
 ## 0.24.0 (2026-12-13)
 
 **Which account am I on?** With `[accounts]`, every claude cc starts now has `CCS_ACCOUNT` set to its account's name (the home account too), so hooks, scripts and statuslines can tell. Without `[accounts]` it is never set.

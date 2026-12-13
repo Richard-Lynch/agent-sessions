@@ -29,6 +29,7 @@ from agent_sessions import core
 from agent_sessions.claude.process import clean_env
 from agent_sessions.claude.state import RECORD_KIND, TRANSCRIPT_KIND, State
 from agent_sessions.config import PickerConfig
+from agent_sessions.crew import identity
 from agent_sessions.registry import NO_PLACEMENT, Client
 
 # What the shell may set for fzf; the picker never inherits it.
@@ -161,6 +162,7 @@ class Scope:
     help: bool = False
     help_lines: tuple[str, ...] = ()
     accounts: tuple[str, ...] = ()  # alt-1, alt-2… show only these accounts' sessions
+    caller: identity.Caller | None = None
 
     def save(self, path: Path) -> None:
         path.write_text(json.dumps(asdict(self)), encoding="utf-8")
@@ -206,11 +208,15 @@ def live_here(row: core.Row) -> bool:
     return row.session.live and row.backend in {"bg", "tmux"}
 
 
-def relist(ctx: core.Context, scope: Scope) -> core.Listing:
+def relist(ctx: core.Context, scope: Scope, caller: identity.Caller | None = None) -> core.Listing:
     """The listing `scope` describes: every session, or the ones a left-out session may be."""
     stopped = scope.pick == "stopped"
     listing = core.list_sessions(
-        ctx, include_all=scope.include_all or stopped, account=scope.account, every_age=stopped
+        ctx,
+        include_all=scope.include_all or stopped,
+        account=scope.account,
+        every_age=stopped,
+        caller=caller,
     )
     if not scope.pick:
         return listing
@@ -252,7 +258,9 @@ def _drawn(row: core.Row, column: core.Column) -> tuple[str, str]:
     """(plain text, how it is drawn) for one picker column: the row's field, formatted."""
     if column.key == "state":
         _, word, _ = _STATES[row.state]
-        return f"x {word}", short_state(row.state)
+        return f"x {word}{'*' if row.escalation else ''}", short_state(row.state) + (
+            "*" if row.escalation else ""
+        )
     if column.key == "where":
         return _where_cell(row)
     text = column.text(row)
@@ -306,6 +314,8 @@ def card(row: core.Row, action: str | None = None) -> list[str]:
     if s.account:
         lines.append(f"account  {s.account}")
     lines.extend([f"{'worktree' if row.worktree else 'folder  '} {s.cwd}", f"id       {s.ref}"])
+    if row.escalation:
+        lines.extend(["", f"request: {row.escalation}"])
     lines.extend(
         [
             f"started  {_when(row.started_at, row.age_s)}",
@@ -724,7 +734,7 @@ def pick(
             view=view is not None,
             accounts=len(scope.accounts),
         )
-        replace(scope, help_lines=bindings.help).save(state)
+        replace(scope, help_lines=bindings.help, caller=None).save(state)
         quoted = shlex.quote(str(state))
         argv = fzf_argv(
             fzf,
@@ -739,6 +749,9 @@ def pick(
         position = _position(listing, view or "")
         if position:  # once: a reload must not move the cursor back
             argv.append(f"--bind=load:pos({position})+unbind(load)")
+        env = fzf_env()
+        if scope.caller and scope.caller.uuid:
+            env["CLAUDE_CODE_SESSION_ID"] = scope.caller.uuid
         done = subprocess.run(
             argv,
             input="\n".join(lines(listing, action=action, width=width)),
@@ -746,7 +759,7 @@ def pick(
             text=True,
             timeout=3600,
             check=False,
-            env=fzf_env(),
+            env=env,
         )
     if done.returncode in FZF_NOTHING_PICKED:
         return None

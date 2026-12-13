@@ -34,7 +34,7 @@ from fastmcp.exceptions import ToolError
 
 from agent_sessions import __version__, account_ops, core, keepalive, sessions
 from agent_sessions.claude.state import Session
-from agent_sessions.crew import identity, lineage, mailbox, results
+from agent_sessions.crew import escalation, identity, lineage, mailbox, results
 from agent_sessions.errors import CcError
 
 server: FastMCP = FastMCP("agent-sessions")
@@ -62,7 +62,7 @@ def _guarded[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
 
 def _about(ctx: core.Context, session: Session) -> dict[str, object]:
     """What every per-session result says about its session: its `list_sessions` row, read now."""
-    return core.session_result(*core.session_row(ctx, session))
+    return core.session_result(*core.session_row(ctx, session, _caller.get()))
 
 
 def _started(ctx: core.Context, result: core.NewResult) -> dict[str, object]:
@@ -112,7 +112,10 @@ def list_sessions(*, include_all: bool = False) -> dict[str, object]:
     ISO 8601 times, or null; `last_agent_s` and `last_user_s` are their ages in seconds. Every
     per-session tool returns the same row as `session`.
     """
-    return core.list_sessions(core.Context.load(), include_all=include_all).as_dict(raw=False)
+    ctx = core.Context.load()
+    return core.list_sessions(ctx, include_all=include_all, caller=identity.caller(ctx)).as_dict(
+        raw=False
+    )
 
 
 @server.tool
@@ -330,7 +333,7 @@ def peek(session: str, lines: int = 40) -> dict[str, object]:
     """
     ctx = core.Context.load()
     peeked = core.peek(ctx, session, lines=lines)
-    return peeked.result(*core.session_row(ctx, peeked.session))
+    return peeked.result(*core.session_row(ctx, peeked.session, _caller.get()))
 
 
 @server.tool
@@ -491,6 +494,17 @@ def crew_spawn(
     data = _started(ctx, result.started)
     data["crew"] = result.crew
     return data
+
+
+@server.tool
+@_guarded
+def crew_pending() -> list[dict[str, object]]:
+    """List open approvals in the caller's lineage (all for the owner)."""
+    who = _caller.get()
+    if who is None:
+        msg = "cannot establish caller identity; retry"
+        raise CcError(msg)
+    return escalation.pending(core.Context.load(), who)
 
 
 @server.tool

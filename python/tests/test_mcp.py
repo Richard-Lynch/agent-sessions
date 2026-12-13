@@ -88,6 +88,7 @@ def test_tool_list_is_the_agent_facing_set() -> None:
         "crew_detach",
         "crew_events",
         "crew_inbox",
+        "crew_pending",
         "crew_replies",
         "crew_resume",
         "crew_send",
