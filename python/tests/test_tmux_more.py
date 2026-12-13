@@ -1,6 +1,7 @@
 """Issue #13 PR 2: the tmux backend's refusals, accounts, doctor findings and the rest."""
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -176,3 +177,26 @@ def test_new_inside_tmux_switches_or_says_why_it_does_not_attach(
     assert again.attach_switch
     assert again.attach is not None
     assert again.attach[-3:] == ["switch-client", "-t", f"={NAME}"]
+
+
+def test_a_claude_that_registers_late_stays_managed(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = core.read_account_sessions
+    hidden = [True]
+
+    def late(*args: object, **kwargs: object) -> list[core.Session]:
+        return [] if hidden[0] else real(*args, **kwargs)  # pyrefly: ignore[bad-argument-type] a pass-through
+
+    monkeypatch.setattr(core, "read_account_sessions", late)
+    quick = core.Pacing(rc_wait=0.1, find_wait=0.5, poll=0.05)
+    request = core.NewRequest(dir=str(agents), name="t1", detach=True, backend="tmux")
+    with pytest.raises(CcError, match=f"recorded as {UUID}"):
+        core.new_session(ctx, request, quick)
+    assert sessions.read(ctx.paths)[UUID].backend == "tmux"
+    hidden[0] = False
+    deadline = time.monotonic() + 20
+    while core.observe(ctx, UUID).where is not core.Where.TMUX and time.monotonic() < deadline:
+        time.sleep(0.1)  # the pane's python is still starting claude
+    assert core.observe(ctx, UUID).where is core.Where.TMUX
+    del fake_claude

@@ -228,13 +228,17 @@ class Server:
         `@agents_account` (hints for people; cc never reads them to decide anything).
         """
         self.make_dir()
-        where = ("-c", str(directory), "-P", "-F", "#{pane_id}", "--", *argv)
+        # The pane's options go in the same command sequence as the start: a claude that exits at
+        # once would otherwise close its pane before they arrive, losing the screen that says why.
+        where = (
+            *("-c", str(directory), "-P", "-F", "#{pane_id}", "--", *argv),
+            *(";", "set-option", "-p", "remain-on-exit", "failed"),
+            *(";", "set-option", "-p", UUID_OPTION, uuid),
+        )
         if self.has_session(name):
             pane = self.run("new-window", "-t", window_of(name), *where).strip()
         else:
             pane = self.run("new-session", "-d", "-s", name, *where).strip()
-        self.run("set-option", "-p", "-t", pane, "remain-on-exit", "failed")
-        self.run("set-option", "-p", "-t", pane, UUID_OPTION, uuid)
         if account:
             self.run("set-option", "-t", window_of(name), ACCOUNT_OPTION, account)
         self.run(*CTRL_Z_BINDING)

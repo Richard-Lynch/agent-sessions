@@ -253,15 +253,25 @@ COMMANDS = {
 
 
 def stateful(socket_path: Path, root: Path, args: list[str]) -> None:
-    command, rest = args[0], args[1:]
-    if not socket_path.exists() and command != "new-session":
+    """One command, or a `;`-separated sequence: a command with no `-t` acts on the new pane."""
+    if not socket_path.exists() and args[0] != "new-session":
         sys.stderr.write(f"no server running on {socket_path}\n")
         sys.exit(1)
-    if command not in COMMANDS:
-        sys.stderr.write(f"fake tmux: unsupported {command}\n")
-        sys.exit(2)
     state = _load(root)
-    COMMANDS[command](socket_path, root, state, rest)
+    sequence: list[list[str]] = [[]]
+    for word in args:
+        if word == ";":
+            sequence.append([])
+        else:
+            sequence[-1].append(word)
+    for command, *rest in sequence:
+        if command not in COMMANDS:
+            sys.stderr.write(f"fake tmux: unsupported {command}\n")
+            sys.exit(2)
+        here = (
+            ["-t", state["panes"][-1]["id"]] if command == "set-option" and "-t" not in rest else []
+        )
+        COMMANDS[command](socket_path, root, state, [*here, *rest])
     _save(root, state)
 
 

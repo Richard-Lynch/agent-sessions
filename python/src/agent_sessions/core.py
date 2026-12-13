@@ -1578,10 +1578,32 @@ def _launch_tmux(
     ]
     name = tmux.session_name(uuid)
     since = time.time()
+    # Recorded before the wait: a claude that registers late is still a session cc manages, not
+    # an orphan pane nobody can name (codex, issue #13 §4 step 6).
+    seen_record = sessions.Record(
+        backend=sessions.TMUX,
+        dir=str(launch.work_dir),
+        name=launch.name,
+        argv=options,
+        account=account.name if account else "",
+        chosen_by=launch.chosen_by,
+    )
+    sessions.commit(ctx.paths, uuid, seen_record, keep_argv=resuming)
     pane = server.start(
         name, launch.work_dir, wrapper, uuid=uuid, account=account.name if account else ""
     )
-    session = _registered(ctx, server, pane, uuid, account, pacing)
+    try:
+        session = _registered(ctx, server, pane, uuid, account, pacing)
+    except _DiedError:
+        if not resuming:  # it never ran: no conversation to manage
+            sessions.update(ctx.paths, uuid, lambda _: None)
+        raise
+    except CcError as error:
+        msg = (
+            f"{error}. It is recorded as {uuid} ({launch.name}): `ccs ls` shows it once claude "
+            f"registers, and `ccs stop {uuid}` stops it"
+        )
+        raise type(error)(msg) from error
     if session.session_id != uuid:
         stop_process(
             session.pid or 0, process_tree.started_at(session.pid or 0) or "", sleep=pacing.sleep
@@ -1601,6 +1623,10 @@ def _launch_tmux(
     )
     sessions.commit(ctx.paths, uuid, record)
     return Started(launch, session, debug_log, since, tuple(notes), pane=pane)
+
+
+class _DiedError(CcError):
+    """claude's pane died (or closed) before claude registered: the start failed for sure."""
 
 
 def mint_uuid() -> str:
@@ -1644,7 +1670,7 @@ def _registered(
             status = f"exited {found.dead_status}" if found is not None else "exited"
             screen_tail = server.capture(pane)[-1500:] if found is not None else ""
             msg = f"claude in tmux pane {pane} {status} right after starting\n{screen_tail}"
-            raise CcError(msg)
+            raise _DiedError(msg)
         listed = read_account_sessions(ctx, account, include_all=False)
         mine = next((s for s in listed if s.pid == found.pid and not s.background), None)
         if mine is not None:
