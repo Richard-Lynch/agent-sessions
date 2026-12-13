@@ -4,12 +4,20 @@ Each fzf line is the aligned, coloured row the picker shows, then hidden tab-sep
 session's ref (the key a pick returns) and the preview card. fzf runs with cc's own options and
 `[picker]` only: `FZF_DEFAULT_OPTS` and friends are removed from its environment, so the picker
 looks the same whatever the shell sets.
+
+Every session verb has a key (`config.PICKER_KEYS`, rebound in `[picker] keys`). Verbs that start
+a session and attach to it (fork, adopt, new) end the picker, like enter. The others run in fzf
+(`ccs _key VERB REF`) and leave you in the picker; those that change the listing then reload it
+(`ccs _lines STATE`), and alt-a and alt-1… change what is listed. STATE is a small JSON file the
+picker writes, so a reload lists the same thing again.
 """
 
+import json
 import shlex
 import subprocess
+import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from agent_sessions import core
@@ -50,12 +58,103 @@ _STATES: dict[State, tuple[str, str, str]] = {
 }
 
 
+# Verbs that end the picker (fzf --expect): ccs starts a session, then attaches to it.
+EXIT_VERBS = ("fork", "adopt", "new")
+# Verbs run inside fzf that change the listing: it is reloaded after them.
+CHANGE_VERBS = ("stop", "restart", "heal", "send", "rename", "keep")
+# Verbs run inside fzf that only show something.
+SHOW_VERBS = ("peek", "copy", "open")
+# What a left-out session's picker binds: nothing that acts on a session.
+SAFE_VERBS = frozenset({"peek", "copy", "reload", "help", "preview"})
+DESCRIPTIONS = {
+    "stop": "stop (asks first)",
+    "restart": "restart: respawn (asks first)",
+    "heal": "heal: reconnect Remote Control",
+    "peek": "peek: the whole screen in a pager",
+    "send": "send a message",
+    "rename": "rename",
+    "fork": "fork: a copy, then attach",
+    "adopt": "adopt a session running outside cc",
+    "new": "new session in the same folder",
+    "copy": "copy the phone link (else the id)",
+    "open": "open the folder",
+    "all": "show or hide stopped sessions",
+    "reload": "reload the list",
+    "keep": "keepalive on or off",
+    "help": "these keys",
+    "preview": "hide or show the preview",
+}
+
+
 @dataclass(frozen=True)
 class Pick:
-    """What the picker returned: the key pressed (`enter` or `ctrl-x`) and the session's ref."""
+    """What the picker returned: the key pressed (`enter`, …), the session's ref, and the verb."""
 
     key: str
     ref: str
+    verb: str = "attach"
+
+
+@dataclass(frozen=True)
+class Scope:
+    """What the picker lists (so a reload lists it again); whether the preview shows the keys."""
+
+    include_all: bool = False
+    account: str = ""
+    pick: str = ""  # "live" or "stopped": a left-out session's picker; "" lists every session
+    action: str | None = None  # what enter does in a left-out session's picker
+    help: bool = False
+    help_lines: tuple[str, ...] = ()
+    accounts: tuple[str, ...] = ()  # alt-1, alt-2… show only these accounts' sessions
+
+    def save(self, path: Path) -> None:
+        path.write_text(json.dumps(asdict(self)), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: Path) -> "Scope":
+        """The scope saved at `path`; the default one when it is missing or unreadable."""
+        try:
+            data: object = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return cls()
+        if not isinstance(data, dict):
+            return cls()
+        return cls(
+            include_all=data.get("include_all") is True,
+            account=_text(data.get("account")),
+            pick=_text(data.get("pick")),
+            action=data["action"] if isinstance(data.get("action"), str) else None,
+            help=data.get("help") is True,
+            help_lines=_texts(data.get("help_lines")),
+            accounts=_texts(data.get("accounts")),
+        )
+
+
+def _text(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _texts(value: object) -> tuple[str, ...]:
+    return tuple(v for v in value if isinstance(v, str)) if isinstance(value, list) else ()
+
+
+def pickable(row: core.Row, *, stopped: bool) -> bool:
+    """A live background session, or (`stopped`) one `resume` takes: stopped, or a transcript."""
+    s = row.session
+    if stopped:
+        return not s.live and (s.background or s.kind == TRANSCRIPT_KIND)
+    return s.background and s.live
+
+
+def relist(ctx: core.Context, scope: Scope) -> core.Listing:
+    """The listing `scope` describes: every session, or the ones a left-out session may be."""
+    stopped = scope.pick == "stopped"
+    listing = core.list_sessions(
+        ctx, include_all=scope.include_all or stopped, account=scope.account, every_age=stopped
+    )
+    if not scope.pick:
+        return listing
+    return replace(listing, rows=tuple(r for r in listing.rows if pickable(r, stopped=stopped)))
 
 
 def short_state(state: State) -> str:
@@ -162,6 +261,79 @@ def lines(listing: core.Listing, now: float | None = None, action: str | None = 
     return out
 
 
+def show_key(key: str) -> str:
+    """`ctrl-x` as `^X`, the way terminals write it; any other key as it is."""
+    rest = key.removeprefix("ctrl-")
+    return f"^{rest.upper()}" if rest != key and len(rest) == 1 else key
+
+
+@dataclass(frozen=True)
+class Keys:
+    """The picker's key bindings for one mode: fzf's `--bind`s and `--expect` keys, and the help."""
+
+    binds: tuple[str, ...]
+    expect: tuple[str, ...]
+    verbs: dict[str, str]  # key → verb, for what fzf returns
+    help: tuple[str, ...]  # one line per key, for the help pane
+    header: str
+
+
+def keys(
+    settings: PickerConfig, ccs: str, state: Path, *, action: str | None, view: bool, accounts: int
+) -> Keys:
+    """Every binding for `ccs list` (or the agents view, `view`), or (`action`) a left-out session.
+
+    `ccs` is the shell command for this ccs, `state` the scope file a reload reads, and
+    `accounts` how many accounts alt-1… choose between (none below two).
+    """
+    bound = {verb: key for verb, key in settings.key_map().items() if key}
+    if action is not None:
+        bound = {verb: key for verb, key in bound.items() if verb in SAFE_VERBS}
+    enter = action or "attach (a stopped session: resume it)"
+    help_lines = [f"{'enter':<11} {enter}"]
+    help_lines.extend(f"{show_key(key):<11} {DESCRIPTIONS[verb]}" for verb, key in bound.items())
+    verbs = {key: verb for verb, key in bound.items() if verb in EXIT_VERBS}
+    binds = [_bind(verb, key, ccs, state) for verb, key in bound.items() if verb not in EXIT_VERBS]
+    if action is None and accounts > 1:
+        relist = f"{ccs} {shlex.join(['_lines', str(state)])}"
+        binds.extend(f"alt-{n}:reload({relist} --account {n})" for n in range(10))
+        help_lines.append(f"{'alt-1…':<11} only account 1, 2… (alt-0: every account)")
+    help_lines.append(f"{'esc':<11} {'back to the shell' if view else 'cancel'}")
+    short = [f"enter {action or 'attach'}"]
+    if "stop" in bound:
+        short.append(f"{show_key(bound['stop'])} stop")
+    if view:
+        short.append("esc shell")
+    if "help" in bound and settings.preview:
+        # The header shares the list's side with the preview: the rest is behind the help key.
+        short.append(f"{show_key(bound['help'])} keys")
+    else:  # no pane to show the help in: every key in the header, which has the whole width
+        short.extend(f"{show_key(key)} {verb}" for verb, key in bound.items() if verb != "stop")
+    return Keys(
+        binds=tuple(binds),
+        expect=tuple(verbs),
+        verbs=verbs,
+        help=tuple(help_lines),
+        header=" · ".join(short),
+    )
+
+
+def _bind(verb: str, key: str, ccs: str, state: Path) -> str:
+    """The `--bind` for a verb that keeps the picker open."""
+    relist = f"{ccs} {shlex.join(['_lines', str(state)])}"
+    if verb in CHANGE_VERBS:
+        return f"{key}:execute({ccs} _key {verb} -- {{2}})+reload({relist})"
+    if verb in SHOW_VERBS:
+        return f"{key}:execute({ccs} _key {verb} -- {{2}})"
+    actions = {
+        "reload": f"reload({relist})",
+        "all": f"reload({relist} --all)",
+        "help": f"execute-silent({ccs} {shlex.join(['_help', str(state)])})+refresh-preview",
+        "preview": "toggle-preview",
+    }
+    return f"{key}:{actions[verb]}"
+
+
 def fzf_argv(
     fzf: str,
     settings: PickerConfig,
@@ -169,6 +341,7 @@ def fzf_argv(
     preview: str | None,
     header: str,
     keys: tuple[str, ...],
+    binds: tuple[str, ...] = (),
 ) -> list[str]:
     """The arguments to fzf: cc's look first, then `[picker]` (its `options` last, so they win)."""
     argv = [
@@ -188,7 +361,7 @@ def fzf_argv(
         "--pointer=▶",  # not ▌: fzf 0.5x+ draws its gutter with that
         "--no-scrollbar",
         "--color=header:dim,info:dim,prompt:cyan,pointer:cyan,hl:yellow,hl+:yellow",
-        "--bind=ctrl-/:toggle-preview",
+        *(f"--bind={bind}" for bind in binds),
     ]
     if keys:
         argv.append(f"--expect={','.join(keys)}")
@@ -212,11 +385,26 @@ def run(
     action: str | None = None,
     view: str | None = None,
 ) -> Pick | None:
+    """0.4's call: `pick` over every session (or, with `action`, a left-out session's)."""
+    return pick(listing, fzf, settings, ccs=ccs, view=view, scope=Scope(action=action))
+
+
+def pick(
+    listing: core.Listing,
+    fzf: str,
+    settings: PickerConfig,
+    *,
+    ccs: str,
+    scope: Scope,
+    view: str | None = None,
+) -> Pick | None:
     """Pick one row; `None` when cancelled.
 
-    `ccs` is the shell command that runs this ccs (the preview calls its `_preview`). Without
-    `action` this is `ccs list`'s picker (enter attaches or resumes, ctrl-x stops); with it, the
-    picker answers a command's left-out session and enter does `action`.
+    `ccs` is the shell command that runs this ccs (the preview calls its `_preview`, the keys its
+    `_key`). `scope` is what `listing` holds, so a reload lists the same. Without its `action`
+    this is `ccs list`'s picker: enter attaches or resumes, and every session verb has a key;
+    with it, the picker answers a command's left-out session, enter does `action`, and only keys
+    that act on no session work.
 
     With `view` this is the agents view a detach (Ctrl+Z) lands on: esc goes back to the shell,
     and the cursor starts on the session `view` names (a ref, id or name; "" for none): the one
@@ -227,30 +415,39 @@ def run(
     """
     if not listing.rows:
         return None
-    stop_key = action is None
-    # Short: the header shares the list's side with the preview (40% of the width by default).
-    keys_help = ["enter attach", "^X stop"] if stop_key else [f"enter {action}"]
-    if view is not None:
-        keys_help.append("esc shell")
-    argv = fzf_argv(
-        fzf,
-        settings,
-        preview=f"{ccs} _preview -- {{2}} {{3}} {{4}}",
-        header=" · ".join([*keys_help, "^/ preview"]),
-        keys=("ctrl-x",) if stop_key else (),
-    )
-    position = _position(listing, view or "")
-    if position:
-        argv.append(f"--bind=load:pos({position})")
-    done = subprocess.run(
-        argv,
-        input="\n".join(lines(listing, action=action)),
-        capture_output=True,
-        text=True,
-        timeout=3600,
-        check=False,
-        env=fzf_env(),
-    )
+    action = scope.action
+    with tempfile.TemporaryDirectory(prefix="ccs-picker-") as folder:
+        state = Path(folder) / "scope.json"
+        bindings = keys(
+            settings,
+            ccs,
+            state,
+            action=action,
+            view=view is not None,
+            accounts=len(scope.accounts),
+        )
+        replace(scope, help_lines=bindings.help).save(state)
+        quoted = shlex.quote(str(state))
+        argv = fzf_argv(
+            fzf,
+            settings,
+            preview=f"{ccs} _preview --state {quoted} -- {{2}} {{3}} {{4}}",
+            header=bindings.header,
+            keys=bindings.expect,
+            binds=bindings.binds,
+        )
+        position = _position(listing, view or "")
+        if position:  # once: a reload must not move the cursor back
+            argv.append(f"--bind=load:pos({position})+unbind(load)")
+        done = subprocess.run(
+            argv,
+            input="\n".join(lines(listing, action=action)),
+            capture_output=True,
+            text=True,
+            timeout=3600,
+            check=False,
+            env=fzf_env(),
+        )
     if done.returncode in FZF_NOTHING_PICKED:
         return None
     if done.returncode != 0:
@@ -258,10 +455,30 @@ def run(
         msg = f"fzf failed (exit {done.returncode}; cc needs fzf {FZF_MINIMUM}+): {detail}"
         raise core.CcError(msg)
     # With --expect, fzf prints the key pressed (empty for enter) on a line of its own first.
-    key, _, chosen = done.stdout.partition("\n") if stop_key else ("", "", done.stdout)
+    expecting = bool(bindings.expect)
+    key, _, chosen = done.stdout.partition("\n") if expecting else ("", "", done.stdout)
     _, _, after = chosen.strip("\n").partition("\t")
     ref = after.partition("\t")[0]
-    return Pick(key=key.strip() or "enter", ref=ref) if ref else None
+    key = key.strip() or "enter"
+    return Pick(key=key, ref=ref, verb=bindings.verbs.get(key, "attach")) if ref else None
+
+
+def toggle_help(state: Path) -> None:
+    """The help key: the preview shows the keys, or the session again."""
+    scope = Scope.load(state)
+    replace(scope, help=not scope.help).save(state)
+
+
+def rescope(state: Path, *, toggle_all: bool = False, account: int | None = None) -> Scope:
+    """alt-a (`toggle_all`) and alt-1… (`account`, 0 for every account) change what is listed."""
+    scope = Scope.load(state)
+    if toggle_all:
+        scope = replace(scope, include_all=not scope.include_all)
+    if account is not None:
+        names = ("", *scope.accounts)
+        scope = replace(scope, account=names[account] if account < len(names) else scope.account)
+    scope.save(state)
+    return scope
 
 
 def preview(ctx: core.Context, ref: str, card_field: str, rows: int) -> list[str]:

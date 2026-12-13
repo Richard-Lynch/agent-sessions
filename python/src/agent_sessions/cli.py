@@ -13,14 +13,12 @@ import subprocess
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
-from dataclasses import replace
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
-from agent_sessions import __version__, account_ops, core, picker
-from agent_sessions.claude.state import TRANSCRIPT_KIND
+from agent_sessions import __version__, account_ops, core, picker, picker_keys
 from agent_sessions.config import PickerConfig
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 from agent_sessions.mcp_server import server
@@ -158,8 +156,9 @@ def _agents_view(
 ) -> tuple[list[str], dict[str, str] | None, str] | None:
     """The agents view: the next session's attach command and ref, or `None` to leave.
 
-    ctrl-x stops the selected session and shows the view again. An error is printed and the
-    view comes back, so one failed action never drops you out of it.
+    The keys that keep the picker open (stop, heal, send…) run inside it; fork, adopt and new
+    start a session and attach to it, as enter does. An error is printed and the view comes back,
+    so one failed action never drops you out of it.
     """
     while True:
         with _reporting():
@@ -168,25 +167,66 @@ def _agents_view(
             if status != "ok":
                 typer.echo(f"({name}) {status}", err=True)
         with _reporting():
-            picked = picker.run(listing, fzf, ctx.config.picker, ccs=_ccs_command(), view=current)
+            picked = picker.pick(
+                listing,
+                fzf,
+                ctx.config.picker,
+                ccs=_ccs_command(),
+                view=current,
+                scope=_scope(ctx),
+            )
         if picked is None:
             return None
         row = next((r for r in listing.rows if r.session.ref == picked.ref), None)
         try:
-            if picked.key == "ctrl-x":
-                stopped = core.stop_session(ctx, picked.ref)
-                typer.echo(f"stopped {stopped.name} ({stopped.id})")
-                continue
-            if row is not None and row.session.live and row.session.background:
+            if picked.verb == "attach" and row is not None and _attachable(row):
                 argv, env = core.attach_command(ctx, picked.ref)
                 return argv, env, picked.ref
-            result = core.resume_session(ctx, picked.ref, detach=False)
+            result = _start_picked(ctx, picked, row)
         except CcError as error:
             typer.echo(f"error: {error}", err=True)
+            continue
+        if result is None:
             continue
         _print_started(result)
         if result.attach:
             return result.attach, result.attach_env, result.session.ref
+
+
+def _attachable(row: core.Row) -> bool:
+    return row.session.live and row.session.background
+
+
+def _scope(ctx: core.Context, *, include_all: bool = False, account: str = "") -> picker.Scope:
+    """What `ccs list` lists, and the accounts alt-1… choose between."""
+    names = tuple(a.name for a in ctx.config.accounts.accounts) if ctx.config.accounts else ()
+    return picker.Scope(include_all=include_all, account=account, accounts=names)
+
+
+def _start_picked(
+    ctx: core.Context, picked: picker.Pick, row: core.Row | None
+) -> core.NewResult | None:
+    """The session enter (on one that is not live in the background), fork, adopt or new start.
+
+    `None` when adopt is not confirmed. A row a reload added is not in `row`: it is read again.
+    """
+    every = [] if row else core.read_sessions(ctx, include_all=True)
+    session = row.session if row else core.resolve(picked.ref, every)
+    if picked.verb == "fork":
+        return core.resume_session(ctx, picked.ref, detach=False, fork=core.NewRequest())
+    if picked.verb == "new":
+        if not session.cwd:
+            msg = f"{session.name or session.ref} has no folder recorded"
+            raise CcError(msg)
+        return core.new_session(ctx, core.NewRequest(dir=session.cwd))
+    if picked.verb == "adopt":
+        found = core.resolve_adoptable(str(session.pid or session.ref), ctx.read())
+        typer.echo(f"adopt {session.name or session.pid}: pid {session.pid} in {found.where}")
+        typer.echo("  it will be STOPPED (SIGTERM) and resumed as a background session, same id")
+        if not typer.confirm("Continue?", default=False):
+            return None
+        return core.adopt_session(ctx, found, core.NewRequest())
+    return core.resume_session(ctx, picked.ref, detach=False)
 
 
 def _complete_live(incomplete: str) -> list[tuple[str, str]]:
@@ -688,31 +728,21 @@ def run_picker(
     return None if picked is None else (picked.key, picked.ref)
 
 
-def _picked(ctx: core.Context, listing: core.Listing, fzf: str) -> None:
+def _picked(ctx: core.Context, listing: core.Listing, fzf: str, scope: picker.Scope) -> None:
     with _reporting():
-        picked = picker.run(listing, fzf, ctx.config.picker, ccs=_ccs_command())
+        picked = picker.pick(listing, fzf, ctx.config.picker, ccs=_ccs_command(), scope=scope)
     if picked is None:
         return
     row = next((r for r in listing.rows if r.session.ref == picked.ref), None)
-    if picked.key == "ctrl-x":
-        with _reporting():
-            stopped = core.stop_session(ctx, picked.ref)
-        typer.echo(f"stopped {stopped.name} ({stopped.id})")
-    elif row is not None and row.session.live and row.session.background:
+    if picked.verb == "attach" and row is not None and _attachable(row):
         with _reporting():
             argv, env = core.attach_command(ctx, picked.ref)
         _attach_here(argv, env, picked.ref)
-    else:
-        with _reporting():
-            _report_started(core.resume_session(ctx, picked.ref, detach=False))
-
-
-def _pickable(row: core.Row, *, stopped: bool) -> bool:
-    """A live background session, or (`stopped`) one `resume` takes: stopped, or a transcript."""
-    s = row.session
-    if stopped:
-        return not s.live and (s.background or s.kind == TRANSCRIPT_KIND)
-    return s.background and s.live
+        return
+    with _reporting():
+        result = _start_picked(ctx, picked, row)
+    if result is not None:
+        _report_started(result)
 
 
 def _pick_session(session: str | None, action: str, *, stopped: bool = False) -> str:
@@ -727,24 +757,18 @@ def _pick_session(session: str | None, action: str, *, stopped: bool = False) ->
     if fzf is None or not _has_tty():
         msg = "name a session (on a terminal with fzf installed, leaving it out opens a picker)"
         raise typer.BadParameter(msg, param_hint="SESSION")
+    scope = picker.Scope(pick="stopped" if stopped else "live", action=action)
     with _reporting():
         context = core.Context.load()
-        listing = core.list_sessions(context, include_all=stopped, every_age=stopped)
+        listing = picker.relist(context, scope)
     for name, status in listing.sources.items():
         if status != "ok":  # what could not be read may hold the session wanted
             typer.echo(f"({name}) {status}", err=True)
-    rows = tuple(row for row in listing.rows if _pickable(row, stopped=stopped))
-    if not rows:
+    if not listing.rows:
         typer.echo(f"no {'stopped' if stopped else 'live'} session to pick", err=True)
         raise typer.Exit(EXIT_ERROR)
     with _reporting():
-        picked = picker.run(
-            replace(listing, rows=rows),
-            fzf,
-            context.config.picker,
-            ccs=_ccs_command(),
-            action=action,
-        )
+        picked = picker.pick(listing, fzf, context.config.picker, ccs=_ccs_command(), scope=scope)
     if picked is None:
         raise typer.Exit(EXIT_ERROR)
     return picked.ref
@@ -757,8 +781,14 @@ def preview_command(
     shows: Annotated[str, typer.Argument()] = picker.SCREEN,
     *,
     rows: Annotated[int, typer.Option(envvar="FZF_PREVIEW_LINES")] = 40,
+    state: Annotated[Path | None, typer.Option("--state")] = None,
 ) -> None:
-    """The picker's preview pane (fzf runs it): the session's screen, else its card."""
+    """The picker's preview pane (fzf runs it): the keys, the session's screen, or its card."""
+    if state is not None:
+        scope = picker.Scope.load(state)
+        if scope.help:
+            typer.echo("\n".join(scope.help_lines))
+            return
     if shows != picker.SCREEN:  # not a live background session: no need to ask claude
         typer.echo("\n".join(card.split(picker.CARD_SEP)))
         return
@@ -768,6 +798,46 @@ def preview_command(
         typer.echo("\n".join(card.split(picker.CARD_SEP)))
         return
     typer.echo("\n".join(picker.preview(context, ref, card, rows)))
+
+
+@app.command("_key", hidden=True)
+def key_command(
+    verb: Annotated[str, typer.Argument()],
+    ref: Annotated[str, typer.Argument()] = "",
+) -> None:
+    """A picker key that keeps it open (fzf runs it): VERB on the session REF, on the terminal."""
+    if verb not in picker_keys.VERBS:
+        msg = f"not a picker verb: {verb} (known: {', '.join(picker_keys.VERBS)})"
+        raise typer.BadParameter(msg)
+    try:
+        with picker_keys.open_terminal() as terminal:
+            picker_keys.run(verb, ref, terminal, core.Context.load)
+    except OSError as error:  # no terminal to talk on: fzf shows nothing either way
+        typer.echo(f"error: no terminal: {error}", err=True)
+        raise typer.Exit(EXIT_ERROR) from error
+
+
+@app.command("_lines", hidden=True)
+def lines_command(
+    state: Annotated[Path, typer.Argument()],
+    *,
+    toggle_all: Annotated[bool, typer.Option("--all")] = False,
+    account: Annotated[int | None, typer.Option("--account")] = None,
+) -> None:
+    """The picker's list again (fzf reloads it): alt-a and alt-1… change what it holds first."""
+    scope = picker.rescope(state, toggle_all=toggle_all, account=account)
+    try:
+        listing = picker.relist(core.Context.load(), scope)
+    except CcError as error:
+        typer.echo(f"error: {error}\t\t\t")  # in the header line's place, where fzf shows it
+        return
+    typer.echo("\n".join(picker.lines(listing, action=scope.action)))
+
+
+@app.command("_help", hidden=True)
+def help_command(state: Annotated[Path, typer.Argument()]) -> None:
+    """The picker's help key (fzf runs it): the preview shows the keys, or the session again."""
+    picker.toggle_help(state)
 
 
 def _list(
@@ -788,7 +858,7 @@ def _list(
 ) -> None:
     """Every session `claude agents --json` knows, with cc's normalised STATE and RC.
 
-    On a terminal with fzf installed this is a picker: enter attaches, ctrl-x stops.
+    On a terminal with fzf installed this is a picker: enter attaches, ? lists its keys.
     """
     with _reporting():
         context = core.Context.load()
@@ -802,7 +872,7 @@ def _list(
                 typer.echo(f"({name}) {status}")
         for notice in listing.notices:
             typer.echo(notice)
-        _picked(context, listing, fzf)
+        _picked(context, listing, fzf, _scope(context, include_all=include_all, account=account))
         return
     else:
         typer.echo(core.format_plain(listing))
@@ -1072,6 +1142,9 @@ COMMANDS = frozenset(
         "supervise",
         "account",
         "_preview",
+        "_key",
+        "_lines",
+        "_help",
     }
 )
 
