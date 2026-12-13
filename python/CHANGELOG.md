@@ -6,7 +6,7 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
-## [0.32.0] - 2026-12-13
+## [0.33.0] - 2026-12-13
 
 Every way out of an attached bg session lands on the agents view, and none of them stops ccs or
 the session (#62).
@@ -33,6 +33,14 @@ the session (#62).
 - `foreground.run`, `foreground.left_by_ctrl_c` and `foreground.SUSPENDED`. Without a terminal
   ccs owns, `run` runs the client as a plain child, as before.
 - `usage.md` lists the ways out of an attached session, measured on Claude Code 2.1.332.
+
+## [0.32.0] - 2026-12-13
+
+### Fixed
+
+- A verified stop of an idle background session now reports stopped rather than dead (#111).
+- Room member listings show live members' states and hide stopped or gone sessions without
+  deleting their membership; resumed members appear again.
 
 ## [0.31.0] - 2026-12-13
 

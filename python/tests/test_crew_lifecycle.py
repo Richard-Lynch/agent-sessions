@@ -2,6 +2,7 @@
 
 import json
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +13,49 @@ from agent_sessions import cli, core, keepalive, mcp_server, sessions
 from agent_sessions.claude.state import Session
 from agent_sessions.crew import identity
 from agent_sessions.errors import CcError
+
+
+@pytest.mark.parametrize("operation", ["write", "replace"])
+def test_cascade_continues_after_stop_recording_fails(ctx, monkeypatch, operation):
+    live = [Session("background", u, u, u, "/", 1, None, None, None) for u in ("root", "child")]
+    for uuid, parent in [("root", None), ("child", "root")]:
+        crew = sessions.Crew(parent, "session", 1, False, "now", "task")
+        sessions.update(ctx.paths, uuid, lambda _, c=crew: sessions.Record("bg", "/", "n", crew=c))
+    monkeypatch.setattr(core, "read_sessions", lambda *args, **kwargs: live)
+    monkeypatch.setattr(core, "resolve_session", lambda *args: live[0])
+    monkeypatch.setattr(core, "keepalive_entry", lambda *args: None)
+    monkeypatch.setattr(
+        core,
+        "observe",
+        lambda ctx, uuid, account: core.Observed(
+            uuid, core.Where.BG, live=next(s for s in live if s.session_id == uuid)
+        ),
+    )
+    stopped = []
+    monkeypatch.setattr(core, "_stop_job", lambda ctx, account, s, pacing: stopped.append(s.id))
+    method = "write_text" if operation == "write" else "replace"
+    original = getattr(Path, method)
+    failed = False
+
+    def fail_once(path, *args, **kwargs):
+        nonlocal failed
+        if path == ctx.paths.sessions_file.with_suffix(".tmp") and not failed:
+            failed = True
+            msg = f"{operation} failed"
+            raise OSError(msg)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, method, fail_once)
+    outcome = core.StopResult()
+    core.stop_session(ctx, "root", result=outcome)
+    assert stopped == ["child", "root"]
+    assert outcome.stopped == ["root"]
+    assert outcome.failed == [
+        {
+            "session": "child",
+            "reason": f"child stopped but recording the stop failed: {operation} failed",
+        }
+    ]
 
 
 def test_cascade_and_no_cascade(ctx, monkeypatch):

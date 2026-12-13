@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from agent_sessions import keepalive, sessions
+from agent_sessions.claude.state import Session, State
 from agent_sessions.crew import identity, mailbox
 from agent_sessions.errors import CcError, SourceUnreadableError
 
@@ -56,6 +57,26 @@ def members(room: dict[str, object]) -> list[dict[str, str]]:
         msg = "invalid room members; repair room file"
         raise CcError(msg)
     return [dict(m) for m in value]
+
+
+def visible_members(
+    ctx: core.Context, room: dict[str, object], observed: list[Session]
+) -> list[dict[str, str]]:
+    """Show current members without changing durable membership."""
+    records = sessions.read(ctx.paths)
+    home = ctx.config.accounts.home.name if ctx.config.accounts else ""
+    result = []
+    for member in members(room):
+        candidates = [
+            s
+            for s in observed
+            if s.session_id == member["uuid"]
+            and sessions.managed(records, s.session_id, s.account, home)
+        ]
+        live = next((s for s in candidates if s.live), None)
+        if live is not None and live.state not in (State.STOPPED, State.DEAD, State.FAILED):
+            result.append({**member, "state": live.state.value})
+    return result
 
 
 def require_session(ctx: core.Context, who: identity.Caller) -> dict[str, sessions.Record]:
