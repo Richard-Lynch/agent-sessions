@@ -2,6 +2,8 @@
 
 Date: 2026-12-13. Status: **reviewed by Codex; recommendation provisional** (section 14 records the review and what changed). Scope: research and design only. No code was changed, nothing was installed, no session of any harness was started. Evidence is in `findings/` (index in section 15); every claim there carries a source mark.
 
+**Update after the first gates: G1 (Codex daemon), G2 (pi) and G4 (Claude headless) have run; G3, G5 and G6 have not.** Results are in `gates/` (index: `gates/README.md`). Nothing in them blocks option B. The choice between B and D is still not made. Sections 8 and 9 record the results; `gates/README.md` lists what they change in section 10. The rest of this report is as written before any gate ran, so where sections 1 to 7 and 10 say "not run" or "by source reading" about Codex, pi or Claude headless, read the gate files for what was since observed.
+
 ## 1. Bottom line
 
 **Status**
@@ -192,6 +194,13 @@ Read plainly: D wins on time and on what already exists (rows 8, 9, 12). B wins 
 
 **Preferred: option B, if the Codex and pi live checks pass and the owner decides the control is worth the build. Otherwise option D. Do not start either's main build until the gates in section 9 have run.**
 
+**Where this stands after G1, G2 and G4** (details in section 9 and `gates/README.md`):
+
+1. The Codex and pi live checks ran and passed on the points this recommendation depends on. A script and a Codex TUI shared one live thread, with steer, interrupt and approvals from the script (`gates/G1.md`). A ccs extension drove a pi TUI in tmux with no typing, and answered approvals remotely (`gates/G2.md`).
+2. **Nothing in the three results blocks option B.** They add work ccs must do itself: a launch rule and a verified stop sequence for Codex, a lock and a gate extension for pi. They do not remove B's depth advantage.
+3. **Proposal, not yet confirmed by the owner: build B unless the Codex or pi gate fails.** Neither failed. Under that rule the next step would be the real spec (section 12.2, step 1).
+4. **B is not decided.** G3 has not run, so there is no like-for-like evidence on D. The preference between owning the engine and a working setup in weeks is the owner's (section 13, question 2). B's cost is still unpriced.
+
 Why B is preferred, given the owner's answers:
 
 1. The first targets are Codex and pi, and that is where AoE is thinnest and the native surfaces are strongest. Codex's daemon gives state, steering, approvals, quota and (by source reading) a second client on a live thread; pi's RPC and extension API give steering and an exact idle signal.
@@ -203,13 +212,13 @@ Why this is not a clear win:
 
 1. **Cost is unpriced.** An earlier draft said "two to three times the companion estimate". The review was right that this is not defensible: daemon recovery, caller identity, typed approvals, data migration and a pi permission gate are each substantial and were not sized. B will be estimated slice by slice after the gates, not before.
 2. **AoE already has** the daemon, recovery, worktrees, a complete CLI and MCP surface, and a phone page. One research stream recommended adopting it.
-3. **Everything B relies on for Codex and pi is read from source, not run.**
+3. **Everything B relies on for Codex and pi was read from source, not run**, when this was written. G1 and G2 have since run the core of it. What is still unobserved: the real managed Codex daemon in a logged-in home, a Codex daemon newer than the installed CLI, a daemon self-update mid-turn, and most of the pi rows with a real model instead of a scripted one.
 
 What is safe to start now is in section 12: the gates, and three pieces of work both designs need.
 
 ## 9. Decision gates
 
-Each gate is a short, written-up experiment with a pass or fail per line. G1, G2 and G4 can be run by an agent once the owner allows live sessions; G3 and G5 need the owner. Draft issues for each are in `issues/`.
+Each gate is a short, written-up experiment with a pass or fail per line. G1, G2 and G4 can be run by an agent once the owner allows live sessions; G3 and G5 need the owner. Draft issues for each are in `issues/`. **G1, G2 and G4 have run; section 9.1 has the results.**
 
 | # | Gate | What is checked | Decides |
 | --- | --- | --- | --- |
@@ -226,6 +235,27 @@ How the gates decide:
 2. G1 or G2 fails in a way that removes B's depth advantage (no reliable co-attach or steer on Codex; no workable pi extension), and G3 passes: **D**.
 3. G3 passes cleanly and the owner would rather have a working setup in weeks than own the engine: **D**, whatever G1 and G2 show. This is a preference, and it is the owner's.
 4. Vendor policy changes are watched, not gated.
+
+### 9.1 Results so far
+
+| # | Gate | Status | Result | File |
+| --- | --- | --- | --- | --- |
+| G1 | Codex daemon, live | **Run** | 14 of 14 rows have a result: 9 pass, 3 differ from what was assumed, 1 partly observed, 1 could not be triggered (human-only approvals). Co-attach, steer, interrupt and approvals from a second connection all work. `stop` can promise only what ccs enforces itself. An MCP caller is identified per thread | `gates/G1.md` |
+| G2 | pi, live | **Run** | 12 of 12 rows have a result on a scripted model; 5 confirmed with a real model. The extension route works for observe, send, steer, interrupt, stop and remote approvals. RPC children die with their parent. pi has no lock. State cannot be read from the session file | `gates/G2.md` |
+| G3 | AoE trial | **Not run** | n/a | n/a |
+| G4 | Claude headless | **Run** | 7 of 7 rows observed; phone-app visibility not tested. A headless session is listed while it lives, hooks fire, permissions arrive as data, plan quota is spent and reported. No single-writer refusal exists between headless and the TUI | `gates/G4.md` |
+| G5 | pi on the ChatGPT plan, a week | **Not run** | n/a | n/a |
+| G6 | Paseo trial (optional) | **Not run** | n/a | n/a |
+
+How the rules above read now:
+
+1. **Rule 2 does not apply.** Neither G1 nor G2 failed in the way it names. Co-attach and steer on Codex were observed (G1 rows 3, 4, 5). A workable pi extension was built and exercised (G2 rows 3, 4, 6, 8).
+2. **Rule 1 is half met.** G1 and G2 passed. G3 has not run, so "the expected thinness" of AoE on Codex and pi is still a source reading.
+3. **Rule 3 is open.** It is the owner's preference, and it needs G3.
+4. **Limits of the evidence.** G1 used a private, unmanaged app-server on the installed CLI and throwaway logged-out daemons, not the real managed daemon. Most of G2 used a scripted model. Both are stated in the gate files. They are reasons to pin versions and repeat the checks as integration tests, not reasons against B.
+5. **G4 decides only the later headless Claude mode**, as planned. It also found two things that matter sooner: hooks as a push signal for today's `--bg` sessions, and an undocumented socket that takes a message into a running session.
+
+The design changes these results force on section 10 are listed in `gates/README.md` section 3. Section 10 below is left as written.
 
 ## 10. Design outline for option B
 
@@ -400,7 +430,7 @@ Fakes are necessary and not sufficient. Each driver needs: a fake as the fast co
 | --- | --- | --- | --- |
 | N1 | Change the planned crew rule for unidentified MCP callers to "no session access"; update #46-#55 | S | `issues/N1-mcp-unidentified-caller.md` |
 | N2 | #59, with `harness` and state source in the one row type | M | (existing issue #59; note in N1's epic) |
-| N3 | Codex, read only: threads and quota in `ccs list` and `ccs account status`, through the daemon where it is running and without requiring it. The connection part waits on G1; the rest can start now | M | `issues/N3-codex-read-and-quota.md` |
+| N3 | Codex, read only: threads and quota in `ccs list` and `ccs account status`, through the daemon where it is running and without requiring it. G1 has settled the connection part (direct socket), so all of it can start now | M | `issues/N3-codex-read-and-quota.md` |
 | N4 | Quota model for accounts across harnesses (10.8), as a spec extension to #14, written against N3's real data | M | `issues/N4-quota-model.md` |
 | G1-G6 | The decision gates in section 9 | S each | `issues/G1-…` to `issues/G6-…` |
 
@@ -468,6 +498,7 @@ Also inherited from a findings file and corrected only here: `findings/01-codex.
 | `DECISIONS.md` | The owner's answers and added directions, in order |
 | `REVIEW-codex.md` | The Codex review, verbatim |
 | `issues/` | Draft issues: the gates and the work needed under both designs |
+| `gates/README.md`, `gates/G1.md`, `G2.md`, `G4.md` | Gate results, and what they change in section 10 |
 | `findings/00-current-architecture.md` | ccs today, the 50-row coupling inventory, the interface derived from it |
 | `findings/01-codex.md`, `01a-codex-published-docs.md` | Codex from source; what the published docs add |
 | `findings/02-pi.md` | pi from source |
