@@ -17,9 +17,10 @@ file. An unreadable file is an error, never "no sessions".
 
 import json
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from agent_sessions import keepalive
 from agent_sessions.config import Paths
@@ -28,6 +29,16 @@ from agent_sessions.errors import SourceUnreadableError
 BG = "bg"
 TMUX = "tmux"
 BACKENDS = (BG, TMUX)
+
+
+@dataclass(frozen=True)
+class Crew:
+    parent: str | None
+    origin: Literal["session", "cli"]
+    depth: int
+    independent: bool
+    spawned_at: str
+    task: str
 
 
 @dataclass(frozen=True)
@@ -44,6 +55,7 @@ class Record:
     # Migration found `started.json` entries for this uuid naming different accounts (only a
     # transcript copied by hand does that): every lifecycle command refuses it.
     conflict: tuple[str, ...] = field(default=())
+    crew: Crew | None = None
 
     def as_json(self) -> dict[str, object]:
         data: dict[str, object] = {
@@ -58,6 +70,8 @@ class Record:
             data["chosen_by"] = self.chosen_by
         if self.conflict:
             data["conflict"] = list(self.conflict)
+        if self.crew is not None:
+            data["crew"] = asdict(self.crew)
         return data
 
     def owner(self, home_account: str) -> str:
@@ -86,6 +100,17 @@ def _problem(raw: object) -> str:
         return f"backend {raw.get('backend')!r} is not one of {', '.join(BACKENDS)}"
     if _strings(raw.get("argv", [])) is None or _strings(raw.get("conflict", [])) is None:
         return "argv and conflict must be lists of strings"
+    crew = raw.get("crew")
+    if crew is not None and (
+        not isinstance(crew, dict)
+        or not (crew.get("parent") is None or isinstance(crew.get("parent"), str))
+        or crew.get("origin") not in ("session", "cli")
+        or type(crew.get("depth")) is not int
+        or not isinstance(crew.get("independent"), bool)
+        or not isinstance(crew.get("spawned_at"), str)
+        or not isinstance(crew.get("task"), str)
+    ):
+        return "invalid crew"
     return ""
 
 
@@ -94,6 +119,19 @@ def _record(uuid: str, raw: object, path: Path) -> Record:
     if problem or not isinstance(raw, dict):
         msg = f"cannot read: {path}: record {uuid}: {problem}"
         raise SourceUnreadableError(msg)
+    crew_raw = raw.get("crew")
+    crew = None
+    if isinstance(crew_raw, dict):
+        origin = "session" if crew_raw["origin"] == "session" else "cli"
+        parent = crew_raw["parent"]
+        crew = Crew(
+            parent=parent if isinstance(parent, str) else None,
+            origin=origin,
+            depth=int(crew_raw["depth"]),
+            independent=bool(crew_raw["independent"]),
+            spawned_at=str(crew_raw["spawned_at"]),
+            task=str(crew_raw["task"]),
+        )
     return Record(
         backend=str(raw["backend"]),
         dir=str(raw.get("dir", "")),
@@ -103,6 +141,7 @@ def _record(uuid: str, raw: object, path: Path) -> Record:
         account=str(raw.get("account", "")),
         chosen_by=str(raw.get("chosen_by", "")),
         conflict=_strings(raw.get("conflict", [])) or (),
+        crew=crew,
     )
 
 

@@ -245,6 +245,69 @@ def card(row: core.Row, action: str | None = None) -> list[str]:
     return lines
 
 
+MAX_CREW_INDENT = 5
+
+
+def _crew_cells(
+    listing: core.Listing, *, account: bool, now: float
+) -> tuple[list[core.Row], list[list[tuple[str, str]]]]:
+    rows = list(listing.rows)
+    by_id = {row.session.session_id: row for row in rows if row.session.session_id}
+    ordered: list[core.Row] = []
+    seen: set[str] = set()
+
+    def visit(row: core.Row) -> None:
+        key = row.session.session_id
+        if key and key in seen:
+            return
+        if key:
+            seen.add(key)
+        ordered.append(row)
+        for child in rows:
+            if child.crew and child.crew.get("parent") == key and key:
+                visit(child)
+
+    for row in rows:
+        visit(_shown_root(row, by_id))
+    return ordered, _indent_cells(ordered, by_id, account=account, now=now)
+
+
+def _shown_root(row: core.Row, by_id: dict[str, core.Row]) -> core.Row:
+    seen = {row.session.session_id}
+    parent = row.crew.get("parent") if row.crew else None
+    while isinstance(parent, str) and parent in by_id and parent not in seen:
+        seen.add(parent)
+        row = by_id[parent]
+        parent = row.crew.get("parent") if row.crew else None
+    return row
+
+
+def _indent_cells(
+    ordered: list[core.Row], by_id: dict[str, core.Row], *, account: bool, now: float
+) -> list[list[tuple[str, str]]]:
+    table = []
+    for row in ordered:
+        cells = _cells(row, account=account, now=now)
+        parent = row.crew.get("parent") if row.crew else None
+        depth = 0
+        visited: set[str] = set()
+        while (
+            isinstance(parent, str)
+            and parent in by_id
+            and parent not in visited
+            and depth < MAX_CREW_INDENT
+        ):
+            visited.add(parent)
+            depth += 1
+            ancestor = by_id[parent]
+            parent = ancestor.crew.get("parent") if ancestor.crew else None
+        if depth:
+            plain, shown = cells[0]
+            cells[0] = ("  " * depth + plain, "  " * depth + shown)
+        table.append(cells)
+    return table
+
+
 def lines(listing: core.Listing, now: float | None = None, action: str | None = None) -> list[str]:
     """The column header, then one fzf line per row: drawn row, ref, card, and what to preview.
 
@@ -261,7 +324,7 @@ def lines(listing: core.Listing, now: float | None = None, action: str | None = 
         "WHERE",
         "AGE",
     ]
-    table = [_cells(row, account=account, now=now) for row in listing.rows]
+    ordered, table = _crew_cells(listing, account=account, now=now)
     widths = [
         max([len(title), *(len(cells[i][0]) for cells in table)]) for i, title in enumerate(titles)
     ]
@@ -269,7 +332,7 @@ def lines(listing: core.Listing, now: float | None = None, action: str | None = 
         title.removeprefix("x ").ljust(widths[i]) for i, title in enumerate(titles)
     ).rstrip()
     out = [f"{_DIM}{header}{_RESET}\t\t\t"]
-    for row, cells in zip(listing.rows, table, strict=True):
+    for row, cells in zip(ordered, table, strict=True):
         drawn = "  ".join(
             shown + " " * (widths[i] - len(plain)) for i, (plain, shown) in enumerate(cells)
         ).rstrip()

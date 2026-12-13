@@ -204,6 +204,14 @@ def sessions_lock(paths: Paths, *, wait: float = LOCK_WAIT) -> Generator[None]:
         yield
 
 
+@contextmanager
+def crew_events_lock(paths: Paths) -> Generator[None]:
+    path = paths.state_dir / "crew" / "events.lock"
+    with _flock(path, wait=LOCK_WAIT, what="crew events"):
+        Path(path).chmod(0o600)
+        yield
+
+
 def try_supervisor_lock(paths: Paths) -> "SupervisorLock | None":
     """The single-instance lock, or None when another supervisor holds it."""
     path = paths.state_dir / "supervise.lock"

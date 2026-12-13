@@ -69,6 +69,7 @@ def test_tool_list_is_the_agent_facing_set() -> None:
     assert asyncio.run(names()) == [
         "accounts_status",
         "clear_default_override",
+        "crew_tree",
         "heal_session",
         "keepalive_status",
         "list_sessions",

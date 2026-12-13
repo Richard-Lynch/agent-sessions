@@ -20,16 +20,19 @@ A core refusal reaches the agent as a tool error carrying its reason.
 """
 
 from collections.abc import Callable
+from contextvars import ContextVar
 from functools import wraps
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
-from agent_sessions import __version__, account_ops, core, keepalive
+from agent_sessions import __version__, account_ops, core, keepalive, sessions
 from agent_sessions.claude.state import Session
+from agent_sessions.crew import identity, lineage
 from agent_sessions.errors import CcError
 
 server: FastMCP = FastMCP("agent-sessions")
+_caller: ContextVar[identity.Caller | None] = ContextVar("crew_caller", default=None)
 
 
 def _guarded[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
@@ -38,7 +41,11 @@ def _guarded[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
     @wraps(fn)
     def run(*args: P.args, **kwargs: P.kwargs) -> R:
         try:
-            return fn(*args, **kwargs)
+            token = _caller.set(identity.caller())
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                _caller.reset(token)
         except CcError as error:
             raise ToolError(str(error)) from error
 
@@ -76,6 +83,7 @@ def _started(result: core.NewResult) -> dict[str, object]:
 
 
 @server.tool
+@_guarded
 def version() -> str:
     """The installed agent-sessions version."""
     return __version__
@@ -309,3 +317,16 @@ def clear_default_override() -> dict[str, object]:
     """Remove the default override; new sessions follow the usual rules again."""
     _, line = account_ops.account_use(core.Context.load(), None, clear=True)
     return {"override": None, "message": line}
+
+
+@server.tool
+@_guarded
+def crew_tree(session: str | None = None) -> list[dict[str, object]]:
+    """Show a session's team, or the caller's root team (all teams for the owner)."""
+    ctx = core.Context.load()
+    who = _caller.get()
+    if session is None and who and who.uuid:
+        records = sessions.read(ctx.paths)
+        ancestors = lineage.ancestors_of(records, who.uuid)
+        session = ancestors[-1] if ancestors else who.uuid
+    return core.crew_tree(ctx, session)

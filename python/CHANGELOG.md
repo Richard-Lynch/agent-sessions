@@ -6,6 +6,13 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.12.0] - 2026-12-13
+
+### Added
+
+- Crew lineage in managed session records, listings, the picker, `ccs crew tree`, and MCP `crew_tree`.
+- Caller identity detection and doctor checks for lineage cycles and orphan parents.
+
 ## [0.11.0] - 2026-12-13
 
 The tmux backend, opt in (#13, PR 2 of 4). The default stays bg.

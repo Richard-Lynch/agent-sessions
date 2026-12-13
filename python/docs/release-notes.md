@@ -3,6 +3,11 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.12.0 (2026-12-13)
+
+**Crew lineage.** Inspect managed session teams with `ccs crew tree` or MCP `crew_tree`.
+The picker groups children with their parents, and doctor reports broken lineage.
+
 ## 0.11.0 (2026-12-13)
 
 **Sessions in tmux, if you want them.** `ccs new --tmux` starts a session in ccs's own tmux
