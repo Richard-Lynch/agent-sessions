@@ -9,6 +9,10 @@ from pathlib import Path
 def main(argv: list[str]) -> None:
     environ = os.environ  # ruff: ignore[banned-api] this is the fake
     root = Path(environ["CCS_FAKE_TOOLS_DIR"])
+    if argv == ["--version"]:  # `$CCS_FAKE_TOOLS_DIR/fzf_version.txt`, else one too old to track
+        version = root / "fzf_version.txt"
+        sys.stdout.write(version.read_text(encoding="utf-8") if version.exists() else "0.70.0\n")
+        return
     (root / "fzf_in.txt").write_text(sys.stdin.read(), encoding="utf-8")
     (root / "fzf_argv.txt").write_text("\n".join(argv), encoding="utf-8")
     # What the shell's fzf defaults reached it as (cc must strip them).

@@ -3,6 +3,13 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.8.1 (2026-12-13)
+
+**The picker keeps your place.** Stopping, restarting or renaming a session in the picker no
+longer leaves the cursor on a different session when the list reloads; it stays on the one you
+were on (with fzf 0.71 or newer). Copy and open now say what they did, so you can see the phone
+link really was copied.
+
 ## 0.8.0 (2026-12-13)
 
 **Every session gets its own worktree.** `ccs new` (and `ccs`, `ccs DIR`) in a git repository now

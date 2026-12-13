@@ -9,10 +9,13 @@ Every session verb has a key (`config.PICKER_KEYS`, rebound in `[picker] keys`).
 a session and attach to it (fork, adopt, new) end the picker, like enter. The others run in fzf
 (`ccs _key VERB REF`) and leave you in the picker; those that change the listing then reload it
 (`ccs _lines STATE`), and alt-a and alt-1… change what is listed. STATE is a small JSON file the
-picker writes, so a reload lists the same thing again.
+picker writes, so a reload lists the same thing again. On fzf 0.71+ every reload tracks the
+session under the cursor by its ref (`--id-nth=2`, `track-current`), so the cursor stays on it
+even when rows above it come or go; an older fzf keeps the cursor's row number instead.
 """
 
 import json
+import re
 import shlex
 import subprocess
 import tempfile
@@ -36,6 +39,8 @@ CARD = "card"
 # fzf exits 1 when nothing matched and 130 when cancelled; anything else is fzf failing.
 FZF_NOTHING_PICKED = frozenset({1, 130})
 FZF_MINIMUM = "0.42"  # --info=inline-right
+# --id-nth: from this fzf on, a reload keeps the cursor on the same session (field 2, its ref).
+FZF_TRACKS = (0, 71)
 # The card lines whose values make the preview's title, above a live screen.
 TITLE_LABELS = ("state ", "where ", "account ")
 NAME_WIDTH = 28
@@ -335,6 +340,17 @@ def _bind(verb: str, key: str, ccs: str, state: Path) -> str:
     return f"{key}:{actions[verb]}"
 
 
+def tracked(binds: tuple[str, ...]) -> tuple[str, ...]:
+    """`binds`, each one that reloads first tracking the session under the cursor (fzf 0.71+).
+
+    With `--id-nth=2`, fzf then finds that session by its ref in the new list, so the cursor
+    stays on it even when rows above it come or go. The tracking is one-off: moving ends it.
+    """
+    return tuple(
+        bind.replace(":", ":track-current+", 1) if "reload(" in bind else bind for bind in binds
+    )
+
+
 def fzf_argv(
     fzf: str,
     settings: PickerConfig,
@@ -377,6 +393,23 @@ def fzf_env() -> dict[str, str]:
     return {k: v for k, v in clean_env().items() if k not in AMBIENT_FZF}
 
 
+def fzf_version(fzf: str) -> tuple[int, int]:
+    """Fzf's (major, minor), from `fzf --version` (`0.74.2 (Homebrew)`); (0, 0) when unsure."""
+    try:
+        done = subprocess.run(
+            [fzf, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            env=fzf_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return (0, 0)
+    found = re.match(r"\s*(\d+)\.(\d+)", done.stdout)
+    return (int(found[1]), int(found[2])) if found else (0, 0)
+
+
 def run(
     listing: core.Listing,
     fzf: str,
@@ -417,6 +450,7 @@ def pick(
     if not listing.rows:
         return None
     action = scope.action
+    track = fzf_version(fzf) >= FZF_TRACKS
     with tempfile.TemporaryDirectory(prefix="ccs-picker-") as folder:
         state = Path(folder) / "scope.json"
         bindings = keys(
@@ -435,8 +469,10 @@ def pick(
             preview=f"{ccs} _preview --state {quoted} -- {{2}} {{3}} {{4}}",
             header=bindings.header,
             keys=bindings.expect,
-            binds=bindings.binds,
+            binds=tracked(bindings.binds) if track else bindings.binds,
         )
+        if track:  # a row's identity is its ref, so a tracked reload finds the session again
+            argv.append("--id-nth=2")
         position = _position(listing, view or "")
         if position:  # once: a reload must not move the cursor back
             argv.append(f"--bind=load:pos({position})+unbind(load)")
