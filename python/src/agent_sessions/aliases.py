@@ -216,27 +216,59 @@ def problems(shims: Iterable[Shim]) -> list[str]:
     return lines
 
 
-def autosync(home: Path | None = None, argv0: str | None = None) -> list[str]:
-    """What every ccs run does first: reconcile the shims; problems back as lines, never raised.
+@dataclass(frozen=True)
+class Run:
+    """A ccs run that keeps its own files (the shims, the zsh init): what they come from."""
+
+    executable: Path
+    home: Path
+    config: Config
+
+
+def completing() -> bool:
+    """Whether the shell is asking for completions (Typer's `_CCS_COMPLETE`, however named)."""
+    return any(k.startswith("_") and k.endswith("_COMPLETE") for k in os.environ)
+
+
+def this_run(home: Path | None = None, argv0: str | None = None) -> Run | None:
+    """This run, when it should bring ccs's own files up to date; else `None`.
 
     Nothing happens without a command path to point at (see `running_executable`), nor while the
-    shell asks for completions (Typer's `_CCS_COMPLETE`), nor when the shims would go beside a ccs
-    that PATH does not reach (the uv tool's own venv, which `ccs mcp` runs from): set `shim_dir`
-    for that. A config that does not load is left for the command itself to report.
+    shell asks for completions, nor when the files would point at a ccs that PATH does not reach
+    (the uv tool's own venv, which `ccs mcp` runs from): set `shim_dir` for that. A config that
+    does not load is left for the command itself to report.
     """
     executable = running_executable(argv0)
-    if executable is None or any(k.startswith("_") and k.endswith("_COMPLETE") for k in os.environ):
-        return []
+    if executable is None or completing():
+        return None
     home = home or Path.home()
     try:
         config = load_config(home)
-        if not (config.accounts and config.accounts.shim_dir) and not _on_path(executable.parent):
-            return []
-        return problems(sync(config, home, executable))
     except CcError:
-        return []
+        return None
+    if not (config.accounts and config.accounts.shim_dir) and not _on_path(executable.parent):
+        return None
+    return Run(executable=executable, home=home, config=config)
+
+
+def sync_run(run: Run) -> list[str]:
+    """Reconcile the shims for `run`; problems back as lines, never raised."""
+    try:
+        return problems(sync(run.config, run.home, run.executable))
     except OSError as error:
         return [f"cli_alias: {error}"]
+
+
+def autosync(home: Path | None = None, argv0: str | None = None) -> list[str]:
+    """What every ccs run does first: reconcile the shims (when `this_run` says so)."""
+    run = this_run(home, argv0)
+    return [] if run is None else sync_run(run)
+
+
+def alias_names(config: Config) -> list[str]:
+    """Every configured `cli_alias`, in config order."""
+    table = config.accounts.accounts if config.accounts else ()
+    return [a.cli_alias for a in table if a.cli_alias]
 
 
 def _path_dirs() -> list[Path]:
