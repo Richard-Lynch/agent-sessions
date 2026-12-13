@@ -1123,7 +1123,8 @@ it). <strong>BACKEND</strong> is where a live session runs (<code>bg</code> for 
 one running outside cc), and where <code>resume</code> starts a stopped one cc manages (<code>bg</code>). <strong>WHERE</strong> is <code>background</code> for a background session, or where an interactive one runs, found
 by process ancestry: <code>VS Code (external)</code>, <code>iTerm (external)</code>, <code>tmux:&lt;server&gt; (legacy)</code> or
 <code>Unknown (external)</code>. <strong>ATTACHED</strong> says where each terminal attached to a background session
-(each <code>claude attach</code> client) runs, placed the same way: <code>iterm</code>, <code>vscode</code>, <code>terminal</code>,
+(each <code>claude attach</code> client, by short id, full session uuid or name, including a claude run by
+node or bun) runs, placed the same way: <code>iterm</code>, <code>vscode</code>, <code>terminal</code>,
 <code>ghostty</code>, <code>wezterm</code>, <code>tmux:&lt;server&gt;</code>, or <code>?</code> when no rule places it, joined with <code>+</code> and each
 place once (<code>iterm+tmux:cc</code>). It is <code>-</code> when nobody is attached (always, for interactive and
 stopped sessions), and <code>?</code> when the clients cannot be read: that is reported as the
@@ -1283,7 +1284,10 @@ for a tmux session from inside another tmux server.</p>
 <strong>empty</strong> (it never clears what someone else typed), types the text as a bracketed paste, presses
 Enter, confirms that the box emptied and the session went busy (or the text shows as queued), and
 detaches. It takes idle and busy sessions; waiting, shell-mode, stopped and unknown ones are
-refused with the reason, and so are keepalive sessions and sessions with another terminal attached.</p>
+refused with the reason, and so are keepalive sessions and sessions with another terminal attached.
+When <code>ps</code> cannot be read, ccs cannot tell whether a terminal is attached, and <code>send</code>, <code>restart</code>,
+<code>heal</code> and <code>move</code> refuse ("cannot tell whether a terminal is attached (…); --force overrides")
+rather than assume nobody is (exit 2).</p>
 <table>
 <thead>
 <tr>
@@ -1306,7 +1310,7 @@ refused with the reason, and so are keepalive sessions and sessions with another
 </tr>
 <tr>
 <td><code>--force</code></td>
-<td>Also a keepalive session, or one with a terminal attached.</td>
+<td>Also a keepalive session, or one with a terminal attached (or when that cannot be told).</td>
 </tr>
 </tbody>
 </table>
@@ -1465,8 +1469,8 @@ health from the session's own debug log and climbs a ladder, one step per pass:<
 <li>Remote Control lost while the session is idle and unattached: respawn it (<code>claude respawn</code>,
    same conversation).</li>
 <li>Busy: wait, up to 10 minutes.</li>
-<li>A terminal is attached: type <code>/remote-control</code> through the send gate rather than respawn under
-   someone's terminal.</li>
+<li>A terminal is attached, or <code>ps</code> cannot say whether one is: type <code>/remote-control</code> through the
+   send gate rather than respawn under someone's terminal.</li>
 <li>Two failed respawns: restart according to the entry's <code>restart</code> mode.</li>
 <li>Stopped, retired or dead: resume it, backing off from 30 s to 15 min. The first pass after a
    boot resumes every entry.</li>
@@ -1496,7 +1500,9 @@ ccs<span class="w"> </span>keep<span class="w"> </span>launcher<span class="w"> 
 ccs<span class="w"> </span>keep<span class="w"> </span>launcher<span class="w"> </span>off<span class="w">   </span><span class="c1"># pause supervision (on to resume it)</span>
 </code></pre></div>
 <p><code>heal</code> respawns when the session is idle and unattached, otherwise types <code>/remote-control</code>. It
-reports healed only on a fresh heartbeat; otherwise it says "cannot verify" and exits 3. <code>restart</code>
+reports healed only on a fresh heartbeat; otherwise it says "cannot verify" and exits 3. When <code>ps</code>
+cannot say whether a terminal is attached, <code>heal</code> refuses unless <code>--force</code>, which types
+<code>/remote-control</code> (it disconnects no one). <code>restart</code>
 refuses a session mid-turn or attached unless <code>--force</code>. <code>ccs stop --force</code> writes the pause flag
 before it stops a keepalive session, so the supervisor does not bring it straight back; <code>ccs keep
 NAME on</code> hands it back to the supervisor.</p>
