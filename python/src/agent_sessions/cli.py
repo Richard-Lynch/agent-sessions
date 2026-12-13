@@ -33,7 +33,7 @@ from agent_sessions import (
 )
 from agent_sessions._output import _started
 from agent_sessions.config import PickerConfig, load_config
-from agent_sessions.crew import escalation, identity, mailbox, results
+from agent_sessions.crew import escalation, identity, mailbox, results, rooms
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 
 EXIT_ERROR = 1
@@ -1190,7 +1190,10 @@ def crew_pending_command(
     """List open crew approvals."""
     with _reporting():
         ctx = core.Context.load()
-        items = escalation.pending(ctx, identity.caller(ctx))
+        who = identity.caller(ctx)
+        items = escalation.pending(
+            ctx, identity.Caller(None, "cli", "env") if who.origin == "unknown" else who
+        )
         if json_output:
             typer.echo(json.dumps(items, indent=2))
         else:
@@ -1294,7 +1297,7 @@ def crew_send_command(
             if on_stopped not in modes:
                 msg = "choose refuse, resume or queue"
                 raise CcError(msg)
-            return who
+            return identity.Caller(None, "cli", "env") if who.origin == "unknown" else who
 
         mode = modes.get(on_stopped, "refuse")
         typer.echo(
@@ -1309,6 +1312,39 @@ def crew_send_command(
                 )
             )
         )
+
+
+@crew_app.command("rooms")
+def crew_rooms_command() -> None:
+    """List open crew rooms."""
+    with _reporting():
+        ctx = core.Context.load()
+        typer.echo(json.dumps(rooms.list_rooms(ctx, identity.caller(ctx)), indent=2))
+
+
+@crew_app.command("room")
+def crew_room_command(
+    room: str,
+    action: Annotated[str, typer.Argument()] = "",
+    text: Annotated[str, typer.Argument()] = "",
+) -> None:
+    """Show a room or send a message as a room member."""
+    with _reporting():
+        ctx = core.Context.load()
+        who = identity.caller(ctx)
+        if action == "send":
+            typer.echo(json.dumps(mailbox.send(ctx, who, f"room:{room}", text)))
+        elif action:
+            msg = "unknown room action; use send TEXT"
+            raise CcError(msg)
+        else:
+            if who.uuid:
+                rooms.require_session(ctx, who)
+            data = rooms.read(ctx, room)
+            if data is None:
+                msg = "room does not exist; join it first"
+                raise CcError(msg)
+            typer.echo(json.dumps({**data, "messages": rooms.history(ctx, room)[-20:]}, indent=2))
 
 
 @crew_app.command("inbox")
@@ -1344,7 +1380,10 @@ def crew_replies_command(
     """Show the last assistant replies."""
     with _reporting():
         ctx = core.Context.load()
-        data = results.replies(ctx, identity.caller(ctx), session, n)
+        who = identity.caller(ctx)
+        data = results.replies(
+            ctx, identity.Caller(None, "cli", "env") if who.origin == "unknown" else who, session, n
+        )
         if json_output:
             typer.echo(json.dumps(data, indent=2))
         else:
@@ -1363,6 +1402,8 @@ def crew_log_command(
     with _reporting():
         ctx = core.Context.load()
         who = identity.caller(ctx)
+        if who.origin == "unknown":
+            who = identity.Caller(None, "cli", "env")
         while True:
             page = results.events(ctx, who, since, kind)
             for event in page["events"]:

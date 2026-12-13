@@ -15,7 +15,7 @@ from uuid import UUID, uuid4
 
 from agent_sessions import core, keepalive, registry, sessions
 from agent_sessions.claude.state import State
-from agent_sessions.crew import identity, lineage
+from agent_sessions.crew import identity, lineage, rooms
 from agent_sessions.errors import CcError, SourceUnreadableError
 
 NOTICE_LIMIT = 700
@@ -207,7 +207,7 @@ def resolve(ctx: core.Context, records: dict[str, sessions.Record], ref: str) ->
 
 def _notice(message: dict[str, object]) -> str:
     body = str(message["body"])
-    key = str(message["id"])[:8]
+    key = str(message.get("room_msg_id") or message["id"])[:8]
 
     def safe(value: str) -> str:
         return "".join(
@@ -218,7 +218,8 @@ def _notice(message: dict[str, object]) -> str:
         )
 
     sender = safe(str(message["from_name"]))[:300]
-    header = f"[crew mail {key} from {sender}] "
+    room = message.get("room")
+    header = f"[room {room} {key} from {sender}] " if room else f"[crew mail {key} from {sender}] "
     displayed = safe(body)
     if message.get("from") == "cc":
         return header + displayed
@@ -227,7 +228,8 @@ def _notice(message: dict[str, object]) -> str:
         and len(header + displayed) <= NOTICE_LIMIT
     ):
         return header + displayed
-    suffix = f' … ({len(body)} chars) — read it with crew_inbox(id="{key}")'
+    inbox_id = str(message["id"])[:8]
+    suffix = f' … ({len(body)} chars) — read it with crew_inbox(id="{inbox_id}")'
     first = safe(body.splitlines()[0]) if body.splitlines() else ""
     return header + first[: min(200, NOTICE_LIMIT - len(header) - len(suffix))] + suffix
 
@@ -270,6 +272,9 @@ def validate_caller(
 ) -> None:
     """Bind a session caller to its managed account, including environment identities."""
     if not who.uuid:
+        if who.origin != "cli":
+            msg = "cannot establish caller identity; use a managed session or CLI"
+            raise CcError(msg)
         return
     record = records.get(who.uuid)
     if record is None or record.conflict:
@@ -292,6 +297,70 @@ def validate_caller(
     core.session_account(ctx, matches[0])
 
 
+def _recent_room_history(ctx: core.Context, sender: str) -> list[dict[str, object]]:
+    recent = []
+    try:
+        files = rooms.files(ctx, ".jsonl")
+        for file in files:
+            recent.extend(
+                message
+                for message in rooms.history(ctx, file.stem)
+                if message.get("from") == sender
+                and datetime.fromisoformat(str(message["at"]))
+                > datetime.now(tz=UTC) - timedelta(seconds=60)
+            )
+    except (OSError, KeyError, ValueError, TypeError) as error:
+        msg = f"cannot read room history for throttling: {error}; repair it"
+        raise SourceUnreadableError(msg) from error
+    return recent
+
+
+def _reconcile_rooms(ctx: core.Context) -> None:
+    """Complete durable room plans under the events lock."""
+    audit_path = ctx.paths.state_dir / "crew" / "events.jsonl"
+    try:
+        content = audit_path.read_bytes()
+    except FileNotFoundError:
+        content = b""
+    except OSError as error:
+        msg = f"cannot read crew audit: {error}"
+        raise SourceUnreadableError(msg) from error
+    identity.validate_audit(content, str(audit_path))
+    events = [json.loads(line) for line in content.splitlines()]
+    for file in rooms.files(ctx, ".json"):
+        data = rooms.read(ctx, file.stem)
+        if data is not None:
+            rooms.reconcile(ctx, file.stem, data)
+    for file in rooms.files(ctx, ".jsonl"):
+        for history in rooms.history(ctx, file.stem):
+            _reconcile_plan(ctx, history, events)
+
+
+def _reconcile_plan(ctx: core.Context, history: dict[str, object], events: list[object]) -> None:
+    plan = history.get("recipients")
+    if plan is None:
+        return
+    if not isinstance(plan, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in plan.items()
+    ):
+        msg = "invalid room fan-out plan; repair history"
+        raise SourceUnreadableError(msg)
+    event = _audit_record({**history, "session": history["from"]})
+    if event not in events:
+        identity.append_audit_locked(ctx, event)
+        events.append(event)
+    for target, message_id in plan.items():
+        records = _read(ctx, target)
+        if not any(row.get("kind") == "message" and row.get("id") == message_id for row in records):
+            message = {k: v for k, v in history.items() if k != "recipients"}
+            message.update({"id": message_id, "to": target})
+            _write(ctx, target, message)
+            records = _read(ctx, target)
+        if not any(row.get("kind") == "status" and row.get("id") == message_id for row in records):
+            _status(ctx, target, message_id, "stored")
+        _reconcile(ctx, target)
+
+
 def _store(
     ctx: core.Context, records: dict[str, sessions.Record], uuid: str, message: dict[str, object]
 ) -> str:
@@ -308,6 +377,9 @@ def _store(
                 except (ValueError, TypeError) as error:
                     msg = "cannot read crew mailbox timestamp"
                     raise SourceUnreadableError(msg) from error
+        recent.extend(_recent_room_history(ctx, str(message["from"])))
+        unique = {str(old.get("room_msg_id") or old["id"]): old for old in recent}
+        recent = list(unique.values())
         duplicate = any(
             old.get("to") == uuid
             and old.get("body") == message["body"]
@@ -409,6 +481,8 @@ def send(
     try:
         if callable(who):
             who = who()
+        if to.startswith("room:"):
+            return _send_room(ctx, who, to[5:], text, reply_to)
         return _send(ctx, who, to, text, on_stopped, reply_to)
     except CcError as error:
         audit_refusal(ctx, None if callable(who) else who, to, str(error))
@@ -517,6 +591,99 @@ def _send(
     return {"results": results} if to == "team" else results[0]
 
 
+def _check_room_throttle(
+    ctx: core.Context,
+    records: dict[str, sessions.Record],
+    who: identity.Caller,
+    name: str,
+    text: str,
+) -> None:
+    recent = []
+    for target in records:
+        for old in _messages(ctx, target):
+            try:
+                if old.get("from") == who.uuid and datetime.fromisoformat(
+                    str(old["at"])
+                ) > datetime.now(tz=UTC) - timedelta(seconds=60):
+                    recent.append(old)
+            except (ValueError, TypeError) as error:
+                msg = "cannot read crew mailbox timestamp"
+                raise SourceUnreadableError(msg) from error
+    recent.extend(_recent_room_history(ctx, who.uuid or ""))
+    unique = {str(old.get("room_msg_id") or old["id"]): old for old in recent}
+    if len(unique) >= ctx.config.crew.max_sends_per_minute or any(
+        old.get("room") == name and old.get("body") == text for old in unique.values()
+    ):
+        msg = "room send throttled; wait before retrying"
+        raise CcError(msg)
+
+
+def _send_room(
+    ctx: core.Context, who: identity.Caller, name: str, text: str, reply_to: str
+) -> dict[str, object]:
+    if len(text.encode()) > 32 * 1024:
+        msg = "message exceeds 32 KiB; shorten it"
+        raise CcError(msg)
+    records = rooms.require_session(ctx, who)
+    if who.uuid is None:
+        msg = "room membership requires a managed session caller"
+        raise CcError(msg)
+    rows, _, _ = registry.by_conversation(core.read_sessions(ctx, include_all=True))
+    by_id = {s.session_id: s for s in rows if s.session_id}
+    room_id = str(uuid4())
+    now = _now()
+    with keepalive.crew_events_lock(ctx.paths):
+        _reconcile_rooms(ctx)
+        data = rooms.read(ctx, name)
+        if data is None:
+            msg = "room does not exist; join it first"
+            raise CcError(msg)
+        entries = rooms.members(data)
+        if not any(m["uuid"] == who.uuid for m in entries):
+            msg = "sender is not a room member; join it first"
+            raise CcError(msg)
+        targets = [m["uuid"] for m in entries if m["uuid"] != who.uuid]
+        if any(target not in records or records[target].conflict for target in targets):
+            msg = "room member is not managed or has conflicting accounts; repair membership"
+            raise CcError(msg)
+        _check_room_throttle(ctx, records, who, name, text)
+        history = rooms.history(ctx, name)
+        del history
+        base: dict[str, object] = {
+            "kind": "message",
+            "id": room_id,
+            "room_msg_id": room_id,
+            "at": now,
+            "from": who.uuid,
+            "from_name": records[who.uuid].name,
+            "room": name,
+            "body": text,
+            "reply_to": reply_to or None,
+            "on_stopped": "queue",
+            "recipients": {target: str(uuid4()) for target in targets},
+        }
+        try:
+            _append(rooms.path(ctx, name).with_suffix(".jsonl"), base)
+            _reconcile_rooms(ctx)
+        except OSError as error:
+            msg = f"cannot write room mail: {error}; inspect room before retrying"
+            raise CcError(msg) from error
+    results = []
+    for target in targets:
+        row = by_id.get(target)
+        stopped = row is None or row.state in (State.STOPPED, State.DEAD, State.FAILED)
+        with keepalive.crew_delivery_lock(ctx.paths, target):
+            message = next(m for m in _messages(ctx, target) if m.get("room_msg_id") == room_id)
+            status = str(message.get("delivery_status") or "stored")
+            detail = str(message.get("detail") or "")
+            if status == "stored":
+                status, detail = _safe_finish_delivery(
+                    ctx, target, message, "queue", stopped=stopped
+                )
+        results.append({"id": message["id"], "to": target, "status": status, "detail": detail})
+    return {"room_msg_id": room_id, "results": results}
+
+
 def inbox(
     ctx: core.Context,
     uuid: str,
@@ -525,6 +692,7 @@ def inbox(
     limit: int = 20,
     message_id: str = "",
     mark_read: bool = True,
+    **filters: str,
 ) -> dict[str, object]:
     with keepalive.crew_events_lock(ctx.paths):
         _reconcile(ctx, uuid)
@@ -534,6 +702,7 @@ def inbox(
             for m in messages
             if (not unread_only or not m.get("read"))
             and (not message_id or str(m["id"]).startswith(message_id))
+            and (not filters.get("room") or m.get("room") == filters["room"])
         ]
         selected = selected[-max(0, limit) :] if limit > 0 else []
         if mark_read:
@@ -544,6 +713,8 @@ def inbox(
 
 def retry(ctx: core.Context, now: float) -> None:
     records = sessions.read(ctx.paths)
+    with keepalive.crew_events_lock(ctx.paths):
+        _reconcile_rooms(ctx)
     rows, _, _ = registry.by_conversation(core.read_sessions(ctx, include_all=True))
     current = {s.session_id: s for s in rows if s.session_id}
     errors: list[str] = []

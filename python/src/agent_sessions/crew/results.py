@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import BinaryIO, TypedDict
 
 from agent_sessions import core, registry, sessions
-from agent_sessions.crew import identity, lineage, mailbox
+from agent_sessions.crew import identity, lineage, mailbox, rooms
 from agent_sessions.errors import CcError
 
 CHUNK = 64 * 1024
@@ -132,6 +132,12 @@ def _replies(
         raise CcError(msg)
     records = sessions.read(ctx.paths)
     uuid = _scope(ctx, records, who, session)
+    return _read_reply(ctx, records, uuid, n)
+
+
+def _read_reply(
+    ctx: core.Context, records: dict[str, sessions.Record], uuid: str, n: int
+) -> tuple[ReplyPage, int | None, bool, int | None, dict[str, object] | None]:
     path = _transcript(ctx, records[uuid], uuid)
     if path is None:
         return {"replies": []}, None, False, None, None
@@ -192,10 +198,15 @@ def events(
     except ValueError as error:
         msg = "invalid cursor; use a cursor returned by crew_events"
         raise CcError(msg) from error
+    joined = (
+        {str(room["name"]) for room in rooms.list_rooms(ctx, who, joined_only=True)}
+        if who.uuid
+        else set()
+    )
     path = ctx.paths.state_dir / "crew" / "events.jsonl"
     try:
         with path.open("rb") as stream:
-            return _event_page(stream, offset, records, who, kinds, limit)
+            return _event_page(stream, offset, records, who, (kinds, limit), joined)
     except FileNotFoundError:
         if offset:
             msg = "event log is missing; restart from an empty cursor"
@@ -211,9 +222,10 @@ def _event_page(
     offset: int,
     records: dict[str, sessions.Record],
     who: identity.Caller,
-    kinds: list[str] | None,
-    limit: int,
+    selection: tuple[list[str] | None, int],
+    joined: set[str],
 ) -> EventPage:
+    kinds, limit = selection
     stream.seek(0, 2)
     if offset > stream.tell():
         msg = "cursor is beyond the event log; restart from an empty cursor"
@@ -238,10 +250,17 @@ def _event_page(
             msg = "crew event log is unreadable; repair it"
             raise CcError(msg)
         offset = stream.tell()
-        visible = not who.uuid or any(
-            isinstance(event.get(key), str)
-            and lineage.in_lineage(records, who.uuid, str(event[key]))
-            for key in ("session", "session_id", "from", "to", "parent", "child")
+        visible = (
+            not who.uuid
+            or (
+                event.get("kind") in ("room-create", "room-join", "room-leave")
+                and event.get("room") in joined
+            )
+            or any(
+                isinstance(event.get(key), str)
+                and lineage.in_lineage(records, who.uuid, str(event[key]))
+                for key in ("session", "session_id", "from", "to", "parent", "child")
+            )
         )
         if visible and (not kinds or event.get("kind", event.get("event")) in kinds):
             selected.append(event)
@@ -257,6 +276,40 @@ class WaitRequest:
     timeout_s: int
 
 
+def _wait_targets(
+    ctx: core.Context,
+    who: identity.Caller,
+    request: WaitRequest,
+    records: dict[str, sessions.Record],
+) -> list[str]:
+    if request.kind == "room":
+        rooms.require_session(ctx, who)
+        data = rooms.read(ctx, request.ref)
+        if data is None or not any(m["uuid"] == who.uuid for m in rooms.members(data)):
+            msg = "join the room before waiting on it"
+            raise CcError(msg)
+        targets = [m["uuid"] for m in rooms.members(data) if m["uuid"] != who.uuid]
+        if any(target not in records or records[target].conflict for target in targets):
+            msg = "room member is not managed; repair membership"
+            raise CcError(msg)
+        return targets
+    root = _scope(ctx, records, who, request.ref or (who.uuid or ""))
+    return [root] if request.kind == "session" else lineage.descendants_of(records, root)
+
+
+def _refresh_baseline(
+    ctx: core.Context,
+    records: dict[str, sessions.Record],
+    targets: list[str],
+    baseline: dict[str, int | None],
+    satisfied: set[str],
+) -> None:
+    for target in targets:
+        if target not in baseline:
+            baseline[target] = _read_reply(ctx, records, target, 1)[1]
+    satisfied.intersection_update(targets)
+
+
 async def wait(
     ctx: core.Context,
     who: identity.Caller,
@@ -270,11 +323,8 @@ async def wait(
         request.mode,
         request.timeout_s,
     )
-    if kind == "room":
-        msg = "rooms are not available yet"
-        raise CcError(msg)
     if (
-        kind not in ("session", "team")
+        kind not in ("session", "team", "room")
         or until not in ("idle", "reply", "message", "any")
         or mode not in ("any", "all")
         or not 1 <= timeout_s <= MAX_TIMEOUT
@@ -282,17 +332,20 @@ async def wait(
         msg = "invalid wait options; check kind, until, mode and timeout_s"
         raise CcError(msg)
     records = sessions.read(ctx.paths)
-    root = _scope(ctx, records, who, ref or (who.uuid or ""))
-    targets = [root] if kind == "session" else lineage.descendants_of(records, root)
-    if not targets:
+    targets = _wait_targets(ctx, who, request, records)
+    if not targets and kind != "room":
         msg = "team has no descendants; choose a session with children"
         raise CcError(msg)
-    baseline = {target: _replies(ctx, who, target)[1] for target in targets}
+    baseline = {target: _read_reply(ctx, records, target, 1)[1] for target in targets}
     old_mail = {str(m["id"]) for m in mailbox.read_messages(ctx, who.uuid)} if who.uuid else set()
     started = time.monotonic()
     next_progress = 20.0
     satisfied: set[str] = set()
     while True:
+        if kind == "room":
+            records = sessions.read(ctx.paths)
+            targets = _wait_targets(ctx, who, request, records)
+            _refresh_baseline(ctx, records, targets, baseline, satisfied)
         rows, _, _ = registry.by_conversation(core.read_sessions(ctx, include_all=True))
         home = ctx.config.accounts.home.name if ctx.config.accounts else ""
         current = {
@@ -302,11 +355,17 @@ async def wait(
             and (not home or records[s.session_id].owner(home) == s.account)
         }
         mail = mailbox.read_messages(ctx, who.uuid) if who.uuid else []
+        room_message = kind == "room" and any(
+            m.get("room") == ref and m.get("from") != who.uuid and str(m["id"]) not in old_mail
+            for m in mail
+        )
         result: list[dict[str, object]] = []
         for target in targets:
             row = current.get(target)
             state = str(row.state) if row else "stopped"
-            page, marker, complete, closed_marker, closed_reply = _replies(ctx, who, target)
+            page, marker, complete, closed_marker, closed_reply = _read_reply(
+                ctx, records, target, 1
+            )
             last = page["replies"]
             previous = baseline[target]
             closed_new = closed_marker is not None and (
@@ -315,7 +374,9 @@ async def wait(
             new = [
                 str(m["id"])
                 for m in mail
-                if m.get("from") == target and str(m["id"]) not in old_mail
+                if m.get("from") == target
+                and str(m["id"]) not in old_mail
+                and (kind != "room" or m.get("room") == ref)
             ]
             if (
                 (until in ("idle", "any") and state in ("idle", "stopped", "dead"))
@@ -340,7 +401,9 @@ async def wait(
                     "session": target,
                     "name": records[target].name,
                     "state": state,
-                    "last_reply": (
+                    "last_reply": None
+                    if who.uuid and not lineage.in_lineage(records, who.uuid, target)
+                    else (
                         last[-1]
                         if last and complete and state in ("idle", "stopped", "dead")
                         else closed_reply
@@ -351,7 +414,11 @@ async def wait(
                 }
             )
         elapsed = time.monotonic() - started
-        done = bool(satisfied) if mode == "any" else len(satisfied) == len(targets)
+        done = (
+            bool(satisfied) if mode == "any" else bool(targets) and len(satisfied) == len(targets)
+        )
+        if mode == "any" and until in ("message", "any") and room_message:
+            done = True
         if done or elapsed >= timeout_s:
             return {
                 "outcome": "satisfied" if done else "timeout",
