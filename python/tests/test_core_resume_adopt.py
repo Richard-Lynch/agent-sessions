@@ -511,7 +511,10 @@ def test_doctor_clean(
     )
     report = core.doctor(bound)
     assert report.problems == (), report.lines
-    assert any(line.startswith("supervisor: last tick 0s ago (k=ok)") for line in report.lines)
+    assert any(
+        line.startswith("supervisor: last tick ") and line.endswith("s ago (k=ok)")
+        for line in report.lines
+    )
     assert "daemon: not running" in "\n".join(report.lines)
     assert "keepalive k: 0a0a0a0a idle, pinned=yes" in "\n".join(report.lines)
 

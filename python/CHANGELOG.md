@@ -6,6 +6,39 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.11.0] - 2026-12-13
+
+The tmux backend, opt in (#13, PR 2 of 4). The default stays bg.
+
+### Added
+
+- `ccs new --tmux` (or `[new] backend = "tmux"`): the session runs in cc's own tmux server
+  (`[tmux] socket`, default `agents`, one server for every account), in session
+  `agents-<first 12 hex of its uuid>`, whose pane runs claude itself through the hidden
+  `ccs _exec [--account NAME]`, which rebuilds the account's environment inside the pane. cc mints
+  the conversation id (`--session-id`), the pane keeps a failed claude's last screen
+  (`remain-on-exit failed`), and the start counts once claude lists that pane's pid under the id.
+  RC evidence is the one link on the pane's screen and a `state=connected` line newer than the
+  launch. `--bg` keeps today's behaviour; without tmux on PATH a configured tmux falls back to bg.
+- On tmux: `attach` (`tmux attach`, `switch-client` inside the server, a refusal inside another
+  server unless `--nest`), `stop` (SIGCONT, SIGTERM, the wait, then the dead pane), `peek`
+  (`capture-pane`), `send` and `rename` (bracketed paste, refused while a client is attached),
+  `restart` (a stop and a resume in a new pane) and `resume`. `heal` is bg-only and says so.
+- In cc's panes Ctrl+Z detaches the client (to the agents view under a ccs attach) instead of
+  suspending claude; other panes on the server keep Ctrl+Z.
+- `ccs list` shows tmux sessions with BACKEND and WHERE `tmux`, and keeps a stopped one listed
+  from sessions.json (the picker's WHERE says `→tmux`); completion, the picker preview and its
+  keys, the agents view and MCP all reach them. MCP `new_session` takes `backend` (default bg).
+- `ccs doctor`: the agents server (answers, managed sessions per account, external claude panes),
+  a cc pane that died, one on the wrong account, one suspended by Ctrl+Z, and which claude
+  version the running sessions run.
+
+### Changed
+
+- Every launch drops `CLAUDE_JOB_DIR` with the other variables that name the calling session: an
+  interactive claude that inherited it took the calling session's name.
+- The legacy tmux reader skips cc's own server.
+
 ## [0.10.0] - 2026-12-13
 
 Foundations for a tmux backend (#13, PR 1 of 4). The default and every session stay on bg.

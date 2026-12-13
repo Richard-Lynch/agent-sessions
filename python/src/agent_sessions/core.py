@@ -11,7 +11,9 @@ import re
 import secrets
 import shutil
 import signal
+import sys
 import time
+import uuid as uuids
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -21,18 +23,20 @@ from enum import StrEnum
 from pathlib import Path
 
 from agent_sessions import __version__, accounts, keepalive, registry, sessions, worktrees
-from agent_sessions.claude import attach_pty, jobs, process_tree, screen, view
+from agent_sessions.claude import attach_pty, jobs, process_tree, screen, tmux, view
 from agent_sessions.claude.argv import NewArgv, launch_options, permission_args
 from agent_sessions.claude.debug_log import (
     CONNECTED,
     HEARTBEAT_STALE,
+    PHONE_LINK_RE,
     Bridge,
     follow_rotation,
     phone_link,
     read_bridge,
 )
-from agent_sessions.claude.process import Claude, Output
+from agent_sessions.claude.process import Claude, Output, clean_env
 from agent_sessions.claude.state import (
+    RECORD_KIND,
     SHORT_ID,
     TRANSCRIPT_KIND,
     UUID,
@@ -125,6 +129,10 @@ class Context:
         self, *, include_all: bool = False, with_transcripts: bool | None = None
     ) -> registry.Registry:
         """Every source read once (spec §6)."""
+        try:
+            records: dict[str, sessions.Record] | None = sessions.read(self.paths)
+        except SourceUnreadableError:
+            records = None  # `list` reports it as a source; the registry lists claude's rows
         return registry.read_registry(
             self.claude,
             self.paths,
@@ -132,6 +140,9 @@ class Context:
             with_transcripts=with_transcripts,
             tmux_dir=self.tmux_dir,
             listers=self.listers(),
+            agents=tmux.Server.named(self.config.tmux.socket, self.tmux_dir),
+            records=records,
+            home_account=self.config.accounts.home.name if self.config.accounts else "",
         )
 
 
@@ -287,8 +298,10 @@ def debug_log_of(paths: Paths, session: Session) -> Path:
 
 
 def _rc(ctx: Context, session: Session, now: float) -> str:
-    if not (session.background and session.live):
+    if not session.live or session.kind not in {"background", "interactive"}:
         return NOT_APPLICABLE
+    if not session.background and not ctx.paths.debug_log(session.session_id).exists():
+        return NOT_APPLICABLE  # an interactive session cc did not start: no debug file to read
     since = (session.started_at_ms or 0) / 1000
     bridge = read_bridge(debug_log_of(ctx.paths, session), since)
     return "?" if bridge is None else bridge.rc(now)
@@ -310,11 +323,13 @@ def _home_name(ctx: Context) -> str:
 
 
 def _backend_of(
-    session: Session, records: dict[str, sessions.Record] | None, *, managed: bool
+    session: Session, records: dict[str, sessions.Record] | None, *, managed: bool, where: str = ""
 ) -> str:
     """The BACKEND cell: where it runs when live, where `resume` starts it when stopped."""
     if session.live:
-        return sessions.BG if session.background else EXTERNAL
+        if session.background:
+            return sessions.BG
+        return sessions.TMUX if where == registry.TMUX_PLACEMENT else EXTERNAL
     if records is None:
         return "?"
     if managed:
@@ -332,13 +347,14 @@ def _row(
     managed = records is not None and sessions.managed(
         records, session.session_id, session.account, _home_name(ctx)
     )
+    where = reg.placements.get(session.ref, registry.UNPLACED)
     return Row(
         session=session,
         rc=_rc(ctx, session, now),
-        where=reg.placements.get(session.ref, registry.UNPLACED),
+        where=where,
         last=reg.last.get(session.ref, ""),
         multi=ctx.multi,
-        backend=_backend_of(session, records, managed=managed),
+        backend=_backend_of(session, records, managed=managed, where=where),
         managed=managed,
         bg_id=reg.bg_ids.get(session.ref, session.id if session.background else ""),
     )
@@ -490,16 +506,89 @@ def resolve(ref: str, sessions: list[Session]) -> Session:
     raise CcError(msg)
 
 
+def resolve_session(ctx: Context, ref: str, found: list[Session]) -> Session:
+    """`resolve`, plus the live sessions cc runs in tmux (issue #13 §5 REF).
+
+    A tmux-backed session is an interactive record whose uuid cc manages; it is named by its name,
+    its uuid, or its tmux session `agents-<hex>`. Anything else resolves as `resolve` does.
+    """
+    records = _records_or_none(ctx.paths)
+    managed = [s for s in found if s.kind == "interactive" and s.live and s.session_id in records]
+    if ref.startswith(tmux.PREFIX):
+        named = [s for s in managed if tmux.session_name(s.session_id) == ref]
+        if len(named) == 1:
+            return named[0]
+    try:
+        return resolve(ref, found)
+    except CcError:
+        named = [s for s in managed if ref in {s.session_id, s.name}]
+        if len(named) == 1:
+            return named[0]
+        raise
+
+
+@dataclass(frozen=True)
+class AttachTarget:
+    """What to run to attach to a session, in which environment, and the session's ref."""
+
+    argv: list[str]
+    env: dict[str, str] | None
+    ref: str
+    switch: bool = False  # `tmux switch-client`: returns at once, there is nothing to wait on
+
+
+def attach_target(ctx: Context, ref: str, *, nest: bool = False) -> AttachTarget:
+    """How to open `ref` here: `claude attach <id>` (bg), or the agents server's tmux (§3 Attach).
+
+    Inside the agents server, the client is switched. Inside another tmux server attaching would
+    nest, so it is refused unless `nest`; a `$TMUX` whose socket is gone counts as no tmux.
+    """
+    session = resolve_session(ctx, ref, read_sessions(ctx, include_all=False))
+    account = ctx.account(session.account)
+    if session.background:
+        argv = ctx.claude_for(account).attach_argv(session.id)
+        return AttachTarget(argv, ctx.exec_env(account), session.ref)
+    seen = observe(ctx, session.session_id, account)
+    seen.refuse_unsure(session.name or session.ref)
+    if seen.where is not Where.TMUX or seen.pane is None:
+        msg = f"{session.name or session.ref} is not running in cc's tmux ({seen.where.value})"
+        raise CcError(msg)
+    agents_server(ctx).select(seen.pane.id)
+    target = _pane_attach(ctx, session.session_id, session.ref, nest=nest)
+    if isinstance(target, str):
+        raise CcError(target)
+    return target
+
+
+def _pane_attach(ctx: Context, uuid: str, ref: str, *, nest: bool = False) -> AttachTarget | str:
+    """How to open a tmux session from this terminal (§3 Attach), or why it cannot be.
+
+    Inside the agents server: `switch-client`. Inside another tmux server: a refusal (nesting),
+    unless `nest`. Anywhere else, or with a `$TMUX` whose socket is gone: `tmux attach`.
+    """
+    server = agents_server(ctx)
+    name = tmux.session_name(uuid)
+    inside = tmux.inside(clean_env().get("TMUX"), server)
+    if inside:
+        return AttachTarget(server.switch_argv(name), None, ref, switch=True)
+    if inside is False and not nest:
+        return (
+            f"this terminal is inside another tmux server; run `tmux -L {server.name} attach -t "
+            f"={name}` in a plain tab, or `ccs attach --nest {ref}`"
+        )
+    env = {k: v for k, v in clean_env().items() if k != "TMUX"} if inside is False else None
+    return AttachTarget(server.attach_argv(name), env, ref)
+
+
 def attach_argv(ctx: Context, ref: str) -> list[str]:
     """What the CLI execs for `cc attach <id|name>`: `claude attach <id>`, from live state."""
     return attach_command(ctx, ref)[0]
 
 
 def attach_command(ctx: Context, ref: str) -> tuple[list[str], dict[str, str] | None]:
-    """`claude attach <id>` and the environment to exec it in (its account's; `None`: inherit)."""
-    session = resolve(ref, read_sessions(ctx, include_all=False))
-    account = ctx.account(session.account)
-    return ctx.claude_for(account).attach_argv(session.id), ctx.exec_env(account)
+    """The attach argv and the environment to exec it in (its account's; `None`: inherit)."""
+    target = attach_target(ctx, ref)
+    return target.argv, target.env
 
 
 def stop_session(
@@ -511,7 +600,13 @@ def stop_session(
     supervisor cannot resume it in between (spec §5); the lifecycle lock is taken after the flag.
     Returns the session it stopped.
     """
-    session = resolve(ref, read_sessions(ctx, include_all=False))
+    try:
+        session = resolve_session(ctx, ref, read_sessions(ctx, include_all=False))
+    except CcError:
+        stopped = _stopped_tmux(ctx, ref)  # a crashed claude: its dead pane is cleared
+        if stopped is None:
+            raise
+        session = stopped
     entry = keepalive_entry(ctx, session)
     if entry is not None:
         if not force:
@@ -552,12 +647,17 @@ Candidate = tuple[str, str]
 RESUMABLE_STATES = frozenset({State.STOPPED, State.FAILED, State.DEAD})
 
 
-def _completes(kind: CompletionKind, session: Session) -> bool:
+def _completes(
+    kind: CompletionKind, session: Session, managed: frozenset[str] = frozenset()
+) -> bool:
+    """Whether an argument of `kind` can name `session`; `managed`: the uuids cc manages."""
+    ours = session.session_id in managed
     if kind is CompletionKind.LIVE:
-        return session.background and session.live
+        return session.live and (session.background or (session.kind == "interactive" and ours))
     if kind is CompletionKind.RESUMABLE:
-        return session.background and session.state in RESUMABLE_STATES
-    return session.kind == "interactive" and session.live
+        stopped = session.state in RESUMABLE_STATES
+        return stopped and (session.background or session.kind == RECORD_KIND)
+    return session.kind == "interactive" and session.live and not ours
 
 
 def _session_detail(session: Session, *, multi: bool, now: float) -> str:
@@ -590,7 +690,11 @@ def completion_candidates(
         found, _ = read_sessions_tolerant(ctx, include_all=kind is CompletionKind.RESUMABLE)
     except CcError:
         return []
-    sessions = sorted((s for s in found if _completes(kind, s)), key=sort_key)
+    records = _records_or_none(ctx.paths)
+    if kind is CompletionKind.RESUMABLE:
+        found = [*found, *registry.record_sessions(records, found, _home_name(ctx))]
+    managed = frozenset(records)
+    sessions = sorted((s for s in found if _completes(kind, s, managed)), key=sort_key)
     names = Counter(s.name for s in sessions if s.name)
     use_id = "use the pid" if kind is CompletionKind.ADOPTABLE else "use the id"
     candidates: dict[str, str] = {}
@@ -725,6 +829,7 @@ class NewRequest:
     # A session's own launch options, passed as they are (`restart --fresh`): permission, model,
     # agent, effort and `extra` are then not added.
     options: tuple[str, ...] | None = None
+    backend: str | None = None  # "bg" or "tmux"; None: `[new] backend` (issue #13)
 
 
 @dataclass(frozen=True)
@@ -740,6 +845,7 @@ class NewResult:
     attach: list[str] | None  # argv to exec next, unless detached
     account: str = ""  # the account it runs on ("" with no [accounts])
     attach_env: dict[str, str] | None = None  # the exec's environment (None: inherit)
+    attach_switch: bool = False  # `attach` is a tmux switch-client: run it, there is no child
 
 
 def default_name(work_dir: Path, now: datetime | None = None) -> str:
@@ -922,6 +1028,42 @@ def _wait_for_rc(
     return "RC pending", link, notes
 
 
+def _with_pane_attach(ctx: Context, result: NewResult) -> NewResult:
+    """`result` with how to attach to its tmux session from here; a refusal becomes a note."""
+    session = result.session
+    target = _pane_attach(ctx, session.session_id, session.name or session.ref)
+    if isinstance(target, str):
+        return replace(result, notes=(*result.notes, f"not attaching: {target}"))
+    return replace(result, attach=target.argv, attach_env=target.env, attach_switch=target.switch)
+
+
+def _wait_for_rc_pane(
+    ctx: Context, started: "Started", pacing: Pacing
+) -> tuple[str, str | None, list[str]]:
+    """RC on tmux (§3): the link from this pane's screen, connected from this launch's lines.
+
+    The pane was created for this launch, so its scrollback is this launch's alone. A link counts
+    only when exactly one distinct one is on screen; anything else stays `RC pending`.
+    """
+    server = agents_server(ctx)
+    wait = ctx.config.new.rc_wait if pacing.rc_wait is None else pacing.rc_wait
+    deadline = time.monotonic() + wait
+    link: str | None = None
+    bridge: Bridge | None = None
+    while True:
+        bridge = read_bridge(started.debug_log, started.since)
+        links = set(PHONE_LINK_RE.findall(server.capture(started.pane)))
+        link = links.pop() if len(links) == 1 else None
+        if bridge is not None and bridge.state == CONNECTED and link:
+            return "RC connected", link, []
+        if time.monotonic() >= deadline:
+            break
+        pacing.sleep(pacing.poll)
+    if bridge is not None and bridge.state == CONNECTED:
+        return "RC pending", link, ["bridge connected, no single link on the pane's screen yet"]
+    return "RC pending", link, ["no `state=connected` in the debug log yet"]
+
+
 def _live_names(ctx: Context) -> set[str]:
     """Names live sessions use, on every account that answers (a name is unique across them)."""
     if not ctx.multi:
@@ -1022,18 +1164,37 @@ def _plan_new(ctx: Context, request: NewRequest, *, unique: bool) -> tuple["Laun
         notes.append(f"worktree: {tree.path or tree.name} ({tree.reason})")
     pending = _pending_debug_file(ctx)
     built = _new_argv(ctx, replace(request, worktree=tree.name), name, pending)
+    backend = _backend_for(ctx, request, notes)
     launch = Launch(
         work_dir=work_dir,
         name=name,
         args=built.build(),
         options=built.options(),
-        pending=pending,
+        pending=pending if backend == sessions.BG else None,
         account=chosen.account,
         chosen_by=chosen.chosen_by,
         detach=request.detach,
         checked=True,
+        backend=backend,
+        worktree=tree.name or "",
+        prompt=request.prompt,
     )
     return launch, notes
+
+
+def _backend_for(ctx: Context, request: NewRequest, notes: list[str]) -> str:
+    """`--tmux`/`--bg`, else `[new] backend`; the config's tmux falls back to bg without tmux."""
+    backend = request.backend or ctx.config.new.backend
+    if backend not in sessions.BACKENDS:
+        msg = f"backend {backend!r} is not one of {', '.join(sessions.BACKENDS)}"
+        raise CcError(msg)
+    if backend == sessions.TMUX and shutil.which("tmux") is None:
+        if request.backend:
+            msg = "--tmux needs tmux on PATH; `--bg` starts it in the background instead"
+            raise CcError(msg)
+        notes.append("no tmux on PATH: starting it in the background (bg) instead")
+        return sessions.BG
+    return backend
 
 
 def explain_new(ctx: Context, request: NewRequest) -> list[str]:
@@ -1083,6 +1244,7 @@ class Observed:
     job: Session | None = None  # its background record, live or ended (what a bare resume uses)
     why: str = ""  # cannot tell: the source that did not answer
     problem: str = ""  # two live processes, or seen on another account: every lifecycle refuses
+    pane: tmux.Pane | None = None  # its cc pane on the agents server, live or dead
 
     @property
     def running(self) -> bool:
@@ -1136,8 +1298,11 @@ def observe(ctx: Context, uuid: str, account: Account | None = None) -> Observed
     job = jobs_[0] if jobs_ else None
     try:
         live = [s for s in records if s.pid is not None and process_tree.running(s.pid)]
+        panes = agents_server(ctx).panes() or ()
     except SourceUnreadableError as error:
         return Observed(uuid, Where.UNKNOWN, job=job, why=str(error))
+    mine = [p for p in panes if p.session == tmux.session_name(uuid)]
+    pane = next((p for p in mine if p.uuid == uuid), None)
     problems: list[str] = []
     if elsewhere:
         problems.append(f"it is also seen on {', '.join(elsewhere)}")
@@ -1146,9 +1311,27 @@ def observe(ctx: Context, uuid: str, account: Account | None = None) -> Observed
         problems.append(f"{len(live)} processes run this one conversation (pids {pids})")
     problem = "; ".join(problems)
     if not live:
-        return Observed(uuid, Where.STOPPED, job=job, problem=problem)
-    where = Where.BG if live[0].background else Where.EXTERNAL
-    return Observed(uuid, where, live=live[0], job=job, problem=problem)
+        if pane is not None and not pane.dead:
+            # A cc pane runs, but no claude has registered for it: starting, or cannot tell. Never
+            # "stopped", which would let a second process start (issue #13, triage finding 1).
+            why = (
+                f"pane {pane.id} on tmux {agents_server(ctx).name} runs but claude lists no record"
+            )
+            return Observed(uuid, Where.UNKNOWN, job=job, why=why, pane=pane)
+        return Observed(uuid, Where.STOPPED, job=job, problem=problem, pane=pane)
+    first = live[0]
+    if first.background:
+        where = Where.BG
+    elif any(p.pid == first.pid and not p.dead for p in mine):
+        where = Where.TMUX
+    else:
+        where = Where.EXTERNAL
+    return Observed(uuid, where, live=first, job=job, problem=problem, pane=pane)
+
+
+def agents_server(ctx: Context) -> tmux.Server:
+    """The one tmux server tmux-backed sessions run in (`[tmux] socket`, every account)."""
+    return tmux.Server.named(ctx.config.tmux.socket, ctx.tmux_dir)
 
 
 def _wait_job_stopped(
@@ -1198,13 +1381,35 @@ def stop_held(ctx: Context, uuid: str, account: Account | None, pacing: Pacing =
     _record_of(ctx, uuid, who)  # unreadable or a conflict: refused
     seen.refuse_unsure(who)
     if seen.where is Where.STOPPED or seen.live is None:
+        if seen.pane is not None and seen.pane.dead:  # a crashed claude's kept pane: cleared
+            agents_server(ctx).kill_if_dead(seen.pane.id)
+            return f"{who} was not running; removed its dead pane {seen.pane.id}"
         return f"{who} was not running"
     live = seen.live
     if seen.where is Where.EXTERNAL:
         msg = f"{who} runs outside cc (pid {live.pid}); stop it where it runs, or `ccs adopt` it"
         raise CcError(msg)
+    if seen.where is Where.TMUX:
+        return _stop_pane(ctx, live, seen.pane, who, pacing)
     _stop_job(ctx, account, live, pacing)
     return f"stopped {who} ({live.id}): pid {live.pid} is gone"
+
+
+def _stop_pane(
+    ctx: Context, live: Session, pane: tmux.Pane | None, who: str, pacing: Pacing
+) -> str:
+    """Issue #13 §3 Stop: signal exactly claude's pid, wait until it is gone, then its dead pane.
+
+    SIGCONT first wakes a claude suspended by Ctrl+Z. The pane is removed only if it is still
+    dead when tmux evaluates it; the session closes with its last pane; the user's panes stay.
+    """
+    pid = live.pid or 0
+    started = process_tree.started_at(pid)
+    ended = "already gone" if started is None else stop_process(pid, started, sleep=pacing.sleep)
+    server = agents_server(ctx)
+    if pane is not None and any(p.id == pane.id for p in server.panes() or ()):
+        server.kill_if_dead(pane.id)
+    return f"stopped {who} (tmux {tmux.session_name(live.session_id)}): pid {pid} {ended}"
 
 
 @dataclass(frozen=True)
@@ -1223,6 +1428,8 @@ class Launch:
     detach: bool = False
     checked: bool = False  # the caller ran the identity check for this very launch
     backend: str = sessions.BG
+    worktree: str = ""  # `--worktree NAME` for a new tmux session (bg has it in `args`)
+    prompt: str = ""  # the first message, for a new tmux session (bg has it in `args`)
 
 
 @dataclass(frozen=True)
@@ -1234,6 +1441,7 @@ class Started:
     debug_log: Path
     since: float
     notes: tuple[str, ...]
+    pane: str = ""  # tmux: the pane claude runs in
 
 
 def _check_keepalive_backend(ctx: Context, launch: Launch) -> None:
@@ -1244,6 +1452,21 @@ def _check_keepalive_backend(ctx: Context, launch: Launch) -> None:
         if binding.session_id == launch.uuid:
             msg = f"{launch.name or launch.uuid} is the keepalive session {key!r}: it runs on bg"
             raise CcError(msg)
+
+
+def _not_running(ctx: Context, launch: Launch, seen: Observed | None) -> Observed:
+    """The conversation, observed (again) under its lock: refused unless verifiably stopped."""
+    who = launch.name or launch.uuid
+    seen = seen or observe(ctx, launch.uuid, launch.account)
+    seen.refuse_unsure(who)
+    if seen.running:
+        msg = (
+            f"{who} is already running ({seen.where.value}); "
+            f"cc never starts a second process for one conversation"
+        )
+        raise CcError(msg)
+    _check_keepalive_backend(ctx, launch)
+    return seen
 
 
 def _launch(
@@ -1263,19 +1486,13 @@ def _launch(
     args, pending = launch.args, launch.pending
     sessions.read(ctx.paths)  # unreadable: refused before anything starts (issue #13 §1)
     if resuming:
-        seen = seen or observe(ctx, launch.uuid, launch.account)
-        seen.refuse_unsure(who)
-        if seen.running:
-            msg = (
-                f"{who} is already running ({seen.where.value}); "
-                f"cc never starts a second process for one conversation"
-            )
-            raise CcError(msg)
-        _check_keepalive_backend(ctx, launch)
-        if seen.job is not None:
+        seen = _not_running(ctx, launch, seen)
+        if seen.job is not None and launch.backend == sessions.BG:
             args, pending = ("--resume", launch.uuid), None
     if launch.account is not None and not launch.checked:
         accounts.check_launch(_gate(ctx, launch.account), launch.account, launch.work_dir)
+    if launch.backend == sessions.TMUX:
+        return _launch_tmux(ctx, launch, notes, pacing, seen)
     claude = ctx.claude_for(launch.account)
     since = time.time()
     output = claude.start_background(args, launch.work_dir)
@@ -1318,6 +1535,215 @@ def _launch(
     return Started(launch, session, debug_log, since, tuple(notes))
 
 
+def _launch_tmux(
+    ctx: Context, launch: Launch, notes: list[str], pacing: Pacing, seen: Observed | None
+) -> Started:
+    """`start` on tmux (issue #13 §3): one pane on the agents server whose process is claude.
+
+    cc mints a new conversation's uuid (`--session-id`), so the record, the debug file and the
+    tmux name exist before claude does. `ccs _exec` rebuilds claude's environment inside the pane
+    (the account's, never the server's). The start counts once claude lists that pane's pid under
+    the conversation's uuid on the record's account.
+    """
+    if launch.fork:
+        msg = "a fork starts in the background (bg); `--fork` never runs on tmux"
+        raise CcError(msg)
+    resuming = bool(launch.uuid)
+    uuid = launch.uuid or mint_uuid()
+    if not resuming and _has_transcript(ctx, uuid):
+        msg = f"conversation {uuid} already has a transcript; cc will not reuse its id"
+        raise CcError(msg)
+    server = agents_server(ctx)
+    server.panes()  # the server answers (or does not exist yet) before anything starts
+    account = launch.account
+    debug_log = _tmux_debug_file(ctx, uuid, seen.job if seen else None, account)
+    options = launch.options
+    if resuming and not options and seen is not None and seen.job is not None:
+        job = _jobs_of(ctx, account).jobs.get(seen.job.id)
+        options = launch_options(job.respawn_flags) if job is not None else ()
+    claude_argv = [
+        str(ctx.claude.exe),
+        "--resume" if resuming else "--session-id",
+        uuid,
+        "--name",
+        launch.name,
+        f"--remote-control={launch.name}",
+        "--debug-file",
+        str(debug_log),
+        *options,
+        *(("--worktree", launch.worktree) if launch.worktree and not resuming else ()),
+        *(("--", launch.prompt) if launch.prompt and not resuming else ()),
+    ]
+    env_file = _launch_env_file(ctx, uuid, account)
+    wrapper = [
+        sys.executable,
+        "-P",
+        "-m",
+        "agent_sessions",
+        "_exec",
+        "--env-file",
+        str(env_file),
+        "--",
+        *claude_argv,
+    ]
+    name = tmux.session_name(uuid)
+    since = time.time()
+    # Recorded before the wait: a claude that registers late is still a session cc manages, not
+    # an orphan pane nobody can name (codex, issue #13 §4 step 6).
+    seen_record = sessions.Record(
+        backend=sessions.TMUX,
+        dir=str(launch.work_dir),
+        name=launch.name,
+        argv=options,
+        account=account.name if account else "",
+        chosen_by=launch.chosen_by,
+    )
+    sessions.commit(ctx.paths, uuid, seen_record, keep_argv=resuming)
+    try:
+        pane = server.start(
+            name, launch.work_dir, wrapper, uuid=uuid, account=account.name if account else ""
+        )
+    except CcError:
+        if not resuming:  # no pane, no claude: nothing to manage
+            sessions.update(ctx.paths, uuid, lambda _: None)
+        raise
+    try:
+        session = _registered(ctx, server, pane, uuid, account, pacing)
+    except _DiedError:
+        if not resuming:  # it never ran: no conversation to manage
+            sessions.update(ctx.paths, uuid, lambda _: None)
+        raise
+    except CcError as error:
+        msg = (
+            f"{error}. It is recorded as {uuid} ({launch.name}): `ccs ls` shows it once claude "
+            f"registers, and `ccs stop {uuid}` stops it"
+        )
+        raise type(error)(msg) from error
+    if session.session_id != uuid:
+        stop_process(
+            session.pid or 0, process_tree.started_at(session.pid or 0) or "", sleep=pacing.sleep
+        )
+        msg = (
+            f"claude in pane {pane} said it is conversation {session.session_id}, not {uuid}; "
+            f"cc stopped it and kept both transcripts"
+        )
+        raise CcError(msg)
+    record = sessions.Record(
+        backend=sessions.TMUX,
+        dir=session.cwd or str(launch.work_dir),
+        name=session.name or launch.name,
+        argv=options,
+        account=account.name if account else "",
+        chosen_by=launch.chosen_by,
+    )
+    sessions.commit(ctx.paths, uuid, record)
+    return Started(launch, session, debug_log, since, tuple(notes), pane=pane)
+
+
+class _DiedError(CcError):
+    """claude's pane died (or closed) before claude registered: the start failed for sure."""
+
+
+def _launch_env_file(ctx: Context, uuid: str, account: Account | None) -> Path:
+    """This launch's environment, for `ccs _exec` in the pane: a private file it reads once.
+
+    A pane inherits the long-lived tmux server's environment, not this command's; the file
+    carries this command's (`clean_env()`, or the account's) without putting it on any argv.
+    """
+    env = ctx.claude_for(account).child_env()
+    folder = ctx.paths.state_dir / "launch"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = folder / f"{uuid}.env.json"
+    path.unlink(missing_ok=True)
+    with path.open("x", encoding="utf-8") as out:
+        path.chmod(0o600)
+        json.dump(env, out)
+    return path
+
+
+# What tmux gives each pane itself: kept from the pane, never taken from the launching terminal.
+PANE_VARIABLES = ("TERM", "TMUX", "TMUX_PANE", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION")
+
+
+def read_launch_env(path: Path, pane: dict[str, str] | None = None) -> dict[str, str]:
+    """`ccs _exec --env-file`: the launch's environment, with the pane's own terminal variables.
+
+    The file is removed once read.
+    """
+    try:
+        data: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        msg = f"cannot read the launch environment {path}: {error}"
+        raise CcError(msg) from error
+    finally:
+        path.unlink(missing_ok=True)
+    if not isinstance(data, dict):
+        msg = f"the launch environment {path} is not an object"
+        raise CcError(msg)
+    env = {str(k): str(v) for k, v in data.items() if k not in PANE_VARIABLES}
+    env.update({k: v for k, v in (pane or {}).items() if k in PANE_VARIABLES})
+    return env
+
+
+def mint_uuid() -> str:
+    """A new conversation's uuid, minted by cc for a tmux launch (tests replace it)."""
+    return str(uuids.uuid4())
+
+
+def _has_transcript(ctx: Context, uuid: str) -> bool:
+    """Does any account's projects folder already hold `<uuid>.jsonl`?"""
+    listers = ctx.listers() or (registry.Lister("", ctx.claude, ctx.paths.projects_dir, Path()),)
+    return any(any(lister.projects_dir.glob(f"*/{uuid}.jsonl")) for lister in listers)
+
+
+def _tmux_debug_file(ctx: Context, uuid: str, job: Session | None, account: Account | None) -> Path:
+    """One file per conversation across backends: the job's own when it has one (triage 6)."""
+    if job is not None:
+        saved = _jobs_of(ctx, account).jobs.get(job.id)
+        flags = list(saved.respawn_flags) if saved is not None else []
+        if "--debug-file" in flags and flags.index("--debug-file") + 1 < len(flags):
+            return Path(flags[flags.index("--debug-file") + 1]).resolve()
+    return ctx.paths.debug_log(uuid)
+
+
+def _registered(
+    ctx: Context,
+    server: tmux.Server,
+    pane: str,
+    uuid: str,
+    account: Account | None,
+    pacing: Pacing,
+) -> Session:
+    """The claude record whose pid is `pane`'s, on `account`, within `find_wait` (§3 Validation).
+
+    A pane that died says so with its last screen (`remain-on-exit failed`). After the wait the
+    conversation is observed once more: live on tmux is the session, anything else fails.
+    """
+    deadline = time.monotonic() + pacing.find_wait
+    while True:
+        found = next((p for p in server.panes() or () if p.id == pane), None)
+        if found is None or found.dead:
+            status = f"exited {found.dead_status}" if found is not None else "exited"
+            screen_tail = server.capture(pane)[-1500:] if found is not None else ""
+            msg = f"claude in tmux pane {pane} {status} right after starting\n{screen_tail}"
+            raise _DiedError(msg)
+        listed = read_account_sessions(ctx, account, include_all=False)
+        mine = next((s for s in listed if s.pid == found.pid and not s.background), None)
+        if mine is not None:
+            return mine
+        if time.monotonic() >= deadline:
+            break
+        pacing.sleep(pacing.poll)
+    seen = observe(ctx, uuid, account)
+    if seen.where is Where.TMUX and seen.live is not None:
+        return seen.live
+    if seen.where is Where.UNKNOWN:
+        msg = f"cannot tell whether claude started in tmux pane {pane} ({seen.why}); `ccs ls`"
+        raise SourceUnreadableError(msg)
+    msg = f"claude in tmux pane {pane} did not register within {pacing.find_wait:g} s"
+    raise CcError(msg)
+
+
 def _started_slowly(ctx: Context, launch: Launch) -> Session | None:
     """Issue #13 §4 step 6: after the wait, observe once more. Live on bg: that is the session.
 
@@ -1335,6 +1761,19 @@ def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
     """The RC evidence for what `_launch` started, and what `new`/`resume`/`adopt` report."""
     launch, session = started.launch, started.session
     claude = ctx.claude_for(launch.account)
+    if launch.backend == sessions.TMUX:
+        outcome, link, rc_notes = _wait_for_rc_pane(ctx, started, pacing)
+        result = NewResult(
+            session=session,
+            work_dir=launch.work_dir,
+            debug_log=started.debug_log,
+            outcome=outcome,
+            link=link,
+            notes=(*started.notes, *rc_notes),
+            attach=None,
+            account=launch.account.name if launch.account else "",
+        )
+        return result if launch.detach else _with_pane_attach(ctx, result)
     outcome, link, rc_notes = _wait_for_rc(
         ctx, session, started.debug_log, started.since, pacing, claude
     )
@@ -1386,6 +1825,24 @@ def _new_argv(ctx: Context, request: NewRequest, name: str, pending: Path) -> Ne
     )
 
 
+def exec_environment(account: str | None, home: Path | None = None) -> dict[str, str]:
+    """`ccs _exec`'s environment for claude in an agents tmux pane (issue #13 §3, §6A).
+
+    With no `[accounts]`: `clean_env()`, the filter every launch uses. With `--account NAME`:
+    that account's environment (`accounts.account_env`), which drops whatever account variables
+    the long-lived tmux server inherited and sets `CLAUDE_CONFIG_DIR` only for a non-home account.
+    """
+    home = Path.home() if home is None else home
+    config = load_config(home)
+    if config.accounts is None:
+        if account:
+            msg = "--account needs [accounts] in ~/.config/cc/config.toml"
+            raise CcError(msg)
+        return clean_env()
+    found = accounts.get(config, account) if account else config.accounts.home
+    return accounts.account_env(config, found, home)
+
+
 def passthrough_command(
     ctx: Context, args: list[str], cwd: Path
 ) -> tuple[list[str], dict[str, str]]:
@@ -1435,7 +1892,12 @@ def resolve_resumable(ref: str, reg: registry.Registry) -> Session:
     # A conversation with a job is resumable whichever of its records stands for it (a live one
     # outside cc refuses later, under the lock); an ended job's id names it through its alias.
     candidates = [
-        s for s in reg.sessions if s.background or s.kind == TRANSCRIPT_KIND or s.ref in reg.bg_ids
+        s
+        for s in reg.sessions
+        if s.background
+        or s.kind in {TRANSCRIPT_KIND, RECORD_KIND}
+        or s.ref in reg.bg_ids
+        or s.session_id in reg.managed  # a live tmux session: resume attaches to it
     ]
     ref = reg.aliases.get(ref, ref)
     exact = [s for s in candidates if ref in {s.id, s.session_id} and ref]
@@ -1580,6 +2042,18 @@ def _already_running(
 ) -> NewResult:
     who = target.name or target.ref
     live = seen.live
+    if live is not None and seen.where is Where.TMUX:
+        result = NewResult(
+            session=live,
+            work_dir=Path(live.cwd),
+            debug_log=ctx.paths.debug_log(live.session_id),
+            outcome="already running",
+            link=None,
+            notes=(f"{who} is running in tmux; attaching instead",),
+            attach=None,
+            account=owner.name if owner else "",
+        )
+        return result if detach else _with_pane_attach(ctx, result)
     if live is None or seen.where is not Where.BG:
         msg = f"{who} is running outside cc (pid {live.pid if live else '?'}); attach where it runs"
         raise CcError(msg)
@@ -1620,6 +2094,20 @@ def _resume_held(
     )
     if trust_note:
         notes.append(trust_note)
+    if record is not None and record.backend == sessions.TMUX:
+        launch = Launch(
+            work_dir=work_dir,
+            name=target.name or record.name,
+            args=(),
+            options=record.argv,
+            pending=None,
+            account=owner,
+            uuid=uuid,
+            chosen_by="session",
+            detach=detach,
+            backend=sessions.TMUX,
+        )
+        return _launch(ctx, launch, notes, pacing, seen)
     if seen.job is not None:  # bare: the job's saved options, and no copy
         launch = Launch(
             work_dir=work_dir,
@@ -2086,9 +2574,13 @@ def doctor(ctx: Context) -> Report:
         f"claude jobs: {read.status}; pins: {', '.join(read.pins) or 'none'}",
         problem=read.status.startswith("cannot"),
     )
-    for line, bad in _keepalive_lines(ctx, reg, read):
-        add(line, problem=bad)
-    for line, bad in _sessions_lines(ctx, reg):
+    findings = (
+        *_keepalive_lines(ctx, reg, read),
+        *_sessions_lines(ctx, reg),
+        *_tmux_lines(ctx, reg),
+        *_version_lines(ctx, reg),
+    )
+    for line, bad in findings:
         add(line, problem=bad)
     found = shutil.which("cc")
     add(f"cc on PATH: {found or 'none'}", problem=bool(found) and found != "/usr/bin/cc")
@@ -2147,6 +2639,90 @@ def _sessions_lines(ctx: Context, reg: registry.Registry) -> list[tuple[str, boo
         if uuid in bound and r.backend != sessions.BG
     )
     return out
+
+
+SUSPENDED_BANNER = "Claude Code has been suspended"
+
+
+def _tmux_lines(ctx: Context, reg: registry.Registry) -> list[tuple[str, bool]]:
+    """The agents server (issue #13 §6): answers, managed per account, external panes, problems."""
+    server = agents_server(ctx)
+    head = f"tmux -L {server.name}"
+    try:
+        panes = server.panes()
+    except SourceUnreadableError as error:
+        return [(f"{head}: cannot read ({error})", True)]
+    if panes is None:
+        return [(f"{head}: not running", False)]
+    records = _records_or_none(ctx.paths)
+    home = _home_name(ctx)
+    claude_pids = {s.pid: s for s in reg.sessions if s.pid is not None and not s.background}
+    ours = [p for p in panes if p.uuid and p.uuid in records]
+    accounts_ = Counter(records[p.uuid].owner(home) for p in ours if not p.dead)
+    counts = ", ".join(f"{name or 'home'}: {n}" for name, n in sorted(accounts_.items()))
+    per = f" ({counts})" if ctx.multi and accounts_ else ""
+    external = [p for p in panes if p.pid in claude_pids and not (p.uuid and p.uuid in records)]
+    summary = (
+        f"{head}: {server.socket}, answers; {sum(accounts_.values())} managed session(s)"
+        f"{per}, {len(external)} external claude pane(s)"
+    )
+    out: list[tuple[str, bool]] = [(summary, False)]
+    for pane in ours:
+        out.extend(_pane_findings(ctx, server, pane, records[pane.uuid], claude_pids))
+    return out
+
+
+def _pane_findings(
+    ctx: Context,
+    server: tmux.Server,
+    pane: tmux.Pane,
+    record: sessions.Record,
+    claude_pids: dict[int, Session],
+) -> list[tuple[str, bool]]:
+    """One cc pane's problems: died, on the wrong account, suspended by Ctrl+Z."""
+    head = f"tmux -L {server.name}: {pane.session}"
+    if pane.dead:
+        return [(f"{head}: pane {pane.id} died, exit {pane.dead_status}", False)]
+    out: list[tuple[str, bool]] = []
+    owner = record.owner(_home_name(ctx))
+    listed = claude_pids.get(pane.pid)
+    if ctx.multi and listed is not None and listed.account != owner:
+        out.append((f"{head} runs as {listed.account}, not {owner}", True))
+    # A Ctrl+Z suspend leaves claude in `S`, not `T` (its process group is orphaned; spike Z):
+    # the banner on its screen is the evidence.
+    suspended = process_tree.state(pane.pid).startswith("T")
+    if not suspended:
+        try:
+            suspended = SUSPENDED_BANNER in server.capture(pane.id, start="-5")
+        except SourceUnreadableError:
+            suspended = False
+    if suspended:
+        out.append((f"{head} is suspended (Ctrl+Z); `ccs restart {record.name}` (warning)", False))
+    return out
+
+
+def _version_lines(ctx: Context, reg: registry.Registry) -> list[tuple[str, bool]]:
+    """Which claude version each running session runs (`<account dir>/sessions/<pid>.json`)."""
+    versions: Counter[str] = Counter()
+    for s in reg.sessions:
+        if s.pid is None or s.kind not in {"background", "interactive"}:
+            continue
+        account = ctx.account(s.account)
+        folder = (
+            accounts.claude_paths(ctx.config, account, ctx.paths.home).jobs.parent
+            if account is not None
+            else ctx.paths.home / ".claude"
+        )
+        try:
+            data = json.loads((folder / "sessions" / f"{s.pid}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        version = data.get("version") if isinstance(data, dict) else None
+        versions[version if isinstance(version, str) else "unknown"] += 1
+    if not versions:
+        return []
+    shown = ", ".join(f"{n} on claude {v}" for v, n in sorted(versions.items()))
+    return [(f"running sessions: {shown}; installed {_claude_version(ctx)}", False)]
 
 
 def _mcp_registered(global_config: Path) -> str:
@@ -2319,10 +2895,53 @@ class Peek:
 
 
 def peek(ctx: Context, ref: str, *, lines: int = 40) -> Peek:
-    """`cc peek`: the screen without attaching (`claude logs` rendered through pyte)."""
-    session = resolve(ref, read_sessions(ctx, include_all=False))
+    """`cc peek`: the screen without attaching, rendered through pyte.
+
+    bg: `claude logs`. tmux: the pane's own screen (`capture-pane`), a dead pane's last one too.
+    """
+    try:
+        session = resolve_session(ctx, ref, read_sessions(ctx, include_all=False))
+    except CcError:
+        stopped = _stopped_tmux(ctx, ref)  # a dead pane keeps its last screen: the crash evidence
+        if stopped is None:
+            raise
+        return _peek_pane(ctx, stopped, lines)
+    if not session.background:
+        return _peek_pane(ctx, session, lines)
     raw = ctx.claude_for(session.account).logs(session.id)
     rendered = screen.render(raw.encode("utf-8", errors="replace"))
+    rows = rendered.rows()
+    parsed = view.parse_view(rows, rendered.faint())
+    return Peek(session=session, rows=tuple(rows[-lines:]), raw=raw, view=parsed)
+
+
+def _stopped_tmux(ctx: Context, ref: str) -> Session | None:
+    """A stopped tmux session cc manages, by name, uuid or `agents-<hex>` (from sessions.json)."""
+    rows = registry.record_sessions(_records_or_none(ctx.paths), [], _home_name(ctx))
+    found = [s for s in rows if ref in {s.name, s.session_id, tmux.session_name(s.session_id)}]
+    return found[0] if len(found) == 1 else None
+
+
+def _pane_of(ctx: Context, session: Session) -> tmux.Pane:
+    seen = observe(ctx, session.session_id, ctx.account(session.account))
+    seen.refuse_unsure(session.name or session.ref)
+    if seen.pane is None:
+        msg = f"{session.name or session.ref} has no pane on cc's tmux server"
+        raise CcError(msg)
+    return seen.pane
+
+
+def _pane_view(ctx: Context, pane: tmux.Pane, lines: int = 0) -> tuple[screen.Screen, str]:
+    """A pane's screen rendered as the terminal shows it, and the captured text."""
+    raw = agents_server(ctx).capture(pane.id, start=f"-{lines}" if lines else "0", escapes=True)
+    rows = raw.rstrip("\n").split("\n")
+    data = "\r\n".join(rows).encode("utf-8", errors="replace")
+    height = max(pane.height, len(rows) + 1)
+    return screen.render(data, columns=pane.width, lines=height), raw
+
+
+def _peek_pane(ctx: Context, session: Session, lines: int) -> Peek:
+    rendered, raw = _pane_view(ctx, _pane_of(ctx, session), lines)
     rows = rendered.rows()
     parsed = view.parse_view(rows, rendered.faint())
     return Peek(session=session, rows=tuple(rows[-lines:]), raw=raw, view=parsed)
@@ -2449,9 +3068,12 @@ def _confirmed(  # ruff: ignore[too-many-arguments] the evidence a confirmation 
 
 def _is_busy(ctx: Context, session: Session) -> bool:
     try:
-        return resolve(session.id, read_sessions(ctx, include_all=False)).state is State.BUSY
+        listed = read_sessions(ctx, include_all=False)
     except CcError:
         return False
+    return any(
+        s.session_id == session.session_id and s.live and s.state is State.BUSY for s in listed
+    )
 
 
 def send_message(
@@ -2468,7 +3090,7 @@ def send_message(
             recognised, a non-empty input box), or the client went away.
         NotConfirmedError: the text was typed but its acceptance could not be verified.
     """
-    session = resolve(ref, read_sessions(ctx, include_all=False))
+    session = resolve_session(ctx, ref, read_sessions(ctx, include_all=False))
     entry = keepalive_entry(ctx, session)
     if entry is not None and not request.force:
         who = session.name or session.id
@@ -2496,6 +3118,8 @@ def send_message_held(
     if session.session_id:
         _record_of(ctx, session.session_id, session.name or session.id)
     _gate_state(session)
+    if not session.background:
+        return _send_pane(ctx, session, request, pacing, expect)
     others = attached_clients(session)
     if others and not request.force:
         msg = (
@@ -2546,9 +3170,91 @@ def send_message_held(
         attachment.detach()
 
 
+def _send_pane(
+    ctx: Context,
+    session: Session,
+    request: SendRequest,
+    pacing: Pacing,
+    expect: Callable[[], bool] | None,
+) -> SendResult:
+    """Send on tmux (§3 Send): bracketed paste into the pane, confirmed from later captures.
+
+    The same gate as bg: a recognised view with an empty input box, and no client attached to
+    the session unless `force` (the text would land in someone's view).
+    """
+    who = session.name or session.ref
+    pane = _pane_of(ctx, session)
+    if pane.attached and not request.force:
+        msg = f"a terminal is attached to {who} in tmux; the text would land in its view. --force"
+        raise CcError(msg)
+    text = f"[{request.label}] {request.text}" if request.label else request.text
+
+    def look() -> view.View:
+        rendered, _ = _pane_view(ctx, pane)
+        return view.parse_view(rendered.rows(), rendered.faint())
+
+    before = _ready_view(look(), who)
+    agents_server(ctx).paste(pane.id, text, enter=request.enter)
+    if not request.enter:
+        return SendResult(session, text, before, look(), "typed, not submitted")
+    deadline = time.monotonic() + pacing.confirm_wait
+    while True:
+        after = look()
+        how = _accepted(ctx, _Sent(session, text, before), after, expect)
+        if how:
+            return SendResult(session, text, before, after, how)
+        if time.monotonic() >= deadline:
+            msg = (
+                f"pasted into {who} but could not confirm it was accepted "
+                f"(view: {after.kind}, input empty: {after.input_empty})"
+            )
+            raise NotConfirmedError(msg)
+        pacing.sleep(pacing.poll)
+
+
+def _ready_view(before: view.View, who: str) -> view.View:
+    """The send gate on a screen: a recognised idle or busy view with an empty input box."""
+    if not before.recognised:
+        msg = f"{who}'s pane shows no prompt the parser recognises"
+        raise CcError(msg)
+    if before.kind not in {view.IDLE, view.BUSY}:
+        msg = f"not sending: the session shows a {before.kind}"
+        raise CcError(msg)
+    if not before.input_empty:
+        msg = f"not sending: the input box holds text ({before.input_text!r}); never cleared"
+        raise CcError(msg)
+    return before
+
+
+@dataclass(frozen=True)
+class _Sent:
+    """What was sent to whom, and the view before it: what a confirmation is judged against."""
+
+    session: Session
+    text: str
+    before: view.View
+
+
+def _accepted(
+    ctx: Context, sent: _Sent, after: view.View, expect: Callable[[], bool] | None
+) -> str:
+    """How `after` proves THIS submission was taken (§9 step 5), or "" when it does not yet."""
+    session, text, before = sent.session, sent.text, sent.before
+    if expect is not None:
+        return "effect observed" if expect() else ""
+    if not (after.recognised and after.input_empty):
+        return ""
+    queued = [q for q in after.queued if q not in before.queued]
+    if queued and view.contains(queued, text):
+        return "queued"
+    if before.kind is view.IDLE and (after.kind is view.BUSY or _is_busy(ctx, session)):
+        return "input empty + busy"
+    return ""
+
+
 def rename_session(ctx: Context, ref: str, new_name: str, pacing: Pacing = Pacing()) -> SendResult:
     """`cc rename`: types `/rename NEW` through the send gate; refused for keepalive sessions."""
-    session = resolve(ref, read_sessions(ctx, include_all=False))
+    session = resolve_session(ctx, ref, read_sessions(ctx, include_all=False))
     entry = keepalive_entry(ctx, session)
     if entry is not None:
         msg = f"{session.name or session.id} is the keepalive session {entry.key!r}; not renaming"
@@ -2560,9 +3266,10 @@ def rename_session(ctx: Context, ref: str, new_name: str, pacing: Pacing = Pacin
 
     def renamed() -> bool:  # `/rename` is a local command: the proof is the record's new name
         try:
-            return resolve(session.id, read_sessions(ctx, include_all=False)).name == wanted
+            listed = read_sessions(ctx, include_all=False)
         except CcError:
             return False
+        return any(s.session_id == session.session_id and s.name == wanted for s in listed)
 
     with keepalive.session_lock(ctx.paths, session.session_id or session.id):
         result = send_message_held(
@@ -2610,9 +3317,13 @@ def heal_session(
     """One rung of the heal ladder (spec §5, D11).
 
     Respawn when idle and unattached, else type `/remote-control` through the send gate. Healed
-    only on a fresh heartbeat; otherwise "cannot verify" (NotConfirmedError, exit 3).
+    only on a fresh heartbeat; otherwise "cannot verify" (NotConfirmedError, exit 3). bg only.
     """
-    session = resolve(ref, read_sessions(ctx, include_all=False))
+    session = resolve_session(ctx, ref, read_sessions(ctx, include_all=False))
+    if not session.background:
+        who = session.name or session.ref
+        msg = f"heal is bg-only; `ccs restart {who}` restarts it in tmux (RC reconnects)"
+        raise CcError(msg)
     since = (session.started_at_ms or 0) / 1000
     follow_rotation(ctx.paths.log_dir)
     bridge = read_bridge(debug_log_of(ctx.paths, session), since)
@@ -2671,9 +3382,12 @@ def restart_session(
 ) -> NewResult | Session:
     """`claude respawn <id>`, or with `fresh` a stop and a new session with the same name/options.
 
-    Refused while busy or attached unless `force`.
+    Refused while busy or attached unless `force`. On tmux a restart is a stop and a start of
+    the same conversation in a new pane (issue #13 §4); `fresh` starts a new one there.
     """
-    session = resolve(ref, read_sessions(ctx, include_all=False))
+    session = resolve_session(ctx, ref, read_sessions(ctx, include_all=False))
+    if not session.background:
+        return _restart_pane(ctx, session, force=force, fresh=fresh, pacing=pacing)
     if not force:
         if session.state is State.BUSY:
             msg = f"{session.name or session.id} is mid-turn; --force restarts it anyway"
@@ -2703,6 +3417,30 @@ def restart_session(
         if entry is not None:
             keepalive.bind(ctx.paths, entry.key, result.session)
     return result
+
+
+def _restart_pane(
+    ctx: Context, session: Session, *, force: bool, fresh: bool, pacing: Pacing
+) -> NewResult:
+    who = session.name or session.ref
+    account = ctx.account(session.account)
+    if session.state is State.BUSY and not force:
+        msg = f"{who} is mid-turn; --force restarts it anyway"
+        raise CcError(msg)
+    with keepalive.session_lock(ctx.paths, session.session_id):
+        seen = observe(ctx, session.session_id, account)
+        seen.refuse_unsure(who)
+        if seen.pane is not None and seen.pane.attached and not force:
+            msg = f"a terminal is attached to {who} in tmux; a restart closes its pane. --force"
+            raise CcError(msg)
+        check_session_account(ctx, session)  # before the stop: a refusal leaves it running
+        stop_held(ctx, session.session_id, account, pacing)
+        if fresh:
+            request = replace(_replacement(ctx, session, None), backend=sessions.TMUX)
+            return new_session_held(ctx, request, pacing)
+        return resume_held(
+            ctx, session.session_id, detach=True, pacing=pacing, account=session.account or None
+        )
 
 
 def _replacement(ctx: Context, session: Session, entry: Keepalive | None) -> NewRequest:

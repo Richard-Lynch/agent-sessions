@@ -87,8 +87,10 @@ def read_server(socket: Path, tmux: str | None) -> ServerRead:
     return ServerRead(server, socket, OK, parse_panes(server, done.stdout))
 
 
-def read_servers(directory: Path | None = None) -> list[ServerRead]:
-    """Every server in the socket directory (none when the directory does not exist)."""
+def read_servers(
+    directory: Path | None = None, skip: frozenset[str] = frozenset()
+) -> list[ServerRead]:
+    """Every server in the socket directory but `skip` (cc's own; none without the directory)."""
     directory = socket_dir() if directory is None else directory
     if not directory.is_dir():
         return []
@@ -99,7 +101,7 @@ def read_servers(directory: Path | None = None) -> list[ServerRead]:
             mode = entry.stat().st_mode
         except OSError:
             continue
-        if stat.S_ISSOCK(mode):
+        if stat.S_ISSOCK(mode) and entry.name not in skip:
             reads.append(read_server(entry, tmux))
     return reads
 

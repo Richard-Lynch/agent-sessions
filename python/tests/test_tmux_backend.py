@@ -1,0 +1,346 @@
+"""Issue #13 PR 2: the tmux backend, end to end over the fake tmux (which really runs the pane).
+
+The fake `tmux` runs each pane's command for real, so `ccs _exec` execs the fake `claude`, which
+registers itself as an interactive session for as long as it runs (`tests/fake_claude.py`).
+"""
+
+import contextlib
+import json
+import os
+import signal
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from agent_sessions import cli, core, mcp_server, picker, sessions
+from agent_sessions.claude import screen, tmux, view
+from agent_sessions.config import config_path
+from agent_sessions.errors import CcError, SourceUnreadableError
+from tests.conftest import FakeClaude, screen_fixture
+from tests.test_core_new import CONNECTED, LINK
+
+UUID = "00000000-0000-4000-8000-0000000000e1"
+NAME = tmux.session_name(UUID)
+PACE = core.Pacing(rc_wait=3.0, find_wait=20.0, poll=0.05, confirm_wait=3.0, stop_wait=10.0)
+
+
+def capture_of(fixture: str, extra: str = "") -> str:
+    """A recording as `capture-pane -e` prints it: rows, faint cells in SGR 2."""
+    rendered = screen.render(screen_fixture(fixture).read_bytes())
+    out = []
+    for row, dim in zip(rendered.rows(), rendered.faint(), strict=True):
+        out.append("".join(f"\x1b[2m{c}\x1b[0m" if i in dim else c for i, c in enumerate(row)))
+    return extra + "\n".join(out) + "\n"
+
+
+@pytest.fixture
+def agents(
+    fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Iterator[Path]:
+    """The agents server's socket directory (0700), a fixed uuid, a claude that connects RC."""
+    monkeypatch.setenv("CCS_FAKE_PS_REAL", "1")
+    monkeypatch.setattr(tmux, "TIMEOUT", 20.0)  # the fake tmux is a python script: slow under load
+    fake_claude.tools.tmux_dir.mkdir(parents=True, exist_ok=True)
+    fake_claude.tools.tmux_dir.chmod(0o700)
+    monkeypatch.setattr(core, "mint_uuid", lambda: UUID)
+    fake_claude.set("interactive", debug_lines=CONNECTED)
+    screens = fake_claude.root / "screens"
+    screens.mkdir()
+    (screens / f"{UUID}.txt").write_text(capture_of("real_idle", f"{LINK}\n"))
+    (screens / f"{UUID}.after.txt").write_text(capture_of("real_midturn_bash"))
+    work = tmp_path / "work"
+    work.mkdir()
+    yield work
+    spawned = fake_claude.tools.root / "tmux_spawned.txt"
+    for line in spawned.read_text().split() if spawned.exists() else []:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(int(line), signal.SIGKILL)
+
+
+def start(ctx: core.Context, work: Path, **extra: object) -> core.NewResult:
+    request = core.NewRequest(dir=str(work), name="t1", detach=True, backend="tmux")
+    for key, value in extra.items():
+        request = core.replace(request, **{key: value})  # pyrefly: ignore[bad-argument-type] shorthand
+    return core.new_session(ctx, request, PACE)
+
+
+def claude_call(
+    fake: FakeClaude, flag: str = "--session-id"
+) -> tuple[list[str], dict[str, object]]:
+    """The last interactive claude the fake ran with `flag` first: its argv and the call."""
+    found = [
+        ([str(word) for word in call["argv"]], call)
+        for call in fake.calls()
+        if isinstance(call["argv"], list) and call["argv"][:1] == [flag]
+    ]
+    assert found, f"no claude {flag} call"
+    return found[-1]
+
+
+def state(fake: FakeClaude) -> dict[str, object]:
+    loaded: dict[str, object] = json.loads((fake.tools.root / "tmuxstate.json").read_text())
+    return loaded
+
+
+def pane_pid(fake: FakeClaude) -> int:
+    panes = state(fake)["panes"]
+    assert isinstance(panes, list)
+    return int(panes[0]["pid"])
+
+
+# --- new, observe, list ---------------------------------------------------------------------------
+
+
+def test_new_tmux_runs_claude_in_a_pane_as_its_own_process(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    result = start(ctx, agents)
+    assert result.session.session_id == UUID
+    assert result.session.kind == "interactive"
+    assert result.session.pid == pane_pid(fake_claude)  # `_exec` exec'd claude: the pane's pid
+    assert result.outcome == "RC connected"
+    assert result.link == LINK
+    assert result.attach is None  # detached
+    record = sessions.read(ctx.paths)[UUID]
+    assert (record.backend, record.name, record.dir) == ("tmux", "t1", str(agents.resolve()))
+    argv, _ = claude_call(fake_claude)
+    assert argv[:2] == ["--session-id", UUID]
+    assert "--remote-control=t1" in argv
+    assert argv[argv.index("--debug-file") + 1] == str(ctx.paths.debug_log(UUID))
+    calls = (fake_claude.tools.root / "tmux_calls.txt").read_text()
+    assert f"new-session -d -s {NAME}" in calls
+    assert "remain-on-exit failed" in calls
+    assert f"@agents_uuid {UUID}" in calls
+    assert "bind-key -n C-z if-shell -F #{@agents_uuid} detach-client send-keys C-z" in calls
+
+
+def test_the_pane_never_inherits_the_servers_claude_identity(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_JOB_DIR"):
+        monkeypatch.setenv(name, "the-caller")
+    start(ctx, agents)
+    _, call = claude_call(fake_claude)
+    assert call["claude_env"] == []  # nothing that names a Claude session reached claude
+    assert call["config_dir"] is None  # no [accounts]: the caller's dir is never passed on
+
+
+def test_observe_and_list_see_it_on_tmux(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    seen = core.observe(ctx, UUID)
+    assert seen.where is core.Where.TMUX
+    assert seen.pane is not None
+    listing = core.list_sessions(ctx)
+    row = next(r for r in listing.rows if r.session.session_id == UUID)
+    assert (row.backend, row.where, row.managed) == ("tmux", "tmux", True)
+    assert listing.sources["tmux:agents"] == "ok"
+    assert picker.live_here(row)
+    lines = picker.lines(listing)
+    shown = next(line for line in lines if f"\t{UUID}\t" in line)
+    assert shown.endswith(f"\t{picker.SCREEN}")
+    assert "backend  tmux" in shown
+    assert "enter: attach (prefix+d or Ctrl+Z returns)" in shown
+    live = core.completion_candidates(core.CompletionKind.LIVE, "t", load=lambda: ctx)
+    assert [value for value, _ in live] == ["t1"]
+    del fake_claude
+
+
+def test_a_live_pane_with_no_claude_record_is_cannot_tell(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    for path in (fake_claude.root / "interactive").glob("*.json"):
+        path.unlink()  # claude has not registered (yet): the pane still runs
+    seen = core.observe(ctx, UUID)
+    assert seen.where is core.Where.UNKNOWN
+    assert "claude lists no record" in seen.why
+    with pytest.raises(SourceUnreadableError, match="cannot tell"):
+        core.resume_session(ctx, UUID, detach=True, pacing=PACE)
+
+
+def test_a_claude_that_dies_at_once_fails_the_start_with_its_screen(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    fake_claude.set("interactive", rc=3)
+    with pytest.raises(CcError, match="exited 3 right after starting"):
+        start(ctx, agents)
+    assert UUID not in sessions.read(ctx.paths)
+
+
+# --- stop, resume, restart ------------------------------------------------------------------------
+
+
+def test_stop_then_resume_in_a_new_pane_with_the_same_conversation(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    first = pane_pid(fake_claude)
+    stopped = core.stop_session(ctx, "t1", pacing=PACE)
+    assert stopped.session_id == UUID
+    assert state(fake_claude)["panes"] == []  # the dead pane (exit 143) was removed
+    assert core.observe(ctx, UUID).where is core.Where.STOPPED
+    listing = core.list_sessions(ctx, include_all=True)
+    row = next(r for r in listing.rows if r.session.session_id == UUID)
+    assert (row.session.state.value, row.backend, row.managed) == ("stopped", "tmux", True)
+    assert "→tmux" in next(line for line in picker.lines(listing) if f"\t{UUID}\t" in line)
+    resumable = core.completion_candidates(core.CompletionKind.RESUMABLE, "", load=lambda: ctx)
+    assert any(value == "t1" for value, _ in resumable)
+    result = core.resume_session(ctx, "t1", detach=True, pacing=PACE)
+    assert result.session.session_id == UUID
+    assert pane_pid(fake_claude) != first
+    resumed, _ = claude_call(fake_claude, "--resume")
+    assert resumed[:2] == ["--resume", UUID]
+
+
+def test_restart_on_tmux_is_a_stop_and_a_start(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    first = pane_pid(fake_claude)
+    result = core.restart_session(ctx, "t1", pacing=PACE)
+    assert isinstance(result, core.NewResult)
+    assert result.session.session_id == UUID
+    assert pane_pid(fake_claude) != first
+    with pytest.raises(CcError, match="heal is bg-only; `ccs restart t1`"):
+        core.heal_session(ctx, "t1", pacing=PACE)
+
+
+# --- attach, peek, send ---------------------------------------------------------------------------
+
+
+def test_attach_from_a_terminal_from_inside_and_from_another_tmux(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start(ctx, agents)
+    monkeypatch.delenv("TMUX", raising=False)
+    plain = core.attach_target(ctx, "t1")
+    assert plain.argv[-3:] == ["attach-session", "-t", f"={NAME}"]
+    assert not plain.switch
+    server = core.agents_server(ctx)
+    monkeypatch.setenv("TMUX", f"{server.socket},1,0")
+    inside = core.attach_target(ctx, NAME)
+    assert inside.switch
+    assert inside.argv[-3:] == ["switch-client", "-t", f"={NAME}"]
+    other = fake_claude.tools.tmux_server("work")
+    monkeypatch.setenv("TMUX", f"{other},1,0")
+    with pytest.raises(CcError, match="inside another tmux server"):
+        core.attach_target(ctx, "t1")
+    nested = core.attach_target(ctx, "t1", nest=True)
+    assert nested.env is not None
+    assert "TMUX" not in nested.env
+    monkeypatch.setenv("TMUX", f"{agents}/gone,1,0")  # a dead socket counts as no tmux
+    assert not core.attach_target(ctx, UUID).switch
+
+
+def test_peek_and_send_go_through_the_pane(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    peeked = core.peek(ctx, "t1")
+    assert peeked.view.kind == view.IDLE
+    result = core.send_message(ctx, "t1", core.SendRequest(text="line one\nline two"), PACE)
+    assert result.confirmed_by == "input empty + busy"
+    panes = state(fake_claude)["panes"]
+    assert isinstance(panes, list)
+    typed = (fake_claude.tools.root / f"tmux_typed_{panes[0]['id']}.txt").read_bytes()
+    assert typed == b"\x1b[200~line one\nline two\x1b[201~\r"
+
+
+def test_send_refuses_while_a_client_is_attached_unless_forced(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    path = fake_claude.tools.root / "tmuxstate.json"
+    data = json.loads(path.read_text())
+    data["sessions"][NAME]["attached"] = 1
+    path.write_text(json.dumps(data))
+    with pytest.raises(CcError, match="a terminal is attached to t1 in tmux"):
+        core.send_message(ctx, "t1", core.SendRequest(text="hi"), PACE)
+
+
+# --- the CLI, MCP, doctor -------------------------------------------------------------------------
+
+
+def test_exec_rebuilds_the_environment_then_becomes_claude(
+    fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setenv("CLAUDE_JOB_DIR", "/x")
+    ran: list[tuple[list[str], dict[str, str]]] = []
+    monkeypatch.setattr(cli, "_execve", lambda argv, env: ran.append((argv, env)))
+    out = CliRunner().invoke(cli.app, ["_exec", "--", "/bin/claude", "--session-id", UUID])
+    assert out.exit_code == 0, out.output
+    argv, env = ran[0]
+    assert argv == ["/bin/claude", "--session-id", UUID]
+    assert "CLAUDECODE" not in env
+    assert "CLAUDE_JOB_DIR" not in env
+    del fake_claude
+
+
+def test_mcp_starts_bg_by_default_and_tmux_when_asked(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    del ctx
+    data = mcp_server.new_session(str(agents), name="t1", backend="tmux", trust=True)
+    assert data["backend"] == "tmux"
+    assert data["session_id"] == UUID
+    assert data["id"] is None
+    del fake_claude
+
+
+def test_doctor_reports_the_agents_server(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    report = core.doctor(ctx)
+    assert "tmux -L agents: not running" in report.lines
+    start(ctx, agents)
+    lines = core.doctor(ctx).lines
+    assert any(
+        line.startswith("tmux -L agents: ") and "1 managed session(s)" in line for line in lines
+    )
+    del fake_claude
+
+
+def test_new_backend_comes_from_the_config_and_falls_back_without_tmux(
+    home: Path, fake_claude: FakeClaude, agents: Path
+) -> None:
+    config_path(home).parent.mkdir(parents=True, exist_ok=True)
+    config_path(home).write_text('[new]\nbackend = "tmux"\n')
+    ctx = core.Context.load(home, tmux_dir=fake_claude.tools.tmux_dir)
+    fake_claude.tools.remove("tmux")
+    notes: list[str] = []
+    assert core._backend_for(ctx, core.NewRequest(), notes) == "bg"
+    assert notes == ["no tmux on PATH: starting it in the background (bg) instead"]
+    with pytest.raises(CcError, match="--tmux needs tmux on PATH"):
+        core._backend_for(ctx, core.NewRequest(backend="tmux"), [])
+    del agents
+
+
+def test_config_refuses_an_unknown_backend_or_socket(home: Path) -> None:
+    path = config_path(home)
+    path.parent.mkdir(parents=True)
+    path.write_text('[new]\nbackend = "screen"\n')
+    with pytest.raises(CcError, match=r'new\.backend = .screen. must be "bg" or "tmux"'):
+        core.load_config(home)
+    path.write_text('[tmux]\nsocket = "a/b"\n')
+    with pytest.raises(CcError, match=r"tmux\.socket"):
+        core.load_config(home)
+
+
+def test_a_socket_directory_that_is_not_yours_alone_is_refused(tmp_path: Path) -> None:
+    folder = tmp_path / "tmux-0"
+    folder.mkdir()
+    folder.chmod(0o755)
+    server = tmux.Server(folder / "agents")
+    with pytest.raises(SourceUnreadableError, match="must be yours alone"):
+        server.check_owner()
+    folder.chmod(0o700)
+    server.check_owner()
+    link = tmp_path / "link"
+    link.symlink_to(folder)
+    with pytest.raises(SourceUnreadableError, match="not a plain directory"):
+        tmux.Server(link / "agents").check_owner()

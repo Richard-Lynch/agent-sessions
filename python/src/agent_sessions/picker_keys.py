@@ -138,7 +138,7 @@ def _peek(ctx: core.Context, session: Session, term: Terminal) -> bool:
 
 def _copy(ctx: core.Context, session: Session, term: Terminal) -> bool:
     link = None
-    if session.background and session.live:
+    if session.live:  # a bg session's `claude logs`, or a tmux pane's screen
         try:
             link = phone_link(core.peek(ctx, session.ref, lines=PEEK_ROWS).raw)
         except core.CcError:
@@ -188,7 +188,7 @@ def run(verb: str, ref: str, term: Terminal, load: Callable[[], core.Context]) -
         return
     try:
         ctx = load()
-        session = core.resolve(ref, core.read_sessions(ctx, include_all=True))
+        session = core.resolve_session(ctx, ref, core.read_sessions(ctx, include_all=True))
         shown = VERBS[verb](ctx, session, term)
     except (core.CcError, OSError, subprocess.SubprocessError) as error:
         term.say(f"error: {error}")
