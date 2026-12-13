@@ -79,14 +79,18 @@ def problems(records: dict[str, Record]) -> tuple[list[str], list[str]]:
         and not _managed(records, record.crew.parent)
     ]
     cycles: set[str] = set()
+    completed: set[str] = set()
     for key in records:
-        if not _managed(records, key):
+        if not _managed(records, key) or key in completed:
             continue
-        seen: list[str] = []
+        path: list[str] = []
+        indices: dict[str, int] = {}
         current: str | None = key
-        while current is not None and current not in seen:
-            seen.append(current)
+        while current is not None and current not in completed and current not in indices:
+            indices[current] = len(path)
+            path.append(current)
             current = parent_of(records, current)
-        if current is not None:
-            cycles.update(seen[seen.index(current) :])
+        if current is not None and current in indices:
+            cycles.update(path[indices[current] :])
+        completed.update(path)
     return sorted(cycles), sorted(orphans)
