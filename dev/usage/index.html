@@ -474,6 +474,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#a-command-per-account-cli_alias" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A command per account: <code>cli_alias</code>
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#set-up-another-account" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -708,6 +719,17 @@
   
     <nav class="md-nav" aria-label="Accounts">
       <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#a-command-per-account-cli_alias" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A command per account: <code>cli_alias</code>
+      </span>
+    </span>
+  </a>
+  
+</li>
         
           <li class="md-nav__item">
   <a href="#set-up-another-account" class="md-nav__link">
@@ -1374,7 +1396,7 @@ tool error with its reason.</p>
 </tr>
 <tr>
 <td><code>accounts_status</code></td>
-<td>Each account's login state, fingerprint check, live sessions and problems, and the default override.</td>
+<td>Each account's login state, fingerprint check, live sessions, problems and <code>cli_alias</code>, and the default override.</td>
 <td>Read-only. No email, org or credential.</td>
 </tr>
 <tr>
@@ -1415,13 +1437,16 @@ is read. To configure accounts in <code>~/.config/cc/config.toml</code>:</p>
 <div class="highlight"><pre><span></span><code><span class="k">[accounts]</span>
 <span class="n">default</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"sub1"</span><span class="w">             </span><span class="c1"># optional; defaults to the home account</span>
 <span class="c1"># share = [...]             # optional; defaults to all seven configuration names</span>
+<span class="c1"># shim_dir = "~/bin"        # optional; where cli_alias commands go (default: beside ccs)</span>
 
 <span class="k">[accounts.sub1]</span>
 <span class="n">config_dir</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">""</span><span class="w">              </span><span class="c1"># home: your existing ~/.claude login</span>
 <span class="n">label</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"Max, personal"</span>
+<span class="n">cli_alias</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"cc1"</span><span class="w">            </span><span class="c1"># optional; `cc1 ARGS` runs `ccs claude --account sub1 ARGS`</span>
 
 <span class="k">[accounts.sub2]</span>
 <span class="n">config_dir</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"~/.claude-sub2"</span>
+<span class="n">cli_alias</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"cc2"</span>
 <span class="c1"># repo_selectable = false</span>
 
 <span class="k">[pools.subs]</span>
@@ -1438,7 +1463,35 @@ is read. To configure accounts in <code>~/.config/cc/config.toml</code>:</p>
 <p>Exactly one account has <code>config_dir = ""</code>, the home account. Other directories must be absolute
 or start with <code>~/</code>, with no trailing slash, <code>//</code>, <code>.</code> or <code>..</code> path segments. They must be physically
 distinct and not nested. Account and pool names share one namespace and must match
-<code>[a-z0-9][a-z0-9_-]*</code>; <code>default</code> and <code>share</code> are reserved.</p>
+<code>[a-z0-9][a-z0-9_-]*</code>; <code>default</code>, <code>share</code> and <code>shim_dir</code> are reserved.</p>
+<h3 id="a-command-per-account-cli_alias">A command per account: <code>cli_alias</code></h3>
+<p><code>cli_alias = "cc2"</code> on <code>[accounts.sub2]</code> puts a <code>cc2</code> command on PATH: <code>cc2 ARGS...</code> is
+<code>ccs claude --account sub2 ARGS...</code>, so the identity check and the account's environment apply as
+always. Each alias is a small <code>sh</code> script (a shim) that execs ccs by its absolute path. Aliases use
+letters, digits, <code>.</code>, <code>-</code> and <code>_</code>, start with a letter or digit, are unique across accounts, and
+cannot be <code>ccs</code>.</p>
+<p>There is nothing to run: every ccs command first brings the shims in line with the config. It
+writes missing ones, rewrites changed ones and removes ones no longer configured, and touches no
+file when nothing changed. Shims go in the directory of the ccs that ran (<code>~/.local/bin</code> for a
+<code>uv tool</code> install), or in <code>[accounts] shim_dir</code>. Without <code>shim_dir</code>, a ccs whose directory is not
+on PATH writes none (so <code>ccs mcp</code>, which runs from the uv tool's own folder, never does).</p>
+<p>ccs only rewrites or removes a file that is exactly a shim as it writes them: three lines, the
+marker comment naming the account and the config file, and the <code>exec</code> line. Anything else with an
+alias's name, a symlink, or an edited copy is a collision, left alone and reported in one line on
+stderr. A shim no longer configured is removed only when it came from this config file and
+execs this ccs (or a ccs that no longer exists), so another install's shims, or a run with another
+<code>HOME</code>, leave yours alone. A problem never stops the command you ran.</p>
+<p>Two things follow from this. Changing <code>shim_dir</code> leaves the shims in the old folder: ccs writes
+the new ones but never sweeps the old folder, so delete the old shims by hand. And an exact,
+unedited copy of a shim counts as ccs's own, wherever it is: copy and edit it if you want to keep
+one ccs will not manage.</p>
+<div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>account<span class="w"> </span>aliases<span class="w">           </span><span class="c1"># each alias, its account, status and shim; writes what is missing</span>
+ccs<span class="w"> </span>account<span class="w"> </span>aliases<span class="w"> </span>--check<span class="w">   </span><span class="c1"># change nothing; exit 3 when a shim is missing, outdated or stale</span>
+</code></pre></div>
+<p>Statuses are <code>ok</code>, <code>written</code>, <code>removed</code> (a stale shim), <code>collision</code> and <code>error: ...</code>; with
+<code>--check</code>, <code>missing</code>, <code>outdated</code> and <code>stale</code> instead of writing. It also warns when PATH does not
+find a shim, or finds another command of that name first. <code>ccs account ls --json</code> and MCP
+<code>accounts_status</code> show each account's <code>cli_alias</code>.</p>
 <h3 id="set-up-another-account">Set up another account</h3>
 <div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>account<span class="w"> </span>add<span class="w"> </span>sub2<span class="w"> </span>--config-dir<span class="w"> </span>~/.claude-sub2
 <span class="c1"># Add the printed account tables to ~/.config/cc/config.toml (see above).</span>
