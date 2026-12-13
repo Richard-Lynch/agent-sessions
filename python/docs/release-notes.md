@@ -3,6 +3,13 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.7.1 (2026-12-13)
+
+**No more pile of launchers.** After Claude rotated the launcher's debug file, ccs lost sight of
+its Remote Control connection and kept restarting it, and every restart left another copy
+running (18 by the time it was noticed). ccs now follows the rotation, treats a resume that comes
+back under a new id as the same session, and stops any leftover copy.
+
 ## 0.7.0 (2026-12-13)
 
 **Trust every folder, if you want to.** Set `[trust] auto = true` in `config.toml` and ccs no

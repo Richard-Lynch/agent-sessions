@@ -5,6 +5,22 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.7.1] - 2026-12-13
+
+### Fixed
+
+- The supervisor no longer leaks a keepalive session on every restart (#35):
+  - **Debug-log rotation.** Claude rotates a session's `--debug-file` at 10 MB, which renamed
+    cc's `pending-*.debug.log` symlink and left `<id>.debug.log` frozen, so the bridge read
+    `unknown` (`rc ?`) and the supervisor kept respawning and restarting. `ccs list`, `heal` and
+    every supervisor tick now put the live file back under `<id>.debug.log`, keeping the old one as
+    `<id>.debug.log.1`.
+  - **Resumes that come back as a copy.** A resume by uuid that claude brings back under a new id
+    is now taken as the resumed session (and bound), instead of failing with "stopped right after
+    starting" and leaving the copy running. The copy's `<id>.debug.log` links to the original's.
+  - **Leftover copies.** Each tick, the supervisor stops any live background session with the
+    bound session's account, name and folder that is not the bound one, and logs it.
+
 ## [0.7.0] - 2026-12-13
 
 ### Added

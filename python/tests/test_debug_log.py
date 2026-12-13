@@ -8,6 +8,7 @@ import pytest
 from agent_sessions.claude.debug_log import (
     HEARTBEAT_STALE,
     Bridge,
+    follow_rotation,
     parse_bridge,
     phone_link,
     read_bridge,
@@ -62,3 +63,25 @@ def test_phone_link() -> None:
     text = (FIXTURES / "logs_with_link.txt").read_text()
     assert phone_link(text) == "https://claude.ai/code/session_0000000000000000"
     assert phone_link("idle — send a prompt to start") is None
+
+
+def test_follow_rotation_puts_the_live_file_back_under_the_id(tmp_path: Path) -> None:
+    # What claude's 10 MB rotation leaves: the pending symlink renamed to .1, a fresh regular file.
+    (tmp_path / "abcd1234.debug.log").write_text("old\n")
+    (tmp_path / "pending-1.debug.log.1").symlink_to("abcd1234.debug.log")
+    (tmp_path / "pending-1.debug.log").write_text("live\n")
+    (tmp_path / "pending-2.debug.log").symlink_to("other.debug.log")  # untouched: not rotated
+    assert follow_rotation(tmp_path) == ["abcd1234.debug.log"]
+    assert (tmp_path / "abcd1234.debug.log").read_text() == "live\n"
+    assert (tmp_path / "abcd1234.debug.log.1").read_text() == "old\n"
+    assert (tmp_path / "pending-1.debug.log").resolve() == (tmp_path / "abcd1234.debug.log")
+    assert not (tmp_path / "pending-1.debug.log.1").is_symlink()
+    assert (tmp_path / "pending-2.debug.log").is_symlink()
+    assert follow_rotation(tmp_path) == []  # settled: nothing left to do
+
+
+def test_follow_rotation_skips_a_rotation_not_yet_replaced(tmp_path: Path) -> None:
+    (tmp_path / "abcd1234.debug.log").write_text("old\n")
+    (tmp_path / "pending-1.debug.log.1").symlink_to("abcd1234.debug.log")
+    assert follow_rotation(tmp_path) == []  # claude has not opened the new file yet
+    assert (tmp_path / "abcd1234.debug.log").read_text() == "old\n"

@@ -5,6 +5,7 @@ generation starts when the session's process starts; lines older than that belon
 process writing the same file and are ignored (spec §5).
 """
 
+import contextlib
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -65,6 +66,35 @@ def parse_bridge(text: str, since: float = 0.0) -> Bridge:
         else:
             state = TORN_DOWN
     return Bridge(state=state, heartbeat=heartbeat, connected=connected, lines=lines)
+
+
+def follow_rotation(log_dir: Path) -> list[str]:
+    """Undo what Claude's 10 MB `--debug-file` rotation does to cc's layout; what was re-linked.
+
+    cc starts a session on `pending-X.debug.log` and then makes that path a symlink to
+    `<id>.debug.log`. When the file reaches its size limit, Claude renames the path it was given,
+    which is the symlink, to `pending-X.debug.log.1` and starts a new regular file at
+    `pending-X.debug.log`. `<id>.debug.log` then stops growing and the bridge looks gone. This puts
+    the live file back at `<id>.debug.log` (the old one becomes `<id>.debug.log.1`) and the
+    symlink back at the pending path, so the next rotation is handled the same way. A concurrent
+    caller that got there first just makes the renames fail, which is ignored.
+    """
+    moved: list[str] = []
+    for link in log_dir.glob("pending-*.debug.log.*"):
+        if not link.is_symlink():
+            continue
+        final = log_dir / link.readlink()
+        live = link.with_name(link.name.rsplit(".", 1)[0])
+        if live.is_symlink() or not live.is_file() or not final.name.endswith(".debug.log"):
+            continue
+        with contextlib.suppress(OSError):
+            if final.exists():
+                final.replace(final.with_name(f"{final.name}.1"))
+            live.replace(final)
+            live.symlink_to(final.name)
+            link.unlink()
+            moved.append(final.name)
+    return moved
 
 
 def read_bridge(path: Path, since: float = 0.0) -> Bridge | None:
