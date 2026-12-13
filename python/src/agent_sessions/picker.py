@@ -60,7 +60,7 @@ PICKER_KEYS = (
 # The time columns, dimmed. On a terminal too narrow for the row, `SHRINK_FIRST`'s columns are
 # cut, in turn, to their minimum (or their header's width); only then does USER go, then AGENT.
 TIME_KEYS = frozenset({"age_s", "last_agent_s", "last_user_s"})
-SHRINK_FIRST = (("repo", 8), ("attached", 8), ("name", 16))
+SHRINK_FIRST = (("repo", 6), ("attached", 8), ("name", 10))
 DROP_FIRST = ("last_user_s", "last_agent_s")
 # Each card label and the `Row.as_dict` field it shows (the parity test checks every one).
 CARD_FIELDS = {
@@ -83,8 +83,11 @@ REPO_WIDTH = 22
 ATTACHED_WIDTH = 12  # the time columns stay on screen at common widths
 # The picker cuts these columns to a width ("…" marks the cut).
 WIDTHS = {"name": NAME_WIDTH, "repo": REPO_WIDTH, "attached": ATTACHED_WIDTH}
-# fzf's frame around the list text: its rounded border (2), the pointer's gutter (2), a margin.
-LIST_CHROME = 5
+# fzf's layout with cc's options, measured on fzf 0.74: its rounded border and padding take 4
+# columns; the list's pointer gutter 2 beside a side preview, 3 (with the right margin) without.
+FZF_FRAME = 4
+GUTTER_BESIDE = 2
+GUTTER_ALONE = 3
 PREVIEW_SIDES = frozenset({"left", "right"})
 PREVIEW_POSITIONS = PREVIEW_SIDES | {"up", "down", "top", "bottom"}
 NO_BORDER = frozenset({"noborder", "border-none"})
@@ -388,10 +391,13 @@ def _crew_indent(
 
 
 def terminal_columns() -> int | None:
-    """The terminal's width: fzf's `FZF_COLUMNS` in a reload, else the terminal's; None: unknown."""
+    """The terminal's width; None: unknown.
+
+    In a reload it is fzf's `FZF_COLUMNS` (the width inside fzf's frame) plus the frame.
+    """
     value = clean_env().get("FZF_COLUMNS", "")
     if value.isdigit():
-        return int(value)
+        return int(value) + FZF_FRAME
     for stream in (sys.stdout, sys.stderr, sys.stdin):
         try:
             return os.get_terminal_size(stream.fileno()).columns
@@ -404,18 +410,23 @@ def _preview_parts(text: str) -> list[str]:
     return [part for part in re.split(r"[,:]", text) if part]
 
 
-def _preview_columns(parts: list[str], columns: int) -> int:
-    """How many columns a preview takes beside the list, its border's one included.
+def _preview_columns(parts: list[str], inner: int) -> int:
+    """How many of fzf's `inner` columns a preview takes beside the list, its border included.
 
-    0 when it is above, below or hidden.
+    0 when it is above, below or hidden. A percentage is of `inner` and holds a one-sided border
+    (`border-left`); fzf's default all-round border takes one column more, and a fixed size is
+    the text's width, its border added.
     """
     position = next((p for p in reversed(parts) if p in PREVIEW_POSITIONS), "right")
     if position not in PREVIEW_SIDES or "hidden" in parts:
         return 0
     size = next((p for p in reversed(parts) if _SIZE.fullmatch(p)), "50%")
-    body = columns * int(size[:-1]) // 100 if size.endswith("%") else int(size)
-    border = 0 if any(p in NO_BORDER for p in parts) else 1  # the line between list and preview
-    return body + border
+    styles = [p for p in parts if p.startswith("border") or p == "noborder"]
+    style = styles[-1] if styles else "border-rounded"
+    one_sided = style in NO_BORDER or style.removeprefix("border-") in PREVIEW_SIDES
+    if size.endswith("%"):
+        return inner * int(size[:-1]) // 100 + (0 if one_sided else 1)
+    return int(size) + (0 if style in NO_BORDER else 1 if one_sided else 2)
 
 
 def list_width(settings: PickerConfig, columns: int | None) -> int | None:
@@ -426,16 +437,17 @@ def list_width(settings: PickerConfig, columns: int | None) -> int | None:
     """
     if columns is None:
         return None
+    inner = columns - FZF_FRAME
     preview = 0
     if settings.preview:
         spec = settings.preview_window
         parts = _preview_parts(_ALTERNATIVE.sub("", spec))
-        preview = _preview_columns(parts, columns)
+        preview = _preview_columns(parts, inner)
         for limit, alternative in _ALTERNATIVE.findall(spec):
             if 0 < preview < int(limit):  # a threshold on a side preview's width
-                preview = _preview_columns(parts + _preview_parts(alternative), columns)
+                preview = _preview_columns(parts + _preview_parts(alternative), inner)
                 break
-    return max(0, columns - preview - LIST_CHROME)
+    return max(0, inner - preview - (GUTTER_BESIDE if preview else GUTTER_ALONE))
 
 
 def _widths(titles: list[str], table: list[list[tuple[str, str]]]) -> list[int]:
