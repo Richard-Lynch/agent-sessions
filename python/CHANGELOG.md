@@ -6,6 +6,32 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.31.0] - 2026-12-13
+
+Every way out of an attached bg session lands on the agents view, and none of them stops ccs or
+the session (#62).
+
+### Fixed
+
+- Ctrl+Z in Claude's own agents view (which Ctrl+C twice and `/exit` open inside `claude attach`)
+  suspended Claude, and with it the whole ccs job: you landed at the shell with a stopped job. ccs
+  now runs `claude attach` (and `tmux attach`) as a foreground job of its own, in its own process
+  group with the terminal handed over, waits for it with `WUNTRACED`, and ends a client that
+  suspended itself (SIGTERM + SIGCONT, SIGKILL after 3 s), then shows the agents view. Only that
+  client ends; the session keeps running.
+- A Ctrl+C typed while the client is leaving kills it by SIGINT (`-2`): ccs printed
+  "`claude attach` exited -2", and a further Ctrl+C killed ccs (a `KeyboardInterrupt`) or closed
+  the agents view. A SIGINT death or exit 130 is now a way out: no message, SIGINT stays ignored
+  for 0.5 s and the keys still queued on the terminal are dropped, then the view.
+- ccs gets the terminal's modes back after the client, whatever it left behind.
+
+### Added
+
+- `foreground.run`, `foreground.left_by_ctrl_c`, `foreground.discard_typed_input` and
+  `foreground.SUSPENDED`. Without a terminal ccs owns, `run` runs the client as a plain child, as
+  before.
+- `usage.md` lists the ways out of an attached session, measured on Claude Code 2.1.332.
+
 ## [0.30.0] - 2026-12-13
 
 ### Fixed

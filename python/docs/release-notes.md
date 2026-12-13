@@ -3,6 +3,13 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.31.0 (2026-12-13)
+
+**Leaving a session never strands you.** In an attached session, Ctrl+C twice or `/exit` opens
+Claude's own agents view, where Ctrl+Z suspended Claude and ccs with it, dropping you at the shell
+with a stopped job. Now Ctrl+Z there, Ctrl+C twice there, or a burst of Ctrl+C anywhere all land on
+ccs's agents view, with no "exited -2" message. The session keeps running every time.
+
 ## 0.30.0 (2026-12-13)
 
 **Crew waits.** A fast reply or message received after a spawn or send now satisfies a subsequent wait. Use `since` to choose an ISO time or event cursor.
