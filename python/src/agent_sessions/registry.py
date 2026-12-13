@@ -31,6 +31,9 @@ SUBAGENTS_SOURCE = "subagents"
 NO_PLACEMENT = "—"  # em dash: a stopped session runs nowhere
 TMUX_PLACEMENT = "tmux"  # a pane of cc's own agents tmux server
 UNPLACED = "? (external)"  # the process table could not be read
+PANE_GONE = "tmux pane gone"  # live, cc's tmux record, but on no pane of the agents server
+PANE_UNREAD = "tmux (cannot tell)"  # cc's tmux record; the agents server did not answer
+TMUX_PLACEMENTS = frozenset({TMUX_PLACEMENT, PANE_GONE, PANE_UNREAD})  # BACKEND tmux
 
 
 @dataclass(frozen=True)
@@ -319,25 +322,66 @@ def by_conversation(
     return rows, aliases, bg_ids
 
 
-def _agents_panes(server: tmux_.Server | None, sources: dict[str, str]) -> dict[int, str]:
-    """Live pane pid -> server name on cc's agents server (issue #13 §3); none when not running."""
+def _agents_panes(
+    server: tmux_.Server | None, sources: dict[str, str]
+) -> dict[int, tmux_.Pane] | None:
+    """Live pane pid -> pane on cc's agents server (issue #13 §3); None when it did not answer."""
     if server is None:
         return {}
     try:
         panes = server.panes()
     except SourceUnreadableError as error:
         sources[f"tmux:{server.name}"] = str(error)
-        return {}
+        return None
     if panes is None:
         return {}
     sources[f"tmux:{server.name}"] = "ok"
-    # Only cc's own panes: tagged with a conversation and in that conversation's session. A
-    # claude someone started in another pane of the server is external, not a tmux session.
-    return {
-        pane.pid: server.name
-        for pane in panes
-        if not pane.dead and pane.uuid and pane.session == tmux_.session_name(pane.uuid)
-    }
+    return {pane.pid: pane for pane in panes if not pane.dead}
+
+
+def on_agents(session: Session, pane: tmux_.Pane | None) -> bool:
+    """Is `pane` (the one whose pid is the session's) one of cc's own panes for it?
+
+    Only cc's own: in the tmux session named for this conversation, or tagged with a conversation
+    and in that conversation's tmux session. A claude someone started in another pane of the
+    server is external. The tag alone is not trusted: a `ccs new` run from inside a pane of the
+    server once tagged the caller's pane instead of the new one (issue #117).
+    """
+    if pane is None:
+        return False
+    if session.session_id and pane.session == tmux_.session_name(session.session_id):
+        return True
+    return bool(pane.uuid) and pane.session == tmux_.session_name(pane.uuid)
+
+
+def _tmux_record(records: dict[str, records_.Record], session: Session, home_account: str) -> bool:
+    """Is the session one cc started on tmux (its record, on the account it is seen on)?"""
+    record = records.get(session.session_id) if session.session_id else None
+    return (
+        record is not None
+        and record.backend == records_.TMUX
+        and records_.managed(records, session.session_id, session.account, home_account)
+    )
+
+
+def _place(
+    session: Session,
+    table: process_tree.ProcessTable | None,
+    panes: dict[int, str],
+    agents_pids: dict[int, tmux_.Pane] | None,
+    *,
+    ours: bool,
+) -> str:
+    """Where an interactive session runs. `ours`: it has cc's tmux record."""
+    if session.pid is not None and on_agents(session, (agents_pids or {}).get(session.pid)):
+        return TMUX_PLACEMENT
+    if session.live and ours:
+        # cc's own tmux session is never `Unknown (external)` (issue #117): its pane is gone, or
+        # the agents server did not answer (`sources` says why).
+        return PANE_GONE if agents_pids is not None else PANE_UNREAD
+    if session.pid is None or table is None:
+        return UNPLACED
+    return table.place(session.pid, panes)
 
 
 def record_sessions(
@@ -439,12 +483,9 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
     for session in sessions:
         if session.background:
             placements[session.ref] = process_tree.BACKGROUND if session.live else NO_PLACEMENT
-        elif session.pid is not None and session.pid in agents_pids:
-            placements[session.ref] = TMUX_PLACEMENT
-        elif session.pid is None or table is None:
-            placements[session.ref] = UNPLACED
         else:
-            placements[session.ref] = table.place(session.pid, panes)
+            ours = agents is not None and _tmux_record(records or {}, session, home_account)
+            placements[session.ref] = _place(session, table, panes, agents_pids, ours=ours)
     on_tmux = [s for s in sessions if placements[s.ref] == TMUX_PLACEMENT]
     tmux_attached = _placed(_tmux_clients(agents, on_tmux, table, sources), table, panes)
     agents_running = _running_agents(listers, sessions, sources) if with_subagents else {}

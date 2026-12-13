@@ -7,6 +7,7 @@
 [default.extend-words]
 ser = "ser" # pydantic-core's `ser_json_*` settings, `SerializerFunctionWrapHandler`
 
-# Raw pty recordings of Claude Code screens: escape sequences butt against words there.
+# Raw pty recordings of Claude Code screens: escape sequences butt against words there. Recorded
+# tmux pane listings: session names are uuid hex (`agents-d2e246afe835`).
 [files]
-extend-exclude = ["python/tests/fixtures/screens/*.bin"]
+extend-exclude = ["python/tests/fixtures/screens/*.bin", "python/tests/fixtures/tmux_panes_*.txt"]
