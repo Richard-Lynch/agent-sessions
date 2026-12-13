@@ -549,8 +549,9 @@ pick another session with <strong>enter</strong>, or press <strong>esc</strong> 
 </code></pre></div>
 <p>Lists every Claude Code session cc can see: its own background sessions, and also interactive ones
 running in VS Code, a plain terminal or an old tmux pane. On a terminal with fzf it is a picker:
-<strong>enter</strong> attaches (or resumes a stopped session), <strong>ctrl-x</strong> stops, and the preview shows the
-session's screen. <code>ccs list --plain</code> prints the table instead. Commands that take a session open
+<strong>enter</strong> attaches (or resumes a stopped session), <strong>ctrl-x</strong> stops, <strong>?</strong> lists the keys for
+everything else (restart, heal, send, rename, fork, new, copy the phone link…), and the preview
+shows the session's screen. <code>ccs list --plain</code> prints the table instead. Commands that take a session open
 the same picker when you leave the session out: <code>ccs peek</code> on its own lets you choose one.</p>
 <div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>attach<span class="w"> </span>my-repo-0930
 </code></pre></div>

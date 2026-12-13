@@ -894,8 +894,116 @@ state:</p>
 it). <strong>WHERE</strong> is <code>background</code> for a background session, or where an interactive one runs, found
 by process ancestry: <code>VS Code (external)</code>, <code>iTerm (external)</code>, <code>tmux:&lt;server&gt; (legacy)</code> or
 <code>Unknown (external)</code>. Stopped sessions started more than <code>[list] show_stopped_days</code> days ago are left out.</p>
-<p>In the picker, <strong>enter</strong> attaches (or resumes a stopped session), <strong>ctrl-x</strong> stops the selected
-session and <strong>ctrl-/</strong> hides or shows the preview. The rows are abbreviated (<code>● idle</code>, <code>◐ busy</code>,
+<p>In the picker, <strong>enter</strong> attaches (or resumes a stopped session), and every other session verb
+has a key, so most session work happens without leaving it. <strong>?</strong> shows them all in the preview
+pane (press it again for the session); the header keeps only <code>enter attach · ^X stop · ? keys</code>.</p>
+<table>
+<thead>
+<tr>
+<th>Key</th>
+<th>Does</th>
+<th>Then</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>enter</td>
+<td>attach (a stopped session: resume it, then attach)</td>
+<td>attached</td>
+</tr>
+<tr>
+<td>ctrl-x</td>
+<td>stop, after a y/N (a keepalive session is refused, as <code>ccs stop</code> refuses it)</td>
+<td>the list, reloaded</td>
+</tr>
+<tr>
+<td>ctrl-r</td>
+<td>restart (<code>claude respawn</code>), after a y/N</td>
+<td>the list, reloaded</td>
+</tr>
+<tr>
+<td>alt-h</td>
+<td>heal: reconnect Remote Control</td>
+<td>the list, reloaded</td>
+</tr>
+<tr>
+<td>ctrl-s</td>
+<td>send a message (asked for in the terminal)</td>
+<td>the list, reloaded</td>
+</tr>
+<tr>
+<td>alt-e</td>
+<td>rename (the new name is asked for)</td>
+<td>the list, reloaded</td>
+</tr>
+<tr>
+<td>alt-k</td>
+<td>keepalive on or off, for a keepalive session</td>
+<td>the list, reloaded</td>
+</tr>
+<tr>
+<td>alt-p</td>
+<td>peek: the whole screen in <code>less</code></td>
+<td>back in the picker</td>
+</tr>
+<tr>
+<td>alt-y</td>
+<td>copy the phone link (else the id) with pbcopy, wl-copy or xclip</td>
+<td>back in the picker</td>
+</tr>
+<tr>
+<td>ctrl-o</td>
+<td>open the folder (<code>open</code>, or <code>xdg-open</code>)</td>
+<td>back in the picker</td>
+</tr>
+<tr>
+<td>ctrl-alt-f</td>
+<td>fork: a copy (<code>resume --fork</code>)</td>
+<td>attached to it</td>
+</tr>
+<tr>
+<td>ctrl-alt-a</td>
+<td>adopt a session running outside cc, after a y/N</td>
+<td>attached to it</td>
+</tr>
+<tr>
+<td>alt-n</td>
+<td>a new session in the same folder</td>
+<td>attached to it</td>
+</tr>
+<tr>
+<td>alt-a</td>
+<td>show or hide stopped sessions (<code>--all</code>)</td>
+<td>the list, reloaded</td>
+</tr>
+<tr>
+<td>alt-1, alt-2…</td>
+<td>only the first, second… account's sessions; alt-0 every account (with two or more accounts)</td>
+<td>the list, reloaded</td>
+</tr>
+<tr>
+<td>f5</td>
+<td>reload (the list goes stale in a picker left open)</td>
+<td>the list, reloaded</td>
+</tr>
+<tr>
+<td>ctrl-/</td>
+<td>hide or show the preview</td>
+<td></td>
+</tr>
+<tr>
+<td>?</td>
+<td>these keys, in the preview</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<p>The issue that asked for these suggested ctrl-h, ctrl-p, ctrl-e, ctrl-f, ctrl-a, ctrl-n, ctrl-y
+and ctrl-k; those are fzf's own (backspace, moving, editing the query), so the nearest free keys
+are used instead. Rebind any verb in <code>[picker] keys</code> (below), or unbind it with <code>""</code>. When a
+SESSION is left out of a command, its picker binds only alt-p, alt-y, f5, ctrl-/ and ?: enter
+does that command.</p>
+<p>The rows are abbreviated (<code>● idle</code>, <code>◐ busy</code>,
 <code>○ stop</code>; WHERE <code>bg</code>, <code>vscode</code>; <code>rc✗</code> when Remote Control is down). The preview shows a live
 background session's screen (as <code>ccs peek</code> renders it) and, for any other session, what it is and
 what enter would do. fzf runs with cc's own options and <code>[picker]</code> only: <code>FZF_DEFAULT_OPTS</code> and
@@ -912,8 +1020,8 @@ ccs<span class="w"> </span>rename<span class="w"> </span>SESSION<span class="w">
 <p><strong>The agents view.</strong> When ccs attached you (<code>ccs attach</code>, <code>ccs</code>, <code>ccs new</code>, <code>ccs resume</code>, or
 enter in the picker), Claude's <strong>Ctrl+Z</strong> detach doesn't drop you at the shell: it lands on ccs's
 own view of every session, with the cursor on the one you just left. There, <strong>enter</strong> attaches
-the selected session (resuming a stopped one), <strong>ctrl-x</strong> stops it, and <strong>esc</strong> goes back to the
-shell. The session you left keeps running, Remote Control included. ccs runs <code>claude attach</code> as a
+the selected session (resuming a stopped one), every picker key above works, and <strong>esc</strong> goes
+back to the shell. The session you left keeps running, Remote Control included. ccs runs <code>claude attach</code> as a
 child to make this work. With <code>[attach] view = false</code>, or without fzf, ccs hands the terminal to
 <code>claude attach</code> and Ctrl+Z returns to the shell, as before. Claude's own agents view (<code>←</code> in a
 session) is unchanged.</p>
@@ -1042,6 +1150,10 @@ does not know, or a value of the wrong type, is an error rather than silently ig
 <span class="n">preview</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span><span class="w">                </span><span class="c1"># the preview pane</span>
 <span class="n">preview_window</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"right,60%,border-left"</span><span class="w">   </span><span class="c1"># fzf --preview-window, e.g. "down,50%"</span>
 <span class="n">options</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">""</span><span class="w">                  </span><span class="c1"># more fzf options, shell-quoted; they come last, so they win</span>
+<span class="n">keys</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{}</span><span class="w">                     </span><span class="c1"># rebind a verb, e.g. { stop = "alt-s", open = "" } ("" unbinds it);</span>
+<span class="w">                              </span><span class="c1"># verbs: stop restart heal peek send rename fork adopt new copy open</span>
+<span class="w">                              </span><span class="c1"># all reload keep help preview. An unknown verb, a key bound twice,</span>
+<span class="w">                              </span><span class="c1"># or enter, esc or alt-0…alt-9 (the picker's own) is a config error</span>
 
 <span class="k">[attach]</span>
 <span class="n">view</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span><span class="w">                   </span><span class="c1"># Ctrl+Z from a session ccs attached lands on the agents view</span>
