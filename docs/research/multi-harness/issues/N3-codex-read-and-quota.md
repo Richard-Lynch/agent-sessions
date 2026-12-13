@@ -1,7 +1,7 @@
 # N3: Codex threads and quota in `ccs list` and `ccs account status` (read only)
 
-Labels: `enhancement`, `multi-harness`. Size: M. Not `agent-ready` until G1's connection findings
-are in (see "Order").
+Labels: `enhancement`, `multi-harness`. Size: M. G1's connection findings are in
+(`../gates/G1.md`), so this no longer waits on G1 (see "Order").
 
 ## Why
 
@@ -32,6 +32,33 @@ From `docs/research/multi-harness/findings/01-codex.md` (source at `openai/codex
 6. The installed CLI here is 0.163.0; the latest is 0.177.x. Releases are frequent and the
    app-server is labelled experimental.
 
+Observed in gate G1 (`../gates/G1.md`, Codex CLI 0.163.0), which replaces the source reading where
+they differ:
+
+1. **Connection: open the socket directly.** A plain stdlib WebSocket client over `AF_UNIX` works.
+   The socket path is a symlink into a per-user temp directory; connecting through the symlink
+   works. There is no token on the socket. `proxy` was not needed.
+2. **Daemon absent:** the socket path does not exist and the connection fails at once. That is the
+   "Codex daemon not running" status.
+3. **Every method this issue uses is in the stable set** (`initialize`, `thread/list`,
+   `thread/loaded/list`, `thread/read`, `account/read`, `account/rateLimits/read`). The
+   experimental gate is real, and params are validated before it.
+4. **Rate-limit shape:** `rateLimits` holds `primary` and `secondary`, each
+   `{usedPercent, windowDurationMins, resetsAt}` or `null`. On the plan tested there was one weekly
+   window and `secondary` was `null`. Beside them: `credits`, `planType`, `rateLimitReachedType`,
+   `spendControlReached`, a `rateLimitsByLimitId` map with the same object per limit, and
+   `rateLimitResetCredits`.
+5. **A stable method spends a real reset credit** (`account/rateLimitResetCredit/consume`). The
+   client must never call it.
+6. **Thread lists contain threads to filter.** The TUI creates a hidden, ephemeral title-generation
+   thread per conversation (`threadSource: "thread_title"`). `thread.source` and `originator` do
+   not say who started a thread.
+7. **Three Codex versions can be in play** on one machine: the CLI, the managed daemon package and
+   the updater's target. The daemon may be newer than the CLI, so probe methods; do not infer them
+   from `codex --version`.
+8. **Not observed in G1:** a connection to the real managed daemon in a logged-in home. G1 used a
+   private app-server on the same binary and protocol, and throwaway logged-out daemons.
+
 ## Requirements
 
 1. A small Codex client module (new, outside `claude/`), stdlib where possible, that connects to one
@@ -48,7 +75,8 @@ From `docs/research/multi-harness/findings/01-codex.md` (source at `openai/codex
    `stop` and `peek` refuse on a Codex row with a message that says so and gives the Codex command
    that does work (`codex resume <id>`).
 3. `ccs account status` shows, per configured Codex home, the login (plan or API key, without
-   printing any credential) and the rate-limit windows: percent used and reset time.
+   printing any credential) and the rate-limit windows: percent used and reset time. Show however
+   many windows the daemon reports; do not assume two.
 4. Configuration: a way to name one or more Codex homes (default `~/.codex`). Follow the existing
    config patterns; the file is ansible-rendered on the owner's machine, so document the keys rather
    than editing the live file.
@@ -75,12 +103,13 @@ Codex's on-disk files (do not parse the rollout files or SQLite: the store is mi
 
 ## Order
 
-G1 runs first or alongside: it settles how to connect reliably (direct socket or `proxy`), and what
-an explicit connection does when the daemon is missing. #59 first is preferred, not required.
+G1 has run and settled how to connect (direct socket) and what a connection does when the daemon is
+missing (see "Context"). Nothing here waits on a gate now. #59 first is preferred, not required.
 
 ## Open questions
 
-1. Direct WebSocket-over-Unix-socket client, or shell out to `codex app-server proxy`? Decide from
-   G1.
+1. Settled by G1: a direct WebSocket-over-Unix-socket client, not `codex app-server proxy`.
 2. Should threads from `codex exec` (most of the history on this machine) be shown by default or
    only with a flag?
+3. New from G1: the first integration test should run against a real managed daemon, since G1 did
+   not connect to one in a logged-in home.
