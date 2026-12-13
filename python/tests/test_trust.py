@@ -84,7 +84,9 @@ def test_is_trusted_reads_claude_json(paths: Paths) -> None:
         )
     )
     assert trust.is_trusted(repo, paths)
-    assert not trust.is_trusted(repo / "no", paths, in_repo=False)  # explicit false wins
+    # claude writes `false` for a folder it opened through a trusted parent: the parent decides.
+    assert trust.is_trusted(repo / "no", paths, in_repo=False)
+    assert not trust.is_trusted(repo / "no", paths)  # a repo needs its own true
     assert trust.is_trusted(paths.home / "plain" / "deep", paths, in_repo=False)  # inherits
     assert not trust.is_trusted(
         paths.home / "plain" / "deep", paths, in_repo=True

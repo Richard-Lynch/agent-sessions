@@ -10,6 +10,7 @@ import pytest
 from typer.testing import CliRunner
 
 from agent_sessions import cli, core, sessions
+from agent_sessions.claude import jobs
 from agent_sessions.claude.state import Session
 from agent_sessions.config import Account, Accounts
 from agent_sessions.crew import brief, identity, permissions
@@ -19,6 +20,7 @@ from tests.test_worktrees import GIT, make_repo
 
 
 def test_owner_spawn_starts_and_records_brief(ctx, fake_claude, tmp_path: Path, monkeypatch):
+    ctx = replace(ctx, config=replace(ctx.config, new=replace(ctx.config.new, permission="plan")))
     arm(fake_claude)
     monkeypatch.setattr(core, "ensure_trusted", lambda *args, **kwargs: None)
     original = core.new_session_held
@@ -34,6 +36,17 @@ def test_owner_spawn_starts_and_records_brief(ctx, fake_claude, tmp_path: Path, 
         identity.Caller(None, "cli", "env"),
         core.CrewSpawnRequest("do work", name="t1", workspace="dir", directory=str(tmp_path)),
     )
+    event = json.loads((ctx.paths.state_dir / "crew/events.jsonl").read_text())
+    assert event == {
+        "at": event["at"],
+        "kind": "spawn",
+        "parent": None,
+        "child": SID,
+        "depth": 1,
+        "workspace": "dir",
+        "permission": ctx.config.new.permission,
+        "ok": True,
+    }
     assert result.started.attach is None
     crew = sessions.read(ctx.paths)[SID].crew
     assert crew is not None
@@ -69,7 +82,18 @@ def test_depth_refusal_at_limit(ctx):
         core.crew_spawn(
             ctx, identity.Caller(parent, "session", "env"), core.CrewSpawnRequest("work")
         )
-    assert json.loads((ctx.paths.state_dir / "crew/events.jsonl").read_text())["ok"] is False
+    event = json.loads((ctx.paths.state_dir / "crew/events.jsonl").read_text())
+    assert event == {
+        "at": event["at"],
+        "kind": "spawn",
+        "parent": parent,
+        "child": None,
+        "depth": 6,
+        "workspace": "parent",
+        "permission": None,
+        "ok": False,
+        "error": "crew depth 6 exceeds max_depth 5; choose a shallower parent",
+    }
 
 
 def test_cli_owner(ctx, fake_claude, tmp_path: Path, monkeypatch):
@@ -108,6 +132,7 @@ def test_flagless_saved_permission_uses_settings(ctx, monkeypatch, tmp_path):
 
     class Job:
         respawn_flags = ()
+        respawn_flags_valid = True
 
     class Jobs:
         def __init__(self):
@@ -305,6 +330,10 @@ def test_session_caller_inherits_account_directory_and_permission(
     assert request.crew.parent == parent_id
     assert result.crew["depth"] == (ctx.config.crew.max_depth if managed else 1)
     if workspace_kind == "parent":
+        assert (
+            f"WORKSPACE: {repo} ({core.worktrees.git(repo, 'branch', '--show-current')})"
+            in request.prompt
+        )
         assert Path(request.dir) == repo
     else:
         assert Path(request.dir) == repo / ".claude/worktrees/crew-worker"
@@ -315,3 +344,64 @@ def test_session_caller_inherits_account_directory_and_permission(
             identity.Caller(parent_id, "session", "ppid", parent),
             core.CrewSpawnRequest("work", permission="manual"),
         )
+
+
+def test_tmux_record_permission_ceiling(ctx, tmp_path, monkeypatch):
+    parent = Session("tmux", "pane", SID, "parent", str(tmp_path), 123, None, None, None)
+    sessions.update(
+        ctx.paths,
+        SID,
+        lambda _: sessions.Record("tmux", str(tmp_path), "parent", ("--permission-mode", "plan")),
+    )
+    monkeypatch.setattr(core, "read_sessions", lambda *_args, **_kwargs: [parent])
+    with pytest.raises(CcError, match="exceeds parent mode plan"):
+        core.crew_spawn(
+            ctx,
+            identity.Caller(SID, "session", "ppid", parent),
+            core.CrewSpawnRequest("work", permission="manual"),
+        )
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected", "note"),
+    [
+        (["--permission-mode=plan"], "plan", False),
+        ([], "bypassPermissions", False),
+        (None, "manual", True),
+        (["--permission-mode"], "manual", True),
+        (["--permission-mode=plan", 4], "manual", True),
+    ],
+)
+def test_saved_job_flags_fail_closed(ctx, tmp_path, flags, expected, note):
+    folder = jobs.jobs_dir(ctx.paths.home) / "job"
+    folder.mkdir(parents=True)
+    payload = {} if flags is None else {"respawnFlags": flags}
+    (folder / "state.json").write_text(json.dumps(payload))
+    settings = tmp_path / "settings.json"
+    settings.write_text('{"permissions":{"defaultMode":"bypassPermissions"}}')
+    parent = Session("background", "job", SID, "parent", str(tmp_path), 1, None, None, None)
+    mode, message = permissions.ceiling(core.saved_options(ctx, parent).permission, None, settings)
+    assert mode == expected
+    assert bool(message) == note
+
+
+def test_dir_brief_contains_branch(ctx, fake_claude, tmp_path, monkeypatch):
+    (fake_claude.bin_dir / "git").symlink_to(GIT)
+    repo = make_repo(tmp_path / "repo")
+    arm(fake_claude)
+    monkeypatch.setattr(core, "ensure_trusted", lambda *args, **kwargs: None)
+    original = core.new_session_held
+    monkeypatch.setattr(
+        core,
+        "new_session_held",
+        lambda ctx, req: original(
+            ctx, req, core.Pacing(rc_wait=0, find_wait=0.3, poll=0.01, sleep=lambda _: None)
+        ),
+    )
+    result = core.crew_spawn(
+        ctx,
+        identity.Caller(None, "cli", "env"),
+        core.CrewSpawnRequest("work", workspace="dir", directory=str(repo)),
+    )
+    branch = core.worktrees.git(repo, "branch", "--show-current")
+    assert f"WORKSPACE: {repo} ({branch})" in Path(str(result.crew["brief_path"])).read_text()

@@ -101,7 +101,7 @@ def test_unrunnable_claude(ctx: core.Context, fake_claude: FakeClaude) -> None:
 
 def test_format_plain(ctx: core.Context, fake_claude: FakeClaude) -> None:
     fake_claude.agents(fixture_json("agents_live.json"))
-    text = core.format_plain(core.list_sessions(ctx, now=NOW), now=NOW)
+    text = core.format_plain(core.list_sessions(ctx, now=NOW))
     lines = text.splitlines()
     assert lines[0].split() == [
         "NAME",

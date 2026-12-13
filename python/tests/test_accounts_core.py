@@ -13,13 +13,14 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from typer.testing import CliRunner
 
-from agent_sessions import account_ops, accounts, cli, core, keepalive, picker, supervise
+from agent_sessions import account_ops, accounts, cli, core, keepalive, picker, sessions, supervise
 from agent_sessions.config import PickerConfig, config_path
 from agent_sessions.crew import identity
 from agent_sessions.errors import CcError
 from agent_sessions.mcp_server import server
 from tests.conftest import FIXTURES, FakeClaude, fixture_json
-from tests.test_core_new import CONNECTED, FAST, ID, SID, record
+from tests.test_core_new import CONNECTED, FAST, ID, SID, arm, record
+from tests.test_mcp import about
 from tests.test_transcripts import SID as TRANSCRIPT_SID
 from tests.test_transcripts import write_transcript
 
@@ -806,9 +807,11 @@ def test_mcp_new_session_on_an_account(
     original = core.new_session
     monkeypatch.setattr(core, "new_session", lambda c, r, _p=None: original(c, r, FAST))
     arm_sub2(fake_claude, work)
-    data = call("new_session", directory=str(work), name="t1", account="sub2", trust=True)
-    assert isinstance(data, dict)
-    assert data["account"] == "sub2"
+    rest, row = about(
+        call("new_session", directory=str(work), name="t1", account="sub2", trust=True)
+    )
+    assert rest["name"] == "t1"
+    assert row["account"] == "sub2"
     listed = call("list_sessions")
     assert isinstance(listed, dict)
     del multi
@@ -887,14 +890,18 @@ def test_mcp_stop_needs_the_recorded_account(multi: core.Context, fake_claude: F
     core.sessions.update(multi.paths, SID, lambda _: None)
     core._record_started(multi.paths, session, "sub2", "cli")
     assert core.started_by_cc(multi.paths, session, "sub1")
-    assert call("stop_session", session="t1") == {
+    rest, row = about(call("stop_session", session="t1"))
+    assert rest == {
         "id": ID,
         "session_id": SID,
         "name": "t1",
-        "backend": "bg",
-        "stopped": True,
+        "cwd": row["cwd"],
         "account": "sub2",
+        "backend": "bg",
+        "sources": {},
+        "stopped": True,
     }
+    assert (row["backend"], row["account"]) == ("bg", "sub2")
 
 
 def test_legacy_records_count_as_the_home_account(
@@ -951,3 +958,60 @@ def test_adopt_reserves_names_across_accounts(
     bg = fake_claude.bg_call()["argv"]
     assert isinstance(bg, list)
     assert bg[bg.index("--name") + 1] == "t1-2"
+
+
+def test_mcp_crew_spawn_inherits_real_account_and_lineage(
+    multi: core.Context, fake_claude: FakeClaude, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent_id = "00000000-0000-4000-8000-000000000001"
+    parent = record("parent", id="parent-job", sessionId=parent_id, cwd=str(tmp_path), pid=4321)
+    child = record("worker", cwd=str(tmp_path))
+    arm(fake_claude, "worker")
+    fake_claude.agents([], include_all=True)
+    agents_on(fake_claude, [parent], include_all=False)
+    agents_on(fake_claude, [parent, child], include_all=True)
+    job = multi.paths.home / SUB2_DIR / "jobs" / "parent-job"
+    job.mkdir(parents=True)
+    (job / "state.json").write_text(json.dumps({"respawnFlags": ["--permission-mode=plan"]}))
+    sessions.update(
+        multi.paths,
+        parent_id,
+        lambda _: sessions.Record("bg", str(tmp_path), "parent", account="sub2"),
+    )
+    monkeypatch.setattr(identity.os, "getppid", lambda: 4321)
+    monkeypatch.setattr(core.Context, "load", lambda: multi)
+    monkeypatch.setattr(core, "ensure_trusted", lambda *args, **kwargs: None)
+    original = core.new_session_held
+    monkeypatch.setattr(
+        core,
+        "new_session_held",
+        lambda ctx, req: original(
+            ctx, req, core.Pacing(rc_wait=0, find_wait=0.3, poll=0.01, sleep=lambda _: None)
+        ),
+    )
+    result = call("crew_spawn", task="delegate", name="worker")
+    assert isinstance(result, dict)
+    assert result["account"] == "sub2"
+    _, row = about(result)
+    assert row["account"] == "sub2"
+    assert row["session_id"] == SID
+    assert row["crew"] == {
+        "parent": parent_id,
+        "parent_name": "parent",
+        "depth": 1,
+        "independent": False,
+        "children": 0,
+    }
+    bg = fake_claude.bg_call()
+    assert bg["config_dir"] == str(multi.paths.home / SUB2_DIR)
+    argv = bg["argv"]
+    assert isinstance(argv, list)
+    assert argv[argv.index("--permission-mode") + 1] == "plan"
+    child_record = sessions.read(multi.paths)[SID]
+    assert child_record.account == "sub2"
+    assert child_record.crew is not None
+    assert child_record.crew.parent == parent_id
+    tree = call("crew_tree")
+    assert isinstance(tree, list)
+    assert tree[0]["session_id"] == parent_id
+    assert tree[0]["children"][0]["session_id"] == SID

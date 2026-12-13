@@ -16,7 +16,10 @@ the picker, `cc claude`, tabs) and the CLI-only overrides (`--force`, `--wait-id
   `set_default_override`/`clear_default_override` steer new sessions from the phone. There is no
   tool to log in, add or remove an account.
 
-A core refusal reaches the agent as a tool error carrying its reason.
+A core refusal reaches the agent as a tool error carrying its reason. Every per-session result
+carries the session's `list_sessions` row as `session` (issue #59) and the re-read's unreadable
+`sources`; its top-level `id`, `session_id`, `name`, `cwd`, `account` and `backend` are
+deprecated copies.
 """
 
 from collections.abc import Callable
@@ -42,7 +45,7 @@ def _guarded[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
     @wraps(fn)
     def run(*args: P.args, **kwargs: P.kwargs) -> R:
         try:
-            token = _caller.set(identity.caller())
+            token = _caller.set(None if fn.__name__ == "crew_spawn" else identity.caller())
             try:
                 return fn(*args, **kwargs)
             finally:
@@ -53,34 +56,19 @@ def _guarded[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
     return run
 
 
-def _identity(session: Session, *, multi: bool) -> dict[str, object]:
-    """What every result says about the session it acted on (issue #13 §5)."""
-    data: dict[str, object] = {
-        "id": session.id or None,
-        "session_id": session.session_id,
-        "name": session.name,
-        "backend": "bg" if session.background else "tmux",
-    }
-    if multi:
-        data["account"] = session.account
-    return data
+def _about(ctx: core.Context, session: Session) -> dict[str, object]:
+    """What every per-session result says about its session: its `list_sessions` row, read now."""
+    return core.session_result(*core.session_row(ctx, session))
 
 
-def _started(result: core.NewResult) -> dict[str, object]:
-    data: dict[str, object] = {
-        "id": result.session.id or None,
-        "session_id": result.session.session_id,
-        "name": result.session.name,
-        "cwd": str(result.work_dir),
-        "backend": "bg" if result.session.background else "tmux",
+def _started(ctx: core.Context, result: core.NewResult) -> dict[str, object]:
+    return {
+        **_about(ctx, result.session),
         "outcome": result.outcome,
         "phone_link": result.link,
         "notes": list(result.notes),
         "debug_log": str(result.debug_log),
     }
-    if result.account:
-        data["account"] = result.account
-    return data
 
 
 @server.tool
@@ -110,6 +98,10 @@ def list_sessions(*, include_all: bool = False) -> dict[str, object]:
     words are left out on purpose: they do not mean what they say (an idle session reads
     `blocked`). `sources` says whether each source answered; an unreadable one gives an empty
     `sessions` list with the reason, never a silent empty list.
+
+    Each row is exactly a `ccs list --json` row without those raw words: every column the
+    table and the picker show is a field (`ref`, `where`, `backend`, `repo`, `worktree`,
+    `age_s` in seconds, `last`...). Every per-session tool returns the same row as `session`.
     """
     return core.list_sessions(core.Context.load(), include_all=include_all).as_dict(raw=False)
 
@@ -169,7 +161,8 @@ def new_session(
         pool=pool,
         backend=backend,
     )
-    return _started(core.new_session(core.Context.load(), request))
+    ctx = core.Context.load()
+    return _started(ctx, core.new_session(ctx, request))
 
 
 @server.tool
@@ -185,8 +178,9 @@ def resume_session(
     session always resumes on its own account; an `account` naming another one is refused (start
     a new session there instead).
     """
+    ctx = core.Context.load()
     return _started(
-        core.resume_session(core.Context.load(), session, detach=True, trust=trust, account=account)
+        ctx, core.resume_session(ctx, session, detach=True, trust=trust, account=account)
     )
 
 
@@ -211,7 +205,7 @@ def stop_session(session: str) -> dict[str, object]:
         msg = f"{who} was not started by cc; MCP only stops sessions cc started"
         raise ToolError(msg)
     stopped = core.stop_session(ctx, target.session_id or target.id)
-    return {**_identity(stopped, multi=ctx.multi), "stopped": True}
+    return {**_about(ctx, stopped), "stopped": True}
 
 
 @server.tool
@@ -224,14 +218,20 @@ def move_session(session: str, to: str) -> dict[str, object]:
     always runs on bg), mid-turn, or with a terminal attached.
     """
     ctx = core.Context.load()
-    return _started(core.move_session(ctx, session, to))
+    return _started(ctx, core.move_session(ctx, session, to))
 
 
 @server.tool
 @_guarded
 def peek(session: str, lines: int = 40) -> dict[str, object]:
-    """A session's screen without attaching: the last `lines` rows and what the parser saw."""
-    return core.peek(core.Context.load(), session, lines=lines).as_dict()
+    """A session's screen without attaching: the last `lines` rows and what the parser saw.
+
+    Also its `list_sessions` row (`session`) and the Remote Control `phone_link` (null when
+    `claude logs` has not printed one).
+    """
+    ctx = core.Context.load()
+    peeked = core.peek(ctx, session, lines=lines)
+    return peeked.result(*core.session_row(ctx, peeked.session))
 
 
 @server.tool
@@ -246,7 +246,7 @@ def send_message(session: str, text: str) -> dict[str, object]:
     ctx = core.Context.load()
     result = core.send_message(ctx, session, core.SendRequest(text=text))
     return {
-        **_identity(result.session, multi=ctx.multi),
+        **_about(ctx, result.session),
         "confirmed_by": result.confirmed_by,
         "view_after": result.after.as_dict(),
     }
@@ -263,7 +263,7 @@ def heal_session(session: str) -> dict[str, object]:
     ctx = core.Context.load()
     result = core.heal_session(ctx, session)
     return {
-        **_identity(result.session, multi=ctx.multi),
+        **_about(ctx, result.session),
         "step": result.step,
         "healed": result.healed,
         "evidence": result.evidence,
@@ -367,11 +367,9 @@ def crew_spawn(
         agent,
         independent,
     )
-    caller = _caller.get()
-    if caller is None:
-        caller = identity.caller()
-    result = core.crew_spawn(core.Context.load(), caller, request)
-    data = _started(result.started)
+    ctx = core.Context.load()
+    result = core.crew_spawn(ctx, lambda: identity.caller(ctx), request)
+    data = _started(ctx, result.started)
     data["crew"] = result.crew
     return data
 

@@ -83,9 +83,9 @@ class NewDefaults:
     code_dir: str = "~"
     rc_wait: float = 30.0
     worktree: str = "auto"  # "auto": a git worktree per session in a repo (issue #30); or "never"
-    # Where `new` starts a session (issue #13): "bg" (Claude Code's background daemon) or "tmux"
-    # (the agents tmux server). MCP's `new_session` and keepalive always use bg.
-    backend: str = "bg"
+    # Where `new` starts a session (issue #13): "tmux" (cc's agents tmux server; bg when tmux is
+    # not on PATH) or "bg" (Claude Code's background daemon). MCP and keepalive always use bg.
+    backend: str = "tmux"
 
 
 @dataclass(frozen=True)
