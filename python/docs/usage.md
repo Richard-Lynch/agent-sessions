@@ -209,10 +209,15 @@ by process ancestry: `VS Code (external)`, `iTerm (external)`, `tmux:<server> (l
 (each `claude attach` client, by short id, full session uuid or name, including a claude run by
 node or bun) runs, placed the same way: `iterm`, `vscode`, `terminal`,
 `ghostty`, `wezterm`, `tmux:<server>`, or `?` when no rule places it, joined with `+` and each
-place once (`iterm+tmux:cc`). It is `-` when nobody is attached (always, for interactive and
-stopped sessions), and `?` when the clients cannot be read: that is reported as the
-`attach clients` source and `ccs list` exits 2. Finding them costs one `ps` per listing, and
-none when no background session is live. Stopped sessions started more than
+place once (`iterm+tmux:cc`). For a session on cc's tmux backend (`ccs new --tmux`) it says
+the same of each terminal attached to its tmux session on the agents server (`tmux attach`, or
+the picker's enter). It is `-` when nobody is attached (always, for other interactive sessions
+and stopped ones), and `?` when the clients cannot be read: that is reported as the
+`attach clients` (or `tmux clients`) source and `ccs list` exits 2. Finding them costs one `ps`
+per listing (none when no background session is live) and one `tmux list-clients` for the whole
+agents server (none when no tmux-backed session is live; no server running is nobody attached).
+`ccs send` to a tmux-backed session uses the same read: it refuses while a terminal is attached,
+or when the clients cannot be read, unless `--force`. Stopped sessions started more than
 `[list] show_stopped_days` days ago are left out.
 
 `ccs list --json` gives each session as one row with a field for every column the table and the

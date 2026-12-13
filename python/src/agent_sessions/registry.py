@@ -2,9 +2,10 @@
 
 Sources: `claude agents --json [--all]` (the primary), the process table (placing interactive
 sessions and the `claude attach` clients of background ones), the command lines of those clients,
-the legacy tmux servers (pane pids, read-only), and, for `--all`, the transcripts cc did not
-start. A source that does not answer is reported as `cannot read`, and the others are still used;
-nothing is ever shown as an empty set because a read failed.
+the legacy tmux servers (pane pids, read-only), cc's agents tmux server (its panes, and the clients
+attached to its sessions), and, for `--all`, the transcripts cc did not start. A source that
+does not answer is reported as `cannot read`, and the others are still used; nothing is ever
+shown as an empty set because a read failed.
 """
 
 import time
@@ -24,6 +25,7 @@ from agent_sessions.errors import ClaudeFailedError, SourceUnreadableError
 AGENTS_SOURCE = "claude agents --json"
 PROCESS_SOURCE = "process table"
 CLIENTS_SOURCE = "attach clients"
+TMUX_CLIENTS_SOURCE = "tmux clients"
 TRANSCRIPTS_SOURCE = "transcripts"
 SUBAGENTS_SOURCE = "subagents"
 NO_PLACEMENT = "—"  # em dash: a stopped session runs nowhere
@@ -57,6 +59,9 @@ class Registry:
     # A live background session's ref → its attach clients (none: absent); None when they could
     # not be read, which must never look like "nobody attached".
     attached: dict[str, tuple[Client, ...]] | None = field(default_factory=dict)
+    # The same for a live session on cc's agents tmux server: the terminals attached to its tmux
+    # session (issue #79), from one `list-clients` per listing; None when they could not be read.
+    tmux_attached: dict[str, tuple[Client, ...]] | None = field(default_factory=dict)
     # Session.ref → its background subagents running now (issue #65); a live session with none
     # is left out.
     agents: dict[str, int] = field(default_factory=dict)
@@ -156,17 +161,52 @@ def _attached(
     panes: dict[int, str],
 ) -> dict[str, tuple[Client, ...]] | None:
     """Each live background session's clients, placed like interactive sessions are."""
-    if clients is None or table is None:
-        return None if clients is None else {}
+    if clients is None:
+        return None
+    return _placed(
+        {s.ref: clients_of(s, clients) for s in sessions if s.background and s.live}, table, panes
+    )
+
+
+def _placed(
+    pids: dict[str, list[int]] | None,
+    table: process_tree.ProcessTable | None,
+    panes: dict[int, str],
+) -> dict[str, tuple[Client, ...]] | None:
+    """Each session's client pids (ref → pids) placed with the process table; None unreadable."""
+    if pids is None or table is None:
+        return None if pids is None else {}
     found: dict[str, tuple[Client, ...]] = {}
-    for session in sessions:
-        pids = clients_of(session, clients) if session.background and session.live else []
-        if pids:
-            places = (process_tree.client_where(table.place(pid, panes)) for pid in pids)
-            found[session.ref] = tuple(
-                Client(pid, where) for pid, where in zip(pids, places, strict=True)
+    for ref, mine in pids.items():
+        if mine:
+            found[ref] = tuple(
+                Client(pid, process_tree.client_where(table.place(pid, panes))) for pid in mine
             )
     return found
+
+
+def _tmux_clients(
+    server: tmux_.Server | None, on_tmux: list[Session], sources: dict[str, str]
+) -> dict[str, list[int]] | None:
+    """Each live tmux-backed session's client pids (issue #79): ref → pids; None unreadable.
+
+    One `list-clients` for the whole agents server, never one per session, and none at all when
+    no session runs on it.
+    """
+    if server is None or not on_tmux:
+        return {}
+    try:
+        clients = server.clients()
+    except SourceUnreadableError as error:
+        status = str(error)
+        sources[TMUX_CLIENTS_SOURCE] = (
+            status if status.startswith("cannot read") else f"cannot read: {status}"
+        )
+        return None
+    sources[TMUX_CLIENTS_SOURCE] = "ok"
+    return {
+        s.ref: [c.pid for c in clients.get(tmux_.session_name(s.session_id), ())] for s in on_tmux
+    }
 
 
 def _tmux(
@@ -400,6 +440,8 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
             placements[session.ref] = UNPLACED
         else:
             placements[session.ref] = table.place(session.pid, panes)
+    on_tmux = [s for s in sessions if placements[s.ref] == TMUX_PLACEMENT]
+    tmux_attached = _placed(_tmux_clients(agents, on_tmux, sources), table, panes)
     agents_running = _running_agents(listers, sessions, sources) if with_subagents else {}
     for row in record_sessions(records or {}, sessions, home_account):
         sessions.append(row)
@@ -426,6 +468,7 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
         aliases=aliases,
         bg_ids=bg_ids,
         attached=attached,
+        tmux_attached=tmux_attached,
         managed=frozenset(records or ()),
         agents=agents_running,
         messages=messages,

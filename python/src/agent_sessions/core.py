@@ -588,10 +588,18 @@ def _row(
 
 
 def _attached_of(reg: registry.Registry, session: Session) -> tuple[registry.Client, ...] | None:
-    """Its attach clients: only a live background session has any; None when unreadable."""
-    if not (session.background and session.live):
+    """Its attached terminals; None when they cannot be read.
+
+    A live background session's `claude attach` clients, or the clients of a live tmux-backed
+    session's tmux session (issue #79); nobody for any other session.
+    """
+    if session.background and session.live:
+        found = reg.attached
+    elif reg.placements.get(session.ref) == registry.TMUX_PLACEMENT:
+        found = reg.tmux_attached
+    else:
         return ()
-    return None if reg.attached is None else reg.attached.get(session.ref, ())
+    return None if found is None else found.get(session.ref, ())
 
 
 def _with_message_times(
@@ -3805,6 +3813,20 @@ def attached_clients(session: Session) -> list[int]:
     return registry.clients_of(session, process_tree.attach_clients(lines, helpers))
 
 
+def tmux_clients(ctx: Context, session: Session) -> list[int]:
+    """The pids of the terminals attached to this session's tmux session (issue #79).
+
+    The listing's read (`Server.clients`, one `list-clients`). Raises AttachUnknownError when it
+    fails: "cannot tell" is never "nobody attached", so a gate refuses unless forced.
+    """
+    try:
+        clients = agents_server(ctx).clients()
+    except SourceUnreadableError as error:
+        msg = f"cannot tell whether a terminal is attached ({error}); --force overrides"
+        raise AttachUnknownError(msg) from error
+    return [c.pid for c in clients.get(tmux.session_name(session.session_id), ())]
+
+
 def describe_clients(ctx: Context, pids: list[int]) -> str:
     """`iTerm, pid 64658; tmux:cc, pid 1234`: where each attach client runs, read now.
 
@@ -4032,8 +4054,13 @@ def _send_pane(
     """
     who = session.name or session.ref
     pane = _pane_of(ctx, session)
-    if pane.attached and not request.force:
-        msg = f"a terminal is attached to {who} in tmux; the text would land in its view. --force"
+    pids = [] if request.force else tmux_clients(ctx, session)
+    if pids:
+        where = describe_clients(ctx, pids)
+        msg = (
+            f"a terminal is attached to {who} in tmux ({where}); the text would land in its view."
+            " --force"
+        )
         raise CcError(msg)
     text = f"[{request.label}] {request.text}" if request.label else request.text
 

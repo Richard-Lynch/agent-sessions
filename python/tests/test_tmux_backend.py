@@ -15,11 +15,11 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from agent_sessions import cli, core, mcp_server, picker, sessions
+from agent_sessions import cli, core, mcp_server, picker, registry, sessions
 from agent_sessions.claude import screen, tmux, view
 from agent_sessions.config import NewDefaults, config_path
-from agent_sessions.errors import CcError, SourceUnreadableError
-from tests.conftest import FakeClaude, screen_fixture
+from agent_sessions.errors import AttachUnknownError, CcError, SourceUnreadableError
+from tests.conftest import FIXTURES, FakeClaude, screen_fixture
 from tests.test_cli import runner
 from tests.test_core_new import CONNECTED, LINK
 from tests.test_mcp import about, call, rows_of, same_row
@@ -256,13 +256,125 @@ def test_peek_and_send_go_through_the_pane(
 def test_send_refuses_while_a_client_is_attached_unless_forced(
     ctx: core.Context, fake_claude: FakeClaude, agents: Path
 ) -> None:
+    """Issue #79: the gate reads the tmux clients the listing reads, and says where they run."""
     start(ctx, agents)
-    path = fake_claude.tools.root / "tmuxstate.json"
-    data = json.loads(path.read_text())
-    data["sessions"][NAME]["attached"] = 1
-    path.write_text(json.dumps(data))
-    with pytest.raises(CcError, match="a terminal is attached to t1 in tmux"):
+    with_tmux_clients(fake_claude, "tmux_clients_one.txt")
+    with pytest.raises(CcError, match=r"a terminal is attached to t1 in tmux \(iTerm, pid 4001\)"):
         core.send_message(ctx, "t1", core.SendRequest(text="hi"), PACE)
+    calls = (fake_claude.tools.root / "tmux_calls.txt").read_text()
+    assert calls.count("list-clients") == 1
+    with_tmux_clients(fake_claude, "tmux_clients_none.txt")
+    sent = core.send_message(ctx, "t1", core.SendRequest(text="hi"), PACE)
+    assert sent.text == "hi"
+
+
+def test_send_refuses_when_the_tmux_clients_cannot_be_read_unless_forced(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    (fake_claude.tools.root / "tmux_clients_fail.txt").write_text("server exited unexpectedly\n")
+    with pytest.raises(AttachUnknownError, match="cannot tell whether a terminal is attached"):
+        core.send_message(ctx, "t1", core.SendRequest(text="hi"), PACE)
+    sent = core.send_message(ctx, "t1", core.SendRequest(text="hi", force=True), PACE)
+    assert sent.text == "hi"
+
+
+# --- ATTACHED for a tmux-backed session (issue #79) -----------------------------------------------
+
+# The recorded clients' parents: 4001 under iTerm's zsh, 4002 under VS Code's, 4100 anywhere.
+CLIENT_PARENTS = " 4001   301 tmux\n 4002   401 tmux\n 4100   301 tmux\n"
+
+
+def with_tmux_clients(fake: FakeClaude, fixture: str) -> None:
+    """The agents server's `list-clients` answers with a recorded output; its clients placed."""
+    fake.tools.ps_table((FIXTURES / "ps_table.txt").read_text() + CLIENT_PARENTS)
+    (fake.tools.root / "tmux_clients.txt").write_text((FIXTURES / fixture).read_text())
+
+
+def tmux_row(ctx: core.Context) -> core.Row:
+    return next(r for r in core.list_sessions(ctx).rows if r.session.session_id == UUID)
+
+
+CASES = [
+    ("tmux_clients_one.txt", [{"pid": 4001, "where": "iTerm"}], "iterm"),
+    (
+        "tmux_clients_two.txt",
+        [{"pid": 4001, "where": "iTerm"}, {"pid": 4002, "where": "VS Code"}],
+        "iterm+vscode",
+    ),
+    ("tmux_clients_none.txt", [], "-"),
+]
+
+
+@pytest.mark.parametrize("case", CASES, ids=["one", "two", "none"])
+def test_a_tmux_session_lists_its_tmux_clients_the_same_everywhere(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    agents: Path,
+    case: tuple[str, list[dict[str, object]], str],
+) -> None:
+    fixture, attached, cell = case
+    start(ctx, agents)
+    with_tmux_clients(fake_claude, fixture)
+    row = tmux_row(ctx)
+    assert (row.where, core.attached_cell(row.attached)) == ("tmux", cell)
+    listed = rows_of(json.loads(runner.invoke(cli.app, ["list", "--json"]).output))
+    cli_row = next(r for r in listed if r["session_id"] == UUID)
+    mcp_row = next(r for r in rows_of(call("list_sessions")) if r["session_id"] == UUID)
+    same_row(cli_row, mcp_row)
+    assert cli_row["attached"] == attached
+    table = runner.invoke(cli.app, ["list", "--plain"]).output
+    line = next(x for x in table.splitlines() if " t1 " in f" {x} ")
+    assert f" {cell} " in f" {line} "
+    shown = ", ".join(f"{c['where']} (pid {c['pid']})" for c in attached) or "nobody"
+    assert f"attached {shown}" in picker.card(row)
+
+
+def test_one_list_clients_per_listing(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    with_tmux_clients(fake_claude, "tmux_clients_two.txt")
+    calls = fake_claude.tools.root / "tmux_calls.txt"
+    before = calls.read_text().count("list-clients")
+    core.list_sessions(ctx)
+    assert calls.read_text().count("list-clients") == before + 1
+
+
+def test_unreadable_tmux_clients_are_never_nobody(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    with_tmux_clients(fake_claude, "tmux_clients_one.txt")
+    (fake_claude.tools.root / "tmux_clients_fail.txt").write_text("server exited unexpectedly\n")
+    listing = core.list_sessions(ctx)
+    row = next(r for r in listing.rows if r.session.session_id == UUID)
+    assert (row.attached, core.attached_cell(row.attached)) == (None, "?")
+    assert row.as_dict()["attached"] is None
+    status = listing.sources[registry.TMUX_CLIENTS_SOURCE]
+    assert status.startswith("cannot read: tmux list-clients on agents exited 1")
+    result = runner.invoke(cli.app, ["list", "--plain"])
+    assert result.exit_code == 2
+    assert "(tmux clients) cannot read" in result.output
+
+
+def test_no_agents_server_is_no_clients(fake_claude: FakeClaude) -> None:
+    assert tmux.Server.named("absent", fake_claude.tools.tmux_dir).clients() == {}
+    fake_claude.tools.tmux_server("dead")  # a socket with no server behind it
+    fake_claude.tools.tmux_dir.chmod(0o700)
+    assert tmux.Server.named("dead", fake_claude.tools.tmux_dir).clients() == {}
+
+
+def test_list_clients_is_parsed_by_session() -> None:
+    two = tmux.parse_clients((FIXTURES / "tmux_clients_two.txt").read_text())
+    assert two == {
+        "main": (tmux.Client(4100, "/dev/ttys009"),),
+        NAME: (tmux.Client(4001, "/dev/ttys004"), tmux.Client(4002, "/dev/ttys007")),
+    }
+    assert tmux.parse_clients("my work 12 /dev/ttys001\nnot a client\n") == {
+        "my work": (tmux.Client(12, "/dev/ttys001"),)
+    }
+    assert tmux.parse_clients("") == {}
 
 
 # --- the CLI, MCP, doctor -------------------------------------------------------------------------
