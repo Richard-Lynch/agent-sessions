@@ -28,6 +28,7 @@ from agent_sessions.claude.debug_log import (
     CONNECTED,
     HEARTBEAT_STALE,
     Bridge,
+    follow_rotation,
     phone_link,
     read_bridge,
 )
@@ -305,6 +306,7 @@ def list_sessions(
             notices = pending.result()
     else:
         reg = ctx.read(include_all=include_all)
+    follow_rotation(ctx.paths.log_dir)
     days = ctx.config.list.show_stopped_days
     rows = tuple(
         Row(
@@ -751,44 +753,77 @@ def _settle_debug_log(pending: Path, final: Path) -> None:
     pending.symlink_to(final.name)
 
 
+@dataclass(frozen=True)
+class _Expected:
+    """What `_find_started` looks for, besides the id `--bg` printed."""
+
+    name: str
+    session_id: str = ""  # the conversation being resumed, if any
+    since: float = 0.0  # when `--bg` ran: a copy of a resumed conversation starts after it
+    cwd: str = ""  # where it runs: a copy runs there too
+
+    def matches(self, s: Session, short_id: str | None) -> bool:
+        # By the id claude printed; else by the uuid being resumed; else by the name (unique
+        # among live sessions before the start), so a concurrent launch's record is never taken.
+        if short_id:
+            return s.id == short_id
+        if self.session_id:
+            return s.session_id == self.session_id
+        return s.name == self.name
+
+    def is_copy(self, s: Session, short_id: str | None) -> bool:
+        """Resuming by uuid, claude may bring the conversation back as a copy under a new id."""
+        return (
+            not short_id
+            and bool(self.session_id)
+            and s.session_id != self.session_id
+            and s.background
+            and s.live
+            and bool(self.name)
+            and s.name == self.name
+            and s.cwd == self.cwd
+            and (s.started_at_ms or 0) >= self.since * 1000 - 1000
+        )
+
+
 def _find_started(
     ctx: Context,
     output: Output,
-    name: str,
+    expected: _Expected,
     pacing: Pacing,
-    session_id: str = "",
     account: Account | None = None,
 ) -> Session:
-    """The record of the session `--bg` just started: by the id it printed, by uuid, or by name."""
+    """The record of the session `--bg` just started: by the id it printed, by uuid, or by name.
+
+    A live match wins; an ended one is remembered. Failing that, once the wait is over, a live
+    copy of the resumed conversation is the session: calling it a failure would leave it running
+    unbound (#35).
+    """
     match = BACKGROUNDED_RE.search(output.stdout)
     short_id = match["id"] if match else None
     deadline = time.monotonic() + pacing.find_wait
     ended: Session | None = None
     claude = ctx.claude_for(account)
     while True:
-        for s in read_account_sessions(ctx, account, include_all=True):
-            # By the id claude printed; else by the uuid being resumed; else by the name (unique
-            # among live sessions before the start), so a concurrent launch's record is never
-            # taken. A live match wins; an ended one is remembered.
-            if short_id:
-                matched = s.id == short_id
-            elif session_id:
-                matched = s.session_id == session_id
-            else:
-                matched = s.name == name
-            if s.background and matched:
-                if s.live:
-                    return s
-                ended = s
+        found = [s for s in read_account_sessions(ctx, account, include_all=True) if s.background]
+        matched = [s for s in found if expected.matches(s, short_id)]
+        live = [s for s in matched if s.live]
+        if live:
+            return live[0]
+        ended = matched[-1] if matched else ended
         if time.monotonic() >= deadline:
+            copies = [s for s in found if expected.is_copy(s, short_id)]
+            if copies:
+                return copies[0]
             break
         pacing.sleep(pacing.poll)
     if ended is not None:
         tail = claude.run("logs", ended.id, timeout=10.0).stdout.strip()[-1500:]
-        msg = f"session {ended.id} ({name}) is {ended.state.value} right after starting\n{tail}"
+        what = f"{ended.state.value} right after starting"
+        msg = f"session {ended.id} ({expected.name}) is {what}\n{tail}"
         raise CcError(msg)
     printed = output.stdout.strip() or "(nothing)"
-    who = short_id or repr(name)
+    who = short_id or repr(expected.name)
     msg = f"`claude --bg` exited 0 but no session {who} appeared; it printed: {printed}"
     raise CcError(msg)
 
@@ -944,6 +979,7 @@ def _start(  # ruff: ignore[too-many-arguments] the one place every start goes t
     account: Account | None = None,
     chosen_by: str = "",
     checked: bool = False,
+    original_id: str = "",
 ) -> NewResult:
     """`claude --bg <argv>` in `work_dir`, then the record, the debug file and the RC evidence.
 
@@ -957,10 +993,18 @@ def _start(  # ruff: ignore[too-many-arguments] the one place every start goes t
     output = claude.start_background(argv, work_dir)
     if "started a copy" in output.stdout + output.stderr:
         notes.append("claude started a COPY under a new id (it kept the original's saved options)")
-    session = _find_started(ctx, output, name, pacing, session_id, account)
+    session = _find_started(
+        ctx, output, _Expected(name, session_id, since, str(work_dir)), pacing, account
+    )
     debug_log = ctx.paths.debug_log(session.id)
     if pending is not None:
         _settle_debug_log(pending, debug_log)
+    elif session_id and session.session_id != session_id:
+        # A copy writes to the original's saved --debug-file: read it under the copy's id too.
+        original = ctx.paths.debug_log(original_id)
+        if original_id and original.exists() and not debug_log.exists():
+            debug_log.symlink_to(original.name)
+        notes.append(f"resumed as a copy under a new id: {session.id}")
     name_of = account.name if account else ""
     _record_started(ctx.paths, session, name_of, chosen_by)
     outcome, link, rc_notes = _wait_for_rc(ctx, session, debug_log, since, pacing, claude)
@@ -1180,6 +1224,7 @@ def _resume_locked(  # ruff: ignore[too-many-arguments] resume_session's keyword
             session_id=target.session_id,
             account=owner,
             chosen_by="session",
+            original_id=target.id,
         )
     request = fork or NewRequest()
     base = request.name or (f"{target.name}-fork" if fork and target.name else target.name)
@@ -2050,6 +2095,7 @@ def heal_session(
     """
     session = resolve(ref, read_sessions(ctx, include_all=False))
     since = (session.started_at_ms or 0) / 1000
+    follow_rotation(ctx.paths.log_dir)
     bridge = read_bridge(ctx.paths.debug_log(session.id), since)
     now = time.time()
     if (

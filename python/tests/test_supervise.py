@@ -511,3 +511,105 @@ def test_concurrent_resumes_make_one_session(
         t.join()
     assert sorted(outcomes) == ["RC pending", "already running"]
     assert [a for a in fake_claude.argvs() if a[0] == "--bg"] == [["--bg", "--resume", SID]]
+
+
+COPY_ID = "0c0c0c0c"
+COPY_SID = "00000000-0000-4000-8000-00000000000c"
+
+
+def test_a_resume_that_comes_back_as_a_copy_is_bound_not_leaked(
+    home: Path, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    ctx = configured(home, fake_claude, K1)
+    keepalive.bind(ctx.paths, "k1", core.parse_agents(json.dumps([bg_record("demo")]))[0])
+    dead = bg_record("demo", state="done", pid=None, status=None, cwd=str(tmp_path))
+    copy = bg_record(
+        "demo",
+        id=COPY_ID,
+        sessionId=COPY_SID,
+        cwd=str(tmp_path),
+        startedAt=int(datetime.now(tz=UTC).timestamp() * 1000) + 1000,
+    )
+    fake_claude.agents([])
+    fake_claude.agents([dead], include_all=True, call=1)
+    fake_claude.agents([dead], include_all=True, call=2)
+    fake_claude.agents([dead, copy], include_all=True)
+    fake_claude.set("bg", stdout="", debug_lines=CONNECTED)  # no `backgrounded · <id>` line
+    fake_claude.logs(COPY_ID, "")
+    debug_log(ctx, ID, heartbeat_age=10)
+    action, reason = supervisor(ctx).tick()["k1"]
+    assert action == "resume"
+    assert reason.startswith(f"not running -> resumed {COPY_ID}")
+    assert keepalive.read_bindings(ctx.paths)["k1"].id == COPY_ID
+    copy_log = ctx.paths.debug_log(COPY_ID)
+    assert copy_log.is_symlink()
+    assert copy_log.resolve() == ctx.paths.debug_log(ID)
+
+
+def test_an_unbound_copy_of_a_keepalive_session_is_stopped(
+    home: Path, fake_claude: FakeClaude
+) -> None:
+    ctx = configured(home, fake_claude, K1)
+    twin = bg_record("demo", id=COPY_ID, sessionId=COPY_SID)
+    other = bg_record("demo", id="0d0d0d0d", sessionId=SID[:-1] + "d", cwd="/elsewhere")
+    fake_claude.agents([bg_record("demo"), twin, other])
+    fake_claude.agents([bg_record("demo"), twin, other], include_all=True)
+    keepalive.bind(ctx.paths, "k1", core.parse_agents(json.dumps([bg_record("demo")]))[0])
+    debug_log(ctx, ID, heartbeat_age=10)
+    assert supervisor(ctx).tick()["k1"] == ("ok", "connected")
+    stops = [a for a in fake_claude.argvs() if a[0] == "stop"]
+    assert stops == [["stop", COPY_ID]]  # not the bound one, not the one in another folder
+    log = (ctx.paths.log_dir / "supervise.log").read_text()
+    assert f"k1: stopped {COPY_ID}, an unbound copy of {ID}" in log
+
+
+def test_the_tick_follows_claudes_debug_log_rotation(home: Path, fake_claude: FakeClaude) -> None:
+    ctx = configured(home, fake_claude, K1)
+    fake_claude.agents([bg_record("demo")])
+    fake_claude.agents([bg_record("demo")], include_all=True)
+    keepalive.bind(ctx.paths, "k1", core.parse_agents(json.dumps([bg_record("demo")]))[0])
+    debug_log(ctx, ID, heartbeat_age=HEARTBEAT_STALE + 60)  # the frozen pre-rotation file
+    live = ctx.paths.log_dir / "pending-1.debug.log"
+    (ctx.paths.log_dir / "pending-1.debug.log.1").symlink_to(f"{ID}.debug.log")
+    fresh = f"{stamp(10)} [DEBUG] CCRClient: Heartbeat sent\n"
+    live.write_text(f"{stamp(15)} [DEBUG] [bridge:repl] handleStateChange state=connected\n{fresh}")
+    assert supervisor(ctx).tick()["k1"] == ("ok", "connected")
+    log = (ctx.paths.log_dir / "supervise.log").read_text()
+    assert f"k1: re-linked {ID}.debug.log after claude rotated it" in log
+
+
+def test_a_same_named_session_in_another_folder_is_not_taken_as_the_copy(
+    home: Path, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    ctx = configured(home, fake_claude, K1)
+    keepalive.bind(ctx.paths, "k1", core.parse_agents(json.dumps([bg_record("demo")]))[0])
+    dead = bg_record("demo", state="done", pid=None, status=None, cwd=str(tmp_path))
+    stranger = bg_record(
+        "demo",
+        id=COPY_ID,
+        sessionId=COPY_SID,
+        cwd="/elsewhere",
+        startedAt=int(datetime.now(tz=UTC).timestamp() * 1000) + 1000,
+    )
+    fake_claude.agents([])
+    fake_claude.agents([dead], include_all=True, call=1)
+    fake_claude.agents([dead], include_all=True, call=2)
+    fake_claude.agents([dead, stranger], include_all=True)
+    fake_claude.set("bg", stdout="")
+    fake_claude.logs(ID, "")
+    action, reason = supervisor(ctx).tick()["k1"]
+    assert action == "resume"
+    assert "is dead right after starting" in reason  # the stranger was not taken
+    assert keepalive.read_bindings(ctx.paths)["k1"].id == ID
+
+
+def test_unnamed_sessions_are_never_stopped_as_copies(home: Path, fake_claude: FakeClaude) -> None:
+    ctx = configured(home, fake_claude, K1)
+    bound = bg_record("")
+    other = bg_record("", id=COPY_ID, sessionId=COPY_SID)
+    fake_claude.agents([bound, other])
+    fake_claude.agents([bound, other], include_all=True)
+    keepalive.bind(ctx.paths, "k1", core.parse_agents(json.dumps([bound]))[0])
+    debug_log(ctx, ID, heartbeat_age=10)
+    supervisor(ctx).tick()
+    assert not [a for a in fake_claude.argvs() if a[0] == "stop"]

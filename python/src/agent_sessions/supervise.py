@@ -24,7 +24,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from agent_sessions import core, keepalive
-from agent_sessions.claude.debug_log import HEARTBEAT_STALE, TORN_DOWN, Bridge, read_bridge
+from agent_sessions.claude.debug_log import (
+    HEARTBEAT_STALE,
+    TORN_DOWN,
+    Bridge,
+    follow_rotation,
+    read_bridge,
+)
 from agent_sessions.claude.state import Session, State
 from agent_sessions.config import Keepalive, expand
 from agent_sessions.errors import CcError
@@ -216,6 +222,29 @@ class Supervisor:
             return candidates[0]
         return None
 
+    def stop_extras(self, entry: Keepalive, bound: Session, sessions: list[Session]) -> None:
+        """Stop live copies of the entry's session: same account, name and folder, not bound.
+
+        A resume that came back under a new id used to be left running unbound, one per restart
+        (#35). Only the bound session is the entry's; a same-named twin in the same folder is not
+        something anyone else starts, as names are unique among live sessions.
+        """
+        for s in sessions:
+            if (
+                s.background
+                and s.live
+                and s.id != bound.id
+                and s.account == bound.account
+                and bound.name
+                and s.name == bound.name
+                and s.cwd == bound.cwd
+            ):
+                try:
+                    core.stop_session(self.ctx, s.id)
+                    self.log(f"{entry.key}: stopped {s.id}, an unbound copy of {bound.id}")
+                except CcError as error:
+                    self.log(f"{entry.key}: could not stop {s.id}, a copy of {bound.id}: {error}")
+
     def foreign_binding(self, entry: Keepalive, sessions: list[Session]) -> str | None:
         """A problem when the entry's bound session is seen on another account (never acted on)."""
         if not self.ctx.multi:
@@ -243,6 +272,8 @@ class Supervisor:
                 now, alive=False, online=True, busy=False, attached=False, bridge=None
             )
         since = (session.started_at_ms or 0) / 1000
+        for name in follow_rotation(self.ctx.paths.log_dir):
+            self.log(f"{entry.key}: re-linked {name} after claude rotated it")
         log_path = self.ctx.paths.debug_log(session.id)
         if not log_path.exists() and entry.debug_file:
             log_path = Path(entry.debug_file).expanduser()
@@ -396,6 +427,8 @@ class Supervisor:
         if keepalive.is_paused(self.ctx.paths, entry.key):
             return self._record(entry.key, WAIT, "paused (cc keep off)")
         session = self.session_of(entry, sessions)
+        if session is not None and session.live:
+            self.stop_extras(entry, session, sessions)
         if session is not None and session.live and session.started_at_ms:
             mem.started_at = max(mem.started_at, session.started_at_ms / 1000)
         obs = self.observe(entry, session, now)
