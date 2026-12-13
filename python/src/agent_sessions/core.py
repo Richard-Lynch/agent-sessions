@@ -15,7 +15,7 @@ import sys
 import time
 import uuid as uuids
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -741,34 +741,213 @@ def attach_command(ctx: Context, ref: str) -> tuple[list[str], dict[str, str] | 
     return target.argv, target.env
 
 
-def stop_session(
-    ctx: Context, ref: str, *, force: bool = False, pacing: "Pacing | None" = None
-) -> Session:
-    """Stop a session, and wait until its process is gone; the conversation is kept.
+@dataclass
+class StopResult:
+    stopped: list[str] = field(default_factory=list)
+    skipped_independent: list[str] = field(default_factory=list)
+    skipped: list[dict[str, str]] = field(default_factory=list)
+    failed: list[dict[str, str]] = field(default_factory=list)
+    by: str = "cli"
+    cascade: bool = True
 
-    A keepalive session needs `force`, which writes its pause flag BEFORE the stop so the
-    supervisor cannot resume it in between (spec §5); the lifecycle lock is taken after the flag.
-    Returns the session it stopped.
-    """
+
+def lifecycle_event(
+    ctx: Context, kind: str, uuid: str, by: str, root: str, reason: str = ""
+) -> None:
+    events.append(
+        ctx.paths,
+        {
+            "kind": kind,
+            "session": uuid,
+            "by": by,
+            "cascade_root": root,
+            "reason": reason,
+            "at": sessions.now_iso(),
+        },
+    )
+
+
+@contextlib.contextmanager
+def audit_lifecycle_failure(ctx: Context, kind: str, ref: str, by: str) -> Generator[None]:
     try:
-        session = resolve_session(ctx, ref, read_sessions(ctx, include_all=False))
-    except CcError:
-        stopped = _stopped_tmux(ctx, ref)  # a crashed claude: its dead pane is cleared
-        if stopped is None:
-            raise
-        session = stopped
+        yield
+    except CcError as error:
+        lifecycle_event(ctx, kind, ref, by, ref, str(error))
+        raise
+
+
+def stop_session(
+    ctx: Context,
+    ref: str,
+    *,
+    force: bool = False,
+    pacing: "Pacing | None" = None,
+    result: StopResult | None = None,
+) -> Session:
+    """Stop descendants first, then the target; preserve the target's historical return value."""
+    outcome = result if result is not None else StopResult()
+    with contextlib.ExitStack() as stack:
+        with audit_lifecycle_failure(ctx, "stop-failed", ref, outcome.by):
+            stack.enter_context(keepalive.crew_lifecycle_lock(ctx.paths))
+        return _stop_session_locked(ctx, ref, force=force, pacing=pacing, outcome=outcome)
+
+
+def _stop_session_locked(
+    ctx: Context, ref: str, *, force: bool, pacing: "Pacing | None", outcome: StopResult
+) -> Session:
+    with audit_lifecycle_failure(ctx, "stop-failed", ref, outcome.by):
+        found = read_sessions(ctx, include_all=False)
+        try:
+            target = resolve_session(ctx, ref, found)
+        except CcError:
+            target = _stopped_tmux(ctx, ref)
+            if target is None:
+                raise
+        root = target.session_id or target.id
+        entry = keepalive_entry(ctx, target)
+    if entry is not None and not force:
+        msg = (
+            f"{target.name or target.id} is the keepalive session {entry.key!r}; "
+            "`cc stop --force` pauses its supervision and stops it"
+        )
+        lifecycle_event(ctx, "stop-skipped", root, outcome.by, root, msg)
+        raise CcError(msg)
+    with audit_lifecycle_failure(ctx, "stop-failed", root, outcome.by):
+        events.validate(ctx.paths)
+        _cascade(ctx, target, found, outcome, pacing)
+    try:
+        _stop_one(ctx, target, force=force, pacing=pacing)
+    except CcError as error:
+        lifecycle_event(ctx, "stop-failed", root, outcome.by, root, str(error))
+        raise
+    outcome.stopped.append(root)
+    lifecycle_event(ctx, "stop", root, outcome.by, root)
+    return target
+
+
+def _cascade(
+    ctx: Context,
+    target: Session,
+    found: list[Session],
+    outcome: StopResult,
+    pacing: "Pacing | None",
+) -> None:
+    root = target.session_id or target.id
+    ordered = _cascade_order(ctx, root, outcome)
+    records = sessions.read(ctx.paths)
+    home = ctx.config.accounts.home.name if ctx.config.accounts else ""
+    live = {
+        s.session_id: s
+        for s in found
+        if s.session_id and s.live and sessions.managed(records, s.session_id, s.account, home)
+    }
+    for child in ordered:
+        session = live.get(child)
+        if session is None:
+            if any(s.session_id == child and s.live for s in found):
+                reason = "session is not managed on this account"
+                outcome.skipped.append({"session": child, "reason": reason})
+                lifecycle_event(ctx, "stop-skipped", child, outcome.by, root, reason)
+            continue
+        entry = keepalive_entry(ctx, session)
+        if entry is not None:
+            reason = f"keepalive session {entry.key!r}"
+            outcome.skipped.append({"session": child, "reason": reason})
+            lifecycle_event(ctx, "stop-skipped", child, outcome.by, root, reason)
+            continue
+        try:
+            _stop_one(ctx, session, force=False, pacing=pacing)
+        except CcError as error:
+            outcome.failed.append({"session": child, "reason": str(error)})
+            lifecycle_event(ctx, "stop-failed", child, outcome.by, root, str(error))
+        else:
+            outcome.stopped.append(child)
+            lifecycle_event(ctx, "stop", child, outcome.by, root)
+
+
+def _cascade_order(ctx: Context, root: str, outcome: StopResult) -> list[str]:
+    records = sessions.read(ctx.paths)
+    ordered: list[str] = []
+    seen = {root}
+
+    stack = (
+        [(child, False) for child in reversed(lineage.children_of(records, root))]
+        if outcome.cascade
+        else []
+    )
+    while stack:
+        node, expanded = stack.pop()
+        if expanded:
+            ordered.append(node)
+            continue
+        if node in seen:
+            continue
+        seen.add(node)
+        record = records[node]
+        if record.crew and record.crew.independent:
+            outcome.skipped_independent.append(node)
+            lifecycle_event(ctx, "stop-skipped", node, outcome.by, root, "independent")
+            continue
+        stack.append((node, True))
+        stack.extend((child, False) for child in reversed(lineage.children_of(records, node)))
+    return ordered
+
+
+def _stop_one(ctx: Context, session: Session, *, force: bool, pacing: "Pacing | None") -> None:
     entry = keepalive_entry(ctx, session)
     if entry is not None:
         if not force:
             msg = (
                 f"{session.name or session.id} is the keepalive session {entry.key!r}; "
-                f"`cc stop --force` pauses its supervision and stops it"
+                "`cc stop --force` pauses its supervision and stops it"
             )
             raise CcError(msg)
         keepalive.set_paused(ctx.paths, entry.key, paused=True)
     with keepalive.session_lock(ctx.paths, session.session_id or session.id):
         stop_held(ctx, session.session_id, ctx.account(session.account), pacing or Pacing())
-    return session
+
+
+def crew_target(ctx: Context, caller: "Caller", ref: str) -> str:
+    """Resolve and authorize a managed descendant without widening scope on errors."""
+    records = sessions.read(ctx.paths)
+    reg = ctx.read(include_all=True, with_transcripts=True)
+    target = resolve_resumable(ref, reg)
+    uuid = target.session_id
+    record = records.get(uuid)
+    home = ctx.config.accounts.home.name if ctx.config.accounts else ""
+    if not record or not sessions.managed(records, uuid, target.account, home):
+        msg = "session is not unambiguously managed; choose a managed session"
+        raise CcError(msg)
+    if caller.uuid and uuid not in lineage.descendants_of(records, caller.uuid):
+        msg = "session is not your descendant; choose your own descendant"
+        raise CcError(msg)
+    return uuid
+
+
+def crew_detach(ctx: Context, caller: "Caller", ref: str) -> str:
+    by = caller.uuid or "cli"
+    uuid = ref
+    try:
+        with keepalive.crew_lifecycle_lock(ctx.paths):
+            uuid = crew_target(ctx, caller, ref)
+            events.validate(ctx.paths)
+            with keepalive.session_lock(ctx.paths, uuid):
+                _detach_held(ctx, uuid)
+    except CcError as error:
+        lifecycle_event(ctx, "detach", uuid, by, uuid, str(error))
+        raise
+    lifecycle_event(ctx, "detach", uuid, by, uuid)
+    return uuid
+
+
+def _detach_held(ctx: Context, uuid: str) -> None:
+    def change(record: sessions.Record | None) -> sessions.Record:
+        if record is None or record.conflict or record.crew is None:
+            msg = "session has no crew parent; choose a crew descendant"
+            raise CcError(msg)
+        return replace(record, crew=replace(record.crew, independent=True))
+
+    sessions.update(ctx.paths, uuid, change)
 
 
 def completion_names(incomplete: str, load: Callable[[], Context] = Context.load) -> list[str]:
@@ -1311,7 +1490,7 @@ def crew_spawn(
         if callable(caller):
             caller = caller()
             event["parent"] = caller.uuid
-        with keepalive.creation_lock(ctx.paths):
+        with keepalive.crew_lifecycle_lock(ctx.paths), keepalive.creation_lock(ctx.paths):
             result = _crew_spawn(ctx, caller, request, event)
     except CcError as error:
         event["error"] = str(error)
@@ -2333,6 +2512,7 @@ def resume_session(  # ruff: ignore[too-many-arguments] one keyword per CLI/MCP 
     pacing: Pacing = Pacing(),
     account: str | None = None,
     backend: str | None = None,
+    audit_by: str = "cli",
 ) -> NewResult:
     """Bring a session back: a bare `claude --bg --resume <uuid>` reuses its saved options.
 
@@ -2350,25 +2530,32 @@ def resume_session(  # ruff: ignore[too-many-arguments] one keyword per CLI/MCP 
     `backend` starts a stopped session cc manages on that backend from now on (`ccs move` moves a
     running one).
     """
-    reg = ctx.read(include_all=True, with_transcripts=True)
-    target = resolve_resumable(ref, reg)
-    owner = session_account(ctx, target, account)
-    if fork is not None:
-        if backend == sessions.TMUX:
-            msg = "a fork starts in the background (bg); `--fork` and `--tmux` cannot be combined"
-            raise CcError(msg)
-        with keepalive.creation_lock(ctx.paths):
-            request = replace(fork, detach=detach, trust=trust)
-            started = _fork(ctx, target, owner, request, pacing)
-        return _finish(ctx, started, pacing)
-    with contextlib.ExitStack() as held:
-        if not target.background:  # a transcript: cc picks its name
-            held.enter_context(keepalive.creation_lock(ctx.paths))
-        held.enter_context(keepalive.session_lock(ctx.paths, target.session_id))
-        if backend is not None:
-            _repoint(ctx, target, backend)
-        done = _resume_held(ctx, target, owner, detach=detach, trust=trust, pacing=pacing)
-    return done if isinstance(done, NewResult) else _finish(ctx, done, pacing)
+    with audit_lifecycle_failure(ctx, "resume", ref, audit_by):
+        reg = ctx.read(include_all=True, with_transcripts=True)
+        target = resolve_resumable(ref, reg)
+        owner = session_account(ctx, target, account)
+        if fork is not None:
+            if backend == sessions.TMUX:
+                msg = (
+                    "a fork starts in the background (bg); `--fork` and `--tmux` cannot be combined"
+                )
+                raise CcError(msg)
+            with keepalive.creation_lock(ctx.paths):
+                request = replace(fork, detach=detach, trust=trust)
+                started = _fork(ctx, target, owner, request, pacing)
+            return _finish(ctx, started, pacing)
+        events.validate(ctx.paths)
+        with contextlib.ExitStack() as held:
+            if not target.background:  # a transcript: cc picks its name
+                held.enter_context(keepalive.creation_lock(ctx.paths))
+            held.enter_context(keepalive.session_lock(ctx.paths, target.session_id))
+            if backend is not None:
+                _repoint(ctx, target, backend)
+            done = _resume_held(ctx, target, owner, detach=detach, trust=trust, pacing=pacing)
+        result = done if isinstance(done, NewResult) else _finish(ctx, done, pacing)
+        if result.outcome != "already running":
+            lifecycle_event(ctx, "resume", target.session_id, audit_by, target.session_id)
+        return result
 
 
 def _repoint(ctx: Context, target: Session, backend: str) -> None:
@@ -3038,10 +3225,25 @@ def _sessions_lines(ctx: Context, reg: registry.Registry) -> list[tuple[str, boo
     out: list[tuple[str, bool]] = [
         (f"sessions.json: {len(records)} managed conversation(s)", False)
     ]
-    cycles, crew_orphans = lineage.problems(records)
-    out.append((f"crew orphans: {len(crew_orphans)}", bool(crew_orphans)))
+    cycles, missing = lineage.problems(records)
+    live = {s.session_id for s in reg.sessions if s.live and s.session_id}
+    crew_orphans = sorted(
+        uuid
+        for uuid, record in records.items()
+        if not record.conflict
+        and record.crew
+        and record.crew.parent
+        and not record.crew.independent
+        and (uuid in missing or record.crew.parent not in live)
+    )
+    out.append((f"crew orphans: {len(crew_orphans)}", any(uuid in live for uuid in crew_orphans)))
     if crew_orphans:
-        out.append((f"crew orphan parents: {', '.join(crew_orphans)} (see `ccs crew tree`)", True))
+        out.append(
+            (
+                f"crew orphan parents: {', '.join(crew_orphans)} (see `ccs crew tree`)",
+                any(uuid in live for uuid in crew_orphans),
+            )
+        )
     if cycles:
         out.append((f"crew lineage cycle: {', '.join(cycles)}", True))
     out.extend(

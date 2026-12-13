@@ -3,6 +3,10 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.19.0 (2026-12-13)
+
+**Crew lifecycle.** Stopping a session stops attached descendants first. Detach a child from its parent to keep it running; doctor reports orphans.
+
 ## 0.18.1 (2026-12-13)
 
 **Security fix for crew spawning.** MCP `crew_spawn` now refuses when it cannot tell which session

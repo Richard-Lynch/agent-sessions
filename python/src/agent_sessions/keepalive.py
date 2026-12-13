@@ -14,6 +14,7 @@ supervisor); one creation lock, held while a new session's name is picked; and `
 
 import fcntl
 import json
+import os
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -164,10 +165,13 @@ def set_paused(paths: Paths, key: str, *, paused: bool) -> None:
 
 @contextmanager
 def _flock(path: Path, *, wait: float, what: str) -> Generator[None]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle = path.open("a+")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.parent.chmod(0o700)
+    fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_RDWR, 0o600)
+    handle = os.fdopen(fd, "a+")
     deadline = time.monotonic() + wait
     try:
+        os.fchmod(handle.fileno(), 0o600)
         while True:
             try:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -187,6 +191,15 @@ def session_lock(paths: Paths, session_id: str, *, wait: float = LOCK_WAIT) -> G
     """The lifecycle lock of one conversation, by its uuid (issue #13 §4). Not re-entrant."""
     name = session_id or "unknown"
     with _flock(paths.state_dir / "locks" / f"{name}.lock", wait=wait, what=f"session {name}"):
+        yield
+
+
+@contextmanager
+def crew_lifecycle_lock(paths: Paths, *, wait: float = LOCK_WAIT) -> Generator[None]:
+    """Serialize crew topology changes and cascades before creation and session locks."""
+    with _flock(
+        paths.state_dir / "locks" / "crew-lifecycle.lock", wait=wait, what="crew lifecycle"
+    ):
         yield
 
 

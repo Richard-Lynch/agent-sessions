@@ -1,5 +1,7 @@
 """Keepalive bindings (key -> session id), pause flags and the locks (spec §5)."""
 
+import os
+import stat
 import threading
 import time
 from dataclasses import replace
@@ -78,6 +80,24 @@ def test_pause_flags(paths: Paths) -> None:
     keepalive.set_paused(paths, "k", paused=False)
     assert not keepalive.is_paused(paths, "k")
     keepalive.set_paused(paths, "k", paused=False)  # idempotent
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_crew_lock_private_modes(paths: Paths, existing: bool) -> None:
+    directory = paths.state_dir / "locks"
+    lock = directory / "crew-lifecycle.lock"
+    if existing:
+        directory.mkdir(parents=True)
+        lock.touch()
+        directory.chmod(0o777)
+        lock.chmod(0o666)
+    old_umask = os.umask(0)
+    try:
+        with keepalive.crew_lifecycle_lock(paths):
+            assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+            assert stat.S_IMODE(lock.stat().st_mode) == 0o600
+    finally:
+        os.umask(old_umask)
 
 
 def test_session_lock_is_exclusive_and_times_out(paths: Paths) -> None:
