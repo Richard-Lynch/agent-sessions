@@ -20,6 +20,18 @@ several times faster.
 and commands and options complete instantly; only session and account names still ask ccs.
 `ccs shell-init` prints the same file if you would rather `eval` it.
 
+## 0.13.0 (2026-12-13)
+
+**Crew lineage.** Inspect managed session teams with `ccs crew tree` or MCP `crew_tree`.
+The picker groups children with their parents, and doctor reports broken lineage.
+
+## 0.12.0 (2026-12-13)
+
+**Move a session between tmux and the background.** `ccs tmux NAME` moves a running session into
+ccs's tmux server and `ccs bg NAME` moves it back: the same conversation, name, folder and
+account, with Remote Control reconnecting. alt-m does it from the picker. A stopped tmux session
+in a folder trusted through its parent now resumes too.
+
 ## 0.11.0 (2026-12-13)
 
 **Sessions in tmux, if you want them.** `ccs new --tmux` starts a session in ccs's own tmux

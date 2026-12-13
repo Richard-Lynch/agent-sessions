@@ -275,6 +275,7 @@ def test_the_cli_and_mcp_pass_the_worktree_choice(monkeypatch: pytest.MonkeyPatc
         raise CcError(msg)
 
     monkeypatch.setattr(core, "new_session", fake_new)
+    monkeypatch.setattr("agent_sessions.crew.identity.caller", lambda: None)
     monkeypatch.setattr(core.Context, "load", staticmethod(lambda *a, **k: None))
     runner = CliRunner()
     for flags in ([], ["-w", "mine"], ["--no-worktree"]):

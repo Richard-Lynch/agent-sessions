@@ -506,6 +506,8 @@ def test_doctor_clean(
         bound.paths, "k", core.resolve("demo", core.read_sessions(bound, include_all=False))
     )
     bound.paths.log_dir.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
     (bound.paths.log_dir / "supervise-state.json").write_text(
         json.dumps({"at": time.time(), "decisions": {"k": {"action": "ok", "reason": "connected"}}})
     )

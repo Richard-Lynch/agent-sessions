@@ -87,6 +87,19 @@ def _restart(ctx: core.Context, session: Session, term: Terminal) -> bool:
     return True
 
 
+def _move(ctx: core.Context, session: Session, term: Terminal) -> bool:
+    if session.live:
+        to = "bg" if session.kind == "interactive" else "tmux"
+    else:  # a stopped session: away from where it would resume
+        record = core.sessions.get(ctx.paths, session.session_id)
+        to = "bg" if record is not None and record.backend == "tmux" else "tmux"
+    if not term.confirm(f"move {_who(session)} to {to}?"):
+        return False
+    result = core.move_session(ctx, session.session_id or session.ref, to)
+    term.say(f"{result.outcome}: {_who(result.session)} on {to}")
+    return True
+
+
 def _heal(ctx: core.Context, session: Session, term: Terminal) -> bool:
     term.say(f"healing {_who(session)}…")
     result = core.heal_session(ctx, session.ref)
@@ -176,6 +189,7 @@ VERBS: dict[str, Callable[[core.Context, Session, Terminal], bool]] = {
     "send": _send,
     "rename": _rename,
     "keep": _keep,
+    "move": _move,
     "peek": _peek,
     "copy": _copy,
     "open": _open,

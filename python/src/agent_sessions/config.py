@@ -61,6 +61,7 @@ PICKER_KEYS = {
     "all": "alt-a",
     "reload": "f5",
     "keep": "alt-k",
+    "move": "alt-m",
     "help": "?",
     "preview": "ctrl-/",
 }

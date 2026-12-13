@@ -59,6 +59,24 @@ What differs on tmux:
 - `ccs list` shows BACKEND `tmux` and WHERE `tmux`. A stopped tmux session stays listed (from
   `~/.local/state/cc/sessions.json`), resumable; its WHERE in the picker is `→tmux`.
 
+**Move a session between them** without losing anything:
+
+```bash
+ccs move SESSION --to tmux      # or `ccs tmux SESSION`; `ccs bg SESSION` goes back
+ccs resume SESSION --tmux       # a stopped session: resume it there, and from now on
+```
+
+A move stops the session where it runs and resumes the same conversation on the other backend:
+same id, name, folder, launch options and account, and Remote Control comes back. It is refused
+for a keepalive session (always bg), for a session cc does not manage (`ccs adopt` it first), and
+mid-turn or with a terminal attached unless `--force`. What the start needs (the account's login,
+the folder's trust, tmux answering) is checked before anything stops, so a refusal leaves the
+session running where it was. If ccs is interrupted mid-move the session is either still where it
+was, or stopped and recorded to resume on the new backend: `ccs resume SESSION` finishes it.
+Settings changed inside the session (`/model`, `/effort`) do not carry across a move; the launch
+options do. In the picker, **alt-m** moves the selected session to the other backend (it asks
+first); MCP has `move_session`.
+
 `[tmux] socket` (default `"agents"`) names the server; one server holds every account's sessions,
 each claude running as its own account.
 
@@ -441,6 +459,17 @@ NAME on` hands it back to the supervisor.
 until it restarts: restart the LaunchAgent (`launchctl kickstart -k gui/$(id -u)/<label>`) and any
 keepalive session whose MCP server you want on the new version (`ccs restart SESSION`).
 
+## Crew
+
+Crew describes sessions that work together. A child has a parent, and a team is a session
+and its descendants. Lineage also includes ancestors and siblings. An independent child is
+exempt from a future cascade stop. A caller is the session invoking MCP, identified from the
+Claude parent process or its environment; a client outside Claude is the owner.
+
+`ccs crew tree [SESSION]` shows teams; add `--json` for nested objects. The picker groups
+children under parents. `ccs list --json` includes crew details on crew records, and
+`ccs doctor` reports cycles and missing parents.
+
 ## The MCP server
 
 ```bash
@@ -457,6 +486,7 @@ tool error with its reason.
 
 | Tool                     | Does                                                                                                                 | Guard                                                                                                                        |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `crew_tree`              | Show a session team, or the caller’s root team (all teams for the owner). | Read-only. |
 | `list_sessions`          | Every session, with cc's normalised `state` and `rc` (`include_all` adds stopped ones).                              | Read-only. Claude's raw status words are left out: an idle session reads `blocked` in them.                                  |
 | `new_session`            | Start a background session (directory, prompt, name, permission, model, agent, effort, worktree, create_dir, trust). | Never attaches. `trust` only when the user asked for a session there. In a repo, its own worktree unless `worktree="never"`. |
 | `resume_session`         | Bring a stopped session back (`trust` optional).                                                                     | Bare and detached: same id, saved options, never a fork.                                                                     |

@@ -20,16 +20,19 @@ A core refusal reaches the agent as a tool error carrying its reason.
 """
 
 from collections.abc import Callable
+from contextvars import ContextVar
 from functools import wraps
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
-from agent_sessions import __version__, account_ops, core, keepalive
+from agent_sessions import __version__, account_ops, core, keepalive, sessions
 from agent_sessions.claude.state import Session
+from agent_sessions.crew import identity, lineage
 from agent_sessions.errors import CcError
 
 server: FastMCP = FastMCP("agent-sessions")
+_caller: ContextVar[identity.Caller | None] = ContextVar("crew_caller", default=None)
 
 
 def _guarded[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
@@ -38,7 +41,11 @@ def _guarded[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
     @wraps(fn)
     def run(*args: P.args, **kwargs: P.kwargs) -> R:
         try:
-            return fn(*args, **kwargs)
+            token = _caller.set(identity.caller())
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                _caller.reset(token)
         except CcError as error:
             raise ToolError(str(error)) from error
 
@@ -76,6 +83,7 @@ def _started(result: core.NewResult) -> dict[str, object]:
 
 
 @server.tool
+@_guarded
 def version() -> str:
     """The installed agent-sessions version."""
     return __version__
@@ -207,6 +215,19 @@ def stop_session(session: str) -> dict[str, object]:
 
 @server.tool
 @_guarded
+def move_session(session: str, to: str) -> dict[str, object]:
+    """Run a session cc started on the other backend: `to` is "tmux" or "bg".
+
+    The same conversation, name, folder, options and account; it is stopped where it runs and
+    resumed on the other, and Remote Control comes back. Refused for a keepalive session (it
+    always runs on bg), mid-turn, or with a terminal attached.
+    """
+    ctx = core.Context.load()
+    return _started(core.move_session(ctx, session, to))
+
+
+@server.tool
+@_guarded
 def peek(session: str, lines: int = 40) -> dict[str, object]:
     """A session's screen without attaching: the last `lines` rows and what the parser saw."""
     return core.peek(core.Context.load(), session, lines=lines).as_dict()
@@ -309,3 +330,18 @@ def clear_default_override() -> dict[str, object]:
     """Remove the default override; new sessions follow the usual rules again."""
     _, line = account_ops.account_use(core.Context.load(), None, clear=True)
     return {"override": None, "message": line}
+
+
+@server.tool
+@_guarded
+def crew_tree(session: str | None = None) -> list[dict[str, object]]:
+    """Show a session's team, or the caller's root team (all teams for the owner)."""
+    ctx = core.Context.load()
+    who = _caller.get()
+    if session is None and who and who.uuid:
+        records = sessions.read(ctx.paths)
+        ancestors = lineage.ancestors_of(records, who.uuid)
+        session = ancestors[-1] if ancestors else who.uuid
+    trees = core.crew_tree(ctx, session)
+    core.serialize_crew_tree(trees)
+    return trees

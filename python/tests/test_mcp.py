@@ -69,9 +69,11 @@ def test_tool_list_is_the_agent_facing_set() -> None:
     assert asyncio.run(names()) == [
         "accounts_status",
         "clear_default_override",
+        "crew_tree",
         "heal_session",
         "keepalive_status",
         "list_sessions",
+        "move_session",
         "new_session",
         "peek",
         "resume_session",
@@ -243,9 +245,7 @@ def test_heal_session_and_keepalive_status(
 
 def test_core_errors_reach_the_agent_with_their_reason(fake_claude: FakeClaude) -> None:
     fake_claude.set("agents_cmd", rc=1, stderr="daemon says no")
-    listing = call("list_sessions")
-    assert isinstance(listing, dict)
-    assert "daemon says no" in str(listing["sources"])
+    assert "daemon says no" in refused("list_sessions")
     assert "exited 1" in refused("peek", session="demo")
 
 
