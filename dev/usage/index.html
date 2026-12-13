@@ -1524,8 +1524,10 @@ exempt from a future cascade stop. A caller is the session invoking MCP, identif
 Claude parent process or its environment; a client outside Claude is the owner.</p>
 <p><code>ccs crew spawn "TASK"</code> starts a detached worker; use <code>--workspace worktree</code> or <code>--workspace dir --dir PATH</code> to choose its workspace, and <code>--json</code> for structured output. MCP <code>crew_spawn</code> inherits the caller’s account and permission ceiling, and refuses when it cannot identify the calling session. Workers receive a saved brief and can report using <code>crew_send</code>.</p>
 <p><code>ccs crew tree [SESSION]</code> shows teams; add <code>--json</code> for nested objects. The picker groups
-children under parents. <code>ccs list --json</code> includes crew details on crew records, and
-<code>ccs doctor</code> reports cycles and missing parents.</p>
+children under parents. <code>ccs list --json</code> and MCP <code>list_sessions</code> include <code>crew</code> on crew
+records only: parent UUID and name, depth, independence and child count. The parent name uses
+the observed session name when available, falling back to its saved name. <code>ccs doctor</code> reports
+cycles and missing parents.</p>
 <h2 id="the-mcp-server">The MCP server</h2>
 <div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>mcp<span class="w"> </span>install<span class="w">    </span><span class="c1"># claude mcp add -s user cc -- &lt;abs path&gt;/ccs mcp</span>
 ccs<span class="w"> </span>mcp<span class="w">            </span><span class="c1"># serve over stdio (what Claude Code runs)</span>
@@ -1597,7 +1599,7 @@ copies of <code>session.*</code>.</p>
 </tr>
 <tr>
 <td><code>list_sessions</code></td>
-<td>Every session, with cc's normalised <code>state</code> and <code>rc</code> (<code>include_all</code> adds stopped ones).</td>
+<td>Every session, with cc's normalised <code>state</code>, <code>rc</code> and crew details when present (<code>include_all</code> adds stopped ones).</td>
 <td>Read-only. Claude's raw status words are left out: an idle session reads <code>blocked</code> in them.</td>
 </tr>
 <tr>
