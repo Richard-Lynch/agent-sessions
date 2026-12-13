@@ -71,7 +71,8 @@ sets Claude's documented `hasTrustDialogAccepted` in `~/.claude.json` before it 
 keepalive restarts and the MCP tools alike; each grant is noted as `(auto)`. It is off by default
 for a reason: trusting a folder lets Claude load that repo's hooks, MCP servers, settings and
 `CLAUDE.md` without asking, so with auto on, `ccs new owner/repo` on a hostile repo runs its hooks
-straight away.
+straight away. The supervisor reads the config when it starts: restart it after changing `auto`
+so keepalive restarts follow.
 
 ## Find sessions
 

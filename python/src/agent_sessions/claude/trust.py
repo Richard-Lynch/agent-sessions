@@ -76,7 +76,11 @@ def _matches(key: Path, pattern: str) -> bool:
     # Segment by segment, like a shell glob: fnmatch alone lets "*" cross "/", so "~/code/*" would
     # also approve "~/code/a/vendor/b". A whole "**" segment matches any number of them (zero too):
     # "~/code/**" approves ~/code and everything below it, "/**" every folder.
-    return _matches_parts(key.parts, Path(pattern).parts)
+    parts: list[str] = []
+    for part in Path(pattern).parts:
+        if not (part == "**" and parts and parts[-1] == "**"):  # "**/**" is "**", and stays fast
+            parts.append(part)
+    return _matches_parts(key.parts, tuple(parts))
 
 
 def is_approved(key: Path, paths: Paths) -> bool:

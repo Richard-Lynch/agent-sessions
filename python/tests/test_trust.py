@@ -180,3 +180,11 @@ def test_ensure_trusted_auto_grants_without_approving(paths: Paths, tmp_path: Pa
     assert trust.is_trusted(key, paths)
     assert not paths.trusted_dirs.exists()  # auto needs no entry
     assert trust.ensure_trusted(work, paths, approve_now=False, auto=True) is None
+
+
+def test_repeated_double_star_stays_fast(paths: Paths) -> None:
+    paths.trusted_dirs.parent.mkdir(parents=True)
+    paths.trusted_dirs.write_text("/**/**/**/**/**/**/**/**/**/**/**/**/zz\n")
+    deep = Path("/", *(f"d{i}" for i in range(40)))
+    assert not trust.is_approved(deep, paths)  # exponential without collapsing the run
+    assert trust.is_approved(deep / "zz", paths)

@@ -18,6 +18,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [Sem
   `~/code/**` approves `~/code` and every folder and worktree below it; `/**` approves everything.
   `*` still matches within one folder name.
 
+### Changed
+
+- A `**` line already in trusted-dirs covers more than before: it used to match like `*` (one
+  folder), and now matches any depth, so check existing `**` lines.
+
 ## [0.5.0] - 2026-12-13
 
 ### Added
