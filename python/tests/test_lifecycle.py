@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_sessions import core, keepalive, registry, sessions
+from agent_sessions import core, keepalive, mcp_server, registry, sessions
 from agent_sessions.claude import argv, process_tree
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 from tests.conftest import FakeClaude
@@ -214,7 +214,7 @@ def test_send_waits_for_the_conversations_lock(
     ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_claude.agents([record("t1")])
-    lock = keepalive.session_lock.__wrapped__  # the function @contextmanager wraps
+    lock = vars(keepalive.session_lock)["__wrapped__"]  # the function @contextmanager wraps
     monkeypatch.setattr(lock, "__kwdefaults__", {"wait": 0.1})
     held = threading.Event()
     release = threading.Event()
@@ -406,3 +406,34 @@ def test_a_sigkill_that_does_not_take_fails_closed(
     monkeypatch.setattr(core.process_tree, "wait_gone", lambda *_a, **_k: False)
     with pytest.raises(NotConfirmedError, match="still runs after SIGKILL"):
         core.stop_process(4242, "t", grace=0.01, sleep=lambda _: None)
+
+
+def test_a_record_that_appears_late_is_the_session_not_a_failure(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    fake_claude.agents([stopped_at(tmp_path)], include_all=True, before_start=True)
+    fake_claude.agents([{**record("t1"), "cwd": str(tmp_path)}], include_all=True)
+    # claude printed an id the listing never shows: the wait ends, and observe finds it live.
+    fake_claude.set("bg", stdout="backgrounded · 0c0c0c0c · t1 (idle)\n", debug_lines=CONNECTED)
+    fake_claude.logs(ID, "")
+    result = core.resume_session(ctx, "t1", detach=True, pacing=FAST)
+    assert result.session.id == ID
+    assert "started slowly: its record appeared after the wait" in result.notes
+    (fake_claude.root / "bg.started").unlink()
+    fake_claude.agents([stopped_at(tmp_path)], include_all=True)
+    with pytest.raises(CcError, match="no session 0c0c0c0c appeared"):
+        core.resume_session(ctx, "t1", detach=True, pacing=FAST)
+
+
+def test_mcp_results_name_the_conversation(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del ctx
+    session = core.parse_agents(json.dumps([record("t1")]))[0]
+    result = core.HealResult(session, "respawn", healed=True, evidence="hb")
+    monkeypatch.setattr(core, "heal_session", lambda *_a, **_k: result)
+    data = mcp_server.heal_session("t1")
+    assert data["session_id"] == SID
+    assert data["backend"] == "bg"
+    assert data["id"] == ID
+    del fake_claude

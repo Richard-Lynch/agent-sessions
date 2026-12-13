@@ -1280,7 +1280,13 @@ def _launch(
     since = time.time()
     output = claude.start_background(args, launch.work_dir)
     expected = _Expected(launch.name, launch.uuid if resuming else "", since, str(launch.work_dir))
-    session = _find_started(ctx, output, expected, pacing, launch.account)
+    try:
+        session = _find_started(ctx, output, expected, pacing, launch.account)
+    except CcError:
+        session = _started_slowly(ctx, launch) if resuming else None
+        if session is None:
+            raise
+        notes.append("started slowly: its record appeared after the wait")
     copied = "started a copy" in output.stdout + output.stderr
     if resuming and (copied or session.session_id != launch.uuid):
         # Issue #13 §4 step 4: never a second writer. The copy is stopped by its own id, both
@@ -1310,6 +1316,19 @@ def _launch(
         # anyone until claude printed it, so there is nothing to exclude yet: no lock to take.
         sessions.commit(ctx.paths, session.session_id, seen_record, keep_argv=pending is None)
     return Started(launch, session, debug_log, since, tuple(notes))
+
+
+def _started_slowly(ctx: Context, launch: Launch) -> Session | None:
+    """Issue #13 §4 step 6: after the wait, observe once more. Live on bg: that is the session.
+
+    Stopped: the start failed (None, the caller's error stands). Cannot tell: say so; nothing here
+    ever suggests starting it again by hand.
+    """
+    seen = observe(ctx, launch.uuid, launch.account)
+    if seen.where is Where.UNKNOWN:
+        msg = f"cannot tell whether {launch.name or launch.uuid} started ({seen.why}); `ccs ls`"
+        raise SourceUnreadableError(msg)
+    return seen.live if seen.where is Where.BG else None
 
 
 def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
