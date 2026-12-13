@@ -934,11 +934,11 @@ def peek_command(
     with _reporting():
         ctx = core.Context.load()
         result = core.peek(ctx, session, lines=lines)
-        row = core.session_row(ctx, result.session) if as_json and not raw else None
+        read = core.session_row(ctx, result.session) if as_json and not raw else None
     if raw:
         sys.stdout.write(result.raw)
-    elif row is not None:
-        typer.echo(json.dumps(result.result(row), indent=2))
+    elif read is not None:
+        typer.echo(json.dumps(result.result(*read), indent=2))
     else:
         typer.echo("\n".join(result.rows))
 

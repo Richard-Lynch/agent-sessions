@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import re
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -181,6 +183,9 @@ def test_stop_session_guards(fake_claude: FakeClaude, home: Path) -> None:
         "id": "0b0b0b0b",
         "session_id": "00000000-0000-4000-8000-00000000000b",
         "name": "busy-one",
+        "cwd": row["cwd"],
+        "backend": "bg",
+        "sources": {},
         "stopped": True,
     }
     assert (row["ref"], row["backend"], row["managed"]) == ("0b0b0b0b", "bg", True)
@@ -357,6 +362,9 @@ def test_every_per_session_result_carries_the_listed_row(
         rest, row = about(call(tool, **arguments))
         assert set(row) >= single, tool
         assert (rest["id"], rest["name"]) == (ID, "demo"), tool
+        # 0.10's top-level fields stay for one release, as copies (`cwd`: the launcher reads it).
+        assert (rest["cwd"], rest["backend"]) == (row["cwd"], row["backend"]), tool
+        assert rest["sources"] == {}, tool
         listed = rows_of(json.loads(runner.invoke(app, ["list", "--all", "--json"]).output))
         same_row(next(r for r in listed if r["ref"] == ID), row)
 
@@ -389,3 +397,50 @@ def test_a_stopped_sessions_backend_is_the_listed_one(
     assert (row["state"], row["backend"]) == ("stopped", "tmux")
     listed = rows_of(json.loads(runner.invoke(app, ["list", "--all", "--json"]).output))
     same_row(next(r for r in listed if r["session_id"] == SID), row)
+
+
+def test_every_card_label_is_a_card_field() -> None:
+    """The backstop for the card: each labelled line names a field `CARD_FIELDS` maps."""
+    for cwd in ("/c/app", "/c/app/.claude/worktrees/w"):
+        session = core.parse_agents(json.dumps([record("t1", cwd=cwd)]), "sub1")[0]
+        row = core.Row(session=session, rc="ok", where="background", last="hello", multi=True)
+        labels = {
+            match[1]
+            for line in picker.card(row)[1:]
+            if (match := re.match(r"^([a-z][a-z ]*?)(?::| {2,}| (?=/))", line))
+        } - {"enter"}
+        assert len(labels) >= 6, labels
+        assert labels <= set(picker.CARD_FIELDS), labels - set(picker.CARD_FIELDS)
+
+
+def test_session_row_never_matches_on_an_empty_conversation_id(
+    fake_claude: FakeClaude, home: Path
+) -> None:
+    other = {**record("other", sessionId="", kind="interactive", id=""), "pid": 2001}
+    fake_claude.agents([other])
+    fake_claude.agents([other], include_all=True)
+    gone = core.parse_agents(json.dumps([record("gone", id="0f0f0f0f", sessionId="")]))[0]
+    row, _ = core.session_row(core.Context.load(home), gone)
+    assert row.session.name == "gone"  # itself, not the other record with no conversation id
+
+
+def test_a_failed_re_read_is_visible_in_the_result(fake_claude: FakeClaude, home: Path) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.logs(ID, "idle\n")
+    paths = core.Context.load(home).paths
+    paths.sessions_file.parent.mkdir(parents=True, exist_ok=True)
+    paths.sessions_file.write_text("{bad")
+    rest, _ = about(call("peek", session="demo"))
+    sources = rest["sources"]
+    assert isinstance(sources, dict)
+    assert str(sources["sessions.json"]).startswith("cannot read")
+
+
+def test_replace_keeps_the_age_unless_now_is_given() -> None:
+    session = core.parse_agents(json.dumps([record("t1")]))[0]
+    started = (session.started_at_ms or 0) / 1000
+    row = core.Row(session=session, rc="ok", where="background", now=started + 90)
+    assert row.age_s == 90
+    assert replace(row, rc="down").age_s == 90  # not re-aged to the wall clock
+    assert replace(row, now=started + 3600).age_s == 3600
+    assert core.Row(session=session, rc="ok", where="background").age_s is None

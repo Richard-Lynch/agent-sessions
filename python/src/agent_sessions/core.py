@@ -165,19 +165,22 @@ class Row:
     # Its `claude attach` clients, by pid (a live background session's; () for any other); None
     # when they could not be read.
     attached: tuple[registry.Client, ...] | None = ()
-    now: InitVar[float | None] = None  # when the sources were read (for AGE); None: now
+    # Seconds since it started (AGE); None when unknown. Set from `now` when that is given, else
+    # kept as passed, so `replace(row, rc=...)` never re-ages a row behind its caller's back.
+    age_s: int | None = None
+    now: InitVar[float | None] = None  # when the sources were read: AGE is computed for it
     repo: str = field(init=False)  # the REPO column: the folder's name, a worktree's repo's
     worktree: bool = field(init=False)  # it runs in a claude worktree (the card's `worktree`)
-    age_s: int | None = field(init=False)  # seconds since it started (AGE); None when unknown
 
     def __post_init__(self, now: float | None) -> None:
         cwd = self.session.cwd
         started = self.session.started_at_ms
-        now = time.time() if now is None else now
         in_worktree = bool(cwd) and worktrees.claude_worktree_root(Path(cwd)) is not None
         object.__setattr__(self, "repo", worktrees.repo_label(cwd))
         object.__setattr__(self, "worktree", in_worktree)
-        object.__setattr__(self, "age_s", None if started is None else age_seconds(started, now))
+        if now is not None:
+            age = None if started is None else age_seconds(started, now)
+            object.__setattr__(self, "age_s", age)
 
     def as_dict(self, *, raw: bool = True) -> dict[str, object]:
         """The row as JSON. `raw=False` leaves out Claude's own `status` and `state` words.
@@ -208,15 +211,21 @@ class Row:
         return data
 
 
-# The top-level fields a per-session MCP result kept from 0.10 (issue #59, decision 4): copies of
-# `session.*`, deprecated, to be dropped in a later release.
-DEPRECATED_RESULT_FIELDS = ("id", "session_id", "name")
+# The top-level fields a per-session MCP result had in 0.10 (issue #59, decision 4): copies of
+# `session.*`, deprecated, to be dropped in a later release (`account` only with `[accounts]`).
+DEPRECATED_RESULT_FIELDS = ("id", "session_id", "name", "cwd", "account", "backend")
 
 
-def session_result(row: Row) -> dict[str, object]:
-    """What a per-session result says about its session: its row, as MCP lists it, as `session`."""
+def session_result(row: Row, sources: dict[str, str]) -> dict[str, object]:
+    """What a per-session result says about its session: its row, as MCP lists it, as `session`.
+
+    `sources` is the re-read's status: every source that did not answer is listed, so a row
+    read without one (an unknown placement, no backend) is never mistaken for a clean read.
+    """
     data = row.as_dict(raw=False)
-    return {**{name: data[name] for name in DEPRECATED_RESULT_FIELDS}, "session": data}
+    copies = {name: data[name] for name in DEPRECATED_RESULT_FIELDS if name in data}
+    unread = {name: status for name, status in sources.items() if status != "ok"}
+    return {**copies, "session": data, "sources": unread}
 
 
 def age_seconds(started_at_ms: int, now: float) -> int:
@@ -453,23 +462,27 @@ def _attached_of(reg: registry.Registry, session: Session) -> tuple[registry.Cli
     return None if reg.attached is None else reg.attached.get(session.ref, ())
 
 
-def session_row(ctx: Context, session: Session) -> Row:
-    """`session` as `ccs list --json` shows it now: every source read again (the MCP results).
+def session_row(ctx: Context, session: Session) -> tuple[Row, dict[str, str]]:
+    """`session` as `ccs list --json` shows it now, and how each source's read went.
 
-    The registry's record for the same job (else the same conversation, live first) stands for
-    it, so a session just stopped or started reads as `ccs list` would show it next.
+    Every source is read again: a full `--all` listing without transcripts (every account's
+    `claude agents --json --all`, `ps`, the legacy tmux servers, sessions.json), about as slow as
+    `ccs list`. That is the price of a per-session MCP result matching the listing exactly.
+
+    The registry's record for the same job stands for it, else one for the same conversation
+    (live first; never matched on an empty conversation id), else `session` itself. So a session
+    just stopped or started reads as `ccs list` would show it next.
     """
     now = time.time()
     reg = ctx.read(include_all=True, with_transcripts=False)
-    records = _records_tolerant(ctx, {})
-    same = [
-        s
-        for s in reg.sessions
-        if s.account == session.account and s.session_id == session.session_id
-    ]
-    found = [s for s in same if s.id == session.id] or same
+    sources = dict(reg.sources)
+    records = _records_tolerant(ctx, sources)
+    mine = [s for s in reg.sessions if s.account == session.account]
+    by_job = [s for s in mine if session.id and s.id == session.id]
+    by_uuid = [s for s in mine if session.session_id and s.session_id == session.session_id]
+    found = by_job or by_uuid
     current = min(found, key=lambda s: (not s.live, -(s.started_at_ms or 0)), default=session)
-    return _row(ctx, reg, current, records, now)
+    return _row(ctx, reg, current, records, now), sources
 
 
 def _recent_enough(session: Session, now: float, days: int) -> bool:
@@ -2430,13 +2443,13 @@ class Peek:
             "view": self.view.as_dict(),
         }
 
-    def result(self, row: Row) -> dict[str, object]:
-        """The screen, with `row` (the session's row, `session_row`) as `session`.
+    def result(self, row: Row, sources: dict[str, str]) -> dict[str, object]:
+        """The screen, with `row` and `sources` (`session_row`) as `session_result` gives them.
 
         The top-level `state` is a deprecated copy of `session.state`, like the id fields.
         """
         return {
-            **session_result(row),
+            **session_result(row, sources),
             "state": row.session.state.value,
             "rows": list(self.rows),
             "view": self.view.as_dict(),

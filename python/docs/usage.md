@@ -428,7 +428,9 @@ Each tool is a thin layer over the same function the CLI calls. A refusal reache
 tool error with its reason. Every tool that acts on one session (`stop_session`, `peek`,
 `send_message`, `heal_session`, `resume_session`, `new_session`) returns that session's
 `list_sessions` row, read after the action, as `session`; `peek` adds the `phone_link` (or
-`null`). Their top-level `id`, `session_id` and `name` are deprecated copies of `session.*`.
+`null`), and `sources` lists any source the re-read could not read (`{}` when all answered).
+Their top-level `id`, `session_id`, `name`, `cwd`, `account` and `backend` are deprecated
+copies of `session.*`.
 
 | Tool                     | Does                                                                                                                 | Guard                                                                                                                        |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
