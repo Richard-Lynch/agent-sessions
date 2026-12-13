@@ -3,6 +3,10 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.30.0 (2026-12-13)
+
+**Crew waits.** A fast reply or message received after a spawn or send now satisfies a subsequent wait. Use `since` to choose an ISO time or event cursor.
+
 ## 0.29.0 (2026-12-13)
 
 **ATTACHED for tmux sessions.** A session started with `ccs new --tmux` used to show ATTACHED `-`

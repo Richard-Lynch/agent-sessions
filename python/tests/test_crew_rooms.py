@@ -137,6 +137,32 @@ def test_room_wait_message_when_sender_leaves(ctx, fake_claude, monkeypatch):
     assert response["outcome"] == "satisfied"
 
 
+@pytest.mark.parametrize("baseline", ["time", "cursor"])
+def test_room_wait_since_includes_departed_sender(ctx, fake_claude, monkeypatch, baseline):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    first = identity.Caller(ids[0], "session", "env")
+    second = identity.Caller(ids[1], "session", "env")
+    rooms.join(ctx, first, "review")
+    rooms.join(ctx, second, "review")
+    path = ctx.paths.state_dir / "crew" / "events.jsonl"
+    event = {"kind": "test", "at": "2026-01-01T00:00:00Z"}
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(event) + "\n")
+    since = event["at"] if baseline == "time" else str(path.stat().st_size)
+    mailbox.send(ctx, second, "room:review", "hello")
+    rooms.leave(ctx, second, "review")
+
+    async def progress(current, total):
+        pass
+
+    response = asyncio.run(
+        results.wait(
+            ctx, first, results.WaitRequest("room", "review", "message", "any", 1, since), progress
+        )
+    )
+    assert response["outcome"] == "satisfied"
+
+
 def test_concurrent_joins(ctx, fake_claude, monkeypatch):
     _, ids = setup_mail(ctx, fake_claude, monkeypatch)
     callers = [identity.Caller(key, "session", "env") for key in ids]
