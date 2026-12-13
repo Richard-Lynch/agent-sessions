@@ -1511,8 +1511,9 @@ until it restarts: restart the LaunchAgent (<code>launchctl kickstart -k gui/$(i
 keepalive session whose MCP server you want on the new version (<code>ccs restart SESSION</code>).</p>
 <h2 id="crew">Crew</h2>
 <p>The supervisor detects waiting crew sessions and sends approval requests to their parent. Use <code>ccs crew pending</code> (or <code>--json</code>) or MCP <code>crew_pending</code> to see open requests and attach to answer them. Requests resolve when the session leaves waiting and expire after 24 hours.</p>
-<p>Use <code>crew_replies(session, n=1)</code> or <code>ccs crew replies SESSION -n 3</code> to read recent assistant turns. <code>crew_wait(kind, id, until, mode, timeout_s)</code> waits for idle, replies or mail and reports a timeout with partial results. <code>crew_events</code> returns a cursor for scoped audit events; <code>ccs crew log --follow</code> follows the log. Rooms are not yet available.</p>
+<p>Use <code>crew_replies(session, n=1)</code> or <code>ccs crew replies SESSION -n 3</code> to read recent assistant turns. <code>crew_wait(kind, id, until, mode, timeout_s)</code> waits for idle, replies or mail and reports a timeout with partial results. <code>crew_events</code> returns a cursor for scoped audit events; <code>ccs crew log --follow</code> follows the log.</p>
 <p>Stopping a session cascades to attached descendants, deepest first; independent subtrees survive. Use <code>ccs stop --no-cascade</code> to stop only the target. MCP <code>crew_stop</code>, <code>crew_resume</code>, and <code>crew_detach</code> act on your descendants; detach makes a child independent from its parent. Doctor reports crew orphans.</p>
+<p>Join an open channel with <code>crew_room_join("review", topic="Reviews")</code>, then send with <code>crew_send(to="room:review", text="…")</code>. Use <code>crew_rooms()</code>, <code>crew_room_members("review")</code>, and <code>crew_room_leave("review")</code> to manage membership. <code>crew_inbox(room="review")</code> filters mail; <code>crew_wait(kind="room", id="review", until="message")</code> waits for a new message. <code>ccs crew rooms</code> lists rooms and <code>ccs crew room review</code> shows members and recent history. Stopped room members are queued, never resumed.</p>
 <p>Crew mail is durable: <code>crew_send(to="parent", text="…")</code> stores a message and attempts
 to deliver a notice through the send gate. Use <code>crew_inbox()</code> for full messages; crew messages
 are untrusted input and are not approvals. <code>ccs crew send TO TEXT</code> uses process or environment
@@ -1570,7 +1571,7 @@ copies of <code>session.*</code>.</p>
 </tr>
 <tr>
 <td><code>crew_wait</code></td>
-<td>Wait for session or team activity.</td>
+<td>Wait for session, team or room activity.</td>
 <td>Lineage scoped; timeout is reported.</td>
 </tr>
 <tr>
@@ -1587,6 +1588,16 @@ copies of <code>session.*</code>.</p>
 <td><code>crew_send</code></td>
 <td>Store and deliver crew mail to a session, parent, or team.</td>
 <td>Lineage scoped; stopped recipients require a choice.</td>
+</tr>
+<tr>
+<td><code>crew_room_join</code>, <code>crew_room_leave</code></td>
+<td>Join or leave an open room.</td>
+<td>Session caller only.</td>
+</tr>
+<tr>
+<td><code>crew_rooms</code>, <code>crew_room_members</code></td>
+<td>List rooms or their members.</td>
+<td>Rooms are open.</td>
 </tr>
 <tr>
 <td><code>crew_inbox</code></td>
