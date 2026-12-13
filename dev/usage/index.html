@@ -1282,6 +1282,49 @@ back to the shell. The session you left keeps running, Remote Control included. 
 child to make this work. With <code>[attach] view = false</code>, or without fzf, ccs hands the terminal to
 <code>claude attach</code> and Ctrl+Z returns to the shell, as before. Claude's own agents view (<code>←</code> in a
 session) is unchanged.</p>
+<p><strong>Ways out of an attached bg session.</strong> None of them stops the session; each lands on ccs's agents
+view (measured on Claude Code 2.1.332, issue #62):</p>
+<table>
+<thead>
+<tr>
+<th>Keys</th>
+<th>What happens</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Ctrl+Z on the session screen</td>
+<td>Claude detaches; the agents view.</td>
+</tr>
+<tr>
+<td>Ctrl+C twice, or <code>/exit</code></td>
+<td>Claude's <strong>own</strong> agents view opens (the client stays attached). Then use one of the two below.</td>
+</tr>
+<tr>
+<td>Ctrl+C twice in Claude's own agents view</td>
+<td>Claude detaches; the agents view.</td>
+</tr>
+<tr>
+<td>Ctrl+Z in Claude's own agents view</td>
+<td>Claude suspends itself there; ccs ends that client (only the client) and shows the view.</td>
+</tr>
+<tr>
+<td>Ctrl+C held, or tapped fast</td>
+<td>The client dies of the SIGINT; ccs swallows the rest of the burst and shows the view.</td>
+</tr>
+<tr>
+<td>Ctrl+C just after any of the above</td>
+<td>Swallowed: it never reaches ccs or the view.</td>
+</tr>
+</tbody>
+</table>
+<p>ccs runs the client as a foreground job of its own, as a shell does, so Ctrl+C and Ctrl+Z reach
+only the client: ccs is never killed or suspended with it. However the client ends, ccs then
+reads and drops what is typed (Ctrl+C included, as a plain key) until the keyboard has been quiet
+for 0.3 s, 3 s at most, so a held Ctrl+C or a late tap never kills ccs or closes the view; a key
+held longer than that reaches the view. When ccs hands the terminal over
+(<code>[attach] view = false</code>, no fzf), the shell gets these instead: a Ctrl+Z in Claude's agents view
+there leaves a suspended <code>claude</code> job (<code>fg</code> resumes it), as with plain claude.</p>
 <p><code>peek</code> options: <code>-n</code>, <code>--lines</code> (rows from the bottom, default 40), <code>--raw</code> (the bytes
 <code>claude logs</code> printed, or the pane's captured screen on tmux), <code>--json</code>. <code>attach</code> takes <code>--nest</code>
 for a tmux session from inside another tmux server.</p>
