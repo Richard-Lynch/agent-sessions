@@ -62,6 +62,11 @@ def test_copied_conversation_cannot_send_or_read(ctx, fake_claude, monkeypatch, 
     assert result.exit_code != 0
     assert "copied by hand" in result.output
     assert "copied by hand" in refused("crew_inbox")
+    assert "copied by hand" in refused("crew_replies", session=ids[0])
+    assert "copied by hand" in refused("crew_events")
+    assert "copied by hand" in refused(
+        "crew_wait", kind="session", id=ids[0], until="idle", timeout_s=1
+    )
 
 
 @pytest.mark.parametrize("retry", [False, True])
@@ -788,7 +793,7 @@ def test_delivery_lock_errors_are_actionable(
 ) -> None:
     delivery = ctx.paths.state_dir / "crew" / "delivery"
     original_mkdir = Path.mkdir
-    original_open = Path.open
+    original_open = keepalive.os.open
 
     def mkdir(path: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False) -> None:
         if failure == "mkdir" and path == delivery:
@@ -796,15 +801,14 @@ def test_delivery_lock_errors_are_actionable(
             raise PermissionError(msg)
         original_mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
 
-    def open_lock(path: Path, mode: str = "r"):
-
-        if failure == "open" and path.parent == delivery:
+    def open_lock(path: str | bytes | Path, flags: int, mode: int = 0o777) -> int:
+        if failure == "open" and Path(keepalive.os.fsdecode(path)).parent == delivery:
             msg = "denied"
             raise PermissionError(msg)
-        return original_open(path, mode)
+        return original_open(path, flags, mode)
 
     monkeypatch.setattr(Path, "mkdir", mkdir)
-    monkeypatch.setattr(Path, "open", open_lock)
+    monkeypatch.setattr(keepalive.os, "open", open_lock)
     with (
         pytest.raises(CcError, match="repair permissions and retry"),
         keepalive.crew_delivery_lock(ctx.paths, "recipient"),
@@ -837,3 +841,16 @@ def test_retry_skips_locked_recipient_and_secures_paths(
     assert delivery.stat().st_mode & 0o777 == 0o700
     assert lock.stat().st_mode & 0o777 == 0o600
     assert (delivery / f"{ids[1]}.lock").stat().st_mode & 0o777 == 0o600
+
+
+def test_reconcile_accepts_legacy_audit_and_adds_session_to_new_status(ctx):
+    uuid = "00000000-0000-4000-8000-000000000001"
+    record: dict[str, object] = {"kind": "status", "id": "old", "at": "now", "status": "stored"}
+    mailbox._append(mailbox._path(ctx, uuid), record)
+    audit_path = ctx.paths.state_dir / "crew" / "events.jsonl"
+    mailbox._append(audit_path, mailbox._audit_record(record))
+    with keepalive.crew_events_lock(ctx.paths):
+        mailbox._status(ctx, uuid, "new", "stored")
+    events = [json.loads(line) for line in audit_path.read_text().splitlines()]
+    assert len(events) == 2
+    assert events[1]["session"] == uuid

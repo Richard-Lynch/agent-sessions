@@ -11,8 +11,10 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -31,7 +33,7 @@ from agent_sessions import (
 )
 from agent_sessions._output import _started
 from agent_sessions.config import PickerConfig, load_config
-from agent_sessions.crew import escalation, identity, mailbox
+from agent_sessions.crew import escalation, identity, mailbox, results
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 
 EXIT_ERROR = 1
@@ -179,7 +181,8 @@ def _agents_view(ctx: core.Context, fzf: str, current: str) -> core.AttachTarget
     """
     while True:
         with _reporting():
-            listing = core.list_sessions(ctx)
+            caller = identity.caller(ctx)
+            listing = core.list_sessions(ctx, caller=caller)
         for name, status in listing.sources.items():
             if status != "ok":
                 typer.echo(f"({name}) {status}", err=True)
@@ -190,7 +193,7 @@ def _agents_view(ctx: core.Context, fzf: str, current: str) -> core.AttachTarget
                 ctx.config.picker,
                 ccs=_ccs_command(),
                 view=current,
-                scope=_scope(ctx),
+                scope=replace(_scope(ctx), caller=caller),
             )
         if picked is None:
             return None
@@ -736,12 +739,34 @@ def stop(
     force: Annotated[
         bool, typer.Option("--force", help="A keepalive session too: pauses its supervision first.")
     ] = False,
+    no_cascade: Annotated[
+        bool, typer.Option("--no-cascade", help="Stop only this session.")
+    ] = False,
 ) -> None:
     """Stop a background session (`claude stop <id>`); its conversation is kept."""
     session = _pick_session(session, "stop it")
-    with _reporting():
-        stopped = core.stop_session(core.Context.load(), session, force=force)
-    typer.echo(f"stopped {stopped.name} ({_shown_id(stopped)})")
+    result = core.StopResult(cascade=not no_cascade)
+    stopped = None
+    failure = None
+    try:
+        stopped = core.stop_session(core.Context.load(), session, force=force, result=result)
+    except CcError as error:
+        failure = error
+    for uuid in result.stopped[:-1] if stopped else result.stopped:
+        typer.echo(f"stopped {uuid}")
+    if stopped:
+        typer.echo(f"stopped {stopped.name} ({_shown_id(stopped)})")
+    for uuid in result.skipped_independent:
+        typer.echo(f"skipped {uuid}: independent")
+    for item in result.skipped + result.failed:
+        typer.echo(f"{item['session']}: {item['reason']}")
+    if result.failed:
+        if failure:
+            typer.echo(f"error: {failure}", err=True)
+        raise typer.Exit(3)
+    if failure:
+        with _reporting():
+            raise failure
 
 
 @app.command()
@@ -843,9 +868,13 @@ def run_picker(
     return None if picked is None else (picked.key, picked.ref)
 
 
-def _picked(ctx: core.Context, listing: core.Listing, fzf: str, scope: picker.Scope) -> None:
+def _picked(
+    ctx: core.Context, listing: core.Listing, fzf: str, scope: picker.Scope, caller: identity.Caller
+) -> None:
     with _reporting():
-        picked = picker.pick(listing, fzf, ctx.config.picker, ccs=_ccs_command(), scope=scope)
+        picked = picker.pick(
+            listing, fzf, ctx.config.picker, ccs=_ccs_command(), scope=replace(scope, caller=caller)
+        )
     if picked is None:
         return
     row = next((r for r in listing.rows if r.session.ref == picked.ref), None)
@@ -875,7 +904,8 @@ def _pick_session(session: str | None, action: str, *, stopped: bool = False) ->
     scope = picker.Scope(pick="stopped" if stopped else "live", action=action)
     with _reporting():
         context = core.Context.load()
-        listing = picker.relist(context, scope)
+        caller = identity.caller(context)
+        listing = picker.relist(context, scope, caller)
     for name, status in listing.sources.items():
         if status != "ok":  # what could not be read may hold the session wanted
             typer.echo(f"({name}) {status}", err=True)
@@ -883,7 +913,13 @@ def _pick_session(session: str | None, action: str, *, stopped: bool = False) ->
         typer.echo(f"no {'stopped' if stopped else 'live'} session to pick", err=True)
         raise typer.Exit(EXIT_ERROR)
     with _reporting():
-        picked = picker.pick(listing, fzf, context.config.picker, ccs=_ccs_command(), scope=scope)
+        picked = picker.pick(
+            listing,
+            fzf,
+            context.config.picker,
+            ccs=_ccs_command(),
+            scope=replace(scope, caller=caller),
+        )
     if picked is None:
         raise typer.Exit(EXIT_ERROR)
     return picked.ref
@@ -973,11 +1009,13 @@ def lines_command(
     """The picker's list again (fzf reloads it): alt-a and alt-1… change what it holds first."""
     scope = picker.rescope(state, toggle_all=toggle_all, account=account)
     try:
-        listing = picker.relist(core.Context.load(), scope)
+        ctx = core.Context.load()
+        listing = picker.relist(ctx, scope, identity.caller(ctx))
     except CcError as error:
         typer.echo(f"error: {error}\t\t\t")  # in the header line's place, where fzf shows it
         return
-    typer.echo("\n".join(picker.lines(listing, action=scope.action)))
+    width = picker.list_width(ctx.config.picker, picker.terminal_columns())
+    typer.echo("\n".join(picker.lines(listing, action=scope.action, width=width)))
 
 
 @app.command("_help", hidden=True)
@@ -1008,7 +1046,10 @@ def _list(
     """
     with _reporting():
         context = core.Context.load()
-        listing = core.list_sessions(context, include_all=include_all, account=account)
+        caller = identity.caller(context)
+        listing = core.list_sessions(
+            context, include_all=include_all, account=account, caller=caller
+        )
     fzf = _fzf()
     if as_json:
         typer.echo(json.dumps(listing.as_dict(), indent=2))
@@ -1018,7 +1059,9 @@ def _list(
                 typer.echo(f"({name}) {status}")
         for notice in listing.notices:
             typer.echo(notice)
-        _picked(context, listing, fzf, _scope(context, include_all=include_all, account=account))
+        _picked(
+            context, listing, fzf, _scope(context, include_all=include_all, account=account), caller
+        )
         return
     else:
         typer.echo(core.format_plain(listing))
@@ -1045,7 +1088,7 @@ def claude_passthrough(ctx: typer.Context) -> None:
         context = core.Context.load()
         if not context.multi:
             argv = context.claude.passthrough_argv(tuple(ctx.args))
-            _exec(argv)
+            _exec_in(argv, context.exec_env(None))
             return
         argv, env = core.passthrough_command(context, list(ctx.args), Path.cwd())
     _execve(argv, env)
@@ -1066,7 +1109,11 @@ def peek_command(
     with _reporting():
         ctx = core.Context.load()
         result = core.peek(ctx, session, lines=lines)
-        read = core.session_row(ctx, result.session) if as_json and not raw else None
+        read = (
+            core.session_row(ctx, result.session, identity.caller(ctx))
+            if as_json and not raw
+            else None
+        )
     if raw:
         sys.stdout.write(result.raw)
     elif read is not None:
@@ -1142,7 +1189,8 @@ def crew_pending_command(
 ) -> None:
     """List open crew approvals."""
     with _reporting():
-        items = escalation.pending(core.Context.load())
+        ctx = core.Context.load()
+        items = escalation.pending(ctx, identity.caller(ctx))
         if json_output:
             typer.echo(json.dumps(items, indent=2))
         else:
@@ -1284,6 +1332,48 @@ def crew_inbox_command(session: Annotated[str, typer.Argument()] = "") -> None:
         typer.echo(
             json.dumps(mailbox.inbox(ctx, uuid, unread_only=False, mark_read=False), indent=2)
         )
+
+
+@crew_app.command("replies")
+def crew_replies_command(
+    session: str,
+    n: Annotated[int, typer.Option("-n")] = 1,
+    *,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Show the last assistant replies."""
+    with _reporting():
+        ctx = core.Context.load()
+        data = results.replies(ctx, identity.caller(ctx), session, n)
+        if json_output:
+            typer.echo(json.dumps(data, indent=2))
+        else:
+            for reply in data["replies"]:
+                typer.echo(reply["text"])
+
+
+@crew_app.command("log")
+def crew_log_command(
+    *,
+    follow: bool = False,
+    since: str = "",
+    kind: Annotated[list[str] | None, typer.Option("--kind")] = None,
+) -> None:
+    """Read or follow crew audit events."""
+    with _reporting():
+        ctx = core.Context.load()
+        who = identity.caller(ctx)
+        while True:
+            page = results.events(ctx, who, since, kind)
+            for event in page["events"]:
+                typer.echo(json.dumps(event))
+            previous = since
+            since = str(page["cursor"])
+            if not follow:
+                if since == previous or not page["events"]:
+                    break
+            elif since == previous:
+                time.sleep(2)
 
 
 @mcp_app.callback()

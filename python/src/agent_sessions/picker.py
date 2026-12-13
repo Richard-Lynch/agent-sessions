@@ -15,17 +15,21 @@ even when rows above it come or go; an older fzf keeps the cursor's row number i
 """
 
 import json
+import os
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime
 from pathlib import Path
 
 from agent_sessions import core
 from agent_sessions.claude.process import clean_env
 from agent_sessions.claude.state import RECORD_KIND, TRANSCRIPT_KIND, State
 from agent_sessions.config import PickerConfig
+from agent_sessions.crew import identity
 from agent_sessions.registry import NO_PLACEMENT, Client
 
 # What the shell may set for fzf; the picker never inherits it.
@@ -43,7 +47,22 @@ FZF_TRACKS = (0, 71)
 # The card lines whose values make the preview's title, above a live screen.
 TITLE_LABELS = ("state ", "where ", "backend ", "attached ", "account ")
 # The picker's columns (`core.COLUMNS` keys), in its order.
-PICKER_KEYS = ("name", "state", "account", "repo", "where", "attached", "age_s")
+PICKER_KEYS = (
+    "name",
+    "state",
+    "account",
+    "repo",
+    "where",
+    "attached",
+    "age_s",
+    "last_agent_s",
+    "last_user_s",
+)
+# The time columns, dimmed. On a terminal too narrow for the row, `SHRINK_FIRST`'s columns are
+# cut, in turn, to their minimum (or their header's width); only then does USER go, then AGENT.
+TIME_KEYS = frozenset({"age_s", "last_agent_s", "last_user_s"})
+SHRINK_FIRST = (("repo", 6), ("attached", 8), ("name", 10))
+DROP_FIRST = ("last_user_s", "last_agent_s")
 # Each card label and the `Row.as_dict` field it shows (the parity test checks every one).
 CARD_FIELDS = {
     "state": "state",
@@ -55,13 +74,27 @@ CARD_FIELDS = {
     "worktree": "worktree",
     "folder": "cwd",
     "id": "ref",
+    "started": "started_at",
+    "agent": "last_agent_at",
+    "user": "last_user_at",
     "last prompt": "last",
 }
 NAME_WIDTH = 28
 REPO_WIDTH = 22
-ATTACHED_WIDTH = 12  # AGE stays on screen at common widths
+ATTACHED_WIDTH = 12  # the time columns stay on screen at common widths
 # The picker cuts these columns to a width ("…" marks the cut).
 WIDTHS = {"name": NAME_WIDTH, "repo": REPO_WIDTH, "attached": ATTACHED_WIDTH}
+# fzf's layout with cc's options, measured on fzf 0.74: its rounded border and padding take 4
+# columns; the list's pointer gutter 2 beside a side preview, 3 (with the right margin) without.
+FZF_FRAME = 4
+GUTTER_BESIDE = 2
+GUTTER_ALONE = 3
+PREVIEW_SIDES = frozenset({"left", "right"})
+PREVIEW_POSITIONS = PREVIEW_SIDES | {"up", "down", "top", "bottom"}
+NO_BORDER = frozenset({"noborder", "border-none"})
+# `--preview-window`'s alternative layout: `<80(down,40%)`, used below that many columns.
+_ALTERNATIVE = re.compile(r"<(\d+)\(([^)]*)\)")
+_SIZE = re.compile(r"\d+%?")
 
 _RESET = "\x1b[0m"
 _DIM = "\x1b[2m"
@@ -129,6 +162,7 @@ class Scope:
     help: bool = False
     help_lines: tuple[str, ...] = ()
     accounts: tuple[str, ...] = ()  # alt-1, alt-2… show only these accounts' sessions
+    caller: identity.Caller | None = None
 
     def save(self, path: Path) -> None:
         path.write_text(json.dumps(asdict(self)), encoding="utf-8")
@@ -174,11 +208,15 @@ def live_here(row: core.Row) -> bool:
     return row.session.live and row.backend in {"bg", "tmux"}
 
 
-def relist(ctx: core.Context, scope: Scope) -> core.Listing:
+def relist(ctx: core.Context, scope: Scope, caller: identity.Caller | None = None) -> core.Listing:
     """The listing `scope` describes: every session, or the ones a left-out session may be."""
     stopped = scope.pick == "stopped"
     listing = core.list_sessions(
-        ctx, include_all=scope.include_all or stopped, account=scope.account, every_age=stopped
+        ctx,
+        include_all=scope.include_all or stopped,
+        account=scope.account,
+        every_age=stopped,
+        caller=caller,
     )
     if not scope.pick:
         return listing
@@ -229,7 +267,7 @@ def _drawn(row: core.Row, column: core.Column) -> tuple[str, str]:
     plain = _fit(text, WIDTHS.get(column.key, len(text)))
     if column.key == "name":
         return plain, f"{_BOLD}{plain}{_RESET}"
-    if column.key == "age_s" or (column.key == "attached" and plain == core.NOBODY):
+    if column.key in TIME_KEYS or (column.key == "attached" and plain == core.NOBODY):
         return plain, f"{_DIM}{plain}{_RESET}"
     return plain, plain
 
@@ -237,6 +275,15 @@ def _drawn(row: core.Row, column: core.Column) -> tuple[str, str]:
 def _cells(row: core.Row, *, account: bool) -> list[tuple[str, str]]:
     """(plain text, how it is drawn) per column, so widths come from the plain text."""
     return [_drawn(row, column) for column in core.columns(PICKER_KEYS, account=account)]
+
+
+def _when(iso: str, seconds: int | None) -> str:
+    """A card's time: local, to the minute, and how long ago (`2026-12-13 09:30 (3h)`)."""
+    try:
+        moment = datetime.fromisoformat(iso)
+    except ValueError:
+        return "-"
+    return f"{moment.astimezone().strftime('%Y-%m-%d %H:%M')} ({core.format_age(seconds)})"
 
 
 def _attached_line(clients: tuple[Client, ...] | None) -> str:
@@ -269,6 +316,13 @@ def card(row: core.Row, action: str | None = None) -> list[str]:
     lines.extend([f"{'worktree' if row.worktree else 'folder  '} {s.cwd}", f"id       {s.ref}"])
     if row.escalation:
         lines.extend(["", f"request: {row.escalation}"])
+    lines.extend(
+        [
+            f"started  {_when(row.started_at, row.age_s)}",
+            f"agent    {_when(row.last_agent_at, row.last_agent_s)}",
+            f"user     {_when(row.last_user_at, row.last_user_s)}",
+        ]
+    )
     if row.last:
         lines.extend(["", f"last prompt: {row.last}"])
     lines.append("")
@@ -346,24 +400,132 @@ def _crew_indent(
     return table
 
 
-def lines(listing: core.Listing, now: float | None = None, action: str | None = None) -> list[str]:
+def terminal_columns() -> int | None:
+    """The terminal's width; None: unknown.
+
+    In a reload it is fzf's `FZF_COLUMNS` (the width inside fzf's frame) plus the frame.
+    """
+    value = clean_env().get("FZF_COLUMNS", "")
+    if value.isdigit():
+        return int(value) + FZF_FRAME
+    for stream in (sys.stdout, sys.stderr, sys.stdin):
+        try:
+            return os.get_terminal_size(stream.fileno()).columns
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _preview_parts(text: str) -> list[str]:
+    return [part for part in re.split(r"[,:]", text) if part]
+
+
+def _preview_columns(parts: list[str], inner: int) -> int:
+    """How many of fzf's `inner` columns a preview takes beside the list, its border included.
+
+    0 when it is above, below or hidden. A percentage is of `inner` and holds a one-sided border
+    (`border-left`); fzf's default all-round border takes one column more, and a fixed size is
+    the text's width, its border added.
+    """
+    position = next((p for p in reversed(parts) if p in PREVIEW_POSITIONS), "right")
+    if position not in PREVIEW_SIDES or "hidden" in parts:
+        return 0
+    size = next((p for p in reversed(parts) if _SIZE.fullmatch(p)), "50%")
+    styles = [p for p in parts if p.startswith("border") or p == "noborder"]
+    style = styles[-1] if styles else "border-rounded"
+    one_sided = style in NO_BORDER or style.removeprefix("border-") in PREVIEW_SIDES
+    if size.endswith("%"):
+        return inner * int(size[:-1]) // 100 + (0 if one_sided else 1)
+    return int(size) + (0 if style in NO_BORDER else 1 if one_sided else 2)
+
+
+def list_width(settings: PickerConfig, columns: int | None) -> int | None:
+    """How wide fzf's list text is in `columns`: less a side preview, and fzf's frame.
+
+    Reads `--preview-window` in either form (`right,60%` or `right:60%`), with its alternative
+    layout (`right,60%,<100(down,40%)`) taken when the preview would be narrower than its limit.
+    """
+    if columns is None:
+        return None
+    inner = columns - FZF_FRAME
+    preview = 0
+    if settings.preview:
+        spec = settings.preview_window
+        parts = _preview_parts(_ALTERNATIVE.sub("", spec))
+        preview = _preview_columns(parts, inner)
+        for limit, alternative in _ALTERNATIVE.findall(spec):
+            if 0 < preview < int(limit):  # a threshold on a side preview's width
+                preview = _preview_columns(parts + _preview_parts(alternative), inner)
+                break
+    return max(0, inner - preview - (GUTTER_BESIDE if preview else GUTTER_ALONE))
+
+
+def _widths(titles: list[str], table: list[list[tuple[str, str]]]) -> list[int]:
+    return [
+        max([len(title), *(len(cells[i][0]) for cells in table)]) for i, title in enumerate(titles)
+    ]
+
+
+def _row_width(widths: list[int]) -> int:
+    return sum(widths) + 2 * (len(widths) - 1)
+
+
+def _cut(cell: tuple[str, str], width: int) -> tuple[str, str]:
+    """A cell cut to `width`, its drawing too (the plain text inside it, its codes kept)."""
+    plain, shown = cell
+    if len(plain) <= width:
+        return cell
+    cut = _fit(plain, width)
+    return cut, shown.replace(plain, cut) if plain in shown else cut
+
+
+def _fitted(
+    keys: list[str], titles: list[str], table: list[list[tuple[str, str]]], width: int | None
+) -> tuple[list[str], list[list[tuple[str, str]]]]:
+    """(titles, table) to draw in `width`: `SHRINK_FIRST` cut, then `DROP_FIRST` left out."""
+    if width is None:
+        return titles, table
+    widths = _widths(titles, table)
+    for key, smallest in SHRINK_FIRST:
+        over = _row_width(widths) - width
+        if over <= 0 or key not in keys:
+            continue
+        i = keys.index(key)
+        target = max(smallest, len(titles[i].removeprefix("x ")), widths[i] - over)
+        if target < widths[i]:
+            table = [[*cells[:i], _cut(cells[i], target), *cells[i + 1 :]] for cells in table]
+            widths = _widths(titles, table)
+    for key in DROP_FIRST:
+        if _row_width(widths) <= width or key not in keys:
+            continue
+        i = keys.index(key)
+        keys, titles = keys[:i] + keys[i + 1 :], titles[:i] + titles[i + 1 :]
+        table = [cells[:i] + cells[i + 1 :] for cells in table]
+        widths = widths[:i] + widths[i + 1 :]
+    return titles, table
+
+
+def lines(
+    listing: core.Listing,
+    now: float | None = None,
+    action: str | None = None,
+    width: int | None = None,
+) -> list[str]:
     """The column header, then one fzf line per row: drawn row, ref, card, and what to preview.
 
     The last field is `screen` for a live background session (the preview shows its screen) and
-    `card` for any other (the preview shows the card without asking claude). AGE is as of the
-    listing's read, or of `now` when given.
+    `card` for any other (the preview shows the card without asking claude). When a row is
+    wider than `width`, REPO, then ATTACHED, then NAME are cut first; then USER is left out,
+    then AGENT. The ages are as of the listing's read, or of `now` when given.
     """
     listing = core.aged(listing, now)
     account = listing.account_column
     # STATE's cells start with a glyph: "x " makes its header as wide, and is not shown.
-    titles = [
-        f"x {column.header}" if column.key == "state" else column.header
-        for column in core.columns(PICKER_KEYS, account=account)
-    ]
+    every = core.columns(PICKER_KEYS, account=account)
+    titles = [f"x {c.header}" if c.key == "state" else c.header for c in every]
     ordered, table = _crew_cells(listing, account=account)
-    widths = [
-        max([len(title), *(len(cells[i][0]) for cells in table)]) for i, title in enumerate(titles)
-    ]
+    titles, table = _fitted([c.key for c in every], titles, table, width)
+    widths = _widths(titles, table)
     header = "  ".join(
         title.removeprefix("x ").ljust(widths[i]) for i, title in enumerate(titles)
     ).rstrip()
@@ -561,6 +723,7 @@ def pick(
         return None
     action = scope.action
     track = fzf_version(fzf) >= FZF_TRACKS
+    width = list_width(settings, terminal_columns())
     with tempfile.TemporaryDirectory(prefix="ccs-picker-") as folder:
         state = Path(folder) / "scope.json"
         bindings = keys(
@@ -571,7 +734,7 @@ def pick(
             view=view is not None,
             accounts=len(scope.accounts),
         )
-        replace(scope, help_lines=bindings.help).save(state)
+        replace(scope, help_lines=bindings.help, caller=None).save(state)
         quoted = shlex.quote(str(state))
         argv = fzf_argv(
             fzf,
@@ -586,14 +749,17 @@ def pick(
         position = _position(listing, view or "")
         if position:  # once: a reload must not move the cursor back
             argv.append(f"--bind=load:pos({position})+unbind(load)")
+        env = fzf_env()
+        if scope.caller and scope.caller.uuid:
+            env["CLAUDE_CODE_SESSION_ID"] = scope.caller.uuid
         done = subprocess.run(
             argv,
-            input="\n".join(lines(listing, action=action)),
+            input="\n".join(lines(listing, action=action, width=width)),
             capture_output=True,
             text=True,
             timeout=3600,
             check=False,
-            env=fzf_env(),
+            env=env,
         )
     if done.returncode in FZF_NOTHING_PICKED:
         return None

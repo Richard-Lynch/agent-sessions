@@ -164,13 +164,14 @@ def set_paused(paths: Paths, key: str, *, paused: bool) -> None:
 
 
 @contextmanager
-def _flock(path: Path, *, wait: float, what: str, private: bool = False) -> Generator[None]:
+def _flock(path: Path, *, wait: float, what: str) -> Generator[None]:
     handle = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handle = path.open("a+")
-        if private:
-            os.fchmod(handle.fileno(), 0o600)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.parent.chmod(0o700)
+        fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_RDWR, 0o600)
+        handle = os.fdopen(fd, "a+")
+        os.fchmod(handle.fileno(), 0o600)
     except OSError as error:
         if handle is not None:
             handle.close()
@@ -200,6 +201,15 @@ def session_lock(paths: Paths, session_id: str, *, wait: float = LOCK_WAIT) -> G
     """The lifecycle lock of one conversation, by its uuid (issue #13 §4). Not re-entrant."""
     name = session_id or "unknown"
     with _flock(paths.state_dir / "locks" / f"{name}.lock", wait=wait, what=f"session {name}"):
+        yield
+
+
+@contextmanager
+def crew_lifecycle_lock(paths: Paths, *, wait: float = LOCK_WAIT) -> Generator[None]:
+    """Serialize crew topology changes and cascades before creation and session locks."""
+    with _flock(
+        paths.state_dir / "locks" / "crew-lifecycle.lock", wait=wait, what="crew lifecycle"
+    ):
         yield
 
 
@@ -237,7 +247,6 @@ def crew_delivery_lock(paths: Paths, session_id: str, *, wait: float = 130) -> G
         delivery / f"{session_id}.lock",
         wait=wait,
         what=f"crew delivery {session_id}",
-        private=True,
     ):
         yield
 

@@ -36,8 +36,7 @@ def _request(rows: tuple[str, ...], kind: str) -> str:
             and set(lines[preceding].strip()) != {"\u2500"}
         ):
             preceding -= 1
-        if preceding + 1 < start and preceding >= 0:
-            start = preceding + 1
+        start = min(start, preceding + 1)
     else:
         options = [i for i, row in enumerate(lines) if re.match("\\s*[\u276f ]*1\\.\\s+", row)]
         if not options:
@@ -118,6 +117,13 @@ def _reconcile_audit(ctx: core.Context, history: list[dict[str, object]]) -> Non
     except OSError as error:
         msg = f"cannot read crew audit {path}: {error}; repair permissions and retry"
         raise CcError(msg) from error
+    for event in events:
+        if event.get("kind") == "escalation":
+            try:
+                _parse((json.dumps(event) + "\n").encode())
+            except (ValueError, TypeError, SourceUnreadableError) as error:
+                msg = f"invalid escalation audit at {path}; repair the file"
+                raise SourceUnreadableError(msg) from error
     seen = {
         (e.get("id"), e.get("status"), e.get("resolved_at"))
         for e in events
@@ -132,9 +138,8 @@ def _reconcile_audit(ctx: core.Context, history: list[dict[str, object]]) -> Non
 
 def pending(ctx: core.Context, who: identity.Caller | None = None) -> list[dict[str, object]]:
     records = sessions.read(ctx.paths)
-    if who and who.uuid and (who.uuid not in records or records[who.uuid].conflict):
-        msg = "caller is not managed; repair caller identity and retry"
-        raise CcError(msg)
+    if who:
+        mailbox.validate_caller(ctx, records, who)
     with keepalive.crew_events_lock(ctx.paths):
         current = _latest(_read(ctx))
     now = datetime.now(tz=UTC).timestamp()

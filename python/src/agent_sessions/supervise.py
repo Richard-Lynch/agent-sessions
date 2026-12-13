@@ -425,6 +425,9 @@ class Supervisor:
             decisions[entry.key] = self._tick_entry(entry, sessions, now)
         try:
             escalation.tick(self.ctx, sessions, now, unreadable)
+        except CcError as error:
+            self.log(f"crew escalation: {error}")
+        try:
             mailbox.retry(self.ctx, now)
         except CcError as error:
             self.log(f"crew mail: {error}")

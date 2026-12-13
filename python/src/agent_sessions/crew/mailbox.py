@@ -1,5 +1,7 @@
 """Durable crew mail and delivery through the normal send gate."""
 
+from __future__ import annotations
+
 import json
 import os
 import time
@@ -81,12 +83,16 @@ def _reconcile(ctx: core.Context, uuid: str) -> None:
             )
             missing = []
             for record in records:
-                event = _audit_record(record)
+                event = _audit_record({**record, "session": uuid})
                 encoded = json.dumps(event, sort_keys=True)
                 if events[encoded]:
                     events[encoded] -= 1
                 else:
-                    missing.append(event)
+                    legacy = json.dumps(_audit_record(record), sort_keys=True)
+                    if events[legacy]:
+                        events[legacy] -= 1
+                    else:
+                        missing.append(event)
             # Open the mailbox before any mutation, including reconciliation.
             mail = _path(ctx, uuid)
             mail.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -106,27 +112,30 @@ def _write(ctx: core.Context, uuid: str, record: dict[str, object]) -> None:
     _reconcile(ctx, uuid)
     try:
         _append(_path(ctx, uuid), record)
-        _audit(ctx, record)
+        _audit(ctx, {**record, "session": uuid})
     except OSError as error:
         msg = f"cannot write crew mailbox or audit: {error}; repair permissions and retry"
         raise CcError(msg) from error
 
 
-def _read(ctx: core.Context, uuid: str) -> list[dict[str, object]]:
+def _read(ctx: core.Context, uuid: str, *, snapshot: bool = False) -> list[dict[str, object]]:
     path = _path(ctx, uuid)
     try:
-        with path.open(encoding="utf-8") as stream:
+        with path.open("rb") as stream:
             content = stream.read()
+        if snapshot and not content.endswith(b"\n"):
+            head, delimiter, _ = content.rpartition(b"\n")
+            content = head + delimiter
     except FileNotFoundError:
         return []
     except (OSError, UnicodeError, ValueError) as error:
         msg = f"cannot read crew mailbox {path}: {error}"
         raise SourceUnreadableError(msg) from error
-    if content and not content.endswith("\n"):
+    if content and not content.endswith(b"\n"):
         msg = f"cannot read crew mailbox {path}: incomplete final record"
         raise SourceUnreadableError(msg)
     try:
-        values: list[object] = [json.loads(line) for line in content.split("\n")[:-1]]
+        values: list[object] = [json.loads(line) for line in content.split(b"\n")[:-1]]
     except ValueError as error:
         msg = f"cannot read crew mailbox {path}: {error}"
         raise SourceUnreadableError(msg) from error
@@ -151,9 +160,9 @@ def _read(ctx: core.Context, uuid: str) -> list[dict[str, object]]:
     return result
 
 
-def _messages(ctx: core.Context, uuid: str) -> list[dict[str, object]]:
+def _messages(ctx: core.Context, uuid: str, *, snapshot: bool = False) -> list[dict[str, object]]:
     messages: dict[str, dict[str, object]] = {}
-    for record in _read(ctx, uuid):
+    for record in _read(ctx, uuid, snapshot=snapshot):
         key = str(record["id"])
         if record["kind"] == "message":
             messages[key] = dict(record)
@@ -165,6 +174,11 @@ def _messages(ctx: core.Context, uuid: str) -> list[dict[str, object]]:
             else:
                 messages[key]["delivery_status"] = record.get("status")
     return list(messages.values())
+
+
+def read_messages(ctx: core.Context, uuid: str) -> list[dict[str, object]]:
+    """Read a partial-tail-tolerant mailbox snapshot without changing status."""
+    return _messages(ctx, uuid, snapshot=True)
 
 
 def _status(ctx: core.Context, uuid: str, key: str, status: str, detail: str = "") -> None:

@@ -60,6 +60,8 @@ class Registry:
     # Session.ref → its background subagents running now (issue #65); a live session with none
     # is left out.
     agents: dict[str, int] = field(default_factory=dict)
+    # Session.ref → (the agent's last reply, the user's last message), ISO or "" (issue #57).
+    messages: dict[str, tuple[str, str]] = field(default_factory=dict)
 
     @property
     def unreadable(self) -> dict[str, str]:
@@ -218,6 +220,29 @@ def _transcripts(
     return [t for t in found if t.session_id not in known]
 
 
+def message_times(
+    listers: tuple[Lister, ...], sessions: list[Session]
+) -> dict[str, tuple[str, str]]:
+    """Each session's last agent and user message times, from its transcript (when it has one).
+
+    Best effort: a transcript that cannot be found or read leaves its session out, and the
+    columns show `-`; it is never a source status (`list` exits 2 on those).
+    """
+    times: dict[str, tuple[str, str]] = {}
+    for lister in listers:
+        mine = [s for s in sessions if s.session_id and s.account == lister.account]
+        wanted = {s.session_id: s.cwd for s in mine}
+        try:
+            found = transcripts.lookup(lister.projects_dir, lister.transcript_cache, wanted)
+        except OSError:
+            continue
+        for session in mine:
+            transcript = found.get(session.session_id)
+            if transcript is not None:
+                times[session.ref] = (transcript.last_agent_at, transcript.last_user_at)
+    return times
+
+
 def _rank(session: Session) -> tuple[bool, bool, int]:
     return (not session.live, not session.background, -(session.started_at_ms or 0))
 
@@ -350,7 +375,8 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
     action that needs only Claude's own state, never for a listing or a row an agent is shown.
 
     `listers` gives one per account (multi-account mode); by default the one `claude` and the
-    fixed `~/.claude/projects`.
+    fixed `~/.claude/projects`. A transcript read joins with its message times (`messages`);
+    `message_times` looks up the others'.
     """
     sources: dict[str, str] = {}
     if listers is None:
@@ -378,6 +404,7 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
     for row in record_sessions(records or {}, sessions, home_account):
         sessions.append(row)
         placements[row.ref] = NO_PLACEMENT
+    messages: dict[str, tuple[str, str]] = {}
     if include_all if with_transcripts is None else with_transcripts:
         for lister in listers:
             # Known within the same account only: a conversation copied by hand into a second
@@ -388,6 +415,7 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
                 sessions.append(session)
                 placements[session.ref] = NO_PLACEMENT
                 last[session.ref] = transcript.first_message
+                messages[session.ref] = (transcript.last_agent_at, transcript.last_user_at)
     return Registry(
         sessions=sessions,
         placements=placements,
@@ -400,4 +428,5 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
         attached=attached,
         managed=frozenset(records or ()),
         agents=agents_running,
+        messages=messages,
     )

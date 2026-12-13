@@ -3,6 +3,7 @@
 import json
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from inline_snapshot import snapshot
@@ -10,10 +11,13 @@ from typer.testing import CliRunner
 
 from agent_sessions import cli, core, mcp_server, picker, sessions, supervise
 from agent_sessions.claude import view
+from agent_sessions.config import Account, Accounts
 from agent_sessions.crew import escalation, identity, mailbox
+from agent_sessions.errors import CcError
 from tests.conftest import FakeClaude, fixture_json
 from tests.test_crew import record
 from tests.test_crew_mailbox import setup_mail
+from tests.test_mcp import refused
 from tests.test_view import rendered
 
 
@@ -45,6 +49,7 @@ def test_list_and_picker_show_pending_request(
     assert row.escalation == "Approve this?"
     assert row.session.state.value + "*" in core.format_plain(listing)
     assert "request: Approve this?" in picker.card(row)
+    assert core.session_row(ctx, row.session)[0].escalation == row.escalation
 
 
 def test_escalation_lifecycle(
@@ -86,7 +91,7 @@ def test_escalation_lifecycle(
     result = CliRunner().invoke(cli.app, ["crew", "pending"])
     assert result.exit_code == 0
     assert f"ccs attach {ids[1]}" in result.stdout
-    monkeypatch.setattr(identity, "caller", lambda: identity.Caller(ids[0], "session", "env"))
+    monkeypatch.setattr(identity, "caller", lambda *_: identity.Caller(ids[0], "session", "env"))
     assert len(mcp_server.crew_pending()) == 2
     live[1] = replace(live[1], status="idle")
     escalation.tick(ctx, live, now + 3, {})
@@ -264,3 +269,106 @@ def test_mcp_list_scopes_escalations(
     assert "Do you want to continue?" not in json.dumps(mcp_server.list_sessions())
     monkeypatch.setattr(identity, "caller", lambda *_: identity.Caller(None, "cli", "env"))
     assert "Do you want to continue?" in json.dumps(mcp_server.list_sessions())
+
+
+def test_cli_scopes_pending_and_list(ctx, fake_claude, monkeypatch):
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    fake_claude.agents(fixture_json("agents_live.json"))
+    sessions.update(ctx.paths, ids[2], lambda _: replace(record(None), name="outsider"))
+    live[1] = replace(live[1], kind="interactive", status="waiting")
+    live[2] = replace(live[2], status="idle")
+    parsed = view.View(view.PERMISSION, False, "", False, ())
+    monkeypatch.setattr(
+        core, "peek", lambda *a, **k: core.Peek(live[1], ("Do you want to continue?",), "", parsed)
+    )
+    escalation.tick(ctx, live, time.time(), {})
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(identity, "caller", lambda *_: identity.Caller(ids[2], "session", "env"))
+    for args in (["crew", "pending", "--json"], ["list", "--json"]):
+        result = CliRunner().invoke(cli.app, args)
+        assert result.exit_code == 0
+        assert "Do you want to continue?" not in result.stdout
+
+    def fail(*_args):
+        msg = "identity unavailable"
+        raise CcError(msg)
+
+    monkeypatch.setattr(identity, "caller", fail)
+    for args in (["crew", "pending"], ["list", "--json"]):
+        assert CliRunner().invoke(cli.app, args).exit_code != 0
+
+
+@pytest.mark.parametrize("via", ["ppid", "env"])
+def test_copied_identity_cannot_read_escalations(ctx, fake_claude, monkeypatch, via):
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    ctx = replace(
+        ctx,
+        config=replace(
+            ctx.config, accounts=Accounts((Account("home", ""), Account("other", "/other")), "home")
+        ),
+    )
+    live[1] = replace(live[1], account="other")
+    who = identity.Caller(ids[1], "session", via, live[1] if via == "ppid" else None)
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(identity, "caller", lambda *_: who)
+    assert "copied by hand" in refused("crew_pending")
+    assert "copied by hand" in json.dumps(mcp_server.list_sessions())
+
+
+def test_screen_boundary_changes_raise_new_escalation(ctx, fake_claude, monkeypatch):
+    live, _ = setup_mail(ctx, fake_claude, monkeypatch)
+    live[1] = replace(live[1], kind="interactive", status="waiting")
+    live[2] = replace(live[2], status="idle")
+    rows = ["Bash: first", "Do you want to run this?", "1. Yes", "2. No"]
+    parsed = view.View(view.PERMISSION, False, "", False, ())
+    monkeypatch.setattr(core, "peek", lambda *a, **k: core.Peek(live[1], tuple(rows), "", parsed))
+    escalation.tick(ctx, live, time.time(), {})
+    rows[0] = "Bash: second"
+    escalation.tick(ctx, live, time.time(), {})
+    assert [str(item["request"]).splitlines()[0] for item in escalation.pending(ctx)] == [
+        "Bash: first",
+        "Bash: second",
+    ]
+
+
+def test_supervisor_malformed_audit_still_retries_mail(ctx, fake_claude, monkeypatch):
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    live[0] = replace(live[0], kind="interactive", status="idle")
+    mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "hello", "queue")
+    # Make the existing message pending again to exercise the retry pass.
+    mailbox._status(ctx, ids[0], str(mailbox._messages(ctx, ids[0])[0]["id"]), "pending")
+    path = ctx.paths.state_dir / "crew" / "events.jsonl"
+    path.write_text('{"kind":"escalation","id":[]}\n')
+    with pytest.raises(core.SourceUnreadableError):
+        escalation.tick(ctx, live, time.time(), {})
+    delivered = []
+    monkeypatch.setattr(
+        core, "send_message", lambda _ctx, _uuid, request: delivered.append(request.text)
+    )
+    supervisor = supervise.Supervisor(ctx)
+    supervisor.tick(time.time())
+    assert any("hello" in message for message in delivered)
+
+
+def test_picker_reload_preserves_caller_scope(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    fake_claude.agents(fixture_json("agents_live.json"))
+    who = identity.Caller(ids[0], "session", "ppid")
+    seen: list[identity.Caller | None] = []
+    monkeypatch.setattr(escalation, "pending", lambda _ctx, caller: seen.append(caller) or [])
+    listing = picker.relist(ctx, picker.Scope(), who)
+    assert seen == [who]
+    monkeypatch.setattr(picker, "fzf_version", lambda _fzf: (0, 0))
+    envs: list[dict[str, str]] = []
+
+    def run(*_args: object, **kwargs: object) -> SimpleNamespace:
+        env = kwargs["env"]
+        assert isinstance(env, dict)
+        envs.append(env)
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+    monkeypatch.setattr(picker.subprocess, "run", run)
+    picker.pick(listing, "fzf", ctx.config.picker, ccs="ccs", scope=picker.Scope(caller=who))
+    assert envs[0]["CLAUDE_CODE_SESSION_ID"] == who.uuid
