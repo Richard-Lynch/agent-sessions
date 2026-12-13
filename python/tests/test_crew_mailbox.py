@@ -17,7 +17,7 @@ from typer.testing import CliRunner
 from agent_sessions import cli, config, core, keepalive, sessions
 from agent_sessions.config import Account, Accounts
 from agent_sessions.crew import identity, mailbox
-from agent_sessions.errors import CcError, SourceUnreadableError
+from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 from tests.conftest import FakeClaude, fixture_json
 from tests.test_crew import record
 from tests.test_mcp import refused
@@ -221,7 +221,7 @@ def test_send_read_retry_and_audit(
     live[0] = replace(live[0], kind="interactive", status="idle")
     mailbox.retry(ctx, time.time())
     records = mailbox._read(ctx, ids[0])
-    assert [r.get("status") for r in records[1:]] == ["stored", "pending", "read", "delivered"]
+    assert [r.get("status") for r in records[1:]] == ["stored", "pending", "pending", "read"]
     audit = [
         json.loads(line)
         for line in (ctx.paths.state_dir / "crew" / "events.jsonl").read_text().splitlines()
@@ -272,9 +272,17 @@ def test_notice_and_expiry(
     )
     live[1] = replace(live[1], kind="transcript", pid=None)
     mailbox.send(ctx, identity.Caller(ids[0], "session", "env"), ids[1], "old", "queue")
+
+    def uncertain(*args, **kwargs):
+        msg = "unconfirmed"
+        raise NotConfirmedError(msg)
+
+    monkeypatch.setattr(core, "send_message", uncertain)
+    mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "attempted")
     with time_machine.travel(time.time() + 86401):
         mailbox.retry(ctx, time.time())
     assert mailbox._read(ctx, ids[1])[-1]["detail"] == "expired"
+    assert mailbox._read(ctx, ids[0])[-1]["detail"] == "expired"
 
 
 def test_scope_and_rate_limit(
@@ -337,13 +345,32 @@ def test_resume_failure_and_corrupt_retry(
     result = mailbox.send(ctx, who, ids[2], "hello", "resume")
     assert result["id"]
     assert result["status"] == "pending"
-    assert result["detail"] == "resume failed"
+    assert result["detail"] == "resume refused: resume failed"
     live[2] = replace(live[2], kind="interactive", pid=1, status="idle")
     mailbox._path(ctx, ids[1]).parent.mkdir(parents=True, exist_ok=True)
     mailbox._path(ctx, ids[1]).write_text("bad\n")
     with pytest.raises(SourceUnreadableError):
         mailbox.retry(ctx, time.time())
     assert mailbox._messages(ctx, ids[2])[-1]["status"] == "delivered"
+
+
+def test_failed_resume_retries_while_recipient_stays_stopped(ctx, fake_claude, monkeypatch):
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    live[2] = replace(live[2], kind="transcript", pid=None)
+    attempts = []
+
+    def resume(*args):
+        attempts.append(True)
+        if len(attempts) == 1:
+            msg = "resume failed"
+            raise CcError(msg)
+
+    monkeypatch.setattr(mailbox, "_resume", resume)
+    result = mailbox.send(ctx, identity.Caller(ids[0], "session", "env"), ids[2], "hello", "resume")
+    assert result["status"] == "pending"
+    mailbox.retry(ctx, time.time())
+    assert len(attempts) == 2
+    assert mailbox._messages(ctx, ids[2])[-1]["delivery_status"] == "delivered"
 
 
 def test_refusals_are_audited(
@@ -548,7 +575,7 @@ def test_interrupted_gate_recovers_stored_intent(
     monkeypatch.setattr(core, "send_message", interrupt)
     with pytest.raises(RuntimeError, match="process stopped"):
         mailbox.send(ctx, who, ids[0], "recover gate", "queue")
-    assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "stored"
+    assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "pending"
     live[0] = replace(live[0], kind="transcript", pid=None)
     mailbox.retry(ctx, time.time())
     assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "pending"
@@ -558,8 +585,8 @@ def test_interrupted_gate_recovers_stored_intent(
         core, "send_message", lambda ctx, uuid, request: delivered.append(request.text)
     )
     mailbox.retry(ctx, time.time())
-    assert len(delivered) == 1
-    assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "delivered"
+    assert not delivered
+    assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "pending"
 
 
 def test_interrupted_throttle_does_not_deliver(
@@ -745,17 +772,12 @@ def test_retry_defers_stored_for_waiting_and_budget(
     live, ids = setup_mail(ctx, fake_claude, monkeypatch)
     who = identity.Caller(None, "cli", "env")
 
-    def interrupt(*args: object, **kwargs: object) -> None:
-        msg = "interrupted"
-        raise RuntimeError(msg)
-
-    monkeypatch.setattr(core, "send_message", interrupt)
+    live[0] = replace(live[0], kind="transcript", pid=None)
     for i in range(7):
-        with pytest.raises(RuntimeError, match="interrupted"):
-            mailbox.send(ctx, who, ids[0], str(i))
+        mailbox.send(ctx, who, ids[0], str(i), "queue")
     live[0] = replace(live[0], kind="interactive", status="waiting")
     mailbox.retry(ctx, time.time())
-    assert all(m["delivery_status"] == "stored" for m in mailbox._messages(ctx, ids[0]))
+    assert all(m["delivery_status"] == "pending" for m in mailbox._messages(ctx, ids[0]))
     live[0] = replace(live[0], kind="interactive", status="idle")
     sent: list[str] = []
     monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: sent.append(request.text))
@@ -763,8 +785,8 @@ def test_retry_defers_stored_for_waiting_and_budget(
     assert len(sent) == 5
     assert [m["delivery_status"] for m in mailbox._messages(ctx, ids[0])] == [
         *(["delivered"] * 5),
-        "stored",
-        "stored",
+        "pending",
+        "pending",
     ]
     mailbox.retry(ctx, time.time())
     assert len(sent) == 7
@@ -854,3 +876,184 @@ def test_reconcile_accepts_legacy_audit_and_adds_session_to_new_status(ctx):
     events = [json.loads(line) for line in audit_path.read_text().splitlines()]
     assert len(events) == 2
     assert events[1]["session"] == uuid
+
+
+def test_unconfirmed_notice_is_observed_without_repaste(ctx, fake_claude, monkeypatch):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    typed = []
+
+    def uncertain(ctx, uuid, request):
+        typed.append(request.text)
+        msg = "could not confirm acceptance"
+        raise NotConfirmedError(msg)
+
+    monkeypatch.setattr(core, "send_message", uncertain)
+    result = mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "once")
+    assert result["status"] == "pending"
+    for _ in range(3):
+        mailbox.retry(ctx, time.time())
+    assert len(typed) == 1
+    message = mailbox._messages(ctx, ids[0])[0]
+    path = ctx.paths.projects_dir / "project" / f"{ids[0]}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"type": "user", "timestamp": mailbox._now(), "message": {"content": typed[0]}})
+        + "\n"
+    )
+    mailbox.retry(ctx, time.time())
+    assert len(typed) == 1
+    assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "delivered"
+    assert message["id"] == result["id"]
+
+
+def test_legacy_post_paste_capture_failure_is_reconciled(ctx, fake_claude, monkeypatch):
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    live[0] = replace(live[0], kind="transcript", pid=None)
+    result = mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "legacy", "queue")
+    mailbox._status(ctx, ids[0], str(result["id"]), "pending", "tmux capture failed")
+    live[0] = replace(live[0], kind="interactive", pid=1, status="idle")
+    sent = []
+    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: sent.append(request.text))
+    mailbox.retry(ctx, time.time())
+    assert not sent
+    message = mailbox._messages(ctx, ids[0])[0]
+    assert message["attempt_at"] == message["at"]
+    path = ctx.paths.projects_dir / "project" / f"{ids[0]}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "type": "user",
+                "timestamp": mailbox._now(),
+                "message": {"content": mailbox._notice(message)},
+            }
+        )
+        + "\n"
+    )
+    mailbox.retry(ctx, time.time())
+    assert not sent
+    assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "delivered"
+
+
+def test_legacy_queued_system_notice_is_delivered_after_upgrade(ctx, fake_claude, monkeypatch):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    notice: dict[str, object] = {
+        "kind": "message",
+        "id": "approval",
+        "at": mailbox._now(),
+        "from": "cc",
+        "from_name": "cc",
+        "to": ids[0],
+        "body": "approval needed",
+    }
+    with keepalive.crew_events_lock(ctx.paths):
+        mailbox._write(ctx, ids[0], notice)
+        mailbox._status(ctx, ids[0], "approval", "pending")
+    sent = []
+    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: sent.append(request.text))
+    mailbox.retry(ctx, time.time())
+    mailbox.retry(ctx, time.time())
+    assert len(sent) == 1
+    assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "delivered"
+
+
+def test_bad_attempt_timestamp_does_not_stop_other_recipients(ctx, fake_claude, monkeypatch):
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    for i in (0, 1):
+        live[i] = replace(live[i], kind="transcript", pid=None)
+        result = mailbox.send(
+            ctx, identity.Caller(None, "cli", "env"), ids[i], f"mail {i}", "queue"
+        )
+        live[i] = replace(live[i], kind="interactive", pid=1, status="idle")
+        if i == 0:
+            mailbox._write(
+                ctx,
+                ids[0],
+                {
+                    "kind": "status",
+                    "id": result["id"],
+                    "at": "bad",
+                    "status": "pending",
+                    "detail": "delivery attempt started",
+                },
+            )
+    path = ctx.paths.projects_dir / "project" / f"{ids[0]}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()
+    sent = []
+    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: sent.append(uuid))
+    with pytest.raises(SourceUnreadableError, match="attempt timestamp"):
+        mailbox.retry(ctx, time.time())
+    assert sent == [ids[1]]
+
+
+def test_transcript_confirmation_ignores_old_and_non_user_rows(ctx, fake_claude, monkeypatch):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+
+    def uncertain(*args, **kwargs):
+        msg = "could not confirm"
+        raise NotConfirmedError(msg)
+
+    monkeypatch.setattr(core, "send_message", uncertain)
+    mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "hello")
+    message = mailbox._messages(ctx, ids[0])[0]
+    notice = mailbox._notice(message)
+    path = ctx.paths.projects_dir / "project" / f"{ids[0]}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [
+        "not json",
+        json.dumps(
+            {"type": "assistant", "timestamp": mailbox._now(), "message": {"content": notice}}
+        ),
+        json.dumps(
+            {"type": "user", "timestamp": "2000-01-01T00:00:00Z", "message": {"content": notice}}
+        ),
+        json.dumps(
+            {
+                "type": "user",
+                "timestamp": mailbox._now(),
+                "message": {"content": [{"type": "tool_result", "content": notice}]},
+            }
+        ),
+    ]
+    path.write_text("\n".join(rows) + "\n")
+    mailbox.retry(ctx, time.time())
+    assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "pending"
+    with path.open("a") as stream:
+        stream.write(
+            json.dumps(
+                {
+                    "type": "user",
+                    "timestamp": mailbox._now(),
+                    "message": {"content": [{"type": "text", "text": notice}]},
+                }
+            )
+            + "\n"
+        )
+    mailbox.retry(ctx, time.time())
+    assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "delivered"
+
+
+def test_transcript_confirmation_rejects_ambiguous_recipient(ctx, fake_claude, monkeypatch):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    with pytest.raises(CcError, match="recipient is not managed"):
+        mailbox._observed(
+            ctx, "00000000-0000-4000-8000-000000000999", {"attempt_at": mailbox._now()}
+        )
+    for project in ("one", "two"):
+        path = ctx.paths.projects_dir / project / f"{ids[0]}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    with pytest.raises(CcError, match="multiple transcripts"):
+        mailbox._observed(ctx, ids[0], {"attempt_at": mailbox._now()})
+
+
+def test_delivered_status_survives_later_pending_record(ctx, fake_claude, monkeypatch):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    result = mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "hello")
+    mailbox._status(ctx, ids[0], str(result["id"]), "pending", "old retry")
+    sent = []
+    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: sent.append(request.text))
+    mailbox.retry(ctx, time.time())
+    assert not sent
+    assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "delivered"

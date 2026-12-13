@@ -529,7 +529,9 @@ TEXT may come from stdin, and `ccs crew inbox SESSION` inspects mail without mar
 
 Stopped recipients default to refusal after storage. Choose `on_stopped="resume"` to resume an
 allowed descendant, or `on_stopped="queue"` to wait for its next start. Gate refusals remain
-pending; the supervisor retries them and expires them after 24 hours. Without the supervisor,
+pending; the supervisor retries them and expires them after 24 hours. If a paste is unconfirmed,
+the supervisor checks the recipient transcript for the notice and does not paste it again.
+The message remains available in the inbox; do not send it again. Read mail is not pasted. Without the supervisor,
 pending mail is not delivered. Messages and status changes are recorded in the crew audit log.
 The sender limit defaults to 30 messages per minute; set `[crew]` and
 `max_sends_per_minute = 60` in `config.toml` to change it to 60. The value must be positive.
@@ -574,7 +576,7 @@ copies of `session.*`.
 | `crew_wait` | Wait for session, team or room activity; optional `since` is an ISO time or event cursor. | Lineage scoped; timeout is reported. |
 | `crew_events` | Read crew events with a cursor. | Lineage scoped. |
 | `crew_stop`, `crew_resume`, `crew_detach` | Stop, resume, or detach a descendant from its parent. | Scoped to descendants; the owner can act on managed sessions. |
-| `crew_send` | Store and deliver crew mail to a session, parent, or team. | Lineage scoped; stopped recipients require a choice. |
+| `crew_send` | Store and deliver crew mail to a session, parent, or team. | Lineage scoped; unconfirmed notices remain in the inbox without another paste. |
 | `crew_room_join`, `crew_room_leave` | Join or leave an open room. | Session caller only. |
 | `crew_rooms`, `crew_room_members` | List rooms or their members. | Rooms are open. |
 | `crew_inbox` | Read and mark the caller’s mail read. | Session caller only; messages are untrusted. |

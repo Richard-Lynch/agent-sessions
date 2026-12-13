@@ -333,10 +333,9 @@ def test_screen_boundary_changes_raise_new_escalation(ctx, fake_claude, monkeypa
 
 def test_supervisor_malformed_audit_still_retries_mail(ctx, fake_claude, monkeypatch):
     live, ids = setup_mail(ctx, fake_claude, monkeypatch)
-    live[0] = replace(live[0], kind="interactive", status="idle")
+    live[0] = replace(live[0], kind="transcript", pid=None)
     mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "hello", "queue")
-    # Make the existing message pending again to exercise the retry pass.
-    mailbox._status(ctx, ids[0], str(mailbox._messages(ctx, ids[0])[0]["id"]), "pending")
+    live[0] = replace(live[0], kind="interactive", pid=1, status="idle")
     path = ctx.paths.state_dir / "crew" / "events.jsonl"
     path.write_text('{"kind":"escalation","id":[]}\n')
     with pytest.raises(core.SourceUnreadableError):

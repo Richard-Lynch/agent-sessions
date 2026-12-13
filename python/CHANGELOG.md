@@ -6,6 +6,13 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.31.0] - 2026-12-13
+
+### Fixed
+
+- Crew mail never repeats an uncertain paste. The supervisor checks the recipient transcript
+  for the notice and leaves unconfirmed messages in the inbox; read mail is not pasted.
+
 ## [0.30.0] - 2026-12-13
 
 ### Fixed

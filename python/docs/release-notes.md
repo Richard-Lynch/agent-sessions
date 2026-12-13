@@ -3,6 +3,11 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.31.0 (2026-12-13)
+
+**Crew mail delivery.** Unconfirmed notices are checked against the recipient transcript and
+are not pasted again. The full message remains available in the inbox.
+
 ## 0.30.0 (2026-12-13)
 
 **Crew waits.** A fast reply or message received after a spawn or send now satisfies a subsequent wait. Use `since` to choose an ISO time or event cursor.
