@@ -266,7 +266,7 @@ def test_stop_force_pauses_then_the_tick_leaves_it_stopped(
     stopped = core.stop_session(ctx, "demo", force=True)
     assert stopped.id == ID
     assert keepalive.is_paused(ctx.paths, "k1")
-    assert fake_claude.argvs()[-1] == ["stop", ID]
+    assert ["stop", ID] in fake_claude.argvs()
     fake_claude.agents([])
     fake_claude.agents(
         [bg_record("demo", state="stopped", pid=None, status=None)], include_all=True
@@ -284,8 +284,7 @@ def test_a_dead_entry_is_resumed_with_backoff(
     keepalive.bind(ctx.paths, "k1", core.parse_agents(json.dumps([bg_record("demo")]))[0])
     dead = bg_record("demo", state="done", pid=None, status=None, cwd=str(tmp_path))
     fake_claude.agents([])
-    fake_claude.agents([dead], include_all=True, call=1)
-    fake_claude.agents([dead], include_all=True, call=2)
+    fake_claude.agents([dead], include_all=True, before_start=True)
     fake_claude.agents([bg_record("demo", cwd=str(tmp_path))], include_all=True)
     fake_claude.set("bg", stdout=f"backgrounded · {ID} · demo (idle)\n", debug_lines=CONNECTED)
     fake_claude.logs(ID, "")
@@ -312,7 +311,7 @@ def test_an_unbound_entry_with_no_live_namesake_starts_fresh(
         f'[[keepalive]]\nkey = "k1"\nname = "demo"\ndir = "{tmp_path}"\npermission = "plan"\n',
     )
     fake_claude.agents([])
-    fake_claude.agents([], include_all=True, call=1)
+    fake_claude.agents([], include_all=True, before_start=True)
     fake_claude.agents([bg_record("demo", cwd=str(tmp_path))], include_all=True)
     fake_claude.set("bg", stdout=f"backgrounded · {ID} · demo (idle)\n", debug_lines=CONNECTED)
     fake_claude.logs(ID, "")
@@ -365,8 +364,8 @@ def test_two_failed_respawns_restart_per_the_entry_mode(
     live = bg_record("demo", cwd=str(tmp_path))
     stopped = bg_record("demo", state="stopped", pid=None, status=None, cwd=str(tmp_path))
     fake_claude.agents([live])
-    fake_claude.agents([live], include_all=True, call=1)  # the tick's own read
-    fake_claude.agents([stopped], include_all=True, call=2)  # after the stop, resume reads it
+    fake_claude.agents([live], include_all=True, before_start=True)  # the tick's own read
+    del stopped  # after the stop the fake lists it stopped, until `--bg` brings it back
     fake_claude.agents([live], include_all=True)  # woken again
     fake_claude.set("bg", stdout=f"backgrounded · {ID} · demo (idle)\n", debug_lines=CONNECTED)
     fake_claude.logs(ID, "")
@@ -495,7 +494,7 @@ def test_concurrent_resumes_make_one_session(
     ctx = core.Context.load(home, tmux_dir=fake_claude.tools.tmux_dir)
     stopped = bg_record("t1", state="stopped", pid=None, status=None, cwd=str(tmp_path))
     fake_claude.agents([])
-    fake_claude.agents([stopped], include_all=True, call=1)
+    fake_claude.agents([stopped], include_all=True, before_start=True)
     fake_claude.agents([bg_record("t1", cwd=str(tmp_path))], include_all=True)
     fake_claude.set("bg", stdout=f"backgrounded · {ID} · t1 (idle)\n", debug_lines=CONNECTED)
     fake_claude.logs(ID, "")
@@ -517,7 +516,7 @@ COPY_ID = "0c0c0c0c"
 COPY_SID = "00000000-0000-4000-8000-00000000000c"
 
 
-def test_a_resume_that_comes_back_as_a_copy_is_bound_not_leaked(
+def test_a_resume_that_comes_back_as_a_copy_is_stopped_not_bound(
     home: Path, fake_claude: FakeClaude, tmp_path: Path
 ) -> None:
     ctx = configured(home, fake_claude, K1)
@@ -531,19 +530,18 @@ def test_a_resume_that_comes_back_as_a_copy_is_bound_not_leaked(
         startedAt=int(datetime.now(tz=UTC).timestamp() * 1000) + 1000,
     )
     fake_claude.agents([])
-    fake_claude.agents([dead], include_all=True, call=1)
-    fake_claude.agents([dead], include_all=True, call=2)
+    fake_claude.agents([dead], include_all=True, before_start=True)
     fake_claude.agents([dead, copy], include_all=True)
     fake_claude.set("bg", stdout="", debug_lines=CONNECTED)  # no `backgrounded · <id>` line
     fake_claude.logs(COPY_ID, "")
     debug_log(ctx, ID, heartbeat_age=10)
     action, reason = supervisor(ctx).tick()["k1"]
+    # Never a second writer (issue #13 §4): the copy is found, stopped by its own id, and not
+    # bound; the binding stays on the conversation, which the next resume brings back.
     assert action == "resume"
-    assert reason.startswith(f"not running -> resumed {COPY_ID}")
-    assert keepalive.read_bindings(ctx.paths)["k1"].id == COPY_ID
-    copy_log = ctx.paths.debug_log(COPY_ID)
-    assert copy_log.is_symlink()
-    assert copy_log.resolve() == ctx.paths.debug_log(ID)
+    assert "claude started a COPY of demo" in reason
+    assert ["stop", COPY_ID] in fake_claude.argvs()
+    assert keepalive.read_bindings(ctx.paths)["k1"].id == ID
 
 
 def test_an_unbound_copy_of_a_keepalive_session_is_stopped(

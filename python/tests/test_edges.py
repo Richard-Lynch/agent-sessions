@@ -207,7 +207,9 @@ def test_mcp_heal_success_shape(monkeypatch: pytest.MonkeyPatch, fake_claude: Fa
     monkeypatch.setattr(core, "heal_session", lambda *a, **k: healed)
     assert call("heal_session", session="demo") == {
         "id": ID,
+        "session_id": "00000000-0000-4000-8000-00000000000a",
         "name": "demo",
+        "backend": "bg",
         "step": "respawn",
         "healed": True,
         "evidence": "heartbeat at 1",

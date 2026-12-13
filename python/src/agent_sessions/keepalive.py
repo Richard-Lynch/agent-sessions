@@ -6,9 +6,10 @@ binding, never its name, so a rename cannot break supervision and MCP cannot ren
 session. Supervision of an entry is paused by a flag file (`paused/<key>`), written BEFORE a
 `stop --force` so the supervisor cannot resume what is being stopped.
 
-Locks: one supervisor (`supervise.lock`), one lifecycle lock per session (`locks/<id>.lock`, held
-by every stop, restart, respawn, resume, heal and adopt, from the CLI, MCP or the supervisor), and
-one creation lock so two resumes cannot start the same conversation twice.
+Locks: one supervisor (`supervise.lock`); one lifecycle lock per conversation (`locks/<uuid>.lock`,
+held by every stop, start, restart, respawn, resume, heal, adopt and send, from the CLI, MCP or the
+supervisor); one creation lock, held while a new session's name is picked; and `sessions.lock` for
+`sessions.json`. They are taken in that order (creation, then uuid, then sessions), never another.
 """
 
 import fcntl
@@ -183,7 +184,7 @@ def _flock(path: Path, *, wait: float, what: str) -> Generator[None]:
 
 @contextmanager
 def session_lock(paths: Paths, session_id: str, *, wait: float = LOCK_WAIT) -> Generator[None]:
-    """The lifecycle lock of one session: stop, restart, respawn, resume, heal, adopt."""
+    """The lifecycle lock of one conversation, by its uuid (issue #13 §4). Not re-entrant."""
     name = session_id or "unknown"
     with _flock(paths.state_dir / "locks" / f"{name}.lock", wait=wait, what=f"session {name}"):
         yield
@@ -191,8 +192,15 @@ def session_lock(paths: Paths, session_id: str, *, wait: float = LOCK_WAIT) -> G
 
 @contextmanager
 def creation_lock(paths: Paths, *, wait: float = LOCK_WAIT) -> Generator[None]:
-    """Serialises starting a session by name or uuid, so two resumes make one session."""
+    """Held while a new session's name is picked and it starts, so two get different names."""
     with _flock(paths.state_dir / "locks" / "create.lock", wait=wait, what="session creation"):
+        yield
+
+
+@contextmanager
+def sessions_lock(paths: Paths, *, wait: float = LOCK_WAIT) -> Generator[None]:
+    """`sessions.json`'s writer lock: the innermost lock, never held while waiting for another."""
+    with _flock(paths.state_dir / "sessions.lock", wait=wait, what="sessions.json"):
         yield
 
 

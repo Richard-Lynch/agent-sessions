@@ -134,13 +134,17 @@ class FakeClaude:
         *,
         include_all: bool = False,
         call: int | None = None,
+        before_start: bool = False,
     ) -> None:
         """What `agents --json` (or `--all`) prints: records, or raw text.
 
-        With `call=n` only the n-th call answers this way (the state after a `--bg --resume`).
+        With `call=n` only the n-th call answers this way. With `before_start` every call answers
+        this way until the first `--bg` (the state a resume starts from); then the plain one does.
         """
         base = "agents_all" if include_all else "agents"
         name = f"{base}.{call}.json" if call else f"{base}.json"
+        if before_start:
+            name = f"{base}.before.json"
         text = records if isinstance(records, str) else json.dumps(records)
         (self.root / name).write_text(text, encoding="utf-8")
 

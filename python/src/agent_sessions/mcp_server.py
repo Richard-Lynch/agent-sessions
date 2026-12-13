@@ -4,8 +4,8 @@ Spec §4.2 lists which operations agents get and §5 the guards. Interactive-onl
 the picker, `cc claude`, tabs) and the CLI-only overrides (`--force`, `--wait-idle`, `--fork`,
 `rename`, `restart`, `keep`, `adopt`) are not here on purpose:
 
-- `stop_session` acts only on sessions cc started (`~/.local/state/cc/started.json`) and never on
-  a keepalive session, so the launcher cannot kill itself. There is no `confirm` argument: a flag
+- `stop_session` acts only on sessions cc manages (`~/.local/state/cc/sessions.json`) and never
+  on a keepalive session, so the launcher cannot kill itself. There is no `confirm` argument: a flag
   the agent sets itself guards nothing (Fable 21).
 - `send_message` goes through the send gate with no override: never a keepalive session, never one
   with a terminal attached, never a non-empty prompt.
@@ -26,6 +26,7 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
 from agent_sessions import __version__, account_ops, core, keepalive
+from agent_sessions.claude.state import Session
 from agent_sessions.errors import CcError
 
 server: FastMCP = FastMCP("agent-sessions")
@@ -44,12 +45,26 @@ def _guarded[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
     return run
 
 
+def _identity(session: Session, *, multi: bool) -> dict[str, object]:
+    """What every result says about the session it acted on (issue #13 §5)."""
+    data: dict[str, object] = {
+        "id": session.id or None,
+        "session_id": session.session_id,
+        "name": session.name,
+        "backend": "bg" if session.background else "ext",
+    }
+    if multi:
+        data["account"] = session.account
+    return data
+
+
 def _started(result: core.NewResult) -> dict[str, object]:
     data: dict[str, object] = {
         "id": result.session.id,
         "session_id": result.session.session_id,
         "name": result.session.name,
         "cwd": str(result.work_dir),
+        "backend": "bg",
         "outcome": result.outcome,
         "phone_link": result.link,
         "notes": list(result.notes),
@@ -180,8 +195,8 @@ def stop_session(session: str) -> dict[str, object]:
         who = target.name or target.id
         msg = f"{who} was not started by cc; MCP only stops sessions cc started"
         raise ToolError(msg)
-    stopped = core.stop_session(ctx, target.id)
-    return {"id": stopped.id, "name": stopped.name, "stopped": True}
+    stopped = core.stop_session(ctx, target.session_id or target.id)
+    return {**_identity(stopped, multi=ctx.multi), "stopped": True}
 
 
 @server.tool
@@ -200,10 +215,10 @@ def send_message(session: str, text: str) -> dict[str, object]:
     confirmed before returning. Never a keepalive session, never one with a terminal attached, no
     waiting: those overrides are CLI-only.
     """
-    result = core.send_message(core.Context.load(), session, core.SendRequest(text=text))
+    ctx = core.Context.load()
+    result = core.send_message(ctx, session, core.SendRequest(text=text))
     return {
-        "id": result.session.id,
-        "name": result.session.name,
+        **_identity(result.session, multi=ctx.multi),
         "confirmed_by": result.confirmed_by,
         "view_after": result.after.as_dict(),
     }
@@ -217,10 +232,10 @@ def heal_session(session: str) -> dict[str, object]:
     Respawn when idle and unattached, else type `/remote-control` through the send gate. Healed
     only on a fresh heartbeat; otherwise the error says `cannot verify`.
     """
-    result = core.heal_session(core.Context.load(), session)
+    ctx = core.Context.load()
+    result = core.heal_session(ctx, session)
     return {
-        "id": result.session.id,
-        "name": result.session.name,
+        **_identity(result.session, multi=ctx.multi),
         "step": result.step,
         "healed": result.healed,
         "evidence": result.evidence,

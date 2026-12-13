@@ -274,7 +274,7 @@ class Supervisor:
         since = (session.started_at_ms or 0) / 1000
         for name in follow_rotation(self.ctx.paths.log_dir):
             self.log(f"{entry.key}: re-linked {name} after claude rotated it")
-        log_path = self.ctx.paths.debug_log(session.id)
+        log_path = core.debug_log_of(self.ctx.paths, session)
         if not log_path.exists() and entry.debug_file:
             log_path = Path(entry.debug_file).expanduser()
         bridge = read_bridge(log_path, since)
@@ -294,13 +294,16 @@ class Supervisor:
             mem.restarts += 1
             mem.next_restart_at = now + backoff(mem.restarts)
             binding = keepalive.read_bindings(self.ctx.paths).get(entry.key)
-            with keepalive.session_lock(self.ctx.paths, binding.id if binding else entry.key):
+            # The conversation's lock (issue #13 §4); an unbound entry has none yet: its key's.
+            with keepalive.session_lock(
+                self.ctx.paths, binding.session_id if binding else entry.key
+            ):
                 if keepalive.is_paused(self.ctx.paths, entry.key):
                     return PAUSED_MEANWHILE
                 return self._resume(entry, session, now)
         if session is None:
             return "no session to act on"
-        with keepalive.session_lock(self.ctx.paths, session.id):
+        with keepalive.session_lock(self.ctx.paths, session.session_id or session.id):
             if keepalive.is_paused(self.ctx.paths, entry.key):
                 return PAUSED_MEANWHILE
             if action in {RESPAWN, TYPE_RC}:
@@ -320,7 +323,8 @@ class Supervisor:
         # The replacement's account is checked BEFORE the stop: a refusal leaves it running.
         where = expand(entry.dir, self.ctx.paths.home) if entry.restart == "fresh" else None
         core.check_session_account(self.ctx, session, where)
-        self.ctx.claude_for(session.account).stop(session.id)
+        account = self.ctx.account(session.account)
+        core.stop_held(self.ctx, session.session_id, account, self.pacing)
         if entry.restart == "fresh":
             return self._fresh(entry, session)
         return self._resume(entry, session, now)
@@ -335,8 +339,8 @@ class Supervisor:
     def _type_rc(self, mem: Memory, session: Session, now: float) -> str:
         mem.healed_at = now
         request = core.SendRequest(text="/remote-control", force=True)
-        try:
-            core.send_message(self.ctx, session.id, request, self.pacing)
+        try:  # the caller holds the session's lock
+            core.send_message_held(self.ctx, session, request, self.pacing)
         except CcError as error:
             return f"could not type /remote-control: {error}"
         return "typed /remote-control"
@@ -347,15 +351,13 @@ class Supervisor:
         if binding is None:
             return self._fresh(entry, session)
         try:
-            mine = self.account_of(entry)
-            result = (
-                core.resume_session(
-                    self.ctx, binding.session_id, detach=True, pacing=self.pacing, account=mine
-                )
-                if mine
-                else core.resume_session(
-                    self.ctx, binding.session_id, detach=True, pacing=self.pacing
-                )
+            # Always bg (issue #13 §6), under the lock `act` holds, on the entry's account.
+            result = core.resume_held(
+                self.ctx,
+                binding.session_id,
+                detach=True,
+                pacing=self.pacing,
+                account=self.account_of(entry) or None,
             )
         except CcError as error:
             return f"resume of {binding.session_id} failed: {error}"
@@ -375,7 +377,7 @@ class Supervisor:
             account=self.account_of(entry) or None,  # never the override, never a .cc.toml
         )
         try:
-            result = core.new_session(self.ctx, request, self.pacing)
+            result = core.new_session_held(self.ctx, request, self.pacing)
         except CcError as error:
             return f"fresh start failed: {error}"
         mem = self.memory(entry.key)

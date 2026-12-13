@@ -36,8 +36,37 @@ RESERVED_FLAGS: frozenset[str] = frozenset(
         "--effort",
         "--worktree",
         "-w",
+        "--tmux",  # claude's own worktree-in-tmux flag: cc decides where a session runs
     }
 )
+# Flags that say which conversation a launch is, or how this one launch runs, rather than how the
+# session behaves: never part of a session's saved launch options (issue #13 §1 `argv`).
+IDENTITY_FLAGS: frozenset[str] = frozenset(
+    {"--bg", "--background", "--fork-session", "--remote-control"}
+)
+IDENTITY_VALUE_FLAGS: frozenset[str] = frozenset(
+    {"--resume", "-r", "--session-id", "--name", "-n", "--debug-file", "--worktree", "-w"}
+)
+
+
+def launch_options(flags: tuple[str, ...]) -> tuple[str, ...]:
+    """`flags` (a job's `respawnFlags`, say) without the identity and lifecycle flags.
+
+    What remains is how the session behaves (permission mode, model, `-- ARGS`…), which every
+    launch of the conversation passes again. A `--flag=value` form is dropped whole.
+    """
+    kept: list[str] = []
+    skip = False
+    for flag in flags:
+        if skip:
+            skip = False
+            continue
+        name = flag.split("=", 1)[0]
+        if name in IDENTITY_FLAGS or name in IDENTITY_VALUE_FLAGS:
+            skip = name in IDENTITY_VALUE_FLAGS and "=" not in flag
+            continue
+        kept.append(flag)
+    return tuple(kept)
 
 
 def check_passthrough(args: tuple[str, ...]) -> None:
@@ -75,6 +104,24 @@ class NewArgv:
     worktree: str = ""
     prompt: str = ""
     extra: tuple[str, ...] = ()
+    # Launch options already resolved (a session's saved ones, for `restart --fresh`): passed as
+    # they are, after `extra`, never checked against RESERVED_FLAGS (cc wrote them itself).
+    saved: tuple[str, ...] = ()
+
+    def options(self) -> tuple[str, ...]:
+        """The launch options a session keeps: `build()` without identity, worktree or prompt."""
+        check_passthrough(self.extra)
+        args: list[str] = list(permission_args(self.permission))
+        for flag, value in (
+            ("--model", self.model),
+            ("--agent", self.agent),
+            ("--effort", self.effort),
+        ):
+            if value:
+                args.extend((flag, value))
+        args.extend(self.extra)
+        args.extend(self.saved)
+        return tuple(args)
 
     def build(self) -> tuple[str, ...]:
         """The arguments after `claude --bg` (`Claude.start_background` adds `--bg`)."""
@@ -97,6 +144,7 @@ class NewArgv:
             if value:
                 args.extend((flag, value))
         args.extend(self.extra)
+        args.extend(self.saved)
         if self.prompt:
             args.extend(("--", self.prompt))
         return tuple(args)

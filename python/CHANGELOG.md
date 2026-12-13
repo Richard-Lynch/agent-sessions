@@ -6,6 +6,49 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.10.0] - 2026-12-13
+
+Foundations for a tmux backend (#13, PR 1 of 4). The default and every session stay on bg.
+
+### Added
+
+- `~/.local/state/cc/sessions.json`: one record per conversation uuid cc manages (backend, folder,
+  name, full launch options, `since`, and `account`/`chosen_by` with `[accounts]`, written once).
+  It replaces `started.json`, which is folded in on first use (entries for one uuid naming two
+  accounts become a `conflict` record every lifecycle command refuses) and then only read. An
+  unreadable file is reported, never read as "no sessions", and refuses every lifecycle command.
+- `core.observe(uuid)`: where a conversation runs (bg, outside cc, stopped, or cannot tell), read
+  fresh from its account's `claude agents --json --all` and `ps`, never from a file.
+- A BACKEND column in `ccs list` (`bg`, `ext`; for a stopped managed session, where `resume`
+  starts it). `ccs list --json` adds `backend`, `managed` and `bg_id`; MCP results add
+  `session_id` and `backend` (and `account` with `[accounts]`).
+- `ccs doctor` reports sessions.json: readable, conflict records, records with no job or
+  transcript left, accounts no longer configured (replacing the `started.json` line), and a
+  keepalive record that would not resume on bg.
+
+### Changed
+
+- `stop` (CLI, MCP, the picker, `restart --fresh`, the supervisor) waits until the process is
+  gone from `ps` and claude lists no pid for it, and fails closed ("cannot verify", exit 3) when
+  it cannot tell. `adopt`'s SIGKILL is followed by the same wait.
+- Every start (`new`, `resume`, `adopt`, `restart --fresh`, the supervisor) first checks that the
+  conversation is not running anywhere and refuses when it cannot tell. A resume of a
+  conversation with a background job is always bare (`--resume <uuid>`).
+- A resume that comes back as a **copy** under a new id is stopped by its own id and reported with
+  both ids; nothing is recorded or bound for it (0.7.1 bound it instead). The supervisor's next
+  resume brings the original back.
+- One lifecycle lock per conversation uuid (`locks/<uuid>.lock`), held by `new`, `resume`, `stop`,
+  `restart`, `adopt`, `send`, `rename`, `heal` and the supervisor, from the check that it is not
+  running until its record is written. The creation lock is held only while `new` picks a name
+  (and a fork's or a transcript's); never inside a uuid lock.
+- `adopt` takes only sessions cc does not manage.
+- `restart --fresh` passes the session's full launch options (its record's, else the job's saved
+  flags minus identity flags), not only permission, model, agent and effort.
+- The debug file is `<uuid>.debug.log`; a job started before 0.10 keeps its `<id>.debug.log`.
+- `ccs list` and resolution show one row per conversation: an ended job and a live process of
+  the same conversation are one row, the live one, and the job's short id still names it.
+- Claude's `--tmux` is refused in `-- ARGS` like the other flags cc sets itself.
+
 ## [0.9.0] - 2026-12-13
 
 ### Added

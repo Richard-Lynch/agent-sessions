@@ -244,7 +244,7 @@ def test_stop(fake_claude: FakeClaude) -> None:
     result = runner.invoke(app, ["stop", "demo"])
     assert result.exit_code == 0, result.output
     assert result.output == f"stopped demo ({ID})\n"
-    assert fake_claude.argvs()[-1] == ["stop", ID]
+    assert ["stop", ID] in fake_claude.argvs()
 
 
 def test_list_plain_and_json(fake_claude: FakeClaude, home: Path) -> None:
@@ -255,6 +255,7 @@ def test_list_plain_and_json(fake_claude: FakeClaude, home: Path) -> None:
         "NAME",
         "STATE",
         "RC",
+        "BACKEND",
         "WHERE",
         "REPO",
         "AGE",
@@ -418,7 +419,7 @@ def test_resume_bare_then_attach(
     monkeypatch.setenv("CCS_FAKE_RESUME_DEBUG_FILE", str(debug_log))
     live = {**fixture_json("agents_live.json")[0], "name": "t1", "cwd": str(tmp_path)}
     fake_claude.agents([])
-    fake_claude.agents([stopped_record(tmp_path)], include_all=True, call=1)
+    fake_claude.agents([stopped_record(tmp_path)], include_all=True, before_start=True)
     fake_claude.agents([live], include_all=True)
     fake_claude.set("bg", stdout=bg_line(), debug_lines=CONNECTED)
     fake_claude.logs(ID, (FIXTURES / "logs_with_link.txt").read_text())
@@ -434,7 +435,7 @@ def test_resume_fork_detached(fake_claude: FakeClaude, tmp_path: Path, fast_resu
     del fast_resume
     live = {**fixture_json("agents_live.json")[0], "name": "copy", "cwd": str(tmp_path)}
     fake_claude.agents([])
-    fake_claude.agents([stopped_record(tmp_path)], include_all=True, call=1)
+    fake_claude.agents([stopped_record(tmp_path)], include_all=True, before_start=True)
     fake_claude.agents([live], include_all=True)
     fake_claude.set("bg", stdout=bg_line().replace("t1", "copy"), debug_lines=CONNECTED)
     fake_claude.logs(ID, "")
@@ -463,7 +464,7 @@ def test_resume_trust_approves_the_folder(
     del fast_resume
     live = {**fixture_json("agents_live.json")[0], "name": "t1", "cwd": str(tmp_path)}
     fake_claude.agents([])
-    fake_claude.agents([stopped_record(tmp_path)], include_all=True, call=1)
+    fake_claude.agents([stopped_record(tmp_path)], include_all=True, before_start=True)
     fake_claude.agents([live], include_all=True)
     fake_claude.set("bg", stdout=bg_line(), debug_lines=CONNECTED)
     fake_claude.logs(ID, "")
@@ -496,19 +497,17 @@ def test_adopt_asks_then_stops_and_resumes(
     fake_claude.tools.ps_table(
         f"    1     0 /sbin/launchd\n  600     1 someprog\n {pid}   600 claude\n"
     )
-    fake_claude.agents(
-        [
-            {
-                "kind": "interactive",
-                "sessionId": "00000000-0000-4000-8000-000000000201",
-                "name": "ext",
-                "cwd": str(tmp_path),
-                "pid": pid,
-                "status": "idle",
-                "startedAt": 1,
-            }
-        ]
-    )
+    external: dict[str, object] = {
+        "kind": "interactive",
+        "sessionId": "00000000-0000-4000-8000-000000000201",
+        "name": "ext",
+        "cwd": str(tmp_path),
+        "pid": pid,
+        "status": "idle",
+        "startedAt": 1,
+    }
+    fake_claude.agents([external])
+    fake_claude.agents([external], include_all=True, before_start=True)
     rec = {
         **fixture_json("agents_live.json")[0],
         "name": "ext",
@@ -519,7 +518,13 @@ def test_adopt_asks_then_stops_and_resumes(
     fake_claude.set("bg", stdout=bg_line().replace("t1", "ext"), debug_lines=CONNECTED)
     fake_claude.logs(ID, "")
     signalled: list[tuple[int, int]] = []
-    monkeypatch.setattr(core.os, "kill", lambda p, sig: signalled.append((p, sig)))
+
+    def kill(target: int, sig: int) -> None:
+        signalled.append((target, sig))
+        if sig == core.signal.SIGTERM:  # the fake process exits: `ps` stops listing it
+            fake_claude.tools.gone(target)
+
+    monkeypatch.setattr(core.os, "kill", kill)
     declined = runner.invoke(app, ["adopt", "-d", "ext"], input="n\n")
     assert declined.exit_code == 1
     assert "it will be STOPPED" in declined.output
@@ -609,8 +614,7 @@ def test_picker_resumes_a_stopped_pick(
     live = {**fixture_json("agents_live.json")[0], "name": "t1", "cwd": str(tmp_path)}
     fake_claude.agents([])
     # The listing (call 1) and the resume's own read (call 2) see it stopped; then it is live.
-    fake_claude.agents([stopped_record(tmp_path)], include_all=True, call=1)
-    fake_claude.agents([stopped_record(tmp_path)], include_all=True, call=2)
+    fake_claude.agents([stopped_record(tmp_path)], include_all=True, before_start=True)
     fake_claude.agents([live], include_all=True)
     fake_claude.set("bg", stdout=bg_line(), debug_lines=CONNECTED)
     fake_claude.logs(ID, "")

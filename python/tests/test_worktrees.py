@@ -341,7 +341,7 @@ def test_picker_card_shows_the_worktree_and_the_row_the_repo() -> None:
     )[0]
     row = core.Row(session=session, rc="ok", where="background")
     table = core.format_plain(core.Listing(rows=(row,)), now=0).splitlines()
-    assert table[1].split()[4] == "agent-sessions"
+    assert table[1].split()[5] == "agent-sessions"
     assert f"worktree {cwd}" in picker.card(row)
 
 

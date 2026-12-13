@@ -395,7 +395,12 @@ def test_no_selection_does_nothing_and_an_unknown_verb_is_refused(
 def test_lines_reload_the_same_scope_and_alt_a_shows_stopped_ones(
     fake_claude: FakeClaude, tmp_path: Path
 ) -> None:
-    stopped = {**fixture_json("agents_live.json")[0], "id": "0f0f0f0f", "name": "old"}
+    stopped = {
+        **fixture_json("agents_live.json")[0],
+        "id": "0f0f0f0f",
+        "sessionId": "00000000-0000-4000-8000-00000000000f",
+        "name": "old",
+    }
     stopped.update(pid=None, status=None, state="stopped", startedAt=None)
     fake_claude.agents(fixture_json("agents_live.json"))
     fake_claude.agents([*fixture_json("agents_live.json"), stopped], include_all=True)

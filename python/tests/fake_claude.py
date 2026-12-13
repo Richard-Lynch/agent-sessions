@@ -125,10 +125,75 @@ def _agents(root: Path, data_root: Path, argv: list[str]) -> None:
     # The n-th call answers from `<base>.<n>.json` when a test staged one (state changes
     # between reads, as after `--bg --resume`), else from `<base>.json`.
     data = data_root / f"{base}.{n}.json"
+    # `<base>.before.json` answers every call until the first `--bg` (the state a resume or an
+    # adopt starts from), however many reads cc makes first.
+    before = data_root / f"{base}.before.json"
+    if not data.exists() and before.exists() and not (root / "bg.started").exists():
+        data = before
     if not data.exists():
         data = data_root / f"{base}.json"
+    if not data.exists():  # `--all` lists the live sessions too: none staged, the live ones
+        data = data_root / "agents.json"
     text = data.read_text(encoding="utf-8") if data.exists() else "[]"
-    _answer(_spec(root, "agents_cmd"), text)
+    _answer(_spec(root, "agents_cmd"), _after_stops(root, text))
+
+
+def _after_stops(root: Path, text: str) -> str:
+    """The listing with every session `stop` stopped since the last start: no pid, stopped."""
+    stopped = root / "stopped.json"
+    if not stopped.exists():
+        return text
+    ids = set(json.loads(stopped.read_text(encoding="utf-8")))
+    try:
+        records = json.loads(text)
+    except ValueError:
+        return text
+    if not isinstance(records, list):
+        return text
+    for record in records:
+        if isinstance(record, dict) and record.get("id") in ids:
+            record.pop("pid", None)
+            record.pop("status", None)
+            record["state"] = "stopped"
+    return json.dumps(records)
+
+
+def _stop(root: Path, data_root: Path, job_id: str) -> None:
+    """`stop <id>` as claude does it: the process exits, and the listing shows it stopped.
+
+    The pid becomes gone for the fake `ps`; the next `--bg` or `respawn` undoes it all.
+    """
+    spec = _spec(root, "stop")
+    if spec.get("rc", 0) == 0:
+        stopped = root / "stopped.json"
+        ids = json.loads(stopped.read_text(encoding="utf-8")) if stopped.exists() else []
+        stopped.write_text(json.dumps([*ids, job_id]), encoding="utf-8")
+        tools = Path(os.environ["CCS_FAKE_TOOLS_DIR"])  # ruff: ignore[banned-api] the fake's seam
+        gone = root / "fake_gone.json"
+        pids = json.loads(gone.read_text(encoding="utf-8")) if gone.exists() else []
+        for data in sorted(data_root.glob("agents*.json")):
+            try:
+                records = json.loads(data.read_text(encoding="utf-8"))
+            except ValueError:
+                continue
+            for record in records if isinstance(records, list) else []:
+                pid = record.get("pid") if isinstance(record, dict) else None
+                if record.get("id") == job_id and isinstance(pid, int):
+                    (tools / f"gone-{pid}").touch()
+                    pids.append(pid)
+        gone.write_text(json.dumps(pids), encoding="utf-8")
+    _answer(spec, f"stopped {job_id}\n")
+
+
+def _revive(root: Path) -> None:
+    """A start or a respawn: what `stop` made gone runs again (the tests reuse pids)."""
+    (root / "stopped.json").unlink(missing_ok=True)
+    gone = root / "fake_gone.json"
+    if gone.exists():
+        tools = Path(os.environ["CCS_FAKE_TOOLS_DIR"])  # ruff: ignore[banned-api] the fake's seam
+        for pid in json.loads(gone.read_text(encoding="utf-8")):
+            (tools / f"gone-{pid}").unlink(missing_ok=True)
+        gone.unlink()
 
 
 def _auth_status(root: Path, config_dir: str | None) -> None:
@@ -149,6 +214,8 @@ def main(argv: list[str]) -> None:
     per_account = root / "accounts" / Path(config_dir).name if config_dir else root
     data_root = per_account if per_account.is_dir() else root
     if argv[:1] == ["--bg"]:
+        _revive(root)
+        (root / "bg.started").touch()
         spec = _spec(root, "bg")
         lines = spec.get("debug_lines")
         # A bare `--resume` passes no --debug-file: claude writes to the path it saved, which the
@@ -172,10 +239,11 @@ def main(argv: list[str]) -> None:
     if argv[:1] == ["attach"] and len(argv) > 1:
         _attach(root, argv[1])
     if argv[:1] == ["stop"] and len(argv) > 1:
-        _answer(_spec(root, "stop"), f"stopped {argv[1]}\n")
+        _stop(root, data_root, argv[1])
     if argv[:2] == ["mcp", "add"]:
         _answer(_spec(root, "mcp_add"), f"Added stdio MCP server {argv[5]} to user config\n")
     if argv[:1] == ["respawn"] and len(argv) > 1:
+        _revive(root)
         _answer(_spec(root, "respawn"), f"respawned {argv[1]}\n")
     _answer(_spec(root, "other"), f"fake claude: {' '.join(argv)}\n")
 
