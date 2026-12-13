@@ -17,6 +17,7 @@ the root when a test created that folder, and `auth status --json` prints `auth/
 
 import json
 import os
+import signal
 import sys
 import time
 from datetime import UTC, datetime
@@ -135,7 +136,80 @@ def _agents(root: Path, data_root: Path, argv: list[str]) -> None:
     if not data.exists():  # `--all` lists the live sessions too: none staged, the live ones
         data = data_root / "agents.json"
     text = data.read_text(encoding="utf-8") if data.exists() else "[]"
-    _answer(_spec(root, "agents_cmd"), _after_stops(root, text))
+    _answer(_spec(root, "agents_cmd"), _with_interactive(data_root, _after_stops(root, text)))
+
+
+def _running(pid: int) -> bool:
+    stat = Path(f"/proc/{pid}/stat")
+    if stat.exists():
+        return ") Z " not in stat.read_text()
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _with_interactive(data_root: Path, text: str) -> str:
+    """The listing plus every interactive fake claude (a tmux pane's) still running."""
+    folder = data_root / "interactive"
+    if not folder.is_dir():
+        return text
+    try:
+        records = json.loads(text)
+    except ValueError:
+        return text
+    for path in sorted(folder.glob("*.json")):
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if _running(int(record["pid"])):
+            records.append(record)
+    return json.dumps(records)
+
+
+def _interactive(root: Path, data_root: Path, argv: list[str]) -> None:
+    """An interactive claude, as a tmux pane runs it: listed while it runs, 143 on SIGTERM.
+
+    `interactive.json` may set `debug_lines` (written to `--debug-file`), `rc` (exit at once, a
+    crash), `status`, or `session_id` (the conversation it says it is: a copy).
+    """
+    uuid = argv[1]
+    spec = _spec(root, "interactive")
+    lines = spec.get("debug_lines")
+    if "--debug-file" in argv and isinstance(lines, list):
+        now = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        debug = Path(argv[argv.index("--debug-file") + 1])
+        debug.parent.mkdir(parents=True, exist_ok=True)
+        with debug.open("a", encoding="utf-8") as out:
+            out.write("".join(f"{str(line).replace('{ts}', now)}\n" for line in lines))
+    tools = Path(os.environ["CCS_FAKE_TOOLS_DIR"])  # ruff: ignore[banned-api] the fake's seam
+    rc = spec.get("rc")
+    if isinstance(rc, int):
+        (tools / f"exit-{os.getpid()}").write_text(str(rc))
+        sys.exit(rc)
+    folder = data_root / "interactive"
+    folder.mkdir(parents=True, exist_ok=True)
+    listed = folder / f"{os.getpid()}.json"
+    record = {
+        "kind": "interactive",
+        "sessionId": spec.get("session_id", uuid),
+        "name": argv[argv.index("--name") + 1] if "--name" in argv else "",
+        "cwd": str(Path.cwd()),
+        "pid": os.getpid(),
+        "status": spec.get("status", "idle"),
+        "startedAt": int(time.time() * 1000),
+    }
+    listed.write_text(json.dumps(record), encoding="utf-8")
+
+    def on_term(signum: int, frame: object) -> None:
+        del signum, frame
+        listed.unlink(missing_ok=True)
+        (tools / f"exit-{os.getpid()}").write_text("143")
+        sys.exit(143)
+
+    signal.signal(signal.SIGTERM, on_term)
+    time.sleep(600)
+    listed.unlink(missing_ok=True)
+    sys.exit(0)
 
 
 def _after_stops(root: Path, text: str) -> str:
@@ -202,6 +276,25 @@ def _auth_status(root: Path, config_dir: str | None) -> None:
     _answer({}, text)
 
 
+def _background(root: Path, argv: list[str]) -> None:
+    """`--bg`: what `stop` made gone comes back; `bg.json`'s debug lines go to the debug file."""
+    _revive(root)
+    (root / "bg.started").touch()
+    spec = _spec(root, "bg")
+    lines = spec.get("debug_lines")
+    # A bare `--resume` passes no --debug-file: claude writes to the path it saved, which the
+    # test names in CCS_FAKE_RESUME_DEBUG_FILE.
+    saved = os.environ.get("CCS_FAKE_RESUME_DEBUG_FILE")  # ruff: ignore[banned-api] the fake's seam
+    target = argv[argv.index("--debug-file") + 1] if "--debug-file" in argv else saved
+    if target and isinstance(lines, list):
+        debug = Path(target)
+        debug.parent.mkdir(parents=True, exist_ok=True)
+        now = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        text = "".join(f"{str(line).replace('{ts}', now)}\n" for line in lines)
+        debug.write_text(text, encoding="utf-8")
+    _answer(spec)
+
+
 def main(argv: list[str]) -> None:
     root = Path(os.environ["CCS_FAKE_CLAUDE_DIR"])  # ruff: ignore[banned-api] this is the fake, not the app
     seen = sorted(k for k in os.environ if k.startswith("CLAUDE"))  # ruff: ignore[banned-api] same
@@ -213,22 +306,10 @@ def main(argv: list[str]) -> None:
         _auth_status(root, config_dir)
     per_account = root / "accounts" / Path(config_dir).name if config_dir else root
     data_root = per_account if per_account.is_dir() else root
+    if argv[:1] in (["--session-id"], ["--resume"]):  # interactive, as a tmux pane runs it
+        _interactive(root, data_root, argv)
     if argv[:1] == ["--bg"]:
-        _revive(root)
-        (root / "bg.started").touch()
-        spec = _spec(root, "bg")
-        lines = spec.get("debug_lines")
-        # A bare `--resume` passes no --debug-file: claude writes to the path it saved, which the
-        # test names in CCS_FAKE_RESUME_DEBUG_FILE.
-        saved = os.environ.get("CCS_FAKE_RESUME_DEBUG_FILE")  # ruff: ignore[banned-api] the fake's seam
-        target = argv[argv.index("--debug-file") + 1] if "--debug-file" in argv else saved
-        if target and isinstance(lines, list):
-            debug = Path(target)
-            debug.parent.mkdir(parents=True, exist_ok=True)
-            now = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-            text = "".join(f"{str(line).replace('{ts}', now)}\n" for line in lines)
-            debug.write_text(text, encoding="utf-8")
-        _answer(spec)
+        _background(root, argv)
     if argv[:2] == ["agents", "--json"]:
         _agents(root, data_root, argv)
     if argv[:1] == ["logs"] and len(argv) > 1:

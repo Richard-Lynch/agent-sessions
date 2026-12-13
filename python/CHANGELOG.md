@@ -6,7 +6,7 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
-## [0.12.0] - 2026-12-13
+## [0.13.0] - 2026-12-13
 
 An ATTACHED column (#58): where each terminal attached to a background session runs.
 
@@ -31,7 +31,7 @@ An ATTACHED column (#58): where each terminal attached to a background session r
   the clients afresh at action time, with the same matcher as the listing
   (`process_tree.attach_clients`).
 
-## [0.11.0] - 2026-12-13
+## [0.12.0] - 2026-12-13
 
 MCP parity by construction (#59): one row model and one serializer feed the `ccs list` table, the
 picker, `ccs list --json`, MCP `list_sessions` and every per-session MCP result.
@@ -49,18 +49,52 @@ picker, `ccs list --json`, MCP `list_sessions` and every per-session MCP result.
 ### Changed
 
 - `core.COLUMNS` is the one column spec: the table's and the picker's headers and cells come from
-  it, reading `Row` fields only. The table and the picker look the same as in 0.10.
+  it, reading `Row` fields only. The table and the picker look the same as in 0.11.
 
 ### Fixed
 
-- A per-session MCP result's `backend` no longer disagrees with `ccs list`: 0.10 said `bg` for
-  any background session, where `ccs list` shows where `resume` starts a stopped managed one.
+- A per-session MCP result's `backend` no longer disagrees with `ccs list`: it was guessed from
+  the session's kind (`bg` for any background session), where `ccs list` shows where `resume`
+  starts a stopped managed one (`tmux`, say).
 
 ### Deprecated
 
 - The top-level `id`, `session_id`, `name`, `cwd`, `account` (with `[accounts]`) and `backend`
   of the per-session MCP results (and `peek`'s `state`) are now copies of `session.*`, kept for
   one release; read `session.*`. The top-level `backend` is now the listed one too.
+
+## [0.11.0] - 2026-12-13
+
+The tmux backend, opt in (#13, PR 2 of 4). The default stays bg.
+
+### Added
+
+- `ccs new --tmux` (or `[new] backend = "tmux"`): the session runs in cc's own tmux server
+  (`[tmux] socket`, default `agents`, one server for every account), in session
+  `agents-<first 12 hex of its uuid>`, whose pane runs claude itself through the hidden
+  `ccs _exec [--account NAME]`, which rebuilds the account's environment inside the pane. cc mints
+  the conversation id (`--session-id`), the pane keeps a failed claude's last screen
+  (`remain-on-exit failed`), and the start counts once claude lists that pane's pid under the id.
+  RC evidence is the one link on the pane's screen and a `state=connected` line newer than the
+  launch. `--bg` keeps today's behaviour; without tmux on PATH a configured tmux falls back to bg.
+- On tmux: `attach` (`tmux attach`, `switch-client` inside the server, a refusal inside another
+  server unless `--nest`), `stop` (SIGCONT, SIGTERM, the wait, then the dead pane), `peek`
+  (`capture-pane`), `send` and `rename` (bracketed paste, refused while a client is attached),
+  `restart` (a stop and a resume in a new pane) and `resume`. `heal` is bg-only and says so.
+- In cc's panes Ctrl+Z detaches the client (to the agents view under a ccs attach) instead of
+  suspending claude; other panes on the server keep Ctrl+Z.
+- `ccs list` shows tmux sessions with BACKEND and WHERE `tmux`, and keeps a stopped one listed
+  from sessions.json (the picker's WHERE says `→tmux`); completion, the picker preview and its
+  keys, the agents view and MCP all reach them. MCP `new_session` takes `backend` (default bg).
+- `ccs doctor`: the agents server (answers, managed sessions per account, external claude panes),
+  a cc pane that died, one on the wrong account, one suspended by Ctrl+Z, and which claude
+  version the running sessions run.
+
+### Changed
+
+- Every launch drops `CLAUDE_JOB_DIR` with the other variables that name the calling session: an
+  interactive claude that inherited it took the calling session's name.
+- The legacy tmux reader skips cc's own server.
 
 ## [0.10.0] - 2026-12-13
 
