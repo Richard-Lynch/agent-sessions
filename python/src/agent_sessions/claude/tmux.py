@@ -55,6 +55,15 @@ CTRL_Z_BINDING = (
 NO_SERVER = ("no server running", "No such file or directory", "error connecting")
 
 
+def window_of(name: str) -> str:
+    """The exact target for a command that takes a window or pane (`set-option`, `new-window`).
+
+    tmux 3.7b matches `=name` exactly only where a session is expected (`has-session`, `attach`);
+    where a window or pane is, it needs the trailing colon: `=name:` (found on the real server).
+    """
+    return f"={name}:"
+
+
 def session_name(uuid: str) -> str:
     """`agents-<first 12 hex of the uuid>`: no `.`, `:` or glob characters; unique."""
     return PREFIX + uuid.replace("-", "")[:12]
@@ -204,13 +213,13 @@ class Server:
         """
         where = ("-c", str(directory), "-P", "-F", "#{pane_id}", "--", *argv)
         if self.has_session(name):
-            pane = self.run("new-window", "-t", f"={name}", *where).strip()
+            pane = self.run("new-window", "-t", window_of(name), *where).strip()
         else:
             pane = self.run("new-session", "-d", "-s", name, *where).strip()
         self.run("set-option", "-p", "-t", pane, "remain-on-exit", "failed")
         self.run("set-option", "-p", "-t", pane, UUID_OPTION, uuid)
         if account:
-            self.run("set-option", "-t", f"={name}", ACCOUNT_OPTION, account)
+            self.run("set-option", "-t", window_of(name), ACCOUNT_OPTION, account)
         self.run(*CTRL_Z_BINDING)
         return pane
 

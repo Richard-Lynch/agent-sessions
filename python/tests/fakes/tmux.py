@@ -117,6 +117,14 @@ def _pane(state: State, target: str) -> Pane:
     sys.exit(1)
 
 
+def _session_of(target: str) -> str:
+    """`=name:` (a window target) as tmux 3.7b needs it; a bare `=name` there is refused."""
+    if not target.endswith(":"):
+        sys.stderr.write(f"no such session: {target}\n")
+        sys.exit(1)
+    return target.removeprefix("=").removesuffix(":")
+
+
 def _option(args: list[str], flag: str) -> str:
     return args[args.index(flag) + 1]
 
@@ -173,7 +181,7 @@ def _new_session(socket_path: Path, root: Path, state: State, rest: list[str]) -
 
 
 def _new_window(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:
-    _spawn(socket_path, root, state, rest, _option(rest, "-t").lstrip("="))
+    _spawn(socket_path, root, state, rest, _session_of(_option(rest, "-t")))
 
 
 def _set_option(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:
@@ -181,7 +189,7 @@ def _set_option(socket_path: Path, root: Path, state: State, rest: list[str]) ->
     target = _option(rest, "-t")
     name, value = rest[-2], rest[-1]
     if target.startswith("="):
-        state["sessions"][target[1:]]["options"][name] = value
+        state["sessions"][_session_of(target)]["options"][name] = value
     else:
         _pane(state, target)["options"][name] = value
 
