@@ -311,6 +311,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#0210-2026-12-13" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        0.21.0 (2026-12-13)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#0200-2026-12-13" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -649,6 +660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#0210-2026-12-13" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        0.21.0 (2026-12-13)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#0200-2026-12-13" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -935,6 +957,13 @@
 <h1 id="release-notes">Release notes</h1>
 <p>The plain-language version. The <a href="https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md">CHANGELOG</a>
 has every detail and is what each GitHub release is built from.</p>
+<h2 id="0210-2026-12-13">0.21.0 (2026-12-13)</h2>
+<p><strong>When did it last talk, and when did you?</strong> <code>ccs list</code> and the picker now show three times for
+every session in place of AGE: STARTED, AGENT (the agent's last reply) and USER (the last message
+you typed, queued or sent with <code>ccs send</code>). The picker's card gives the exact local times.
+<code>ccs list --json</code> and the MCP <code>list_sessions</code> tool carry them as <code>started_at</code>, <code>last_agent_at</code>
+and <code>last_user_at</code>. On a narrow terminal the picker cuts REPO, ATTACHED and NAME before
+it drops USER, then AGENT.</p>
 <h2 id="0200-2026-12-13">0.20.0 (2026-12-13)</h2>
 <p><strong>Crew mailbox.</strong> Send durable messages with <code>crew_send</code> or <code>ccs crew send</code>, and read them with <code>crew_inbox</code> or <code>ccs crew inbox</code>. The supervisor retries queued delivery.</p>
 <h2 id="0190-2026-12-13">0.19.0 (2026-12-13)</h2>
