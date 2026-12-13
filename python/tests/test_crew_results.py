@@ -633,3 +633,153 @@ def test_wait_reads_partial_mail_tail(
     path.write_text("invalid\npartial", encoding="utf-8")
     with pytest.raises(CcError, match="mailbox"):
         mailbox.read_messages(ctx, ids[0])
+
+
+@pytest.mark.parametrize("until", ["reply", "message"])
+@pytest.mark.parametrize(
+    "baseline", ["spawn", "send", "time", "cursor", "duplicate", "throttled", "broadcast"]
+)
+def test_wait_activity_before_call(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    until: str,
+    baseline: str,
+) -> None:
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    live[1] = replace(live[1], kind="interactive", status="idle")
+    who = identity.Caller(ids[0], "session", "env")
+    path = ctx.paths.state_dir / "crew" / "events.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    at = "2026-01-01T00:00:00+00:00"
+    event = (
+        {"kind": "spawn", "parent": ids[0], "child": ids[1], "ok": True, "at": at}
+        if baseline != "send"
+        else {"kind": "mail", "record_kind": "message", "from": ids[0], "to": ids[1], "at": at}
+    )
+    path.write_text(json.dumps(event) + "\n", encoding="utf-8")
+    if baseline in ("duplicate", "throttled", "broadcast"):
+        retry = {
+            "kind": "mail",
+            "record_kind": "message",
+            "from": ids[0],
+            "to": ids[1],
+            "at": "2026-01-01T00:00:02Z",
+        }
+        if baseline == "broadcast":
+            retry["room"] = "review"
+        else:
+            retry["rejection"] = baseline
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(retry) + "\n")
+    since = at if baseline == "time" else str(path.stat().st_size) if baseline == "cursor" else ""
+    transcript = ctx.paths.projects_dir / "project" / f"{ids[1]}.jsonl"
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": "2026-01-01T00:00:01Z",
+                "message": {"content": [{"type": "text", "text": "done"}]},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        mailbox,
+        "read_messages",
+        lambda *_: [{"id": "pong", "from": ids[1], "at": "2026-01-01T00:00:01Z"}],
+    )
+
+    async def progress(current: float, total: float) -> None:
+        pass
+
+    response = asyncio.run(
+        results.wait(
+            ctx, who, results.WaitRequest("session", ids[1], until, "any", 1, since), progress
+        )
+    )
+    assert response["outcome"] == "satisfied"
+    if until == "message":
+        rows = response["results"]
+        assert isinstance(rows, list)
+        assert rows[0]["new_messages"] == ["pong"]
+
+
+def test_wait_baselines_are_scoped_and_latest(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = identity.Caller(ids[0], "session", "env")
+    path = ctx.paths.state_dir / "crew" / "events.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {
+            "kind": "mail",
+            "record_kind": "message",
+            "from": ids[0],
+            "to": ids[1],
+            "at": "2026-01-02T00:00:00Z",
+        },
+        {
+            "kind": "spawn",
+            "parent": ids[0],
+            "child": ids[1],
+            "ok": True,
+            "at": "2026-01-01T00:00:00Z",
+        },
+        {
+            "kind": "mail",
+            "record_kind": "message",
+            "from": ids[2],
+            "to": ids[1],
+            "at": "2026-01-03T00:00:00Z",
+        },
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    baseline = results._wait_times(ctx, who, [ids[1], ids[2]], "")
+    assert baseline == {ids[1]: results._timestamp("2026-01-02T00:00:00Z")}
+    for invalid in ("1", "999999", "not-a-time", "2026-01-01T00:00:00"):
+        with pytest.raises(CcError):
+            results._wait_times(ctx, who, [ids[1]], invalid)
+
+
+@pytest.mark.parametrize("until", ["reply", "message"])
+def test_wait_respects_since_for_activity_arriving_during_wait(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch, until: str
+) -> None:
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    live[1] = replace(live[1], kind="interactive", status="idle")
+    who = identity.Caller(ids[0], "session", "env")
+    path = ctx.paths.projects_dir / "project" / f"{ids[1]}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    messages: list[dict[str, object]] = []
+    elapsed = [0.0]
+    monkeypatch.setattr(results, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+    monkeypatch.setattr(mailbox, "read_messages", lambda *_: list(messages))
+
+    async def sleep(seconds: float) -> None:
+        elapsed[0] += seconds
+        at = "2026-01-01T00:00:00Z" if elapsed[0] == 2 else "2026-01-03T00:00:00Z"
+        messages.append({"id": str(elapsed[0]), "from": ids[1], "at": at})
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": at,
+                        "message": {"content": [{"type": "text", "text": "reply"}]},
+                    }
+                )
+                + "\n"
+            )
+
+    async def progress(current: float, total: float) -> None:
+        pass
+
+    monkeypatch.setattr(results.asyncio, "sleep", sleep)
+    request = results.WaitRequest("session", ids[1], until, "any", 5, "2026-01-02T00:00:00Z")
+    response = asyncio.run(results.wait(ctx, who, request, progress))
+    assert response["outcome"] == "satisfied"
+    assert response["waited_s"] == 4

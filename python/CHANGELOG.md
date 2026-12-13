@@ -6,6 +6,12 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.30.0] - 2026-12-13
+
+### Fixed
+
+- Crew waits include replies and messages received after the caller’s latest spawn or send, including before the wait starts. An optional `since` accepts an ISO timestamp or crew event cursor.
+
 ## [0.29.0] - 2026-12-13
 
 ATTACHED covers sessions on cc's tmux backend (#79).

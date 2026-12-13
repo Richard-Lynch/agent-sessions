@@ -8,10 +8,11 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO, TypedDict
 
-from agent_sessions import core, registry, sessions
+from agent_sessions import core, keepalive, registry, sessions
 from agent_sessions.crew import identity, lineage, mailbox, rooms
 from agent_sessions.errors import CcError
 
@@ -276,6 +277,87 @@ class WaitRequest:
     until: str
     mode: str
     timeout_s: int
+    since: str = ""
+
+
+def _timestamp(value: object) -> datetime:
+    msg = "invalid timestamp; use an ISO time with a timezone"
+    if not isinstance(value, str):
+        raise CcError(msg)
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise CcError(msg) from error
+    if parsed.tzinfo is None:
+        raise CcError(msg)
+    return parsed.astimezone(UTC)
+
+
+def _wait_audit(ctx: core.Context) -> bytes:
+    path = ctx.paths.state_dir / "crew" / "events.jsonl"
+    try:
+        with keepalive.crew_events_lock(ctx.paths):
+            try:
+                data = path.read_bytes()
+            except FileNotFoundError:
+                data = b""
+            identity.validate_audit(data, str(path))
+    except OSError as error:
+        msg = f"cannot read crew event log: {error}; repair permissions"
+        raise CcError(msg) from error
+    return data
+
+
+def _cursor_time(data: bytes, since: str) -> datetime:
+    msg = "invalid cursor; use a cursor returned by crew_events"
+    try:
+        cursor = int(since)
+    except ValueError as error:
+        raise CcError(msg) from error
+    if cursor > len(data) or (cursor and data[cursor - 1 : cursor] != b"\n"):
+        raise CcError(msg)
+    if not cursor:
+        return datetime.min.replace(tzinfo=UTC)
+    event = json.loads(data[:cursor].splitlines()[-1])
+    return _timestamp(event.get("at"))
+
+
+def _wait_times(
+    ctx: core.Context, who: identity.Caller, targets: list[str], since: str
+) -> dict[str, datetime]:
+    if not targets and not since:
+        return {}
+    if since and not (since.isascii() and since.isdecimal()):
+        return dict.fromkeys(targets, _timestamp(since))
+    data = _wait_audit(ctx)
+    if since:
+        return dict.fromkeys(targets, _cursor_time(data, since))
+    times: dict[str, datetime] = {}
+    for line in data.splitlines():
+        event = json.loads(line)
+        for target in targets:
+            spawn = (
+                event.get("kind") == "spawn"
+                and event.get("ok") is True
+                and event.get("parent") == who.uuid
+                and event.get("child") == target
+            )
+            sent = (
+                event.get("kind") == "mail"
+                and event.get("record_kind") == "message"
+                and event.get("from") == (who.uuid or "cli")
+                and event.get("to") == target
+                and event.get("room") is None
+                and not event.get("rejection")
+            )
+            if spawn or sent:
+                at = _timestamp(event.get("at"))
+                times[target] = max(at, times.get(target, at))
+    return times
+
+
+def _after(value: object, baseline: datetime) -> bool:
+    return _timestamp(value) > baseline
 
 
 def _wait_targets(
@@ -305,11 +387,14 @@ def _refresh_baseline(
     targets: list[str],
     baseline: dict[str, int | None],
     satisfied: set[str],
-) -> None:
+) -> list[str]:
+    added = []
     for target in targets:
         if target not in baseline:
             baseline[target] = _read_reply(ctx, records, target, 1)[1]
+            added.append(target)
     satisfied.intersection_update(targets)
+    return added
 
 
 async def wait(
@@ -338,6 +423,10 @@ async def wait(
     if not targets and kind != "room":
         msg = "team has no descendants; choose a session with children"
         raise CcError(msg)
+    times = _wait_times(ctx, who, targets, request.since)
+    room_since = (
+        _wait_times(ctx, who, [""], request.since)[""] if kind == "room" and request.since else None
+    )
     baseline = {target: _read_reply(ctx, records, target, 1)[1] for target in targets}
     old_mail = {str(m["id"]) for m in mailbox.read_messages(ctx, who.uuid)} if who.uuid else set()
     started = time.monotonic()
@@ -347,7 +436,8 @@ async def wait(
         if kind == "room":
             records = sessions.read(ctx.paths)
             targets = _wait_targets(ctx, who, request, records)
-            _refresh_baseline(ctx, records, targets, baseline, satisfied)
+            added = _refresh_baseline(ctx, records, targets, baseline, satisfied)
+            times.update(_wait_times(ctx, who, added, request.since))
         rows, _, _ = registry.by_conversation(core.read_sessions(ctx, include_all=True))
         home = ctx.config.accounts.home.name if ctx.config.accounts else ""
         current = {
@@ -358,7 +448,15 @@ async def wait(
         }
         mail = mailbox.read_messages(ctx, who.uuid) if who.uuid else []
         room_message = kind == "room" and any(
-            m.get("room") == ref and m.get("from") != who.uuid and str(m["id"]) not in old_mail
+            m.get("room") == ref
+            and m.get("from") != who.uuid
+            and (
+                _after(m.get("at"), room_since)
+                if room_since is not None
+                else _after(m.get("at"), times[str(m.get("from"))])
+                if str(m.get("from")) in times
+                else str(m["id"]) not in old_mail
+            )
             for m in mail
         )
         result: list[dict[str, object]] = []
@@ -371,13 +469,24 @@ async def wait(
             last = page["replies"]
             previous = baseline[target]
             closed_new = closed_marker is not None and (
-                previous is None or closed_marker > previous
+                closed_reply is not None and _after(closed_reply.get("at"), times[target])
+                if target in times
+                else previous is None or closed_marker > previous
+            )
+            reply_new = marker is not None and (
+                bool(last) and _after(last[-1].get("at"), times[target])
+                if target in times
+                else marker != previous
             )
             new = [
                 str(m["id"])
                 for m in mail
                 if m.get("from") == target
-                and str(m["id"]) not in old_mail
+                and (
+                    _after(m.get("at"), times[target])
+                    if target in times
+                    else str(m["id"]) not in old_mail
+                )
                 and (kind != "room" or m.get("room") == ref)
             ]
             if (
@@ -387,11 +496,7 @@ async def wait(
                     and (
                         closed_new
                         or (
-                            marker is not None
-                            and marker != previous
-                            and complete
-                            and state in ("idle", "stopped", "dead")
-                            and last
+                            reply_new and complete and state in ("idle", "stopped", "dead") and last
                         )
                     )
                 )

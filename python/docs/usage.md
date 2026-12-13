@@ -515,7 +515,7 @@ keepalive session whose MCP server you want on the new version (`ccs restart SES
 
 The supervisor detects waiting crew sessions and sends approval requests to their parent. Use `ccs crew pending` (or `--json`) or MCP `crew_pending` to see open requests and attach to answer them. Requests resolve when the session leaves waiting and expire after 24 hours.
 
-Use `crew_replies(session, n=1)` or `ccs crew replies SESSION -n 3` to read recent assistant turns. `crew_wait(kind, id, until, mode, timeout_s)` waits for idle, replies or mail and reports a timeout with partial results. `crew_events` returns a cursor for scoped audit events; `ccs crew log --follow` follows the log.
+Use `crew_replies(session, n=1)` or `ccs crew replies SESSION -n 3` to read recent assistant turns. `crew_wait(kind, id, until, mode, timeout_s, since)` waits for idle, replies or mail and reports a timeout with partial results. For each target, replies and messages after the caller’s latest spawn or direct send count, even if they arrived before the wait; without an action the wait starts at the call. Set `since` to a timezone-aware ISO timestamp or a `crew_events` cursor to choose the baseline explicitly. A cursor uses the timestamp of its preceding event (cursor `0` means the beginning). `crew_events` returns a cursor for scoped audit events; `ccs crew log --follow` follows the log.
 
 Stopping a session cascades to attached descendants, deepest first; independent subtrees survive. Use `ccs stop --no-cascade` to stop only the target. MCP `crew_stop`, `crew_resume`, and `crew_detach` act on your descendants; detach makes a child independent from its parent. Doctor reports crew orphans.
 
@@ -571,7 +571,7 @@ copies of `session.*`.
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `crew_pending` | List open approval requests. | Lineage scoped. |
 | `crew_replies` | Read recent assistant replies. | Lineage scoped. |
-| `crew_wait` | Wait for session, team or room activity. | Lineage scoped; timeout is reported. |
+| `crew_wait` | Wait for session, team or room activity; optional `since` is an ISO time or event cursor. | Lineage scoped; timeout is reported. |
 | `crew_events` | Read crew events with a cursor. | Lineage scoped. |
 | `crew_stop`, `crew_resume`, `crew_detach` | Stop, resume, or detach a descendant from its parent. | Scoped to descendants; the owner can act on managed sessions. |
 | `crew_send` | Store and deliver crew mail to a session, parent, or team. | Lineage scoped; stopped recipients require a choice. |

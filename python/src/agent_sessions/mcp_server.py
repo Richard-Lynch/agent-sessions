@@ -672,6 +672,7 @@ async def crew_wait(
     until: Literal["idle", "reply", "message", "any"] = "any",
     mode: Literal["any", "all"] = "any",
     timeout_s: int = 300,
+    since: str = "",
 ) -> dict[str, object]:
     """Wait for a session or team, reporting progress until satisfied or timed out."""
     try:
@@ -680,7 +681,7 @@ async def crew_wait(
         return await results.wait(
             context,
             who,
-            results.WaitRequest(kind, session_ref, until, mode, timeout_s),
+            results.WaitRequest(kind, session_ref, until, mode, timeout_s, since),
             ctx.report_progress,
         )
     except CcError as error:
