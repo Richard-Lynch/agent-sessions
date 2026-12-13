@@ -296,12 +296,17 @@ def test_settle_debug_log_when_claude_has_not_written_yet(tmp_path: Path) -> Non
     assert pending.resolve() == final
 
 
-def test_old_started_junk_migrates_to_nothing_and_a_corrupt_store_refuses(
+def test_a_malformed_started_json_or_store_refuses_before_anything_starts(
     ctx: core.Context, fake_claude: FakeClaude, work: Path
 ) -> None:
     ctx.paths.started_file.parent.mkdir(parents=True)
     ctx.paths.started_file.write_text("{}")
     arm(fake_claude)
+    with pytest.raises(CcError, match="is not a list"):  # never migrated as "no sessions"
+        core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
+    assert not ctx.paths.sessions_file.exists()
+    assert not any(a[0] == "--bg" for a in fake_claude.argvs())
+    ctx.paths.started_file.write_text("[]")
     core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
     assert list(json.loads(ctx.paths.sessions_file.read_text())) == [SID]
     ctx.paths.sessions_file.write_text("{broken")

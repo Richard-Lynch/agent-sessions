@@ -182,7 +182,13 @@ def _migrated(paths: Paths) -> dict[str, Record]:
     except (OSError, ValueError) as error:
         msg = f"cannot read: {paths.started_file} (migrating to sessions.json): {error}"
         raise SourceUnreadableError(msg) from error
-    records = migrate(loaded if isinstance(loaded, list) else [])
+    if not isinstance(loaded, list):  # never migrated as "nothing": ownership would be lost
+        msg = (
+            f"cannot read: {paths.started_file} is not a list (migrating to sessions.json); "
+            f"move it aside to start with no managed sessions"
+        )
+        raise SourceUnreadableError(msg)
+    records = migrate(loaded)
     _write(paths.sessions_file, records)
     return records
 

@@ -1432,7 +1432,12 @@ def resolve_resumable(ref: str, reg: registry.Registry) -> Session:
         CcError: nothing matches, or several stopped sessions share the name (they are listed, with
             their ids and directories, so the caller can pick one; spec §6).
     """
-    candidates = [s for s in reg.sessions if s.background or s.kind == TRANSCRIPT_KIND]
+    # A conversation with a job is resumable whichever of its records stands for it (a live one
+    # outside cc refuses later, under the lock); an ended job's id names it through its alias.
+    candidates = [
+        s for s in reg.sessions if s.background or s.kind == TRANSCRIPT_KIND or s.ref in reg.bg_ids
+    ]
+    ref = reg.aliases.get(ref, ref)
     exact = [s for s in candidates if ref in {s.id, s.session_id} and ref]
     owners = sorted({s.account for s in exact})
     if len(owners) > 1:
@@ -2703,22 +2708,40 @@ def _replacement(ctx: Context, session: Session, entry: Keepalive | None) -> New
     (issue #13 §1), else the ones the job saved, minus identity and lifecycle flags.
     """
     keep = NewRequest(name=session.name, detach=True, account=session.account or None)
-    if entry is not None:
-        saved = saved_options(ctx, session)
-        return replace(
-            keep,
-            dir=entry.dir,
-            permission=entry.permission,
-            agent=entry.agent or None,
-            model=saved.model,
-            effort=saved.effort,
-        )
     record = _records_or_none(ctx.paths).get(session.session_id)
+    options: tuple[str, ...] | None = None
     if record is not None and record.argv:
-        return replace(keep, dir=record.dir or session.cwd, options=record.argv)
-    job = _jobs_of(ctx, ctx.account(session.account)).jobs.get(session.id)
-    flags = launch_options(job.respawn_flags) if job is not None else None
-    return replace(keep, dir=session.cwd, options=flags)
+        options = record.argv
+    else:
+        job = _jobs_of(ctx, ctx.account(session.account)).jobs.get(session.id)
+        options = launch_options(job.respawn_flags) if job is not None else None
+    directory = record.dir if record is not None and record.dir else session.cwd
+    if entry is None:
+        return replace(keep, dir=directory, options=options)
+    if options is None:  # nothing saved: the entry and the config decide, as for a new session
+        return replace(keep, dir=entry.dir, permission=entry.permission, agent=entry.agent or None)
+    own = (*permission_args(entry.permission), *(("--agent", entry.agent) if entry.agent else ()))
+    return replace(keep, dir=entry.dir, options=(*_without_entry_flags(options), *own))
+
+
+# What a keepalive entry sets itself: dropped from a session's saved options before it is added.
+_ENTRY_VALUE_FLAGS = frozenset({"--permission-mode", "--agent"})
+_ENTRY_FLAGS = frozenset({"--dangerously-skip-permissions"})
+
+
+def _without_entry_flags(options: tuple[str, ...]) -> tuple[str, ...]:
+    kept: list[str] = []
+    skip = False
+    for word in options:
+        if skip:
+            skip = False
+            continue
+        name = word.split("=", 1)[0]
+        if name in _ENTRY_FLAGS or name in _ENTRY_VALUE_FLAGS:
+            skip = name in _ENTRY_VALUE_FLAGS and "=" not in word
+            continue
+        kept.append(word)
+    return tuple(kept)
 
 
 @dataclass(frozen=True)

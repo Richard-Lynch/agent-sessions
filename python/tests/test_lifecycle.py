@@ -11,6 +11,7 @@ from agent_sessions.claude import argv, process_tree
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 from tests.conftest import FakeClaude
 from tests.test_core_new import CONNECTED, FAST, ID, SID, record
+from tests.test_supervise import configured
 
 pytestmark = pytest.mark.usefixtures("trusted_tmp")
 
@@ -437,3 +438,39 @@ def test_mcp_results_name_the_conversation(
     assert data["backend"] == "bg"
     assert data["id"] == ID
     del fake_claude
+
+
+def test_an_ended_jobs_id_names_its_conversation_even_when_it_runs_elsewhere(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    ended = {**stopped_at(tmp_path), "id": "0f0f0f0f"}
+    fake_claude.agents([EXTERNAL])
+    fake_claude.agents([ended, EXTERNAL], include_all=True)
+    reg = ctx.read(include_all=True)
+    assert core.resolve_resumable("0f0f0f0f", reg).session_id == SID
+    with pytest.raises(CcError, match=r"running outside cc \(pid 2001\)"):
+        core.resume_session(ctx, "0f0f0f0f", detach=True, pacing=FAST)
+    assert not any(a[0] == "--bg" for a in fake_claude.argvs())
+
+
+def test_restart_fresh_of_a_keepalive_keeps_every_option_but_what_the_entry_sets(
+    home: Path, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    ctx = configured(
+        home,
+        fake_claude,
+        f'[[keepalive]]\nkey = "k1"\nname = "t1"\ndir = "{tmp_path}"\npermission = "plan"\n',
+    )
+    options = ("--dangerously-skip-permissions", "--agent", "old", "--add-dir", "/x")
+    sessions.commit(ctx.paths, SID, sessions.Record("bg", str(tmp_path), "t1", argv=options))
+    fake_claude.agents([{**record("t1"), "cwd": str(tmp_path)}])
+    keepalive.bind(ctx.paths, "k1", core.read_sessions(ctx, include_all=False)[0])
+    fake_claude.set("bg", stdout=f"backgrounded · {ID} · t1 (idle)\n", debug_lines=CONNECTED)
+    fake_claude.logs(ID, "")
+    core.restart_session(ctx, "t1", fresh=True, pacing=FAST)
+    bg = fake_claude.bg_call()["argv"]
+    assert isinstance(bg, list)
+    assert bg[-4:] == ["--add-dir", "/x", "--permission-mode", "plan"]
+    assert "--dangerously-skip-permissions" not in bg
+    assert "--agent" not in bg
+    assert keepalive.read_bindings(ctx.paths)["k1"].session_id == SID
