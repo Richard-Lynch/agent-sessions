@@ -3630,9 +3630,15 @@ def _crew_tree_match(
 
 def crew_tree(ctx: Context, session: str | None = None) -> list[dict[str, object]]:
     """Managed teams as nested session objects, including stopped conversations."""
-    records = sessions.read(ctx.paths)
+    records = {
+        key: record for key, record in sessions.read(ctx.paths).items() if not record.conflict
+    }
     listing = list_sessions(ctx, include_all=True, every_age=True)
-    rows = {row.session.session_id: row for row in listing.rows if row.managed}
+    rows = {
+        row.session.session_id: row
+        for row in listing.rows
+        if row.managed and row.session.session_id in records
+    }
     if session:
         roots = _crew_tree_match(session, records, rows)
     else:

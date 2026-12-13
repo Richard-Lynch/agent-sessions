@@ -15,9 +15,10 @@ from typer.testing import CliRunner
 
 from agent_sessions import account_ops, accounts, cli, core, keepalive, picker, supervise
 from agent_sessions.config import PickerConfig, config_path
+from agent_sessions.crew import identity
 from agent_sessions.errors import CcError
 from agent_sessions.mcp_server import server
-from tests.conftest import FIXTURES, FakeClaude
+from tests.conftest import FIXTURES, FakeClaude, fixture_json
 from tests.test_core_new import CONNECTED, FAST, ID, SID, record
 from tests.test_transcripts import SID as TRANSCRIPT_SID
 from tests.test_transcripts import write_transcript
@@ -81,6 +82,24 @@ def multi(fake_claude: FakeClaude, home: Path) -> core.Context:
     for name in ("sub1", "sub2"):
         account_ops.account_status(ctx, name)
     return ctx
+
+
+def test_identity_refuses_partial_account_listing_even_with_pid_match(
+    multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    found = core.parse_agents(json.dumps(fixture_json("agents_live.json")))
+    monkeypatch.setattr(identity.os, "getppid", lambda: found[0].pid)
+    monkeypatch.setattr(
+        core, "read_sessions_tolerant", lambda *args, **kwargs: (found, {"sub2": "unreadable"})
+    )
+    for env in (None, "00000000-0000-4000-8000-000000000999"):
+        if env is None:
+            monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+        else:
+            monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", env)
+        with pytest.raises(CcError, match=r"sub2.*repair"):
+            identity.caller(multi)
 
 
 def reload(ctx: core.Context) -> core.Context:

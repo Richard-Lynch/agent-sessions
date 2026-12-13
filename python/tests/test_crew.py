@@ -70,6 +70,57 @@ def test_cycles_and_orphans() -> None:
     assert not lineage.in_lineage(records, "missing", "missing")
 
 
+def test_conflicted_records_are_not_managed(
+    ctx: core.Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    records = {
+        "grandparent": record(),
+        "parent": replace(record("grandparent"), conflict=("one", "two")),
+        "child": record("parent"),
+        "sibling": record("parent"),
+    }
+    assert lineage.parent_of(records, "parent") is None
+    assert lineage.parent_of(records, "child") is None
+    assert lineage.children_of(records, "parent") == []
+    assert lineage.children_of(records, "grandparent") == []
+    assert lineage.ancestors_of(records, "child") == []
+    assert lineage.siblings_of(records, "child") == []
+    assert lineage.team_of(records, "parent") == []
+    assert not lineage.in_lineage(records, "parent", "parent")
+    assert not lineage.in_lineage(records, "parent", "child")
+    assert not lineage.in_lineage(records, "child", "parent")
+    assert lineage.problems(records) == ([], ["child", "sibling"])
+    monkeypatch.setattr(sessions, "read", lambda _: records)
+    diagnostics = core.doctor(ctx).lines
+    assert "crew orphans: 2" in diagnostics
+    assert any("child" in line and "sibling" in line for line in diagnostics)
+    monkeypatch.setattr(core, "list_sessions", lambda *args, **kwargs: core.Listing(rows=()))
+    assert {tree["session_id"] for tree in core.crew_tree(ctx)} == {
+        "grandparent",
+        "child",
+        "sibling",
+    }
+    with pytest.raises(CcError, match="does not identify"):
+        core.crew_tree(ctx, "parent")
+
+
+def test_tree_rejects_session_created_between_record_reads(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live = fixture_json("agents_live.json")
+    fake_claude.agents(live, include_all=True)
+    new = core.list_sessions(ctx, include_all=True).rows[0].session
+    list_sessions = core.list_sessions
+
+    def insert_then_list(*args: object, **kwargs: object) -> core.Listing:
+        sessions.update(ctx.paths, new.session_id, lambda _: record())
+        return list_sessions(ctx, include_all=True, every_age=True)
+
+    monkeypatch.setattr(core, "list_sessions", insert_then_list)
+    with pytest.raises(CcError, match="does not identify"):
+        core.crew_tree(ctx, new.id)
+
+
 def test_tree_resolves_ids_before_names_and_uses_live_names(
     ctx: core.Context, fake_claude: FakeClaude
 ) -> None:

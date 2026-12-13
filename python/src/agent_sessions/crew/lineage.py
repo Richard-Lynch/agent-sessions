@@ -3,16 +3,25 @@
 from agent_sessions.sessions import Record
 
 
+def _managed(records: dict[str, Record], uuid: str | None) -> bool:
+    record = records.get(uuid) if uuid is not None else None
+    return record is not None and not record.conflict
+
+
 def parent_of(records: dict[str, Record], uuid: str) -> str | None:
     record = records.get(uuid)
-    parent = record.crew.parent if record and record.crew else None
-    return parent if parent in records else None
+    parent = record.crew.parent if record and not record.conflict and record.crew else None
+    return parent if _managed(records, parent) else None
 
 
 def children_of(records: dict[str, Record], uuid: str) -> list[str]:
-    if uuid not in records:
+    if not _managed(records, uuid):
         return []
-    return [key for key, record in records.items() if record.crew and record.crew.parent == uuid]
+    return [
+        key
+        for key, record in records.items()
+        if not record.conflict and record.crew and record.crew.parent == uuid
+    ]
 
 
 def descendants_of(records: dict[str, Record], uuid: str) -> list[str]:
@@ -46,11 +55,11 @@ def siblings_of(records: dict[str, Record], uuid: str) -> list[str]:
 
 
 def team_of(records: dict[str, Record], uuid: str) -> list[str]:
-    return [uuid, *descendants_of(records, uuid)] if uuid in records else []
+    return [uuid, *descendants_of(records, uuid)] if _managed(records, uuid) else []
 
 
 def in_lineage(records: dict[str, Record], caller: str, target: str) -> bool:
-    if caller not in records or target not in records:
+    if not _managed(records, caller) or not _managed(records, target):
         return False
     return target in [
         caller,
@@ -64,10 +73,15 @@ def problems(records: dict[str, Record]) -> tuple[list[str], list[str]]:
     orphans = [
         key
         for key, record in records.items()
-        if record.crew and record.crew.parent and record.crew.parent not in records
+        if not record.conflict
+        and record.crew
+        and record.crew.parent
+        and not _managed(records, record.crew.parent)
     ]
     cycles: set[str] = set()
     for key in records:
+        if not _managed(records, key):
+            continue
         seen: list[str] = []
         current: str | None = key
         while current is not None and current not in seen:
