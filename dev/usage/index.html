@@ -1058,7 +1058,7 @@ ccs<span class="w"> </span>list<span class="w"> </span>--plain<span class="w">  
 ccs<span class="w"> </span>list<span class="w"> </span>--json<span class="w">     </span><span class="c1"># sessions plus each source's read status</span>
 ccs<span class="w"> </span>list<span class="w"> </span>--all<span class="w">      </span><span class="c1"># include stopped sessions</span>
 </code></pre></div>
-<p>The table shows NAME, STATE, RC, BACKEND, WHERE, REPO, AGE, ID and LAST. <strong>STATE</strong> is cc's
+<p>The table shows NAME, STATE, RC, BACKEND, WHERE, ATTACHED, REPO, AGE, ID and LAST. <strong>STATE</strong> is cc's
 normalised state:</p>
 <table>
 <thead>
@@ -1106,13 +1106,22 @@ normalised state:</p>
 it). <strong>BACKEND</strong> is where a live session runs (<code>bg</code> for Claude Code's background daemon, <code>ext</code> for
 one running outside cc), and where <code>resume</code> starts a stopped one cc manages (<code>bg</code>). <strong>WHERE</strong> is <code>background</code> for a background session, or where an interactive one runs, found
 by process ancestry: <code>VS Code (external)</code>, <code>iTerm (external)</code>, <code>tmux:&lt;server&gt; (legacy)</code> or
-<code>Unknown (external)</code>. Stopped sessions started more than <code>[list] show_stopped_days</code> days ago are left out.</p>
+<code>Unknown (external)</code>. <strong>ATTACHED</strong> says where each terminal attached to a background session
+(each <code>claude attach</code> client) runs, placed the same way: <code>iterm</code>, <code>vscode</code>, <code>terminal</code>,
+<code>ghostty</code>, <code>wezterm</code>, <code>tmux:&lt;server&gt;</code>, or <code>?</code> when no rule places it, joined with <code>+</code> and each
+place once (<code>iterm+tmux:cc</code>). It is <code>-</code> when nobody is attached (always, for interactive and
+stopped sessions), and <code>?</code> when the clients cannot be read: that is reported as the
+<code>attach clients</code> source and <code>ccs list</code> exits 2. Finding them costs one <code>ps</code> per listing, and
+none when no background session is live. Stopped sessions started more than
+<code>[list] show_stopped_days</code> days ago are left out.</p>
 <p><code>ccs list --json</code> gives each session as one row with a field for every column the table and the
 picker show: <code>name</code>, <code>state</code>, <code>rc</code>, <code>backend</code>, <code>where</code>, <code>repo</code> (the REPO column), <code>worktree</code>
 (true in a claude worktree), <code>age_s</code> (AGE in seconds; <code>null</code> when unknown), <code>ref</code> (the ID
-column), <code>last</code>, <code>cwd</code>, <code>managed</code>, <code>bg_id</code> (and <code>account</code> with <code>[accounts]</code>), plus Claude's
-own <code>status</code> and <code>raw_state</code> words. MCP's <code>list_sessions</code> gives exactly the same rows without
-those two raw words, and every per-session MCP tool returns its session's row as <code>session</code>.</p>
+column), <code>attached</code> (<code>[{"pid": 64658, "where": "iTerm"}]</code>, sorted by pid; <code>[]</code> for nobody,
+<code>null</code> when unreadable), <code>last</code>, <code>cwd</code>, <code>managed</code>, <code>bg_id</code> (and <code>account</code> with <code>[accounts]</code>),
+plus Claude's own <code>status</code> and <code>raw_state</code> words. MCP's <code>list_sessions</code> gives exactly the same
+rows without those two raw words, and every per-session MCP tool returns its session's row as
+<code>session</code>.</p>
 <p>In the picker, <strong>enter</strong> attaches (or resumes a stopped session), and every other session verb
 has a key, so most session work happens without leaving it. <strong>?</strong> shows them all in the preview
 pane (press it again for the session); the header keeps only <code>enter attach · ^X stop · ? keys</code>.</p>
@@ -1225,7 +1234,8 @@ are used instead. Rebind any verb in <code>[picker] keys</code> (below), or unbi
 SESSION is left out of a command, its picker binds only alt-p, alt-y, f5, ctrl-/ and ?: enter
 does that command.</p>
 <p>The rows are abbreviated (<code>● idle</code>, <code>◐ busy</code>,
-<code>○ stop</code>; WHERE <code>bg</code>, <code>vscode</code>; <code>rc✗</code> when Remote Control is down). The preview shows a live
+<code>○ stop</code>; WHERE <code>bg</code>, <code>vscode</code>; <code>rc✗</code> when Remote Control is down; ATTACHED cut to 12
+characters, a dim <code>-</code> for nobody). The preview shows a live
 background session's screen (as <code>ccs peek</code> renders it) and, for any other session, what it is and
 what enter would do. fzf runs with cc's own options and <code>[picker]</code> only: <code>FZF_DEFAULT_OPTS</code> and
 the other <code>FZF_*</code> defaults in your shell are ignored.</p>
