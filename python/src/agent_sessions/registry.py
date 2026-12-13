@@ -197,7 +197,13 @@ def _agents_panes(server: tmux_.Server | None, sources: dict[str, str]) -> dict[
     if panes is None:
         return {}
     sources[f"tmux:{server.name}"] = "ok"
-    return {pane.pid: server.name for pane in panes if not pane.dead}
+    # Only cc's own panes: tagged with a conversation and in that conversation's session. A
+    # claude someone started in another pane of the server is external, not a tmux session.
+    return {
+        pane.pid: server.name
+        for pane in panes
+        if not pane.dead and pane.uuid and pane.session == tmux_.session_name(pane.uuid)
+    }
 
 
 def record_sessions(

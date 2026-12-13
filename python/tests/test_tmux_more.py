@@ -51,7 +51,7 @@ def test_tmux_on_an_account_runs_claude_as_that_account(
     assert call["config_dir"] == str(home / SUB2_DIR)
     assert sessions.read(ctx.paths)[UUID].account == "sub2"
     calls = (fake_claude.tools.root / "tmux_calls.txt").read_text()
-    assert "_exec --account sub2 --" in calls
+    assert "_exec --env-file" in calls  # the account lives in the launch environment
     assert "@agents_account sub2" in calls
 
 
@@ -257,4 +257,35 @@ def test_stop_clears_a_crashed_pane_and_a_late_hint_never_fails_the_start(
         listed.unlink()
     evidence = core.stop_held(ctx, UUID, None, PACE)
     assert evidence.endswith("was not running; removed its dead pane %1")
+    assert json.loads(path.read_text())["panes"] == []
+
+
+def test_the_pane_gets_the_launch_environment_not_the_servers(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CCS_PROBE", "this launch")
+    start(ctx, agents)
+    assert not list((ctx.paths.state_dir / "launch").glob("*.env.json"))  # read once, removed
+    env_file = ctx.paths.state_dir / "launch" / "x.env.json"
+    env_file.write_text("[]")
+    with pytest.raises(CcError, match="is not an object"):
+        core.read_launch_env(env_file)
+    assert not env_file.exists()
+    with pytest.raises(CcError, match="cannot read the launch environment"):
+        core.read_launch_env(env_file)
+
+
+def test_stop_by_name_clears_a_crashed_pane(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    path = fake_claude.tools.root / "tmuxstate.json"
+    data = json.loads(path.read_text())
+    for pane in data["panes"]:
+        core.os.kill(pane["pid"], 9)
+        pane.update(dead=True, status=1)
+    path.write_text(json.dumps(data))
+    for listed in (fake_claude.root / "interactive").glob("*.json"):
+        listed.unlink()
+    core.stop_session(ctx, "t1", pacing=PACE)
     assert json.loads(path.read_text())["panes"] == []

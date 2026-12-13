@@ -858,6 +858,9 @@ def preview_command(
 def exec_command(
     ctx: typer.Context,
     account: Annotated[str, typer.Option("--account", help="Run claude as this account.")] = "",
+    env_file: Annotated[
+        Path | None, typer.Option("--env-file", help="The launch's environment (read once).")
+    ] = None,
 ) -> None:
     """Inside an agents tmux pane: rebuild the environment, then become claude (issue #13 §3).
 
@@ -870,7 +873,11 @@ def exec_command(
         msg = "nothing to run: `ccs _exec [--account NAME] -- CLAUDE ARGS…`"
         raise typer.BadParameter(msg)
     with _reporting():
-        env = core.exec_environment(account or None)
+        env = (
+            core.read_launch_env(env_file)
+            if env_file is not None
+            else core.exec_environment(account or None)
+        )
     _execve(argv, env)
 
 

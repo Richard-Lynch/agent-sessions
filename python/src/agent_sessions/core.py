@@ -600,7 +600,13 @@ def stop_session(
     supervisor cannot resume it in between (spec §5); the lifecycle lock is taken after the flag.
     Returns the session it stopped.
     """
-    session = resolve_session(ctx, ref, read_sessions(ctx, include_all=False))
+    try:
+        session = resolve_session(ctx, ref, read_sessions(ctx, include_all=False))
+    except CcError:
+        stopped = _stopped_tmux(ctx, ref)  # a crashed claude: its dead pane is cleared
+        if stopped is None:
+            raise
+        session = stopped
     entry = keepalive_entry(ctx, session)
     if entry is not None:
         if not force:
@@ -1568,14 +1574,15 @@ def _launch_tmux(
         *(("--worktree", launch.worktree) if launch.worktree and not resuming else ()),
         *(("--", launch.prompt) if launch.prompt and not resuming else ()),
     ]
-    as_account = ("--account", account.name) if account is not None else ()
+    env_file = _launch_env_file(ctx, uuid, account)
     wrapper = [
         sys.executable,
         "-P",
         "-m",
         "agent_sessions",
         "_exec",
-        *as_account,
+        "--env-file",
+        str(env_file),
         "--",
         *claude_argv,
     ]
@@ -1635,6 +1642,38 @@ def _launch_tmux(
 
 class _DiedError(CcError):
     """claude's pane died (or closed) before claude registered: the start failed for sure."""
+
+
+def _launch_env_file(ctx: Context, uuid: str, account: Account | None) -> Path:
+    """This launch's environment, for `ccs _exec` in the pane: a private file it reads once.
+
+    A pane inherits the long-lived tmux server's environment, not this command's; the file
+    carries this command's (`clean_env()`, or the account's) without putting it on any argv.
+    """
+    env = ctx.claude_for(account).child_env()
+    folder = ctx.paths.state_dir / "launch"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = folder / f"{uuid}.env.json"
+    path.unlink(missing_ok=True)
+    with path.open("x", encoding="utf-8") as out:
+        path.chmod(0o600)
+        json.dump(env, out)
+    return path
+
+
+def read_launch_env(path: Path) -> dict[str, str]:
+    """`ccs _exec --env-file`: the launch's environment, the file removed once read."""
+    try:
+        data: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        msg = f"cannot read the launch environment {path}: {error}"
+        raise CcError(msg) from error
+    finally:
+        path.unlink(missing_ok=True)
+    if not isinstance(data, dict):
+        msg = f"the launch environment {path} is not an object"
+        raise CcError(msg)
+    return {str(k): str(v) for k, v in data.items()}
 
 
 def mint_uuid() -> str:
