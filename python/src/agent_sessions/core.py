@@ -4077,11 +4077,21 @@ def ccs_executable() -> Path:
 
     Absolute, because Claude Code starts MCP servers with its own environment (a launchd-started
     session may not have `~/.local/bin` on PATH); unresolved, because uv repoints that symlink on
-    a reinstall while the tool venv's own path can move (issue #44).
+    a reinstall while the tool venv's own path can move (issue #44). Only when it is this very
+    program: a `ccs` PATH finds that is another file (an earlier PATH entry) is refused rather than
+    registered. Under `python -m` the running file is unknown, and PATH's is taken as found
+    (absolute entries only, `aliases.path_ccs`).
     """
     found = aliases.path_ccs()
     if found is None:
         msg = "cannot find `ccs` on PATH to register; install the package (uv tool install) first"
+        raise CcError(msg)
+    running = aliases.running_executable()
+    if running is not None and not aliases.same_file(found, running):
+        msg = (
+            f"the `ccs` on PATH ({found}) is not the ccs running ({running}); refusing to "
+            "register it: fix PATH so it finds this ccs, or run `ccs mcp install` as the PATH ccs"
+        )
         raise CcError(msg)
     return found
 
@@ -4106,15 +4116,27 @@ def registered_command(global_config: Path) -> list[str] | None:
     return words
 
 
-def _install_one(claude: Claude, global_config: Path, command: list[str]) -> str:
-    """Make one account's `cc` registration run `command`: unchanged, updated or added."""
+def _install_one(claude: Claude, global_config: Path, command: list[str], account: str) -> str:
+    """Make one account's `cc` registration run `command`: unchanged, updated or added.
+
+    `account` names it in the error when the old registration was removed and the new one could
+    not be added, which leaves the account with no `cc` at all.
+    """
     current = registered_command(global_config)
     wanted = shlex.join(command)
     if current == command:
         return f"unchanged: cc runs {wanted}"
     if current is not None:
         claude.mcp_remove(MCP_SERVER_NAME)
-        claude.mcp_add(MCP_SERVER_NAME, command)
+        try:
+            claude.mcp_add(MCP_SERVER_NAME, command)
+        except CcError as error:
+            msg = (
+                f"cc is now unregistered on {account}: removed the old `cc` "
+                f"({shlex.join(current)}), then adding {wanted} failed: {error}; "
+                "re-run `ccs mcp install`"
+            )
+            raise CcError(msg) from error
         return f"updated: cc runs {wanted} (was {shlex.join(current)})"
     claude.mcp_add(MCP_SERVER_NAME, command)
     return f"added: cc runs {wanted}"
@@ -4137,18 +4159,24 @@ def mcp_install(
         if account or all_accounts:
             msg = "--account/--all need [accounts] in ~/.config/cc/config.toml"
             raise CcError(msg)
-        return [_install_one(ctx.claude, ctx.paths.claude_json, command)]
+        return [_install_one(ctx.claude, ctx.paths.claude_json, command, "this account")]
     table = accounts.table(ctx.config)
     targets = (
         list(table.accounts)
         if all_accounts
         else [accounts.get(ctx.config, account or table.home.name)]
     )
-    return [
-        f"{target.name}: "
-        + _install_one(ctx.claude_for(target), ctx.paths_for(target).claude_json, command)
-        for target in targets
-    ]
+    lines: list[str] = []
+    for target in targets:
+        claude, config = ctx.claude_for(target), ctx.paths_for(target).claude_json
+        try:
+            lines.append(f"{target.name}: " + _install_one(claude, config, command, target.name))
+        except CcError as error:
+            # Accounts already changed must still be reported, with what failed after them.
+            done = "".join(f"\n  {line}" for line in lines) or " none"
+            msg = f"stopped at {target.name}: {error}\naccounts done before it:{done}"
+            raise CcError(msg) from error
+    return lines
 
 
 def _crew_tree_match(

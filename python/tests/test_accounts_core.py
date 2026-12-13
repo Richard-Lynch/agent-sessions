@@ -606,6 +606,19 @@ def test_mcp_install_per_account(multi: core.Context, fake_claude: FakeClaude, h
     assert core.mcp_install(multi, exe) == ["sub1: unchanged: cc runs /opt/ccs mcp"]
 
 
+def test_mcp_install_all_reports_the_accounts_done_before_a_failure(
+    multi: core.Context, fake_claude: FakeClaude, home: Path
+) -> None:
+    (home / SUB2_DIR).mkdir(exist_ok=True)
+    (home / SUB2_DIR / ".claude.json").write_text("{not json")
+    with pytest.raises(CcError) as raised:
+        core.mcp_install(multi, Path("/opt/ccs"), all_accounts=True)
+    lines = str(raised.value).splitlines()
+    assert lines[0].startswith("stopped at sub2: cannot read ")
+    assert lines[1:] == ["accounts done before it:", "  sub1: added: cc runs /opt/ccs mcp"]
+    assert len(calls_of(fake_claude, ["mcp", "add"])) == 1  # sub1 was changed, and says so
+
+
 def test_mcp_install_account_needs_accounts(ctx: core.Context) -> None:
     with pytest.raises(CcError, match="need \\[accounts\\]"):
         core.mcp_install(ctx, Path("/opt/ccs"), account="sub2")

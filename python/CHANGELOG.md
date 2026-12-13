@@ -25,13 +25,28 @@ The MCP server is registered as the PATH `ccs`, and `ccs mcp install` is idempot
   same file as, so shims and the init file keep naming the PATH path; with a minimal PATH the sync
   is skipped as for any command. The completion guard (`_*_COMPLETE`) stays.
 - The zsh init file (`~/.cache/ccs/init.zsh`) and `ccs shell-init` name `aliases.path_ccs()`,
-  never a uv venv or cache path; with no `ccs` on PATH the cached file is not written.
+  never a uv venv or cache path, when it is the running ccs (`os.path.samefile`); otherwise they
+  name the running ccs (`aliases.own_ccs`).
+- `ccs mcp install` replacing a registration says so when the new `claude mcp add` fails after
+  the old one was removed: `cc` is now unregistered on that account, with the old command and
+  "re-run `ccs mcp install`". With `--all`, a failure on one account still reports the accounts
+  already changed, then exits non-zero.
+- `ccs mcp` never lets the shim and zsh init sync stop the server: an unexpected error there is
+  one line on stderr; stdout (the JSON-RPC stream) stays empty.
+
+### Security
+
+- Relative PATH entries (`.`, `bin`, `node_modules/.bin`) are ignored when ccs looks itself up
+  on PATH: a `ccs` file in the current directory (say a repo Claude Code starts `ccs mcp` in) can
+  no longer be written into the zsh init file, a shim or the MCP registration. `ccs mcp install`
+  also refuses a PATH `ccs` that is not the running one.
 
 ### Added
 
 - `ccs doctor` reports the `cc` MCP registration in single-account mode too, and flags one (per
   account) whose command is not the PATH `ccs mcp`.
-- `Claude.mcp_remove`, `core.registered_command`, `aliases.path_ccs`.
+- `Claude.mcp_remove`, `core.registered_command`, `aliases.path_ccs`, `aliases.own_ccs`,
+  `aliases.same_file`.
 
 ## [0.17.0] - 2026-12-13
 

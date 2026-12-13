@@ -14,6 +14,10 @@ the old path. Running sessions keep the old registration until they are restarte
 (`ccs restart SESSION`); new sessions get the new one. `ccs mcp` now keeps the `cli_alias` shims
 and the zsh init file up to date like every other command.
 
+**A `ccs` in the current directory is never trusted.** Relative PATH entries such as `.` or
+`node_modules/.bin` are ignored when ccs looks itself up, so a repo carrying its own `ccs` file
+cannot get it written into your zsh init file, a shim or the MCP registration.
+
 ## 0.17.0 (2026-12-13)
 
 **Delegate work to crew sessions.** Use `ccs crew spawn` or MCP `crew_spawn` to start a detached worker with a brief and lineage.

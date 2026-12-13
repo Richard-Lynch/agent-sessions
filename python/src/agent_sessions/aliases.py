@@ -245,7 +245,7 @@ def this_run(home: Path | None = None, argv0: str | None = None) -> Run | None:
         return None
     if not _on_path(executable.parent):
         named = path_ccs()
-        if named is not None and named.resolve() == executable.resolve():
+        if named is not None and same_file(named, executable):
             executable = named
     home = home or Path.home()
     try:
@@ -283,9 +283,14 @@ def alias_names(config: Config) -> list[str]:
 
 
 def _path_dirs() -> list[Path]:
-    """PATH's directories, `~` expanded as a shell would have (zsh leaves it in PATH as written)."""
-    entries = os.environ.get("PATH", "").split(os.pathsep)
-    return [Path(entry).expanduser().absolute() for entry in entries if entry]
+    """PATH's absolute directories, `~` expanded as a shell would have (zsh leaves it as written).
+
+    Relative entries (`.`, `bin`, `node_modules/.bin`) and empty ones (the current directory) are
+    dropped: they name whatever directory ccs happens to start in, and a `ccs` found there must
+    never be written into a file that outlives this run (the zsh init, a shim, a registration).
+    """
+    entries = (Path(entry).expanduser() for entry in os.environ.get("PATH", "").split(os.pathsep))
+    return [entry for entry in entries if entry.is_absolute()]
 
 
 def _on_path(directory: Path) -> bool:
@@ -306,6 +311,27 @@ def path_ccs() -> Path | None:
     """
     found = _which("ccs")
     return None if found is None else found.absolute()
+
+
+def same_file(a: Path, b: Path) -> bool:
+    """Whether two paths are the one file (`os.path.samefile`); `False` when either is missing."""
+    try:
+        return Path(a).samefile(b)
+    except OSError:
+        return False
+
+
+def own_ccs(running: Path | None) -> Path | None:
+    """The ccs to name in the zsh init file: `path_ccs()` only when it is this very program.
+
+    `running` is the ccs this process runs as (`running_executable`). When PATH's `ccs` is another
+    file, the running one is named instead; when the running one is unknown (`python -m`), PATH's
+    is taken as found, which `_path_dirs` limits to absolute entries.
+    """
+    named = path_ccs()
+    if running is None:
+        return named
+    return named if named is not None and same_file(named, running) else running
 
 
 def format_shims(shims: list[Shim]) -> str:

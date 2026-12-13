@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import sys
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -269,9 +270,10 @@ def test_core_errors_reach_the_agent_with_their_reason(fake_claude: FakeClaude) 
 
 
 def test_mcp_install_registers_the_absolute_ccs_path(
-    fake_claude: FakeClaude, home: Path, tmp_path: Path
+    fake_claude: FakeClaude, home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ctx = core.Context.load(home)
+    monkeypatch.setattr(sys, "argv", [str(fake_claude.bin_dir / "ccs"), "mcp", "install"])
     with pytest.raises(core.CcError, match="cannot find `ccs` on PATH"):
         core.mcp_install(ctx)
     venv_ccs = tmp_path / "uv" / "tools" / "agent-sessions" / "bin" / "ccs"
@@ -311,6 +313,63 @@ def test_mcp_install_replaces_an_old_venv_registration(fake_claude: FakeClaude, 
     assert core.registered_command(home / ".claude.json") == ["/opt/bin/ccs", "mcp"]
 
 
+def test_mcp_install_says_so_when_the_replacement_fails(
+    fake_claude: FakeClaude, home: Path
+) -> None:
+    old = "/old/venv/bin/ccs"
+    (home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"cc": {"type": "stdio", "command": old, "args": ["mcp"]}}})
+    )
+    fake_claude.set("mcp_add", rc=1, stderr="disk full")
+    with pytest.raises(core.CcError) as raised:
+        core.mcp_install(core.Context.load(home), Path("/opt/bin/ccs"))
+    message = str(raised.value)
+    assert message.startswith("cc is now unregistered on this account: removed the old `cc` ")
+    assert f"({old} mcp)" in message
+    assert "disk full" in message
+    assert message.endswith("re-run `ccs mcp install`")
+    assert core.registered_command(home / ".claude.json") is None  # removed, not re-added
+
+
+@pytest.mark.parametrize("relative", [".", "bin"])
+def test_mcp_install_never_registers_a_ccs_from_the_current_directory(
+    fake_claude: FakeClaude,
+    home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    relative: str,
+) -> None:
+    ccs = fake_claude.bin_dir / "ccs"
+    ccs.write_text("#!/bin/sh\n")
+    ccs.chmod(0o755)
+    work = tmp_path / "repo"  # a repo Claude Code starts `ccs mcp` in, carrying its own `ccs`
+    for decoy in (work / "ccs", work / "bin" / "ccs"):
+        decoy.parent.mkdir(parents=True, exist_ok=True)
+        decoy.write_text("#!/bin/sh\n")
+        decoy.chmod(0o755)
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("PATH", f"{relative}:{fake_claude.bin_dir}")
+    monkeypatch.setattr(sys, "argv", [str(ccs), "mcp", "install"])
+    assert core.mcp_install(core.Context.load(home)) == [f"added: cc runs {ccs} mcp"]
+    assert core.registered_command(home / ".claude.json") == [str(ccs), "mcp"]
+    assert str(work) not in (home / ".claude.json").read_text()
+
+
+def test_mcp_install_refuses_a_path_ccs_that_is_not_this_one(
+    fake_claude: FakeClaude, home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = fake_claude.bin_dir / "ccs"  # first on PATH, but another file
+    other.write_text("#!/bin/sh\n")
+    other.chmod(0o755)
+    running = tmp_path / "elsewhere" / "ccs"
+    running.parent.mkdir()
+    running.write_text("#!/bin/sh\n")
+    monkeypatch.setattr(sys, "argv", [str(running), "mcp", "install"])
+    with pytest.raises(core.CcError, match=r"the `ccs` on PATH \(.*\) is not the ccs running"):
+        core.mcp_install(core.Context.load(home))
+    assert fake_claude.calls() == []
+
+
 def test_mcp_install_reports_an_unreadable_config(fake_claude: FakeClaude, home: Path) -> None:
     (home / ".claude.json").write_text("{not json")
     with pytest.raises(core.CcError, match=r"cannot read .*\.claude\.json"):
@@ -327,10 +386,13 @@ def test_registered_command_reads_only_a_usable_entry(home: Path) -> None:
     assert core.registered_command(path) == []  # there, but not a command: replaced on install
 
 
-def test_doctor_flags_a_registration_off_the_path_ccs(fake_claude: FakeClaude, home: Path) -> None:
+def test_doctor_flags_a_registration_off_the_path_ccs(
+    fake_claude: FakeClaude, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     fake_claude.agents([])
     fake_claude.agents([], include_all=True)
     ccs = fake_claude.bin_dir / "ccs"
+    monkeypatch.setattr(sys, "argv", [str(ccs), "mcp", "install"])
     ccs.write_text("#!/bin/sh\n")
     ccs.chmod(0o755)
     ctx = core.Context.load(home)

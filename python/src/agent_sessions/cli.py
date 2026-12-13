@@ -1361,7 +1361,7 @@ def shell_init_command() -> None:
 
     ccs keeps the same text in ~/.cache/ccs/init.zsh, so `.zshrc` can source that instead.
     """
-    executable = aliases.path_ccs()
+    executable = aliases.own_ccs(aliases.running_executable())
     with _reporting():
         config = load_config(Path.home())
     text = shell_init.render(
@@ -1423,11 +1423,10 @@ def _refresh_init(run: aliases.Run) -> list[str]:
     """Rewrite the cached zsh init file when its text would change; problems back as lines.
 
     It names `aliases.path_ccs()`, the ccs a TAB reaches by PATH (as the MCP registration does),
-    never a uv tool venv's own path: with no ccs on PATH there is nothing to complete, so no file.
+    never a uv tool venv's own path, and only when that is this very program: otherwise (another
+    `ccs` earlier on PATH) the one running, `run.executable` (`aliases.own_ccs`).
     """
-    executable = aliases.path_ccs()
-    if executable is None:
-        return []
+    executable = aliases.own_ccs(run.executable) or run.executable
     path = shell_init.cache_path(run.home)
     text = shell_init.render(
         _command_tree(), str(executable), aliases.alias_names(run.config), __version__
@@ -1445,10 +1444,23 @@ def entry() -> None:
     # `account aliases` shows its own sync. The cached zsh init file is kept in the same step, by
     # the same rules (`aliases.this_run`, which also skips a completion request).
     if argv[:2] != ["account", "aliases"]:
-        run = aliases.this_run()
-        if run is not None:
-            for line in aliases.sync_run(run):
-                typer.echo(f"ccs: {line} (see `ccs account aliases`)", err=True)
-            for line in _refresh_init(run):
-                typer.echo(f"ccs: {line}", err=True)
+        if argv[:1] == ["mcp"]:
+            # stdout is the MCP server's JSON-RPC stream: nothing may reach it, and no error in
+            # this housekeeping may keep the server from starting.
+            try:
+                _sync_own_files()
+            except Exception as error:
+                sys.stderr.write(f"ccs: skipped the shim and zsh init sync: {error!r}\n")
+        else:
+            _sync_own_files()
     app(argv)
+
+
+def _sync_own_files() -> None:
+    """Bring the shims and the zsh init file up to date (`aliases.this_run`); problems to stderr."""
+    run = aliases.this_run()
+    if run is not None:
+        for line in aliases.sync_run(run):
+            typer.echo(f"ccs: {line} (see `ccs account aliases`)", err=True)
+        for line in _refresh_init(run):
+            typer.echo(f"ccs: {line}", err=True)
