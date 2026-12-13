@@ -147,6 +147,17 @@ def _ahead(path: Path) -> int | None:
     return None
 
 
+def _registered(root: Path) -> set[Path]:
+    """The worktrees the repo at `root` itself lists (`git worktree list`)."""
+    listing = git(root, "worktree", "list", "--porcelain") or ""
+    prefix = "worktree "
+    return {
+        Path(line.removeprefix(prefix)).resolve()
+        for line in listing.splitlines()
+        if line.startswith(prefix)
+    }
+
+
 def leftovers(cwds: set[str], live: set[str]) -> list[Leftover]:
     """Worktrees under `.claude/worktrees/` of the repos `cwds` touch, with no live session in them.
 
@@ -168,10 +179,13 @@ def leftovers(cwds: set[str], live: set[str]) -> list[Leftover]:
         folder = root.joinpath(*WORKTREES)
         if not folder.is_dir():
             continue
+        registered = _registered(root)
         for path in sorted(p for p in folder.iterdir() if p.is_dir()):
             here = path.resolve()
+            if here not in registered:  # only git's own worktrees: never run git in a stray repo
+                continue
             if any(cwd == here or here in cwd.parents for cwd in live_paths):
                 continue
-            status = git(path, "status", "--porcelain")
+            status = git(path, "-c", "core.fsmonitor=false", "status", "--porcelain")
             found.append(Leftover(path, None if status is None else bool(status), _ahead(path)))
     return found

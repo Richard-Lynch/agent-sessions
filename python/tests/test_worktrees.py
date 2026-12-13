@@ -287,6 +287,13 @@ def test_leftovers_from_subfolders_and_live_sessions_in_them(repo: Path) -> None
     assert [f.path for f in found] == [gone]
 
 
+def test_a_stray_repo_under_worktrees_is_never_run(repo: Path) -> None:
+    stray = repo / ".claude" / "worktrees" / "stray"
+    stray.mkdir(parents=True)
+    run_git("init", "-q", str(stray))  # not a worktree of repo: its config is not trusted
+    assert worktrees.leftovers({str(repo)}, set()) == []
+
+
 def test_picker_card_shows_the_worktree_and_the_row_the_repo() -> None:
     cwd = "/c/agent-sessions/.claude/worktrees/picker"
     session = core.parse_agents(
