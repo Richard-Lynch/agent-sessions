@@ -25,7 +25,7 @@ from pathlib import Path
 
 from agent_sessions import core, worktrees
 from agent_sessions.claude.process import clean_env
-from agent_sessions.claude.state import TRANSCRIPT_KIND, State
+from agent_sessions.claude.state import RECORD_KIND, TRANSCRIPT_KIND, State
 from agent_sessions.config import PickerConfig
 from agent_sessions.registry import NO_PLACEMENT
 
@@ -42,7 +42,7 @@ FZF_MINIMUM = "0.42"  # --info=inline-right
 # --id-nth: from this fzf on, a reload keeps the cursor on the same session (field 2, its ref).
 FZF_TRACKS = (0, 71)
 # The card lines whose values make the preview's title, above a live screen.
-TITLE_LABELS = ("state ", "where ", "account ")
+TITLE_LABELS = ("state ", "where ", "backend ", "account ")
 NAME_WIDTH = 28
 REPO_WIDTH = 22
 
@@ -144,11 +144,16 @@ def _texts(value: object) -> tuple[str, ...]:
 
 
 def pickable(row: core.Row, *, stopped: bool) -> bool:
-    """A live background session, or (`stopped`) one `resume` takes: stopped, or a transcript."""
+    """A live session cc runs (bg or tmux), or (`stopped`) one `resume` takes."""
     s = row.session
     if stopped:
-        return not s.live and (s.background or s.kind == TRANSCRIPT_KIND)
-    return s.background and s.live
+        return not s.live and (s.background or s.kind in {TRANSCRIPT_KIND, RECORD_KIND})
+    return live_here(row)
+
+
+def live_here(row: core.Row) -> bool:
+    """A live session cc runs: its screen can be shown and enter attaches to it."""
+    return row.session.live and row.backend in {"bg", "tmux"}
 
 
 def relist(ctx: core.Context, scope: Scope) -> core.Listing:
@@ -193,7 +198,9 @@ def _cells(row: core.Row, *, account: bool, now: float) -> list[tuple[str, str]]
         cells.append((s.account, s.account))
     repo = _fit(worktrees.repo_label(s.cwd), REPO_WIDTH)
     where = short_where(row.where)
-    shown = f"{_DIM}{where}{_RESET}" if where == "bg" else where
+    if not s.live and row.managed and row.backend:  # where `resume` will start it
+        where = f"→{row.backend}"
+    shown = f"{_DIM}{where}{_RESET}" if where in {"bg", "tmux"} or where.startswith("→") else where
     if row.rc == "down":  # Remote Control is down: the phone cannot reach it
         where, shown = f"{where} rc✗".lstrip(), f"{shown} {_RED}rc✗{_RESET}".lstrip()
     cells.append((repo, repo))
@@ -215,6 +222,8 @@ def card(row: core.Row, action: str | None = None) -> list[str]:
         f"state    {s.state.value}",
         f"where    {row.where}",
     ]
+    if row.backend:
+        lines.append(f"backend  {row.backend}")
     if s.account:
         lines.append(f"account  {s.account}")
     in_worktree = worktrees.claude_worktree_root(Path(s.cwd)) if s.cwd else None
@@ -224,9 +233,11 @@ def card(row: core.Row, action: str | None = None) -> list[str]:
     lines.append("")
     if action is not None:
         lines.append(f"enter: {action}")
+    elif s.live and row.backend == "tmux":
+        lines.append("enter: attach (prefix+d or Ctrl+Z returns)")
     elif s.background and s.live:
         lines.append("enter: attach (Ctrl+Z returns)")
-    elif s.background or s.kind == TRANSCRIPT_KIND:
+    elif s.background or s.kind in {TRANSCRIPT_KIND, RECORD_KIND}:
         lines.append("enter: resume it, then attach")
     else:
         where = short_where(row.where) or "an unknown place"
@@ -262,7 +273,7 @@ def lines(listing: core.Listing, now: float | None = None, action: str | None = 
         drawn = "  ".join(
             shown + " " * (widths[i] - len(plain)) for i, (plain, shown) in enumerate(cells)
         ).rstrip()
-        shows = SCREEN if row.session.background and row.session.live else CARD
+        shows = SCREEN if live_here(row) else CARD
         out.append(f"{drawn}\t{row.session.ref}\t{CARD_SEP.join(card(row, action))}\t{shows}")
     return out
 

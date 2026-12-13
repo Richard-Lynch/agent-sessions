@@ -145,6 +145,14 @@ def running(pid: int, started: str | None = None) -> bool:
     return now is not None and (started is None or now == started)
 
 
+def state(pid: int) -> str:
+    """`ps`'s STAT for `pid` (`T` when stopped by a signal); "" when unreadable or gone."""
+    try:
+        return _ps("-o", "stat=", "-p", str(pid)).strip()
+    except SourceUnreadableError:
+        return ""
+
+
 def wait_gone(
     pid: int, started: str | None, *, wait: float, sleep: Callable[[float], None] = time.sleep
 ) -> bool:

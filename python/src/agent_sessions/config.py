@@ -250,6 +250,7 @@ def _fill[
         PickerConfig,
         AttachConfig,
         TrustConfig,
+        TmuxConfig,
         LogsConfig,
         SuperviseConfig,
         Keepalive,

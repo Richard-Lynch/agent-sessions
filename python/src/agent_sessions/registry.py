@@ -11,9 +11,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from agent_sessions import sessions as records_
 from agent_sessions.claude import legacy_tmux, process_tree, transcripts
+from agent_sessions.claude import tmux as tmux_
 from agent_sessions.claude.process import Claude
-from agent_sessions.claude.state import TRANSCRIPT_KIND, Session, parse_agents
+from agent_sessions.claude.state import RECORD_KIND, TRANSCRIPT_KIND, Session, parse_agents
 from agent_sessions.config import Paths
 from agent_sessions.errors import ClaudeFailedError, SourceUnreadableError
 
@@ -21,6 +23,7 @@ AGENTS_SOURCE = "claude agents --json"
 PROCESS_SOURCE = "process table"
 TRANSCRIPTS_SOURCE = "transcripts"
 NO_PLACEMENT = "—"  # em dash: a stopped session runs nowhere
+TMUX_PLACEMENT = "tmux"  # a pane of cc's own agents tmux server
 UNPLACED = "? (external)"  # the process table could not be read
 
 
@@ -99,8 +102,10 @@ def _table(sources: dict[str, str]) -> process_tree.ProcessTable | None:
     return table
 
 
-def _tmux(sources: dict[str, str], directory: Path | None) -> list[legacy_tmux.ServerRead]:
-    reads = legacy_tmux.read_servers(directory)
+def _tmux(
+    sources: dict[str, str], directory: Path | None, skip: frozenset[str] = frozenset()
+) -> list[legacy_tmux.ServerRead]:
+    reads = legacy_tmux.read_servers(directory, skip)
     for read in reads:
         if read.status != legacy_tmux.NOT_PRESENT:
             sources[f"tmux:{read.server}"] = read.status
@@ -179,7 +184,49 @@ def by_conversation(
     return rows, aliases, bg_ids
 
 
-def read_registry(
+def _agents_panes(server: tmux_.Server | None, sources: dict[str, str]) -> dict[int, str]:
+    """Live pane pid -> server name on cc's agents server (issue #13 §3); none when not running."""
+    if server is None:
+        return {}
+    try:
+        panes = server.panes()
+    except SourceUnreadableError as error:
+        sources[f"tmux:{server.name}"] = str(error)
+        return {}
+    if panes is None:
+        return {}
+    sources[f"tmux:{server.name}"] = "ok"
+    return {pane.pid: server.name for pane in panes if not pane.dead}
+
+
+def record_sessions(
+    records: dict[str, records_.Record], known: list[Session], home_account: str = ""
+) -> list[Session]:
+    """Rows for the tmux sessions cc manages that claude no longer lists: stopped, resumable."""
+    seen = {(s.account, s.session_id) for s in known}
+    rows: list[Session] = []
+    for uuid, record in records.items():
+        account = record.owner(home_account)
+        if record.backend != records_.TMUX or record.conflict or (account, uuid) in seen:
+            continue
+        rows.append(
+            Session(
+                kind=RECORD_KIND,
+                id="",
+                session_id=uuid,
+                name=record.name,
+                cwd=record.dir,
+                pid=None,
+                status=None,
+                raw_state=None,
+                started_at_ms=_epoch_ms(record.since),
+                account=account,
+            )
+        )
+    return rows
+
+
+def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
     claude: Claude,
     paths: Paths,
     *,
@@ -187,6 +234,9 @@ def read_registry(
     with_transcripts: bool | None = None,
     tmux_dir: Path | None = None,
     listers: tuple[Lister, ...] | None = None,
+    agents: tmux_.Server | None = None,
+    records: dict[str, records_.Record] | None = None,
+    home_account: str = "",
 ) -> Registry:
     """Read every source once. Transcripts are read only with `--all` (or when asked for).
 
@@ -200,17 +250,23 @@ def read_registry(
         _agents(listers, include_all=include_all, sources=sources)
     )
     table = _table(sources)
-    tmux = _tmux(sources, tmux_dir)
+    tmux = _tmux(sources, tmux_dir, frozenset({agents.name}) if agents else frozenset())
     panes = legacy_tmux.pane_pids(tmux)
+    agents_pids = _agents_panes(agents, sources)
     placements: dict[str, str] = {}
     last: dict[str, str] = {}
     for session in sessions:
         if session.background:
             placements[session.ref] = process_tree.BACKGROUND if session.live else NO_PLACEMENT
+        elif session.pid is not None and session.pid in agents_pids:
+            placements[session.ref] = TMUX_PLACEMENT
         elif session.pid is None or table is None:
             placements[session.ref] = UNPLACED
         else:
             placements[session.ref] = table.place(session.pid, panes)
+    for row in record_sessions(records or {}, sessions, home_account):
+        sessions.append(row)
+        placements[row.ref] = NO_PLACEMENT
     if include_all if with_transcripts is None else with_transcripts:
         for lister in listers:
             # Known within the same account only: a conversation copied by hand into a second

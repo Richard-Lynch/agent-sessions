@@ -1,31 +1,280 @@
 #!/usr/bin/env python3
-"""A fake `tmux -S <socket> list-panes …`: the socket's base name decides the answer.
+"""A fake `tmux -S <socket> …`: the socket's base name decides how it answers.
 
-`hung` sleeps past cc's timeout; `dead` says "no server running"; `broken` exits 2; any other name
-prints `$CCS_FAKE_TOOLS_DIR/tmux_<name>.txt` (tab-separated panes), or nothing.
+Legacy servers (read-only `list-panes`): `hung` sleeps past cc's timeout; `dead` says "no server
+running"; `broken` exits 2; any other name prints `$CCS_FAKE_TOOLS_DIR/tmux_<name>.txt`.
+
+The agents server (socket `agents`, cc's default) is stateful, kept in
+`$CCS_FAKE_TOOLS_DIR/tmuxstate.json`. `new-session`/`new-window` really run the pane's command (a
+detached child, so its pid is the pane's pid, as `exec` makes it in tmux), and `list-panes` reports
+a pane dead or gone from whether that process still runs and the `exit-<pid>` file it left.
+`capture-pane` prints `$CCS_FAKE_CLAUDE_DIR/screens/<uuid>.txt` (`.after.txt` once Enter followed
+a paste, `{text}` replaced by what was pasted); `paste-buffer`/`send-keys` append to
+`tmux_typed_<pane id>.txt`.
 """
 
+import json
 import os
+import socket
+import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import TypedDict
+
+STATEFUL = "agents"
+
+
+class Pane(TypedDict, total=False):
+    id: str
+    pid: int
+    session: str
+    argv: list[str]
+    options: dict[str, str]
+    dead: bool
+    status: int
+    pasted: str
+    entered: bool
+
+
+class Session(TypedDict):
+    attached: int
+    options: dict[str, str]
+
+
+class State(TypedDict):
+    panes: list[Pane]
+    sessions: dict[str, Session]
+    n: int
+    buffers: dict[str, str]
+
+
+ENV = os.environ  # ruff: ignore[banned-api] this is the fake: its env is its input
+FIELDS: dict[str, Callable[["State", "Pane"], str]] = {
+    "pane_id": lambda s, p: p["id"],
+    "pane_pid": lambda s, p: str(p["pid"]),
+    "pane_dead": lambda s, p: "1" if p.get("dead") else "0",
+    "pane_dead_status": lambda s, p: str(p["status"]) if p.get("dead") else "",
+    "session_attached": lambda s, p: str(s["sessions"][p["session"]].get("attached", 0)),
+    "@agents_uuid": lambda s, p: p.get("options", {}).get("@agents_uuid", ""),
+    "pane_width": lambda s, p: "120",
+    "pane_height": lambda s, p: "40",
+    "session_name": lambda s, p: p["session"],
+}
+
+
+def _render(fmt: str, state: State, pane: Pane) -> str:
+    out = fmt
+    for key, value in FIELDS.items():
+        out = out.replace("#{" + key + "}", value(state, pane))  # pyrefly: ignore[bad-argument-type] the fake's own state
+    return out
+
+
+def _alive(pid: int) -> bool:
+    stat = Path(f"/proc/{pid}/stat")
+    if stat.exists():
+        return ") Z " not in stat.read_text()
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _load(root: Path) -> State:
+    path = root / "tmuxstate.json"
+    empty: State = {"panes": [], "sessions": {}, "n": 0, "buffers": {}}
+    state: State = json.loads(path.read_text()) if path.exists() else empty
+    # A pane whose process ended: gone, or kept dead when it failed and remain-on-exit says so.
+    panes: list[Pane] = []
+    for pane in state["panes"]:
+        if not pane.get("dead") and not _alive(pane["pid"]):
+            done = root / f"exit-{pane['pid']}"
+            status = int(done.read_text()) if done.exists() else 0
+            if status and pane.get("options", {}).get("remain-on-exit") == "failed":
+                pane.update(dead=True, status=status)
+            else:
+                continue
+        panes.append(pane)
+    state["panes"] = panes
+    live_sessions = {p["session"] for p in panes}
+    state["sessions"] = {k: v for k, v in state["sessions"].items() if k in live_sessions}
+    return state
+
+
+def _save(root: Path, state: State) -> None:
+    (root / "tmuxstate.json").write_text(json.dumps(state))
+
+
+def _pane(state: State, target: str) -> Pane:
+    for pane in state["panes"]:
+        if pane["id"] == target:
+            return pane
+    sys.stderr.write(f"can't find pane: {target}\n")
+    sys.exit(1)
+
+
+def _option(args: list[str], flag: str) -> str:
+    return args[args.index(flag) + 1]
+
+
+def _spawn(socket_path: Path, root: Path, state: State, args: list[str], session: str) -> None:
+    command = args[args.index("--") + 1 :]
+    cwd = _option(args, "-c")
+    env = {**ENV, "TMUX": f"{socket_path},1,0"}
+    child = subprocess.Popen(
+        command,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    state["n"] = int(state["n"]) + 1
+    pane = {
+        "id": f"%{state['n']}",
+        "pid": child.pid,
+        "session": session,
+        "argv": command,
+        "options": {},
+    }
+    state["panes"].append(pane)
+    state["sessions"].setdefault(session, {"attached": 0, "options": {}})
+    with (root / "tmux_spawned.txt").open("a") as spawned:
+        spawned.write(f"{child.pid}\n")
+    if not socket_path.exists():
+        socket_path.parent.mkdir(parents=True, exist_ok=True)
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.bind(str(socket_path))
+    sys.stdout.write(f"{pane['id']}\n")
+
+
+def _uuid_of(pane: Pane) -> str:
+    argv = pane["argv"]
+    for flag in ("--session-id", "--resume"):
+        if flag in argv:
+            return argv[argv.index(flag) + 1]
+    return ""
+
+
+def _list_panes(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:
+    del socket_path, root
+    fmt = _option(rest, "-F")
+    for pane in state["panes"]:
+        sys.stdout.write(_render(fmt, state, pane) + "\n")
+
+
+def _new_session(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:
+    _spawn(socket_path, root, state, rest, _option(rest, "-s"))
+
+
+def _new_window(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:
+    _spawn(socket_path, root, state, rest, _option(rest, "-t").lstrip("="))
+
+
+def _set_option(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:
+    del socket_path, root
+    target = _option(rest, "-t")
+    name, value = rest[-2], rest[-1]
+    if target.startswith("="):
+        state["sessions"][target[1:]]["options"][name] = value
+    else:
+        _pane(state, target)["options"][name] = value
+
+
+def _if_shell(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:
+    del socket_path, root
+    pane = _pane(state, _option(rest, "-t"))
+    if pane.get("dead"):
+        state["panes"].remove(pane)
+
+
+def _capture(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:
+    del socket_path, root
+    pane = _pane(state, _option(rest, "-t"))
+    screens = Path(ENV["CCS_FAKE_CLAUDE_DIR"]) / "screens"
+    shown = screens / f"{_uuid_of(pane)}.{'after.' if pane.get('entered') else ''}txt"
+    text = shown.read_text() if shown.exists() else ""
+    sys.stdout.write(text.replace("{text}", str(pane.get("pasted", ""))))
+
+
+def _load_buffer(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:
+    del socket_path, root
+    state["buffers"][_option(rest, "-b")] = sys.stdin.read()
+
+
+def _paste(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:
+    del socket_path
+    pane = _pane(state, _option(rest, "-t"))
+    text = state["buffers"].pop(_option(rest, "-b"))
+    pane["pasted"] = text
+    with (root / f"tmux_typed_{pane['id']}.txt").open("a") as typed:
+        typed.write(f"\x1b[200~{text}\x1b[201~")
+
+
+def _send_keys(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:
+    del socket_path
+    pane = _pane(state, _option(rest, "-t"))
+    with (root / f"tmux_typed_{pane['id']}.txt").open("a") as typed:
+        typed.write("\r" if rest[-1] == "Enter" else rest[-1])
+    pane["entered"] = rest[-1] == "Enter"
+
+
+def _nothing(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:
+    del socket_path, root, state, rest
+
+
+COMMANDS = {
+    "list-panes": _list_panes,
+    "new-session": _new_session,
+    "new-window": _new_window,
+    "set-option": _set_option,
+    "if-shell": _if_shell,
+    "capture-pane": _capture,
+    "load-buffer": _load_buffer,
+    "paste-buffer": _paste,
+    "send-keys": _send_keys,
+    "bind-key": _nothing,
+    "select-window": _nothing,
+    "select-pane": _nothing,
+}
+
+
+def stateful(socket_path: Path, root: Path, args: list[str]) -> None:
+    command, rest = args[0], args[1:]
+    if not socket_path.exists() and command != "new-session":
+        sys.stderr.write(f"no server running on {socket_path}\n")
+        sys.exit(1)
+    if command not in COMMANDS:
+        sys.stderr.write(f"fake tmux: unsupported {command}\n")
+        sys.exit(2)
+    state = _load(root)
+    COMMANDS[command](socket_path, root, state, rest)
+    _save(root, state)
 
 
 def main(argv: list[str]) -> None:
-    root = Path(os.environ["CCS_FAKE_TOOLS_DIR"])  # ruff: ignore[banned-api] this is the fake
-    socket = Path(argv[argv.index("-S") + 1])
+    root = Path(ENV["CCS_FAKE_TOOLS_DIR"])
+    socket_path = Path(argv[argv.index("-S") + 1])
     (root / "tmux_calls.txt").open("a", encoding="utf-8").write(
-        f"{socket.name}: {' '.join(argv)}\n"
+        f"{socket_path.name}: {' '.join(argv)}\n"
     )
-    if socket.name == "hung":
+    if socket_path.name == STATEFUL:
+        stateful(socket_path, root, argv[argv.index("-S") + 2 :])
+        return
+    if socket_path.name == "hung":
         time.sleep(10)
-    if socket.name == "dead":
-        sys.stderr.write(f"no server running on {socket}\n")
+    if socket_path.name == "dead":
+        sys.stderr.write(f"no server running on {socket_path}\n")
         sys.exit(1)
-    if socket.name == "broken":
+    if socket_path.name == "broken":
         sys.stderr.write("error connecting\n")
         sys.exit(2)
-    data = root / f"tmux_{socket.name}.txt"
+    data = root / f"tmux_{socket_path.name}.txt"
     sys.stdout.write(data.read_text() if data.exists() else "")
 
 

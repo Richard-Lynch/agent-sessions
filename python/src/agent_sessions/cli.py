@@ -129,31 +129,37 @@ def _run_attached(argv: list[str], env: dict[str, str] | None) -> int:
             signal.signal(sig, handler)
 
 
-def _attach_here(argv: list[str], env: dict[str, str] | None, current: str) -> None:
-    """Attach in this terminal. A detach (Ctrl+Z) then lands on the agents view, not the shell.
+def _attach_here(
+    argv: list[str], env: dict[str, str] | None, current: str, *, switch: bool = False
+) -> None:
+    """Attach in this terminal. A detach then lands on the agents view, not the shell.
 
-    In the view, enter attaches the next session (resuming a stopped one) and esc leaves to the
-    shell. Without fzf, or with `[attach] view = false`, ccs becomes `claude attach` as before.
+    The detach is Claude's Ctrl+Z for a bg session, and tmux's prefix+d (or Ctrl+Z, issue #13 §6B)
+    for a tmux one: either ends the child. In the view, enter attaches the next session (resuming
+    a stopped one) and esc leaves to the shell. Without fzf, or with `[attach] view = false`, ccs
+    becomes the attach command as before. A `switch` (already inside cc's tmux) returns at once,
+    so ccs runs it and is done: drawing the view would draw it in the pane just left.
     """
     fzf = _fzf()
     with _reporting():
         context = core.Context.load()
-    if fzf is None or not context.config.attach.view:
+    if switch or fzf is None or not context.config.attach.view:
         _exec_in(argv, env)
         return
     while True:
         status = _run_attached(argv, env)
         if status != 0:
-            typer.echo(f"`claude attach` exited {status}", err=True)
+            typer.echo(f"`{Path(argv[0]).name} attach` exited {status}", err=True)
         chosen = _agents_view(context, fzf, current)
         if chosen is None:
             return
-        argv, env, current = chosen
+        if chosen.switch:
+            _exec_in(chosen.argv, chosen.env)
+            return
+        argv, env, current = chosen.argv, chosen.env, chosen.ref
 
 
-def _agents_view(
-    ctx: core.Context, fzf: str, current: str
-) -> tuple[list[str], dict[str, str] | None, str] | None:
+def _agents_view(ctx: core.Context, fzf: str, current: str) -> core.AttachTarget | None:
     """The agents view: the next session's attach command and ref, or `None` to leave.
 
     The keys that keep the picker open (stop, heal, send…) run inside it; fork, adopt and new
@@ -180,8 +186,7 @@ def _agents_view(
         row = next((r for r in listing.rows if r.session.ref == picked.ref), None)
         try:
             if picked.verb == "attach" and row is not None and _attachable(row):
-                argv, env = core.attach_command(ctx, picked.ref)
-                return argv, env, picked.ref
+                return core.attach_target(ctx, picked.ref)
             result = _start_picked(ctx, picked, row)
         except CcError as error:
             typer.echo(f"error: {error}", err=True)
@@ -190,11 +195,12 @@ def _agents_view(
             continue
         _print_started(result)
         if result.attach:
-            return result.attach, result.attach_env, result.session.ref
+            return core.AttachTarget(result.attach, result.attach_env, result.session.ref)
 
 
 def _attachable(row: core.Row) -> bool:
-    return row.session.live and row.session.background
+    """A live session cc runs: in the background, or in its tmux."""
+    return row.session.live and row.backend in {"bg", "tmux"}
 
 
 def _scope(ctx: core.Context, *, include_all: bool = False, account: str = "") -> picker.Scope:
@@ -393,8 +399,17 @@ def new(  # ruff: ignore[too-many-arguments] one keyword per flag, packed into a
             "--force-settings", help="Launch with --settings/--setting-sources anyway (accounts)."
         ),
     ] = False,
+    tmux: Annotated[
+        bool, typer.Option("--tmux", help="Run it in cc's tmux server (`[new] backend`).")
+    ] = False,
+    bg: Annotated[
+        bool, typer.Option("--bg", help="Run it in Claude Code's background daemon.")
+    ] = False,
 ) -> None:
-    """Start a background session (`claude --bg --remote-control --name …`), then attach to it.
+    """Start a session with Remote Control on, then attach to it.
+
+    Where it runs is `[new] backend` (bg: Claude Code's background daemon; tmux: cc's own tmux
+    server), or `--tmux`/`--bg` for this one.
 
     Raw `claude` arguments go after `--`; the ones cc sets itself are refused.
     """
@@ -404,6 +419,10 @@ def new(  # ruff: ignore[too-many-arguments] one keyword per flag, packed into a
     if perm and danger:
         msg = "--perm and --danger cannot be combined; pass one"
         raise typer.BadParameter(msg)
+    if tmux and bg:
+        msg = "--tmux and --bg cannot be combined; pass one"
+        raise typer.BadParameter(msg)
+    backend = "tmux" if tmux else ("bg" if bg else None)
     if worktree and no_worktree:
         msg = "--worktree and --no-worktree cannot be combined; pass one"
         raise typer.BadParameter(msg)
@@ -447,6 +466,7 @@ def new(  # ruff: ignore[too-many-arguments] one keyword per flag, packed into a
         account=account,
         pool=pool,
         force_settings=force_settings,
+        backend=backend,
     )
     with _reporting():
         result = core.new_session(core.Context.load(), request)
@@ -615,15 +635,25 @@ def doctor() -> None:
     typer.echo("ok")
 
 
-def _attach(session: LiveSession = None) -> None:
-    """Open the session in this terminal: `claude attach <id>`. Ctrl+Z returns; it keeps running."""
+def _attach(
+    session: LiveSession = None,
+    *,
+    nest: Annotated[
+        bool, typer.Option("--nest", help="Attach a tmux session from inside another tmux.")
+    ] = False,
+) -> None:
+    """Open the session in this terminal (`claude attach`, or tmux). It keeps running after.
+
+    Ctrl+Z (and, in tmux, prefix+d) returns to the agents view.
+    """
     if not _has_tty():
         msg = "attach needs a terminal (`ccs peek` shows the screen without one)"
         raise typer.BadParameter(msg)
     session = _pick_session(session, "attach")
     with _reporting():
-        argv, env = core.attach_command(core.Context.load(), session)
-    _attach_here(argv, env, argv[-1])  # the id it resolved to: a name can be shared
+        target = core.attach_target(core.Context.load(), session, nest=nest)
+    # The ref it resolved to, for the view's cursor: a name can be shared.
+    _attach_here(target.argv, target.env, target.ref, switch=target.switch)
 
 
 app.command("attach")(_attach)
@@ -752,8 +782,8 @@ def _picked(ctx: core.Context, listing: core.Listing, fzf: str, scope: picker.Sc
     row = next((r for r in listing.rows if r.session.ref == picked.ref), None)
     if picked.verb == "attach" and row is not None and _attachable(row):
         with _reporting():
-            argv, env = core.attach_command(ctx, picked.ref)
-        _attach_here(argv, env, picked.ref)
+            target = core.attach_target(ctx, picked.ref)
+        _attach_here(target.argv, target.env, target.ref, switch=target.switch)
         return
     with _reporting():
         result = _start_picked(ctx, picked, row)
