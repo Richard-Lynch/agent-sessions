@@ -85,3 +85,12 @@ def test_follow_rotation_skips_a_rotation_not_yet_replaced(tmp_path: Path) -> No
     (tmp_path / "pending-1.debug.log.1").symlink_to("abcd1234.debug.log")
     assert follow_rotation(tmp_path) == []  # claude has not opened the new file yet
     assert (tmp_path / "abcd1234.debug.log").read_text() == "old\n"
+
+
+def test_follow_rotation_in_an_unwritable_dir_does_nothing(tmp_path: Path) -> None:
+    (tmp_path / "pending-1.debug.log.1").symlink_to("abcd1234.debug.log")
+    tmp_path.chmod(0o500)
+    try:
+        assert follow_rotation(tmp_path) == []
+    finally:
+        tmp_path.chmod(0o700)

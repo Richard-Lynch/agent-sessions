@@ -84,7 +84,11 @@ def follow_rotation(log_dir: Path) -> list[str]:
     if not any(log_dir.glob("pending-*.debug.log.*")):
         return []
     moved: list[str] = []
-    with (log_dir / ".rotation.lock").open("a") as lock:
+    try:
+        lock = (log_dir / ".rotation.lock").open("a")
+    except OSError:
+        return []  # an unwritable log dir: leave it as it is rather than fail the caller
+    with lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         for link in log_dir.glob("pending-*.debug.log.*"):
             name = _relink(log_dir, link)
