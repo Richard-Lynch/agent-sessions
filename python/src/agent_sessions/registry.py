@@ -186,15 +186,20 @@ def _placed(
 
 
 def _tmux_clients(
-    server: tmux_.Server | None, on_tmux: list[Session], sources: dict[str, str]
+    server: tmux_.Server | None,
+    on_tmux: list[Session],
+    table: process_tree.ProcessTable | None,
+    sources: dict[str, str],
 ) -> dict[str, list[int]] | None:
     """Each live tmux-backed session's client pids (issue #79): ref → pids; None unreadable.
 
     One `list-clients` for the whole agents server, never one per session, and none at all when
-    no session runs on it.
+    no session runs on it. With no process table the clients cannot be placed: None, not read.
     """
     if server is None or not on_tmux:
         return {}
+    if table is None:  # the process table's own failure is already in `sources`
+        return None
     try:
         clients = server.clients()
     except SourceUnreadableError as error:
@@ -441,7 +446,7 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
         else:
             placements[session.ref] = table.place(session.pid, panes)
     on_tmux = [s for s in sessions if placements[s.ref] == TMUX_PLACEMENT]
-    tmux_attached = _placed(_tmux_clients(agents, on_tmux, sources), table, panes)
+    tmux_attached = _placed(_tmux_clients(agents, on_tmux, table, sources), table, panes)
     agents_running = _running_agents(listers, sessions, sources) if with_subagents else {}
     for row in record_sessions(records or {}, sessions, home_account):
         sessions.append(row)

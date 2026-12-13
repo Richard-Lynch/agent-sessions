@@ -16,10 +16,10 @@ import pytest
 from typer.testing import CliRunner
 
 from agent_sessions import cli, core, mcp_server, picker, registry, sessions
-from agent_sessions.claude import screen, tmux, view
+from agent_sessions.claude import process_tree, screen, tmux, view
 from agent_sessions.config import NewDefaults, config_path
 from agent_sessions.errors import AttachUnknownError, CcError, SourceUnreadableError
-from tests.conftest import FIXTURES, FakeClaude, screen_fixture
+from tests.conftest import FIXTURES, FakeClaude, fixture_json, screen_fixture
 from tests.test_cli import runner
 from tests.test_core_new import CONNECTED, LINK
 from tests.test_mcp import about, call, rows_of, same_row
@@ -358,6 +358,44 @@ def test_unreadable_tmux_clients_are_never_nobody(
     assert "(tmux clients) cannot read" in result.output
 
 
+def test_no_process_table_is_never_nobody_attached_in_tmux(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start(ctx, agents)
+    with_tmux_clients(fake_claude, "tmux_clients_one.txt")
+    calls = fake_claude.tools.root / "tmux_calls.txt"
+    before = calls.read_text().count("list-clients")
+
+    def fail() -> process_tree.ProcessTable:
+        msg = "cannot read: ps hung"
+        raise SourceUnreadableError(msg)
+
+    monkeypatch.setattr(process_tree, "read_process_table", fail)
+    row = tmux_row(ctx)
+    assert (row.attached, core.attached_cell(row.attached)) == (None, "?")
+    assert calls.read_text().count("list-clients") == before
+
+
+def test_only_background_sessions_never_read_tmux_clients(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.tools.tmux_server("agents")
+    assert core.list_sessions(ctx).rows
+    calls = fake_claude.tools.root / "tmux_calls.txt"
+    assert "list-clients" not in (calls.read_text() if calls.exists() else "")
+
+
+def test_list_exits_zero_with_no_tmux_session_and_failing_list_clients(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.tools.tmux_server("agents")
+    (fake_claude.tools.root / "tmux_clients_fail.txt").write_text("server exited unexpectedly\n")
+    result = runner.invoke(cli.app, ["list", "--plain"])
+    assert result.exit_code == 0, result.output
+
+
 def test_no_agents_server_is_no_clients(fake_claude: FakeClaude) -> None:
     assert tmux.Server.named("absent", fake_claude.tools.tmux_dir).clients() == {}
     fake_claude.tools.tmux_server("dead")  # a socket with no server behind it
@@ -375,6 +413,10 @@ def test_list_clients_is_parsed_by_session() -> None:
         "my work": (tmux.Client(12, "/dev/ttys001"),)
     }
     assert tmux.parse_clients("") == {}
+
+
+def test_a_client_with_no_tty_has_an_empty_one() -> None:
+    assert tmux.parse_clients("name 123 \n") == {"name": (tmux.Client(123, ""),)}
 
 
 # --- the CLI, MCP, doctor -------------------------------------------------------------------------
