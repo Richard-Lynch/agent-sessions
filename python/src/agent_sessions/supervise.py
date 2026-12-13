@@ -235,6 +235,7 @@ class Supervisor:
                 and s.live
                 and s.id != bound.id
                 and s.account == bound.account
+                and bound.name
                 and s.name == bound.name
                 and s.cwd == bound.cwd
             ):

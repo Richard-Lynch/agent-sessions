@@ -760,6 +760,7 @@ class _Expected:
     name: str
     session_id: str = ""  # the conversation being resumed, if any
     since: float = 0.0  # when `--bg` ran: a copy of a resumed conversation starts after it
+    cwd: str = ""  # where it runs: a copy runs there too
 
     def matches(self, s: Session, short_id: str | None) -> bool:
         # By the id claude printed; else by the uuid being resumed; else by the name (unique
@@ -778,7 +779,9 @@ class _Expected:
             and s.session_id != self.session_id
             and s.background
             and s.live
+            and bool(self.name)
             and s.name == self.name
+            and s.cwd == self.cwd
             and (s.started_at_ms or 0) >= self.since * 1000 - 1000
         )
 
@@ -792,8 +795,9 @@ def _find_started(
 ) -> Session:
     """The record of the session `--bg` just started: by the id it printed, by uuid, or by name.
 
-    A live match wins; an ended one is remembered. Failing that, a live copy of the resumed
-    conversation is the session: calling it a failure would leave it running unbound (#35).
+    A live match wins; an ended one is remembered. Failing that, once the wait is over, a live
+    copy of the resumed conversation is the session: calling it a failure would leave it running
+    unbound (#35).
     """
     match = BACKGROUNDED_RE.search(output.stdout)
     short_id = match["id"] if match else None
@@ -807,10 +811,10 @@ def _find_started(
         if live:
             return live[0]
         ended = matched[-1] if matched else ended
-        copies = [s for s in found if expected.is_copy(s, short_id)]
-        if copies:
-            return copies[0]
         if time.monotonic() >= deadline:
+            copies = [s for s in found if expected.is_copy(s, short_id)]
+            if copies:
+                return copies[0]
             break
         pacing.sleep(pacing.poll)
     if ended is not None:
@@ -989,7 +993,9 @@ def _start(  # ruff: ignore[too-many-arguments] the one place every start goes t
     output = claude.start_background(argv, work_dir)
     if "started a copy" in output.stdout + output.stderr:
         notes.append("claude started a COPY under a new id (it kept the original's saved options)")
-    session = _find_started(ctx, output, _Expected(name, session_id, since), pacing, account)
+    session = _find_started(
+        ctx, output, _Expected(name, session_id, since, str(work_dir)), pacing, account
+    )
     debug_log = ctx.paths.debug_log(session.id)
     if pending is not None:
         _settle_debug_log(pending, debug_log)

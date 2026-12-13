@@ -576,3 +576,40 @@ def test_the_tick_follows_claudes_debug_log_rotation(home: Path, fake_claude: Fa
     assert supervisor(ctx).tick()["k1"] == ("ok", "connected")
     log = (ctx.paths.log_dir / "supervise.log").read_text()
     assert f"k1: re-linked {ID}.debug.log after claude rotated it" in log
+
+
+def test_a_same_named_session_in_another_folder_is_not_taken_as_the_copy(
+    home: Path, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    ctx = configured(home, fake_claude, K1)
+    keepalive.bind(ctx.paths, "k1", core.parse_agents(json.dumps([bg_record("demo")]))[0])
+    dead = bg_record("demo", state="done", pid=None, status=None, cwd=str(tmp_path))
+    stranger = bg_record(
+        "demo",
+        id=COPY_ID,
+        sessionId=COPY_SID,
+        cwd="/elsewhere",
+        startedAt=int(datetime.now(tz=UTC).timestamp() * 1000) + 1000,
+    )
+    fake_claude.agents([])
+    fake_claude.agents([dead], include_all=True, call=1)
+    fake_claude.agents([dead], include_all=True, call=2)
+    fake_claude.agents([dead, stranger], include_all=True)
+    fake_claude.set("bg", stdout="")
+    fake_claude.logs(ID, "")
+    action, reason = supervisor(ctx).tick()["k1"]
+    assert action == "resume"
+    assert "is dead right after starting" in reason  # the stranger was not taken
+    assert keepalive.read_bindings(ctx.paths)["k1"].id == ID
+
+
+def test_unnamed_sessions_are_never_stopped_as_copies(home: Path, fake_claude: FakeClaude) -> None:
+    ctx = configured(home, fake_claude, K1)
+    bound = bg_record("")
+    other = bg_record("", id=COPY_ID, sessionId=COPY_SID)
+    fake_claude.agents([bound, other])
+    fake_claude.agents([bound, other], include_all=True)
+    keepalive.bind(ctx.paths, "k1", core.parse_agents(json.dumps([bound]))[0])
+    debug_log(ctx, ID, heartbeat_age=10)
+    supervisor(ctx).tick()
+    assert not [a for a in fake_claude.argvs() if a[0] == "stop"]
