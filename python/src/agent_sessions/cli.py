@@ -31,7 +31,7 @@ from agent_sessions import (
 )
 from agent_sessions._output import _started
 from agent_sessions.config import PickerConfig, load_config
-from agent_sessions.crew import identity, mailbox
+from agent_sessions.crew import escalation, identity, mailbox
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 
 EXIT_ERROR = 1
@@ -1133,6 +1133,26 @@ app.add_typer(mcp_app, name="mcp")
 
 crew_app = typer.Typer(help="Inspect crew lineage.")
 app.add_typer(crew_app, name="crew")
+
+
+@crew_app.command("pending")
+def crew_pending_command(
+    *,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """List open crew approvals."""
+    with _reporting():
+        items = escalation.pending(core.Context.load())
+        if json_output:
+            typer.echo(json.dumps(items, indent=2))
+        else:
+            for item in items:
+                typer.echo(
+                    f"{item['name']}  parent: {item['parent'] or '-'}  age: {item['age']}\n"
+                    f"{item['request']}\n{item['attach_cmd']}"
+                )
+            if not items:
+                typer.echo("no pending approvals")
 
 
 @crew_app.command("spawn")

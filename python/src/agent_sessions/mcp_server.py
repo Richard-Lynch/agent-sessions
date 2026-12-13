@@ -33,7 +33,7 @@ from fastmcp.exceptions import ToolError
 
 from agent_sessions import __version__, account_ops, core, keepalive, sessions
 from agent_sessions.claude.state import Session
-from agent_sessions.crew import identity, lineage, mailbox
+from agent_sessions.crew import escalation, identity, lineage, mailbox
 from agent_sessions.errors import CcError
 
 server: FastMCP = FastMCP("agent-sessions")
@@ -108,7 +108,10 @@ def list_sessions(*, include_all: bool = False) -> dict[str, object]:
     table and the picker show is a field (`ref`, `where`, `backend`, `repo`, `worktree`,
     `age_s` in seconds, `last`...). Every per-session tool returns the same row as `session`.
     """
-    return core.list_sessions(core.Context.load(), include_all=include_all).as_dict(raw=False)
+    ctx = core.Context.load()
+    return core.list_sessions(ctx, include_all=include_all, caller=identity.caller(ctx)).as_dict(
+        raw=False
+    )
 
 
 @server.tool
@@ -397,6 +400,17 @@ def crew_spawn(
     data = _started(ctx, result.started)
     data["crew"] = result.crew
     return data
+
+
+@server.tool
+@_guarded
+def crew_pending() -> list[dict[str, object]]:
+    """List open approvals in the caller's lineage (all for the owner)."""
+    who = _caller.get()
+    if who is None:
+        msg = "cannot establish caller identity; retry"
+        raise CcError(msg)
+    return escalation.pending(core.Context.load(), who)
 
 
 @server.tool

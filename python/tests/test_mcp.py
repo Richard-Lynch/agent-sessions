@@ -85,6 +85,7 @@ def test_tool_list_is_the_agent_facing_set() -> None:
         "accounts_status",
         "clear_default_override",
         "crew_inbox",
+        "crew_pending",
         "crew_send",
         "crew_spawn",
         "crew_tree",

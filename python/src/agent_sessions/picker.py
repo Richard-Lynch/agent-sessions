@@ -220,7 +220,9 @@ def _drawn(row: core.Row, column: core.Column) -> tuple[str, str]:
     """(plain text, how it is drawn) for one picker column: the row's field, formatted."""
     if column.key == "state":
         _, word, _ = _STATES[row.state]
-        return f"x {word}", short_state(row.state)
+        return f"x {word}{'*' if row.escalation else ''}", short_state(row.state) + (
+            "*" if row.escalation else ""
+        )
     if column.key == "where":
         return _where_cell(row)
     text = column.text(row)
@@ -265,6 +267,8 @@ def card(row: core.Row, action: str | None = None) -> list[str]:
     if s.account:
         lines.append(f"account  {s.account}")
     lines.extend([f"{'worktree' if row.worktree else 'folder  '} {s.cwd}", f"id       {s.ref}"])
+    if row.escalation:
+        lines.extend(["", f"request: {row.escalation}"])
     if row.last:
         lines.extend(["", f"last prompt: {row.last}"])
     lines.append("")

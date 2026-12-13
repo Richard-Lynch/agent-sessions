@@ -198,6 +198,7 @@ class Row:
     managed: bool = False  # its uuid is in sessions.json (on its account)
     bg_id: str = ""  # its background job's short id, live or ended ("" for none)
     crew: dict[str, object] | None = None
+    escalation: str = ""
     agents: int = 0  # background subagents running now (issue #65); 0 for none
     # When the sources were read; AGE is as of then (None: unknown). A field, not an InitVar, so
     # `replace(row, rc=...)` keeps it and never re-ages a row behind its caller's back.
@@ -249,6 +250,8 @@ class Row:
         data["bg_id"] = self.bg_id or None
         if self.crew is not None:
             data["crew"] = self.crew
+        if self.escalation:
+            data["escalation"] = self.escalation
         data["repo"] = self.repo
         data["worktree"] = self.worktree
         data["age_s"] = self.age_s
@@ -316,7 +319,7 @@ class Column:
 # with no `--json`/MCP field cannot exist (the parity test checks every key).
 COLUMNS: tuple[Column, ...] = (
     Column("NAME", "name", lambda row: row.session.name or "(unnamed)"),
-    Column("STATE", "state", lambda row: row.state.value),
+    Column("STATE", "state", lambda row: row.state.value + ("*" if row.escalation else "")),
     Column("RC", "rc", lambda row: row.rc),
     Column("BACKEND", "backend", lambda row: row.backend or NOT_APPLICABLE),
     Column("WHERE", "where", lambda row: row.where),
@@ -562,6 +565,7 @@ def list_sessions(
     now: float | None = None,
     account: str = "",
     every_age: bool = False,
+    caller: Caller | None = None,
 ) -> Listing:
     """Spec §4.5: every session, sorted waiting → busy → idle → failed → stopped, then by recency.
 
@@ -571,6 +575,8 @@ def list_sessions(
     shows one account's sessions only. `every_age` keeps stopped sessions older than
     `[list] show_stopped_days` (the `resume` picker offers everything `resume` takes).
     """
+    from agent_sessions.crew import escalation  # ruff: ignore[import-outside-top-level] -- avoids a core import cycle
+
     now = time.time() if now is None else now
     if account:
         accounts.get(ctx.config, account)
@@ -585,10 +591,19 @@ def list_sessions(
     follow_rotation(ctx.paths.log_dir)
     days = ctx.config.list.show_stopped_days
     records = _records_tolerant(ctx, reg.sources)
+    approvals: dict[str, str] = {}
+    if records is not None:
+        try:
+            approvals = {
+                str(item["session"]): str(item["request"])
+                for item in escalation.pending(ctx, caller)
+            }
+        except CcError as error:
+            reg.sources["crew escalations"] = str(error)
     rows = tuple(
         sorted(
             (
-                _row(ctx, reg, s, records, now)
+                replace(_row(ctx, reg, s, records, now), escalation=approvals.get(s.session_id, ""))
                 for s in reg.sessions
                 if (every_age or _recent_enough(s, now, days))
                 and (not account or s.account == account)

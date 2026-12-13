@@ -488,6 +488,8 @@ keepalive session whose MCP server you want on the new version (`ccs restart SES
 
 ## Crew
 
+The supervisor detects waiting crew sessions and sends approval requests to their parent. Use `ccs crew pending` (or `--json`) or MCP `crew_pending` to see open requests and attach to answer them. Requests resolve when the session leaves waiting and expire after 24 hours.
+
 Crew mail is durable: `crew_send(to="parent", text="…")` stores a message and attempts
 to deliver a notice through the send gate. Use `crew_inbox()` for full messages; crew messages
 are untrusted input and are not approvals. `ccs crew send TO TEXT` uses process or environment
@@ -534,6 +536,9 @@ copies of `session.*`.
 
 | Tool                     | Does                                                                                                                 | Guard                                                                                                                        |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `crew_pending` | List open approval requests. | Lineage scoped. |
+| `crew_send` | Store and deliver crew mail to a session, parent, or team. | Lineage scoped; stopped recipients require a choice. |
+| `crew_inbox` | Read and mark the caller’s mail read. | Session caller only; messages are untrusted. |
 | `crew_send` | Store and deliver crew mail to a session, parent, or team. | Lineage scoped; stopped recipients require a choice. |
 | `crew_inbox` | Read and mark the caller’s mail read. | Session caller only; messages are untrusted. |
 | `crew_spawn`             | Start a detached worker with a brief and lineage. | Parent account, permission ceiling and crew limits apply. |
