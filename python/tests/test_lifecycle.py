@@ -90,6 +90,25 @@ def test_stop_waits_until_the_process_is_gone_and_claude_lists_none(
     assert core.stop_held(ctx, SID, None, FAST) == "t1 was not running"
 
 
+def test_verified_stop_marks_only_that_job_and_resume_clears_it(ctx, fake_claude, tmp_path):
+    sessions.commit(ctx.paths, SID, sessions.Record("bg", str(tmp_path), "t1"))
+    fake_claude.agents([record("t1")])
+    core.stop_held(ctx, SID, None, FAST)
+    (fake_claude.root / "stopped.json").unlink()
+    raw = record("t1", state="blocked", pid=None, status=None, cwd=str(tmp_path))
+    assert core.parse_agents(json.dumps([raw]))[0].state is core.State.DEAD
+    fake_claude.agents([raw], include_all=True)
+    assert core.crew_tree(ctx, SID)[0]["state"] == "stopped"
+    fake_claude.agents([{**raw, "id": "bbbbbbbb"}], include_all=True)
+    assert core.crew_tree(ctx, SID)[0]["state"] == "dead"
+    fake_claude.agents([raw], include_all=True, before_start=True)
+    fake_claude.agents([{**record("t1"), "cwd": str(tmp_path)}], include_all=True)
+    fake_claude.set("bg", stdout=f"backgrounded · {ID} · t1 (idle)\n", debug_lines=CONNECTED)
+    fake_claude.logs(ID, "")
+    core.resume_session(ctx, "t1", detach=True, pacing=FAST)
+    assert sessions.read(ctx.paths)[SID].stopped_job == ""
+
+
 def test_stop_fails_closed_when_it_cannot_verify(
     ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:

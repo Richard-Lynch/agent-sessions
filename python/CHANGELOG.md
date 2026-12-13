@@ -6,6 +6,14 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.32.0] - 2026-12-13
+
+### Fixed
+
+- A verified stop of an idle background session now reports stopped rather than dead (#111).
+- Room member listings show live members' states and hide stopped or gone sessions without
+  deleting their membership; resumed members appear again.
+
 ## [0.31.0] - 2026-12-13
 
 ### Fixed

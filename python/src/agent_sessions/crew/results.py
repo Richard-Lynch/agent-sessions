@@ -415,8 +415,8 @@ async def wait(
     next_progress = 20.0
     satisfied: set[str] = set()
     while True:
+        records = sessions.read(ctx.paths)
         if kind == "room":
-            records = sessions.read(ctx.paths)
             targets = _wait_targets(ctx, who, request, records)
             added = _refresh_baseline(ctx, records, targets, baseline, satisfied)
             times.update(_wait_times(ctx, who, added, request.since))
@@ -444,7 +444,7 @@ async def wait(
         result: list[dict[str, object]] = []
         for target in targets:
             row = current.get(target)
-            state = str(row.state) if row else "stopped"
+            state = str(core.effective_state(row, records.get(target)).state) if row else "stopped"
             page, marker, complete, closed_marker, closed_reply = _read_reply(
                 ctx, records, target, 1
             )

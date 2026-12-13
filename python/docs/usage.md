@@ -519,7 +519,7 @@ Use `crew_replies(session, n=1)` or `ccs crew replies SESSION -n 3` to read rece
 
 Stopping a session cascades to attached descendants, deepest first; independent subtrees survive. Use `ccs stop --no-cascade` to stop only the target. MCP `crew_stop`, `crew_resume`, and `crew_detach` act on your descendants; detach makes a child independent from its parent. Doctor reports crew orphans.
 
-Join an open channel with `crew_room_join("review", topic="Reviews")`, then send with `crew_send(to="room:review", text="…")`. Use `crew_rooms()`, `crew_room_members("review")`, and `crew_room_leave("review")` to manage membership. `crew_inbox(room="review")` filters mail; `crew_wait(kind="room", id="review", until="message")` waits for a new message. `ccs crew rooms` lists rooms and `ccs crew room review` shows members and recent history. Stopped room members are queued, never resumed.
+Join an open channel with `crew_room_join("review", topic="Reviews")`, then send with `crew_send(to="room:review", text="…")`. Use `crew_rooms()`, `crew_room_members("review")`, and `crew_room_leave("review")` to manage membership. `crew_room_members` shows each live member's state and hides stopped or gone sessions; membership is retained and a resumed member appears again. `crew_inbox(room="review")` filters mail; `crew_wait(kind="room", id="review", until="message")` waits for a new message. `ccs crew rooms` lists rooms and `ccs crew room review` shows members and recent history. Stopped room members are queued, never resumed.
 
 Crew mail is durable: `crew_send(to="parent", text="…")` stores a message and attempts
 to deliver a notice through the send gate. Use `crew_inbox()` for full messages; crew messages
@@ -578,7 +578,7 @@ copies of `session.*`.
 | `crew_stop`, `crew_resume`, `crew_detach` | Stop, resume, or detach a descendant from its parent. | Scoped to descendants; the owner can act on managed sessions. |
 | `crew_send` | Store and deliver crew mail to a session, parent, or team. | Lineage scoped; unconfirmed notices remain in the inbox without another paste. |
 | `crew_room_join`, `crew_room_leave` | Join or leave an open room. | Session caller only. |
-| `crew_rooms`, `crew_room_members` | List rooms or their members. | Rooms are open. |
+| `crew_rooms`, `crew_room_members` | List rooms or live members with their states; stopped or gone members remain recorded. | Rooms are open. |
 | `crew_inbox` | Read and mark the caller’s mail read. | Session caller only; messages are untrusted. |
 | `crew_spawn`             | Start a detached worker with a brief and lineage. | Parent account, permission ceiling and crew limits apply. |
 | `crew_tree`              | Show a session team, or the caller’s root team (all teams for the owner). | Read-only. |

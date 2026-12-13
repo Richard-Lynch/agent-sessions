@@ -531,6 +531,13 @@ def _backend_of(
     return sessions.BG if session.background else ""
 
 
+def effective_state(session: Session, record: sessions.Record | None) -> Session:
+    """Apply verified stop evidence to the matching background job."""
+    if record and session.id and record.stopped_job == session.id and session.state is State.DEAD:
+        return replace(session, raw_state="stopped")
+    return session
+
+
 def _row(
     ctx: Context,
     reg: registry.Registry,
@@ -543,6 +550,7 @@ def _row(
     )
     where = reg.placements.get(session.ref, registry.UNPLACED)
     record = records.get(session.session_id) if records and managed else None
+    session = effective_state(session, record)
     crew: dict[str, object] | None = None
     if record and record.crew and records is not None:
         parent = record.crew.parent
@@ -2114,6 +2122,15 @@ def stop_held(ctx: Context, uuid: str, account: Account | None, pacing: Pacing =
     if seen.where is Where.TMUX:
         return _stop_pane(ctx, live, seen.pane, who, pacing)
     _stop_job(ctx, account, live, pacing)
+
+    def mark_stopped(record: sessions.Record | None) -> sessions.Record | None:
+        return replace(record, stopped_job=live.id) if record is not None else None
+
+    try:
+        sessions.update(ctx.paths, uuid, mark_stopped)
+    except OSError as error:
+        msg = f"{who} stopped but recording the stop failed: {error}"
+        raise CcError(msg) from error
     return f"stopped {who} ({live.id}): pid {live.pid} is gone"
 
 
@@ -2323,7 +2340,7 @@ def _launch_tmux(
         account=account.name if account else "",
         chosen_by=launch.chosen_by,
     )
-    sessions.commit(ctx.paths, uuid, seen_record, keep_argv=resuming)
+    sessions.commit(ctx.paths, uuid, seen_record, keep_argv=resuming, preserve_stop=True)
     try:
         pane = server.start(
             name, launch.work_dir, wrapper, uuid=uuid, account=account.name if account else ""
