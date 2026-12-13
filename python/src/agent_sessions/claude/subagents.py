@@ -8,7 +8,10 @@ gains `"finished": true` when the subagent ends. A teammate (a meta with `teamNa
 
 So a subagent counts as running when its meta is a background one without `finished`, its
 transcript was written since the session's process started (a meta left by an earlier process that
-died mid-run is not running now) and, for a teammate, written in the last `TEAMMATE_IDLE` seconds.
+died mid-run is not running now; a session whose start is unknown counts none), in the last
+`RECENT` seconds (a subagent stopped or crashed inside a live process may never gain `finished`)
+and, for a teammate, in the last `TEAMMATE_IDLE` seconds. The transcript is stat'ed before any
+JSON is read, so a folder of old subagents costs one stat each.
 
 Why not the others (findings on issue #65): `claude agents --json` carries no count, and the
 screen's `← N agents` footer is not one (a session with no subagent shows `← 3 agents` too), and
@@ -19,8 +22,15 @@ import json
 import re
 from pathlib import Path
 
+from agent_sessions.claude.state import UUID
+
 META_SUFFIX = ".meta.json"
 TEAMMATE_IDLE = 300.0  # seconds: a teammate's transcript older than this is idle, not running
+# Seconds: a background subagent whose transcript is older than this is not running, `finished` or
+# not. Generous: a subagent mid-tool-call (a long build, a slow test run) writes nothing until
+# the call returns, and counting a stuck one for a while is cheaper than hiding a live one.
+RECENT = 1800.0
+META_MAX_BYTES = 64 * 1024  # a meta is a few hundred bytes; anything far larger is not one
 _NOT_ALNUM = re.compile(r"[^A-Za-z0-9]")
 
 
@@ -46,13 +56,17 @@ def subagents_dir(projects_dir: Path, session_id: str, cwd: str) -> Path | None:
 
 def _running(meta: Path, *, since: float, now: float) -> bool:
     try:
-        data = json.loads(meta.read_text(encoding="utf-8"))
         written = meta.with_name(meta.name.removesuffix(META_SUFFIX) + ".jsonl").stat().st_mtime
-    except (OSError, ValueError):
-        return False  # gone between the listing and the read, or half-written: not running
+        if written < since or now - written > RECENT:
+            return False  # before this process, or quiet too long: no JSON read at all
+        if meta.stat().st_size > META_MAX_BYTES:
+            return False
+        data = json.loads(meta.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False  # gone between the listing and the read, half-written or hostile: not running
     if not isinstance(data, dict) or data.get("finished") is True:
         return False
-    if data.get("requestShape") != "background" or written < since:
+    if data.get("requestShape") != "background":
         return False
     teammate = isinstance(data.get("teamName"), str) and bool(data.get("teamName"))
     return not teammate or now - written <= TEAMMATE_IDLE
@@ -68,11 +82,14 @@ def count_running(directory: Path, *, since: float, now: float) -> int:
 def running_agents(
     projects_dir: Path, session_id: str, cwd: str, started_at_ms: int | None, now: float
 ) -> int:
-    """The background subagents session `session_id` runs now (0 with no `subagents/` folder)."""
-    if not session_id:
+    """The background subagents session `session_id` runs now (0 with no `subagents/` folder).
+
+    0 too for an id that is not a uuid (it is joined into a path and a glob) and for a session
+    whose start is unknown: without it, a meta an earlier process left cannot be told apart.
+    """
+    if started_at_ms is None or not UUID.fullmatch(session_id):
         return 0
     directory = subagents_dir(projects_dir, session_id, cwd)
     if directory is None:
         return 0
-    since = (started_at_ms or 0) / 1000
-    return count_running(directory, since=since, now=now)
+    return count_running(directory, since=started_at_ms / 1000, now=now)

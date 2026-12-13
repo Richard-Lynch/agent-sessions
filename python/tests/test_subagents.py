@@ -96,6 +96,61 @@ def test_a_subagent_left_by_an_earlier_process_is_not_running(tmp_path: Path) ->
     assert subagents.count_running(folder, since=now - HOUR, now=now) == 0
 
 
+def test_a_subagent_quiet_too_long_is_not_running(tmp_path: Path) -> None:
+    """Never `finished` (stopped or crashed inside a live process): counted only while recent."""
+    now = time.time()
+    folder = plant(tmp_path / "subagents", RUNNING, now - subagents.RECENT - 60)
+    assert subagents.count_running(folder, since=now - 2 * subagents.RECENT, now=now) == 0
+    recent = plant(tmp_path / "recent", RUNNING, now - subagents.RECENT + 60)
+    assert subagents.count_running(recent, since=now - 2 * subagents.RECENT, now=now) == 2
+
+
+def test_an_old_transcript_is_ruled_out_before_its_meta_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = time.time()
+    folder = plant(tmp_path / "subagents", RUNNING, now - 2 * HOUR)
+
+    def never(*_args: object, **_kwargs: object) -> object:
+        msg = "a meta was parsed"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(subagents.json, "loads", never)
+    assert subagents.count_running(folder, since=now - 3 * HOUR, now=now) == 0
+    assert subagents.count_running(folder, since=now - HOUR, now=now) == 0
+
+
+def test_an_unknown_start_counts_none(tmp_path: Path) -> None:
+    """No startedAt: a meta an earlier process left cannot be told apart, so nothing counts."""
+    projects = tmp_path / "projects"
+    cwd = "/home/user/x"
+    now = time.time()
+    plant(projects / subagents.project_dir_name(cwd) / COORDINATOR_SID / "subagents", RUNNING, now)
+    started = int((now - HOUR) * 1000)
+    assert subagents.running_agents(projects, COORDINATOR_SID, cwd, started, now) == 2
+    assert subagents.running_agents(projects, COORDINATOR_SID, cwd, None, now) == 0
+
+
+def test_a_session_id_that_is_not_a_uuid_is_never_a_path(tmp_path: Path) -> None:
+    projects = tmp_path / "projects"
+    cwd = "/home/user/x"
+    now = time.time()
+    plant(projects / subagents.project_dir_name(cwd) / "not-a-uuid" / "subagents", RUNNING, now)
+    started = int((now - HOUR) * 1000)
+    for bad in ("not-a-uuid", "*", "../x", ""):
+        assert subagents.running_agents(projects, bad, cwd, started, now) == 0
+
+
+def test_a_hostile_meta_is_not_running(tmp_path: Path) -> None:
+    now = time.time()
+    folder = plant(tmp_path / "subagents", RUNNING, now - 30)
+    deep = "[" * 50_000  # under the size cap, deeper than the parser's recursion limit
+    (folder / f"agent-{RUNNING[0]}.meta.json").write_text(deep, encoding="utf-8")
+    huge = " " * (subagents.META_MAX_BYTES + 1) + '{"requestShape": "background"}'
+    (folder / f"agent-{RUNNING[1]}.meta.json").write_text(huge, encoding="utf-8")
+    assert subagents.count_running(folder, since=now - HOUR, now=now) == 0
+
+
 def test_a_teammate_runs_only_while_its_transcript_moves(tmp_path: Path) -> None:
     now = time.time()
     folder = plant(tmp_path / "subagents", (TEAMMATE,), now - 60)
@@ -116,7 +171,7 @@ def test_a_broken_or_orphaned_meta_is_not_running(tmp_path: Path) -> None:
 def test_the_folder_is_found_by_cwd_else_by_search(tmp_path: Path) -> None:
     projects = tmp_path / "projects"
     sid = COORDINATOR_SID
-    assert subagents.running_agents(projects, sid, "/home/user/x", None, time.time()) == 0
+    assert subagents.running_agents(projects, sid, "/home/user/x", 0, time.time()) == 0
     assert subagents.project_dir_name("/home/user/a.b_c") == "-home-user-a-b-c"
     shortened = projects / "-home-user-very-long-1a2b3c" / sid / "subagents"
     shortened.mkdir(parents=True)
@@ -125,7 +180,7 @@ def test_the_folder_is_found_by_cwd_else_by_search(tmp_path: Path) -> None:
     direct.mkdir()
     (direct / f"{sid}.jsonl").write_text("", encoding="utf-8")
     assert subagents.subagents_dir(projects, sid, "/home/user/x") is None  # no subagent yet
-    assert subagents.running_agents(projects, "", "/home/user/x", None, time.time()) == 0
+    assert subagents.running_agents(projects, "", "/home/user/x", 0, time.time()) == 0
 
 
 # --- every surface --------------------------------------------------------------------------------
@@ -206,3 +261,37 @@ def test_a_session_busy_with_agents_still_takes_a_message(
     assert result.before.kind == view.IDLE
     assert result.confirmed_by == "input empty + busy"
     assert machine.typed().startswith(b"\x1b[200~status?\x1b[201~\r")
+
+
+def test_one_unreadable_folder_does_not_zero_the_others(
+    ctx: core.Context, machine: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del machine
+    real = subagents.running_agents
+
+    def first_unreadable(
+        projects_dir: Path, session_id: str, cwd: str, started: int | None, now: float
+    ) -> int:
+        if session_id != COORDINATOR_SID:
+            msg = "permission denied"
+            raise OSError(msg)
+        return real(projects_dir, session_id, cwd, started, now)
+
+    monkeypatch.setattr(subagents, "running_agents", first_unreadable)
+    listing = core.list_sessions(ctx)
+    assert listing.sources[registry.SUBAGENTS_SOURCE] == "cannot read: permission denied"
+    assert {r.session.name: r.agents for r in listing.rows}["coordinator"] == 2
+
+
+@pytest.mark.usefixtures("machine")
+def test_an_action_read_skips_the_count(ctx: core.Context, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resume, move, adopt and drain act on Claude's own state: no subagent folder is read."""
+
+    def never(*_args: object) -> int:
+        msg = "counted subagents"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(subagents, "running_agents", never)
+    reg = ctx.read(include_all=True, with_transcripts=True, with_subagents=False)
+    assert reg.agents == {}
+    assert registry.SUBAGENTS_SOURCE not in reg.sources

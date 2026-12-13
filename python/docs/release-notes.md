@@ -11,6 +11,14 @@ as `busy` in `ccs list`, the picker, `ccs list --json` and MCP, and the new `age
 `agents   N running` line on the picker's card) says how many are running. You can still send it
 a message straight away, as before.
 
+## 0.18.0 (2026-12-13)
+
+**See which terminal is looking at a session.** `ccs list` and the picker gain an ATTACHED column
+next to WHERE. For a background session it shows where each attached terminal runs (`iterm`,
+`vscode`, `tmux:cc`…), or `-` when none is. WHERE still says where the session itself runs. The
+same information (with each terminal's pid) is in `ccs list --json` and every MCP result, and
+`ccs send` now says which terminal is in the way when it refuses.
+
 ## 0.17.0 (2026-12-13)
 
 **Delegate work to crew sessions.** Use `ccs crew spawn` or MCP `crew_spawn` to start a detached worker with a brief and lineage.

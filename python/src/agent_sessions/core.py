@@ -24,7 +24,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from agent_sessions import __version__, accounts, keepalive, registry, sessions, worktrees
-from agent_sessions.claude import attach_pty, jobs, process_tree, screen, tmux, view
+from agent_sessions.claude import (
+    attach_pty,
+    jobs,
+    legacy_tmux,
+    process_tree,
+    screen,
+    tmux,
+    view,
+)
 from agent_sessions.claude.argv import NewArgv, launch_options, permission_args
 from agent_sessions.claude.debug_log import (
     CONNECTED,
@@ -133,9 +141,17 @@ class Context:
         )
 
     def read(
-        self, *, include_all: bool = False, with_transcripts: bool | None = None
+        self,
+        *,
+        include_all: bool = False,
+        with_transcripts: bool | None = None,
+        with_subagents: bool = True,
     ) -> registry.Registry:
-        """Every source read once (spec §6)."""
+        """Every source read once (spec §6).
+
+        Actions that act on Claude's own state pass `with_subagents=False`; every listing and
+        row keeps the default, so the count has one source.
+        """
         try:
             records: dict[str, sessions.Record] | None = sessions.read(self.paths)
         except SourceUnreadableError:
@@ -150,6 +166,7 @@ class Context:
             agents=tmux.Server.named(self.config.tmux.socket, self.tmux_dir),
             records=records,
             home_account=self.config.accounts.home.name if self.config.accounts else "",
+            with_subagents=with_subagents,
         )
 
 
@@ -185,6 +202,9 @@ class Row:
     # When the sources were read; AGE is as of then (None: unknown). A field, not an InitVar, so
     # `replace(row, rc=...)` keeps it and never re-ages a row behind its caller's back.
     now: float | None = field(default=None, repr=False, compare=False)
+    # Its `claude attach` clients, by pid (a live background session's; () for any other); None
+    # when they could not be read.
+    attached: tuple[registry.Client, ...] | None = ()
     repo: str = field(init=False)  # the REPO column: the folder's name, a worktree's repo's
     worktree: bool = field(init=False)  # it runs in a claude worktree (the card's `worktree`)
     age_s: int | None = field(init=False)  # seconds since it started (AGE); None when unknown
@@ -232,6 +252,7 @@ class Row:
         data["repo"] = self.repo
         data["worktree"] = self.worktree
         data["age_s"] = self.age_s
+        data["attached"] = None if self.attached is None else [asdict(c) for c in self.attached]
         return data
 
 
@@ -255,6 +276,17 @@ def session_result(row: Row, sources: dict[str, str]) -> dict[str, object]:
 
 def age_seconds(started_at_ms: int, now: float) -> int:
     return max(0, int(now - started_at_ms / 1000))
+
+
+NOBODY = "-"  # the ATTACHED cell of a session no terminal is attached to
+
+
+def attached_cell(clients: tuple[registry.Client, ...] | None) -> str:
+    """`iterm+tmux:cc` (each place once), `-` for nobody, `?` when unreadable."""
+    if clients is None:
+        return "?"
+    labels = dict.fromkeys(process_tree.client_label(c.where) for c in clients)
+    return "+".join(labels) or NOBODY
 
 
 def format_age(seconds: int | None) -> str:
@@ -288,6 +320,7 @@ COLUMNS: tuple[Column, ...] = (
     Column("RC", "rc", lambda row: row.rc),
     Column("BACKEND", "backend", lambda row: row.backend or NOT_APPLICABLE),
     Column("WHERE", "where", lambda row: row.where),
+    Column("ATTACHED", "attached", lambda row: attached_cell(row.attached)),
     Column("ACCOUNT", "account", lambda row: row.session.account),
     Column("REPO", "repo", lambda row: row.repo),
     Column("AGE", "age_s", lambda row: format_age(row.age_s)),
@@ -481,8 +514,16 @@ def _row(
         bg_id=reg.bg_ids.get(session.ref, session.id if session.background else ""),
         crew=crew,
         agents=reg.agents.get(session.ref, 0),
+        attached=_attached_of(reg, session),
         now=now,
     )
+
+
+def _attached_of(reg: registry.Registry, session: Session) -> tuple[registry.Client, ...] | None:
+    """Its attach clients: only a live background session has any; None when unreadable."""
+    if not (session.background and session.live):
+        return ()
+    return None if reg.attached is None else reg.attached.get(session.ref, ())
 
 
 def session_row(ctx: Context, session: Session) -> tuple[Row, dict[str, str]]:
@@ -2326,7 +2367,7 @@ def resume_session(  # ruff: ignore[too-many-arguments] one keyword per CLI/MCP 
     `backend` starts a stopped session cc manages on that backend from now on (`ccs move` moves a
     running one).
     """
-    reg = ctx.read(include_all=True, with_transcripts=True)
+    reg = ctx.read(include_all=True, with_transcripts=True, with_subagents=False)
     target = resolve_resumable(ref, reg)
     owner = session_account(ctx, target, account)
     if fork is not None:
@@ -2384,7 +2425,7 @@ def resume_held(
 
     It never takes the creation lock (issue #13 §4: creation, then uuid, never the other way).
     """
-    reg = ctx.read(include_all=True, with_transcripts=True)
+    reg = ctx.read(include_all=True, with_transcripts=True, with_subagents=False)
     target = resolve_resumable(uuid, reg)
     owner = session_account(ctx, target, account)
     done = _resume_held(ctx, target, owner, detach=detach, trust=False, pacing=pacing)
@@ -2801,7 +2842,7 @@ def drain_legacy(  # ruff: ignore[too-many-arguments] one keyword per `adopt --a
     `pending: …` with the reason, so `--retry` (after approving it, or with `--trust`) takes it.
     Nothing that is not Claude is touched; the tmux sessions are left to close by hand.
     """
-    reg = ctx.read()
+    reg = ctx.read(with_subagents=False)
     targets = {t.session.session_id: t for t in legacy_targets(reg)}
     if retry:
         loaded = json.loads(manifest.read_text(encoding="utf-8"))
@@ -3392,15 +3433,27 @@ def attached_clients(session: Session) -> list[int]:
         lines = process_tree.command_lines()
     except SourceUnreadableError:
         return []
-    targets = {session.id, session.name} - {""}
-    found: list[int] = []
-    for pid, args in lines.items():
-        words = args.split()
-        if "attach" in words and words[0].endswith("claude"):
-            tail = " ".join(words[words.index("attach") + 1 :]).strip("'\"")
-            if tail in targets:
-                found.append(pid)
-    return found
+    try:  # ccs's own clients (a concurrent send's) are not terminals; checked against ps
+        table: process_tree.ProcessTable | None = process_tree.read_process_table()
+    except SourceUnreadableError:
+        table = None
+    helpers = attach_pty.helper_pids(table)
+    return registry.clients_of(session, process_tree.attach_clients(lines, helpers))
+
+
+def describe_clients(ctx: Context, pids: list[int]) -> str:
+    """`iTerm, pid 64658; tmux:cc, pid 1234`: where each attach client runs, read now.
+
+    Just the pids (`pid 1, 2`) when the process table cannot be read.
+    """
+    try:
+        table = process_tree.read_process_table()
+    except SourceUnreadableError:
+        return f"pid {', '.join(map(str, pids))}"
+    panes = legacy_tmux.pane_pids(legacy_tmux.read_servers(ctx.tmux_dir))
+    return "; ".join(
+        f"{process_tree.client_where(table.place(pid, panes))}, pid {pid}" for pid in pids
+    )
 
 
 @dataclass(frozen=True)
@@ -3553,8 +3606,8 @@ def send_message_held(
     others = attached_clients(session)
     if others and not request.force:
         msg = (
-            f"another terminal is attached to {session.name or session.id} (pid "
-            f"{', '.join(map(str, others))}); the text would land in its view. --force overrides"
+            f"another terminal is attached to {session.name or session.id} "
+            f"({describe_clients(ctx, others)}); the text would land in its view. --force overrides"
         )
         raise CcError(msg)
     text = f"[{request.label}] {request.text}" if request.label else request.text
@@ -3825,8 +3878,8 @@ def restart_session(
         clients = attached_clients(session)
         if clients:
             msg = (
-                f"a terminal is attached to {session.name or session.id} (pid "
-                f"{', '.join(map(str, clients))}); a respawn disconnects it. --force overrides"
+                f"a terminal is attached to {session.name or session.id} "
+                f"({describe_clients(ctx, clients)}); a respawn disconnects it. --force overrides"
             )
             raise CcError(msg)
     entry = keepalive_entry(ctx, session)
@@ -3942,7 +3995,7 @@ def move_session(
     if to not in sessions.BACKENDS:
         msg = f"--to must be one of {', '.join(sessions.BACKENDS)}, not {to!r}"
         raise CcError(msg)
-    reg = ctx.read(include_all=True, with_transcripts=True)
+    reg = ctx.read(include_all=True, with_transcripts=True, with_subagents=False)
     target = resolve_resumable(ref, reg)
     owner = session_account(ctx, target, None)
     uuid = target.session_id

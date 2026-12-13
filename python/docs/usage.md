@@ -170,7 +170,7 @@ ccs list --json     # sessions plus each source's read status
 ccs list --all      # include stopped sessions
 ```
 
-The table shows NAME, STATE, RC, BACKEND, WHERE, REPO, AGE, ID and LAST. **STATE** is cc's
+The table shows NAME, STATE, RC, BACKEND, WHERE, ATTACHED, REPO, AGE, ID and LAST. **STATE** is cc's
 normalised state:
 
 | STATE     | Means                                                                   |
@@ -197,15 +197,23 @@ session takes a message straight away (it starts a turn), like any idle one.
 it). **BACKEND** is where a live session runs (`bg` for Claude Code's background daemon, `ext` for
 one running outside cc), and where `resume` starts a stopped one cc manages (`bg`). **WHERE** is `background` for a background session, or where an interactive one runs, found
 by process ancestry: `VS Code (external)`, `iTerm (external)`, `tmux:<server> (legacy)` or
-`Unknown (external)`. Stopped sessions started more than `[list] show_stopped_days` days ago are left out.
+`Unknown (external)`. **ATTACHED** says where each terminal attached to a background session
+(each `claude attach` client) runs, placed the same way: `iterm`, `vscode`, `terminal`,
+`ghostty`, `wezterm`, `tmux:<server>`, or `?` when no rule places it, joined with `+` and each
+place once (`iterm+tmux:cc`). It is `-` when nobody is attached (always, for interactive and
+stopped sessions), and `?` when the clients cannot be read: that is reported as the
+`attach clients` source and `ccs list` exits 2. Finding them costs one `ps` per listing, and
+none when no background session is live. Stopped sessions started more than
+`[list] show_stopped_days` days ago are left out.
 
 `ccs list --json` gives each session as one row with a field for every column the table and the
 picker show: `name`, `state`, `rc`, `backend`, `where`, `repo` (the REPO column), `worktree`
 (true in a claude worktree), `age_s` (AGE in seconds; `null` when unknown), `ref` (the ID
-column), `last`, `cwd`, `managed`, `bg_id`, `agents` (background subagents running now; 0 for
-none) (and `account` with `[accounts]`), plus Claude's
-own `status` and `raw_state` words. MCP's `list_sessions` gives exactly the same rows without
-those two raw words, and every per-session MCP tool returns its session's row as `session`.
+column), `attached` (`[{"pid": 64658, "where": "iTerm"}]`, sorted by pid; `[]` for nobody,
+`null` when unreadable), `last`, `cwd`, `managed`, `bg_id`, `agents` (background subagents
+running now; 0 for none) (and `account` with `[accounts]`), plus Claude's own `status` and
+`raw_state` words. MCP's `list_sessions` gives exactly the same rows without those two raw words,
+and every per-session MCP tool returns its session's row as `session`.
 
 In the picker, **enter** attaches (or resumes a stopped session), and every other session verb
 has a key, so most session work happens without leaving it. **?** shows them all in the preview
@@ -242,7 +250,8 @@ SESSION is left out of a command, its picker binds only alt-p, alt-y, f5, ctrl-/
 does that command.
 
 The rows are abbreviated (`● idle`, `◐ busy`,
-`○ stop`; WHERE `bg`, `vscode`; `rc✗` when Remote Control is down). The preview shows a live
+`○ stop`; WHERE `bg`, `vscode`; `rc✗` when Remote Control is down; ATTACHED cut to 12
+characters, a dim `-` for nobody). The preview shows a live
 background session's screen (as `ccs peek` renders it) and, for any other session, what it is and
 what enter would do. fzf runs with cc's own options and `[picker]` only: `FZF_DEFAULT_OPTS` and
 the other `FZF_*` defaults in your shell are ignored.

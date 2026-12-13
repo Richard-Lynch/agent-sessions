@@ -8,8 +8,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [Sem
 
 ## [0.19.0] - 2026-12-13
 
-A session idle while its background subagents run shows as busy (#65). 0.19.0 is the next free
-version when this was opened (main is 0.17.0, PR #82 claims 0.18.0); it is re-picked at merge.
+A session idle while its background subagents run shows as busy (#65).
 
 ### Added
 
@@ -18,6 +17,10 @@ version when this was opened (main is 0.17.0, PR #82 claims 0.18.0); it is re-pi
   shows `agents   N running` when there are any.
 - The `subagents` source (`subagents [<account>]` with `[accounts]`) in a listing's `sources`:
   Claude's per-subagent meta files under its transcripts folder, read for live sessions only.
+  A background subagent counts while it has no `finished` mark, its transcript was written since
+  the session's process started and within the last 30 minutes (a subagent stopped inside a live
+  process may never be marked finished); a session whose start is unknown counts none. One
+  unreadable session folder is reported and counts 0 without hiding the others' counts.
 
 ### Changed
 
@@ -27,6 +30,35 @@ version when this was opened (main is 0.17.0, PR #82 claims 0.18.0); it is re-pi
   `Row.session.state` stays Claude's own.
 - The send gate, `--wait-idle`, heal and restart keep reading Claude's own state, so a session
   busy with subagents still takes a message as an idle one does.
+
+## [0.18.0] - 2026-12-13
+
+An ATTACHED column (#58): where each terminal attached to a background session runs.
+
+### Added
+
+- ATTACHED, right after WHERE in `ccs list` and the picker: where each `claude attach` client of
+  a live background session runs, placed by process ancestry like an interactive session
+  (`iterm`, `vscode`, `tmux:<server>`, `?` when no rule matches), each place once and joined
+  with `+`; `-` for nobody. The picker cuts it to 12 characters and dims `-`; the card says
+  `attached iTerm (pid 64658), tmux:cc (pid 1234)` or `attached nobody`, and the preview title
+  shows it.
+- `attached: [{"pid", "where"}]` on every session row, in the shared model only: `ccs list
+--json`, MCP `list_sessions` and every per-session MCP result's `session` carry the same
+  content. `[]` for nobody, `null` when the clients cannot be read.
+- One `ps -o args=` per listing finds the clients (none when no background session is live). An
+  unreadable read gives `?`/`null`, reports the `attach clients` source and makes `list` exit 2.
+
+### Changed
+
+- WHERE is unchanged. `send`'s and `restart`'s "attached elsewhere" refusals name where each
+  client runs (`another terminal is attached to demo (iTerm, pid 64658)`); the gate still reads
+  the clients afresh at action time, with the same matcher as the listing
+  (`process_tree.attach_clients`).
+- The clients ccs itself runs to type into a session (`send`, `heal`) are never counted as
+  attached: each is noted in `~/.local/state/cc/attach/` (client pid → the ccs pid running it)
+  while it runs, so a concurrent `send` is not refused because of another one. An entry counts
+  only while that ccs is alive and is the client's parent in `ps`; a dead one's entry is deleted.
 
 ## [0.17.0] - 2026-12-13
 

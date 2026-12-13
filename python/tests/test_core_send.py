@@ -213,7 +213,10 @@ def test_another_attached_terminal_is_refused_unless_forced(
     fake_claude.screen(ID, "real_idle", after="real_midturn_bash")
     session = core.resolve("demo", core.read_sessions(ctx, include_all=False))
     assert core.attached_clients(session) == [9001, 9002]
-    with pytest.raises(CcError, match="another terminal is attached to demo \\(pid 9001, 9002\\)"):
+    with pytest.raises(
+        CcError,
+        match=r"another terminal is attached to demo \(Unknown, pid 9001; Unknown, pid 9002\)",
+    ):
         core.send_message(ctx, "demo", core.SendRequest(text="x"), FAST)
     fake_claude.agents([record("demo")], call=2)  # the resolve inside --force runs again
     result = core.send_message(ctx, "demo", core.SendRequest(text="x", force=True), FAST)

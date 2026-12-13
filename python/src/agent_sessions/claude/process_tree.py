@@ -165,8 +165,43 @@ def wait_gone(
     return True
 
 
+def attach_clients(
+    lines: dict[int, str], helpers: frozenset[int] = frozenset()
+) -> dict[str, list[int]]:
+    """The pids of each `claude attach <id|name>` client in `lines` (pid → args), by target.
+
+    `helpers` are clients ccs itself runs to type into a session: they are left out.
+    """
+    found: dict[str, list[int]] = {}
+    for pid, args in lines.items():
+        if pid in helpers:
+            continue
+        words = args.split()
+        if "attach" in words and words[0].endswith("claude"):
+            target = " ".join(words[words.index("attach") + 1 :]).strip("'\"")
+            found.setdefault(target, []).append(pid)
+    return found
+
+
+def client_where(place: str) -> str:
+    """Where an attach client runs (`iTerm`, `tmux:cc`, `Unknown`), from its `place`.
+
+    `(external)` and `(legacy)` are dropped: they describe a session, not a terminal looking at one.
+    """
+    return place.removesuffix(" (external)").removesuffix(" (legacy)")
+
+
+def client_label(where: str) -> str:
+    """The ATTACHED column's short form of `client_where`: `iterm`, `vscode`, `tmux:cc`, `?`."""
+    if where == UNKNOWN_EXTERNAL.removesuffix(" (external)"):
+        return "?"
+    if where.startswith("tmux:"):
+        return where
+    return where.replace(" ", "").lower()
+
+
 def command_lines() -> dict[int, str]:
-    """Each pid's full command line (`ps -o args=`), for `doctor`'s daemon check."""
+    """Each pid's full command line (`ps -o args=`): `doctor`'s daemon check, attach clients."""
     lines: dict[int, str] = {}
     for line in _ps("-ax", "-o", "pid=,args=").splitlines():
         parts = line.split(None, 1)

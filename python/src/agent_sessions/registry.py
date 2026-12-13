@@ -1,9 +1,10 @@
 """The registry (spec §6): every source cc reads, joined on Claude's session id, each with a status.
 
 Sources: `claude agents --json [--all]` (the primary), the process table (placing interactive
-sessions), the legacy tmux servers (pane pids, read-only), and, for `--all`, the transcripts cc
-did not start. A source that does not answer is reported as `cannot read`, and the others are
-still used; nothing is ever shown as an empty set because a read failed.
+sessions and the `claude attach` clients of background ones), the command lines of those clients,
+the legacy tmux servers (pane pids, read-only), and, for `--all`, the transcripts cc did not
+start. A source that does not answer is reported as `cannot read`, and the others are still used;
+nothing is ever shown as an empty set because a read failed.
 """
 
 import time
@@ -13,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from agent_sessions import sessions as records_
-from agent_sessions.claude import legacy_tmux, process_tree, subagents, transcripts
+from agent_sessions.claude import attach_pty, legacy_tmux, process_tree, subagents, transcripts
 from agent_sessions.claude import tmux as tmux_
 from agent_sessions.claude.process import Claude
 from agent_sessions.claude.state import RECORD_KIND, TRANSCRIPT_KIND, Session, parse_agents
@@ -22,11 +23,20 @@ from agent_sessions.errors import ClaudeFailedError, SourceUnreadableError
 
 AGENTS_SOURCE = "claude agents --json"
 PROCESS_SOURCE = "process table"
+CLIENTS_SOURCE = "attach clients"
 TRANSCRIPTS_SOURCE = "transcripts"
 SUBAGENTS_SOURCE = "subagents"
 NO_PLACEMENT = "—"  # em dash: a stopped session runs nowhere
 TMUX_PLACEMENT = "tmux"  # a pane of cc's own agents tmux server
 UNPLACED = "? (external)"  # the process table could not be read
+
+
+@dataclass(frozen=True)
+class Client:
+    """A `claude attach` client of a background session: its pid, and where it runs."""
+
+    pid: int
+    where: str  # `iTerm`, `VS Code`, `tmux:cc`, `Unknown` (process_tree.client_where)
 
 
 @dataclass(frozen=True)
@@ -44,6 +54,9 @@ class Registry:
     aliases: dict[str, str] = field(default_factory=dict)
     bg_ids: dict[str, str] = field(default_factory=dict)  # kept ref → its conversation's job id
     managed: frozenset[str] = frozenset()  # the uuids sessions.json records (issue #13 §1)
+    # A live background session's ref → its attach clients (none: absent); None when they could
+    # not be read, which must never look like "nobody attached".
+    attached: dict[str, tuple[Client, ...]] | None = field(default_factory=dict)
     # Session.ref → its background subagents running now (issue #65); a live session with none
     # is left out.
     agents: dict[str, int] = field(default_factory=dict)
@@ -106,6 +119,52 @@ def _table(sources: dict[str, str]) -> process_tree.ProcessTable | None:
         return None
     sources[PROCESS_SOURCE] = "ok"
     return table
+
+
+def _clients(
+    sessions: list[Session], table: process_tree.ProcessTable | None, sources: dict[str, str]
+) -> dict[str, list[int]] | None:
+    """`claude attach` clients by target, from one `ps -o args=` per listing (never per session).
+
+    None when they cannot be read or placed; nothing is read when no background session is live.
+    """
+    if not any(s.background and s.live for s in sessions):
+        return {}
+    if table is None:  # the process table's own failure is already in `sources`
+        return None
+    try:
+        lines = process_tree.command_lines()
+    except SourceUnreadableError as error:
+        sources[CLIENTS_SOURCE] = str(error)
+        return None
+    sources[CLIENTS_SOURCE] = "ok"
+    return process_tree.attach_clients(lines, attach_pty.helper_pids(table))
+
+
+def clients_of(session: Session, clients: dict[str, list[int]]) -> list[int]:
+    """This session's pids in `clients` (attach target → pids): attached by id or by name."""
+    targets = {session.id, session.name} - {""}
+    return sorted({pid for target in targets for pid in clients.get(target, [])})
+
+
+def _attached(
+    sessions: list[Session],
+    clients: dict[str, list[int]] | None,
+    table: process_tree.ProcessTable | None,
+    panes: dict[int, str],
+) -> dict[str, tuple[Client, ...]] | None:
+    """Each live background session's clients, placed like interactive sessions are."""
+    if clients is None or table is None:
+        return None if clients is None else {}
+    found: dict[str, tuple[Client, ...]] = {}
+    for session in sessions:
+        pids = clients_of(session, clients) if session.background and session.live else []
+        if pids:
+            places = (process_tree.client_where(table.place(pid, panes)) for pid in pids)
+            found[session.ref] = tuple(
+                Client(pid, where) for pid, where in zip(pids, places, strict=True)
+            )
+    return found
 
 
 def _tmux(
@@ -241,7 +300,11 @@ def record_sessions(
 def _running_agents(
     listers: tuple[Lister, ...], sessions: list[Session], sources: dict[str, str]
 ) -> dict[str, int]:
-    """Each live session's running background subagents, from its account's transcripts."""
+    """Each live session's running background subagents, from its account's transcripts.
+
+    A session whose folder cannot be read counts 0 and the others are still read; the account's
+    source reports the first such error.
+    """
     now = time.time()
     found: dict[str, int] = {}
     for lister in listers:
@@ -249,8 +312,9 @@ def _running_agents(
         mine = [s for s in sessions if s.live and s.account == lister.account and s.session_id]
         if not mine or not lister.projects_dir.is_dir():
             continue
-        try:
-            for session in mine:
+        sources[source] = "ok"
+        for session in mine:
+            try:
                 count = subagents.running_agents(
                     lister.projects_dir,
                     session.session_id,
@@ -258,12 +322,12 @@ def _running_agents(
                     session.started_at_ms,
                     now,
                 )
-                if count:
-                    found[session.ref] = count
-        except OSError as error:
-            sources[source] = f"cannot read: {error}"
-            continue
-        sources[source] = "ok"
+            except OSError as error:
+                if sources[source] == "ok":
+                    sources[source] = f"cannot read: {error}"
+                continue
+            if count:
+                found[session.ref] = count
     return found
 
 
@@ -278,8 +342,12 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
     agents: tmux_.Server | None = None,
     records: dict[str, records_.Record] | None = None,
     home_account: str = "",
+    with_subagents: bool = True,
 ) -> Registry:
     """Read every source once. Transcripts are read only with `--all` (or when asked for).
+
+    `with_subagents=False` skips counting background subagents (`agents` stays empty): for an
+    action that needs only Claude's own state, never for a listing or a row an agent is shown.
 
     `listers` gives one per account (multi-account mode); by default the one `claude` and the
     fixed `~/.claude/projects`.
@@ -293,6 +361,7 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
     table = _table(sources)
     tmux = _tmux(sources, tmux_dir, frozenset({agents.name}) if agents else frozenset())
     panes = legacy_tmux.pane_pids(tmux)
+    attached = _attached(sessions, _clients(sessions, table, sources), table, panes)
     agents_pids = _agents_panes(agents, sources)
     placements: dict[str, str] = {}
     last: dict[str, str] = {}
@@ -305,7 +374,7 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
             placements[session.ref] = UNPLACED
         else:
             placements[session.ref] = table.place(session.pid, panes)
-    agents_running = _running_agents(listers, sessions, sources)
+    agents_running = _running_agents(listers, sessions, sources) if with_subagents else {}
     for row in record_sessions(records or {}, sessions, home_account):
         sessions.append(row)
         placements[row.ref] = NO_PLACEMENT
@@ -328,6 +397,7 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
         sources=sources,
         aliases=aliases,
         bg_ids=bg_ids,
+        attached=attached,
         managed=frozenset(records or ()),
         agents=agents_running,
     )
