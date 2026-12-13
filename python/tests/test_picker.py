@@ -70,7 +70,7 @@ def test_rows_are_aligned_under_the_header(ctx: core.Context, fake_claude: FakeC
 def test_long_names_are_cut(ctx: core.Context, fake_claude: FakeClaude) -> None:
     long = {**fixture_json("agents_live.json")[0], "name": "n" * 60}
     fake_claude.agents([long])
-    _, row = picker.lines(core.list_sessions(ctx), now=0)
+    _, row = picker.lines(core.list_sessions(ctx))
     assert "n" * (picker.NAME_WIDTH - 1) + "…" in ANSI.sub("", row)
 
 

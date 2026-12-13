@@ -36,8 +36,10 @@ def test_peek_renders_the_logs_and_parses_the_view(
     assert result.rows[-2].startswith("\u2500")  # the separator under the prompt line
     assert result.view.kind == view.IDLE
     assert result.raw.startswith("line one")
-    data = result.as_dict()
-    assert data["id"] == ID
+    data = result.result(*core.session_row(ctx, result.session))
+    assert data["id"] == ID == result.as_dict()["id"]
+    assert data["session"]["ref"] == ID  # pyrefly: ignore[bad-index] a dict in our own output
+    assert data["phone_link"] == core.phone_link(result.raw)
     assert data["view"]["kind"] == view.IDLE  # pyrefly: ignore[bad-index] a dict in our own output
 
 

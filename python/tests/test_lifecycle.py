@@ -439,8 +439,10 @@ def test_mcp_results_name_the_conversation(
     monkeypatch.setattr(core, "heal_session", lambda *_a, **_k: result)
     data = mcp_server.heal_session("t1")
     assert data["session_id"] == SID
-    assert data["backend"] == "bg"
     assert data["id"] == ID
+    row = data["session"]
+    assert isinstance(row, dict)
+    assert row["backend"] == "bg"  # pyrefly: ignore[bad-index] a dict in our own output
     del fake_claude
 
 

@@ -340,8 +340,9 @@ def test_picker_card_shows_the_worktree_and_the_row_the_repo() -> None:
     session = core.parse_agents(
         json.dumps([{"kind": "background", "id": ID, "name": "p", "cwd": cwd, "status": "idle"}])
     )[0]
-    row = core.Row(session=session, rc="ok", where="background")
-    table = core.format_plain(core.Listing(rows=(row,)), now=0).splitlines()
+    row = core.Row(session=session, rc="ok", where="background", now=0)
+    assert (row.repo, row.worktree) == ("agent-sessions", True)
+    table = core.format_plain(core.Listing(rows=(row,))).splitlines()
     assert table[1].split()[5] == "agent-sessions"
     assert f"worktree {cwd}" in picker.card(row)
 
