@@ -3681,7 +3681,14 @@ def _replacement(ctx: Context, session: Session, entry: Keepalive | None) -> New
     A keepalive entry's own permission and agent win. Otherwise the options are the record's
     (issue #13 §1), else the ones the job saved, minus identity and lifecycle flags.
     """
-    keep = NewRequest(name=session.name, detach=True, account=session.account or None)
+    # The replacement stays where the session was: bg here (a tmux restart says tmux itself), and
+    # a keepalive entry's always (issue #13 §6), whatever `[new] backend` says.
+    keep = NewRequest(
+        name=session.name,
+        detach=True,
+        account=session.account or None,
+        backend=sessions.BG,
+    )
     record = _records_or_none(ctx.paths).get(session.session_id)
     options: tuple[str, ...] | None = None
     if record is not None and record.argv:

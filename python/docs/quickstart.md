@@ -1,9 +1,12 @@
 # Quick start
 
-`ccs` runs Claude Code sessions as Claude's own **background sessions** (`claude --bg`). A
-background session is held by Claude's daemon, not by your terminal: you attach to it, detach with
-**Ctrl+Z**, close the tab, and it keeps running. Every session `ccs` starts has Remote Control on,
-so it also appears in the Claude app on your phone.
+`ccs` runs Claude Code sessions that outlive your terminal. By default each runs in ccs's own
+**tmux** server (`tmux -L agents`), with your tmux.conf, scrollback and splits; with `--bg` (or
+`[new] backend = "bg"`) it is one of Claude's own **background sessions** (`claude --bg`), held by
+Claude's daemon. Either way you attach to it, detach (**Ctrl+Z**, or prefix+d in tmux), close the
+tab, and it keeps running; `ccs tmux NAME` / `ccs bg NAME` move a session between the two. Every
+session `ccs` starts has Remote Control on, so it also appears in the Claude app on your phone.
+Without tmux installed, sessions start in the background.
 
 ## Requirements
 

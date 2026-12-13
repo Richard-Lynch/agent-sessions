@@ -381,12 +381,13 @@ def test_two_failed_respawns_restart_per_the_entry_mode(
     assert sup.memories["k1"].respawns == 0
 
 
-def test_fresh_restart_mode_starts_a_new_session(
+def test_fresh_restart_mode_starts_a_new_session_on_bg_even_with_tmux_the_default(
     home: Path, fake_claude: FakeClaude, tmp_path: Path
 ) -> None:
     ctx = configured(
         home,
         fake_claude,
+        '[new]\nbackend = "tmux"\n',
         f'[[keepalive]]\nkey = "k1"\nname = "demo"\ndir = "{tmp_path}"\n'
         'permission = "plan"\nrestart = "fresh"\n',
     )

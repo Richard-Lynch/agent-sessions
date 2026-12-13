@@ -3,13 +3,22 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
-## 0.16.0 (2026-12-13)
+## 0.17.0 (2026-12-13)
 
 **See which terminal is looking at a session.** `ccs list` and the picker gain an ATTACHED column
 next to WHERE. For a background session it shows where each attached terminal runs (`iterm`,
 `vscode`, `tmux:cc`…), or `-` when none is. WHERE still says where the session itself runs. The
 same information (with each terminal's pid) is in `ccs list --json` and every MCP result, and
 `ccs send` now says which terminal is in the way when it refuses.
+
+## 0.16.0 (2026-12-13)
+
+**tmux is now the default.** `ccs` and `ccs new` start your sessions in ccs's own tmux server:
+your tmux.conf and scrollback, prefix+d or Ctrl+Z back to the agents view, and Remote Control on
+your phone as before. Want the old way? `ccs new --bg`, or `[new] backend = "bg"` in
+`config.toml`. Sessions you start from the phone and the launcher stay in the background, and
+`ccs bg NAME` / `ccs tmux NAME` move any session between the two. Also fixed: resuming a session
+in a folder trusted through its parent no longer says the folder isn't trusted.
 
 ## 0.15.0 (2026-12-13)
 
