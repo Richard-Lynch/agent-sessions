@@ -408,7 +408,7 @@ tool error with its reason.
 | `heal_session`           | Reconnect Remote Control.                                                                                            | Healed only on a fresh heartbeat.                                                                                            |
 | `keepalive_status`       | Each `[[keepalive]]` entry's key, name, binding and paused flag.                                                     | Read-only.                                                                                                                   |
 | `version`                | The installed version.                                                                                               | Read-only.                                                                                                                   |
-| `accounts_status`        | Each account's login state, fingerprint check, live sessions and problems, and the default override.                 | Read-only. No email, org or credential.                                                                                      |
+| `accounts_status`        | Each account's login state, fingerprint check, live sessions, problems and `cli_alias`, and the default override.    | Read-only. No email, org or credential.                                                                                      |
 | `set_default_override`   | Send new sessions to an account or pool (`for_minutes` or `until`; neither: until cleared).                          | Validated like `ccs account use`; recorded as set from MCP. Never moves a running session.                                   |
 | `clear_default_override` | Remove the default override.                                                                                         |                                                                                                                              |
 
@@ -448,13 +448,16 @@ is read. To configure accounts in `~/.config/cc/config.toml`:
 [accounts]
 default = "sub1"             # optional; defaults to the home account
 # share = [...]             # optional; defaults to all seven configuration names
+# shim_dir = "~/bin"        # optional; where cli_alias commands go (default: beside ccs)
 
 [accounts.sub1]
 config_dir = ""              # home: your existing ~/.claude login
 label = "Max, personal"
+cli_alias = "cc1"            # optional; `cc1 ARGS` runs `ccs claude --account sub1 ARGS`
 
 [accounts.sub2]
 config_dir = "~/.claude-sub2"
+cli_alias = "cc2"
 # repo_selectable = false
 
 [pools.subs]
@@ -472,7 +475,32 @@ account = "sub1"             # optional; defaults to home; an account, not a poo
 Exactly one account has `config_dir = ""`, the home account. Other directories must be absolute
 or start with `~/`, with no trailing slash, `//`, `.` or `..` path segments. They must be physically
 distinct and not nested. Account and pool names share one namespace and must match
-`[a-z0-9][a-z0-9_-]*`; `default` and `share` are reserved.
+`[a-z0-9][a-z0-9_-]*`; `default`, `share` and `shim_dir` are reserved.
+
+### A command per account: `cli_alias`
+
+`cli_alias = "cc2"` on `[accounts.sub2]` puts a `cc2` command on PATH: `cc2 ARGS...` is
+`ccs claude --account sub2 ARGS...`, so the identity check and the account's environment apply as
+always. Each alias is a small `sh` script (a shim) that execs ccs by its absolute path. Aliases use
+letters, digits, `.`, `-` and `_`, start with a letter or digit, are unique across accounts, and
+cannot be `ccs`.
+
+There is nothing to run: every ccs command first brings the shims in line with the config. It
+writes missing ones, rewrites changed ones and removes ones no longer configured, and touches no
+file when nothing changed. Shims go in the directory of the ccs that ran (`~/.local/bin` for a
+`uv tool` install), or in `[accounts] shim_dir`. ccs only rewrites or removes a file whose second
+line marks it as its own shim: anything else with an alias's name is a collision, left alone and
+reported in one line on stderr. A problem never stops the command you ran.
+
+```bash
+ccs account aliases           # each alias, its account, status and shim; writes what is missing
+ccs account aliases --check   # change nothing; exit 3 when a shim is missing, outdated or stale
+```
+
+Statuses are `ok`, `written`, `removed` (a stale shim), `collision` and `error: ...`; with
+`--check`, `missing`, `outdated` and `stale` instead of writing. It also warns when PATH does not
+find a shim, or finds another command of that name first. `ccs account ls --json` and MCP
+`accounts_status` show each account's `cli_alias`.
 
 ### Set up another account
 

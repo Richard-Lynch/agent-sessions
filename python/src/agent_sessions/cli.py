@@ -18,8 +18,8 @@ from typing import Annotated
 
 import typer
 
-from agent_sessions import __version__, account_ops, core, picker, picker_keys
-from agent_sessions.config import PickerConfig
+from agent_sessions import __version__, account_ops, aliases, core, picker, picker_keys
+from agent_sessions.config import PickerConfig, load_config
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 from agent_sessions.mcp_server import server
 
@@ -1134,6 +1134,30 @@ def account_use(
     typer.echo(line)
 
 
+@account_app.command("aliases")
+def account_aliases(
+    *,
+    check: Annotated[
+        bool, typer.Option("--check", help="Change nothing; exit 3 when a shim is out of sync.")
+    ] = False,
+) -> None:
+    """The `cli_alias` commands: each alias, its account, status and shim (ccs keeps them in sync).
+
+    Every ccs run writes missing shims, rewrites changed ones and removes ones no longer
+    configured; this shows the result. A file ccs did not write is never touched (a collision).
+    """
+    executable = aliases.running_executable()
+    if executable is None:
+        typer.echo("error: run the installed ccs command, not `python -m`", err=True)
+        raise typer.Exit(EXIT_ERROR)
+    home = Path.home()
+    with _reporting():
+        shims = aliases.sync(load_config(home), home, executable, write=not check)
+    typer.echo(aliases.format_shims(shims))
+    if not all(shim.in_sync for shim in shims):
+        raise typer.Exit(EXIT_PROBLEMS)
+
+
 # Every command name, hidden aliases included (a test keeps this equal to what is registered).
 COMMANDS = frozenset(
     {
@@ -1166,5 +1190,9 @@ COMMANDS = frozenset(
 
 
 def entry() -> None:
-    """The `ccs` console script: `app`, after the `ccs DIR` rewrite."""
-    app(rewrite_argv(sys.argv[1:], COMMANDS))
+    """The `ccs` console script: `app`, after the `ccs DIR` rewrite and the `cli_alias` sync."""
+    argv = rewrite_argv(sys.argv[1:], COMMANDS)
+    if argv[:2] != ["account", "aliases"]:  # that one shows its own sync
+        for line in aliases.autosync():
+            typer.echo(f"ccs: {line} (see `ccs account aliases`)", err=True)
+    app(argv)

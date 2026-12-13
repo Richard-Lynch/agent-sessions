@@ -39,6 +39,7 @@ class AccountRow:
     problems: tuple[str, ...] = ()
     override: bool = False  # the active override names it (or a pool holding it)
     status: dict[str, object] = field(default_factory=dict)
+    cli_alias: str = ""
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -51,6 +52,7 @@ class AccountRow:
             "live_sessions": self.live,
             "override": self.override,
             "problems": list(self.problems),
+            "cli_alias": self.cli_alias or None,
         }
 
 
@@ -80,6 +82,7 @@ def _row(
         "home": account.home,
         "live": live,
         "override": account.name in override_members,
+        "cli_alias": account.cli_alias,
     }
     problems = accounts.entry_problems(account, home)
     try:
