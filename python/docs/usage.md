@@ -484,6 +484,8 @@ and its descendants. Lineage also includes ancestors and siblings. An independen
 exempt from a future cascade stop. A caller is the session invoking MCP, identified from the
 Claude parent process or its environment; a client outside Claude is the owner.
 
+`ccs crew spawn "TASK"` starts a detached worker; use `--workspace worktree` or `--workspace dir --dir PATH` to choose its workspace, and `--json` for structured output. MCP `crew_spawn` inherits the caller’s account and permission ceiling. Workers receive a saved brief; reporting with `crew_send` arrives with the forthcoming mailbox feature.
+
 `ccs crew tree [SESSION]` shows teams; add `--json` for nested objects. The picker groups
 children under parents. `ccs list --json` includes crew details on crew records, and
 `ccs doctor` reports cycles and missing parents.
@@ -510,6 +512,7 @@ copies of `session.*`.
 
 | Tool                     | Does                                                                                                                 | Guard                                                                                                                        |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `crew_spawn`             | Start a detached worker with a brief and lineage. | Parent account, permission ceiling and crew limits apply. |
 | `crew_tree`              | Show a session team, or the caller’s root team (all teams for the owner). | Read-only. |
 | `list_sessions`          | Every session, with cc's normalised `state` and `rc` (`include_all` adds stopped ones).                              | Read-only. Claude's raw status words are left out: an idle session reads `blocked` in them.                                  |
 | `new_session`            | Start a background session (directory, prompt, name, permission, model, agent, effort, worktree, create_dir, trust). | Never attaches. `trust` only when the user asked for a session there. In a repo, its own worktree unless `worktree="never"`. |

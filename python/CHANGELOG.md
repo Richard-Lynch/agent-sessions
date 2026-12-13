@@ -6,7 +6,7 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
-## [0.17.0] - 2026-12-13
+## [0.18.0] - 2026-12-13
 
 An ATTACHED column (#58): where each terminal attached to a background session runs.
 
@@ -34,6 +34,12 @@ An ATTACHED column (#58): where each terminal attached to a background session r
   attached: each is noted in `~/.local/state/cc/attach/` (client pid → the ccs pid running it)
   while it runs, so a concurrent `send` is not refused because of another one. An entry counts
   only while that ccs is alive and is the client's parent in `ps`; a dead one's entry is deleted.
+
+## [0.17.0] - 2026-12-13
+
+### Added
+
+- Delegate work with `ccs crew spawn` and MCP `crew_spawn`, with limits, permission ceilings, workspaces, briefs and audit events.
 
 ## [0.16.0] - 2026-12-13
 

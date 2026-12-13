@@ -14,6 +14,8 @@ from fastmcp.exceptions import ToolError
 from agent_sessions import core, keepalive, picker
 from agent_sessions.cli import app
 from agent_sessions.config import config_path
+from agent_sessions.crew import identity
+from agent_sessions.errors import CcError
 from agent_sessions.mcp_server import server
 from tests.conftest import FakeClaude, fixture_json
 from tests.test_cli import runner
@@ -82,6 +84,7 @@ def test_tool_list_is_the_agent_facing_set() -> None:
     assert asyncio.run(names()) == [
         "accounts_status",
         "clear_default_override",
+        "crew_spawn",
         "crew_tree",
         "heal_session",
         "keepalive_status",
@@ -287,6 +290,72 @@ def test_mcp_install_registers_the_absolute_ccs_path(
         "mcp",
     ]
     del tmp_path
+
+
+def test_crew_spawn_schema() -> None:
+    async def schema() -> dict[str, object]:
+        async with Client(server) as client:
+            tool = next(tool for tool in await client.list_tools() if tool.name == "crew_spawn")
+            return tool.input_schema
+
+    value = asyncio.run(schema())
+    assert value["required"] == ["task"]
+    props = value["properties"]
+    assert isinstance(props, dict)
+    assert set(props) == {
+        "task",
+        "name",
+        "done_when",
+        "context",
+        "deliver",
+        "workspace",
+        "base_ref",
+        "directory",
+        "permission",
+        "model",
+        "effort",
+        "agent",
+        "independent",
+    }
+    assert isinstance(props["workspace"], dict)
+    assert props["workspace"]["enum"] == ["parent", "worktree", "dir"]
+
+
+def test_crew_spawn_guarded_refusal(fake_claude: FakeClaude) -> None:
+    assert "requires" in refused("crew_spawn", task="work", workspace="dir")
+
+
+@pytest.mark.parametrize("failure", ["invalid", "ambiguous", "listing"])
+def test_crew_spawn_identity_failures_are_audited(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(identity.os, "getppid", lambda: 123)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "invalid" if failure == "invalid" else SID)
+    parent = core.parse_agents(json.dumps([record("parent", pid=123)]))[0]
+    if failure == "ambiguous":
+        monkeypatch.setattr(core, "read_sessions", lambda *args, **kwargs: [parent, parent])
+    elif failure == "listing":
+
+        def fail(*args, **kwargs):
+            msg = "account listing unavailable"
+            raise CcError(msg)
+
+        monkeypatch.setattr(core, "read_sessions", fail)
+    error = refused("crew_spawn", task="work")
+    event = json.loads((ctx.paths.state_dir / "crew/events.jsonl").read_text())
+    assert event == {
+        "at": event["at"],
+        "kind": "spawn",
+        "parent": None,
+        "child": None,
+        "depth": 1,
+        "workspace": "parent",
+        "permission": None,
+        "ok": False,
+        "error": error,
+    }
+    assert not any(args and args[0] == "--bg" for args in fake_claude.argvs())
 
 
 # --- parity with the table, the picker and `ccs list --json` (issue #59) ----------------------
