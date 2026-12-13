@@ -872,7 +872,16 @@ def test_mcp_stop_needs_the_recorded_account(multi: core.Context, fake_claude: F
     core._record_started(multi.paths, session, "sub2", "cli")
     assert core.started_by_cc(multi.paths, session, "sub1")
     rest, row = about(call("stop_session", session="t1"))
-    assert rest == {"id": ID, "session_id": SID, "name": "t1", "stopped": True}
+    assert rest == {
+        "id": ID,
+        "session_id": SID,
+        "name": "t1",
+        "cwd": row["cwd"],
+        "account": "sub2",
+        "backend": "bg",
+        "sources": {},
+        "stopped": True,
+    }
     assert (row["backend"], row["account"]) == ("bg", "sub2")
 
 

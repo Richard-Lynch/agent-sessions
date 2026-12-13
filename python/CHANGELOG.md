@@ -17,8 +17,9 @@ picker, `ccs list --json`, MCP `list_sessions` and every per-session MCP result.
   column, worktree-aware), `worktree` (the card's worktree/folder line) and `age_s` (AGE, in
   seconds). Every column and card line is now a field.
 - `stop_session`, `send_message`, `heal_session`, `resume_session`, `new_session` and `peek`
-  return the session's `list_sessions` row, read after the action, as `session`. `peek` adds
-  `phone_link` (or null). `ccs peek --json` gives the same shape.
+  return the session's `list_sessions` row, read after the action, as `session`, and that
+  re-read's unreadable `sources` (`{}` when every source answered). `peek` adds `phone_link` (or
+  null). `ccs peek --json` gives the same shape.
 
 ### Changed
 
@@ -32,9 +33,9 @@ picker, `ccs list --json`, MCP `list_sessions` and every per-session MCP result.
 
 ### Deprecated
 
-- The top-level `id`, `session_id` and `name` of the per-session MCP results (and `peek`'s
-  `state`) are copies of `session.*`, kept for one release. The top-level `backend`, `account`
-  and `cwd` of 0.10 are gone: read `session.backend`, `session.account` and `session.cwd`.
+- The top-level `id`, `session_id`, `name`, `cwd`, `account` (with `[accounts]`) and `backend`
+  of the per-session MCP results (and `peek`'s `state`) are now copies of `session.*`, kept for
+  one release; read `session.*`. The top-level `backend` is now the listed one too.
 
 ## [0.10.0] - 2026-12-13
 

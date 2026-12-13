@@ -17,8 +17,9 @@ the picker, `cc claude`, tabs) and the CLI-only overrides (`--force`, `--wait-id
   tool to log in, add or remove an account.
 
 A core refusal reaches the agent as a tool error carrying its reason. Every per-session result
-carries the session's `list_sessions` row as `session` (issue #59); its top-level `id`,
-`session_id` and `name` are deprecated copies.
+carries the session's `list_sessions` row as `session` (issue #59) and the re-read's unreadable
+`sources`; its top-level `id`, `session_id`, `name`, `cwd`, `account` and `backend` are
+deprecated copies.
 """
 
 from collections.abc import Callable
@@ -49,7 +50,7 @@ def _guarded[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
 
 def _about(ctx: core.Context, session: Session) -> dict[str, object]:
     """What every per-session result says about its session: its `list_sessions` row, read now."""
-    return core.session_result(core.session_row(ctx, session))
+    return core.session_result(*core.session_row(ctx, session))
 
 
 def _started(ctx: core.Context, result: core.NewResult) -> dict[str, object]:
@@ -202,7 +203,7 @@ def peek(session: str, lines: int = 40) -> dict[str, object]:
     """
     ctx = core.Context.load()
     peeked = core.peek(ctx, session, lines=lines)
-    return peeked.result(core.session_row(ctx, peeked.session))
+    return peeked.result(*core.session_row(ctx, peeked.session))
 
 
 @server.tool
