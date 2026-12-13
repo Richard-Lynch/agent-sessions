@@ -7,7 +7,12 @@ import pytest
 from agent_sessions import core, keepalive
 from agent_sessions.claude import view
 from agent_sessions.config import config_path
-from agent_sessions.errors import CcError, ClaudeFailedError, NotConfirmedError
+from agent_sessions.errors import (
+    CcError,
+    ClaudeFailedError,
+    NotConfirmedError,
+    SourceUnreadableError,
+)
 from tests.conftest import FakeClaude, fixture_json, screen_fixture
 from tests.test_core_new import ID, record
 
@@ -227,7 +232,8 @@ def test_attached_clients_with_no_ps(ctx: core.Context, fake_claude: FakeClaude)
     fake_claude.agents(LIVE)
     session = core.resolve("demo", core.read_sessions(ctx, include_all=False))
     fake_claude.tools.remove("ps")
-    assert core.attached_clients(session) == []
+    with pytest.raises(SourceUnreadableError):
+        core.attached_clients(session)
 
 
 @pytest.mark.parametrize(

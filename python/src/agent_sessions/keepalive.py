@@ -17,7 +17,7 @@ import json
 import os
 import time
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -165,13 +165,20 @@ def set_paused(paths: Paths, key: str, *, paused: bool) -> None:
 
 @contextmanager
 def _flock(path: Path, *, wait: float, what: str) -> Generator[None]:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path.parent.chmod(0o700)
-    fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_RDWR, 0o600)
-    handle = os.fdopen(fd, "a+")
+    handle = None
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.parent.chmod(0o700)
+        fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_RDWR, 0o600)
+        handle = os.fdopen(fd, "a+")
+        os.fchmod(handle.fileno(), 0o600)
+    except OSError as error:
+        if handle is not None:
+            handle.close()
+        msg = f"cannot access {what} lock {path}: {error}; repair permissions and retry"
+        raise CcError(msg) from error
     deadline = time.monotonic() + wait
     try:
-        os.fchmod(handle.fileno(), 0o600)
         while True:
             try:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -181,6 +188,9 @@ def _flock(path: Path, *, wait: float, what: str) -> Generator[None]:
                     msg = f"{what} is locked by another cc process ({path}); try again shortly"
                     raise CcError(msg) from error
                 time.sleep(0.05)
+            except OSError as error:
+                msg = f"cannot acquire {what} lock {path}: {error}; repair permissions and retry"
+                raise CcError(msg) from error
         yield
     finally:
         handle.close()  # closing releases the flock
@@ -218,10 +228,42 @@ def sessions_lock(paths: Paths, *, wait: float = LOCK_WAIT) -> Generator[None]:
 
 
 @contextmanager
+def crew_delivery_lock(paths: Paths, session_id: str, *, wait: float = 130) -> Generator[None]:
+    """Serialize delivery attempts for one recipient across processes."""
+    crew = paths.state_dir / "crew"
+    delivery = crew / "delivery"
+    try:
+        crew.mkdir(mode=0o700, parents=True, exist_ok=True)
+        crew.chmod(0o700)
+        delivery.mkdir(mode=0o700, exist_ok=True)
+        delivery.chmod(0o700)
+    except OSError as error:
+        msg = (
+            f"cannot access crew delivery directory {delivery}: {error}; "
+            "repair permissions and retry"
+        )
+        raise CcError(msg) from error
+    with _flock(
+        delivery / f"{session_id}.lock",
+        wait=wait,
+        what=f"crew delivery {session_id}",
+    ):
+        yield
+
+
+@contextmanager
 def crew_events_lock(paths: Paths) -> Generator[None]:
-    path = paths.state_dir / "crew" / "events.lock"
-    with _flock(path, wait=LOCK_WAIT, what="crew events"):
-        Path(path).chmod(0o600)
+    directory = paths.state_dir / "crew"
+    path = directory / "events.lock"
+    with ExitStack() as stack:
+        try:
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            directory.chmod(0o700)
+            stack.enter_context(_flock(path, wait=LOCK_WAIT, what="crew events"))
+            path.chmod(0o600)
+        except OSError as error:
+            msg = f"cannot access crew lock {path}: {error}; repair permissions and retry"
+            raise CcError(msg) from error
         yield
 
 

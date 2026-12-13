@@ -47,11 +47,13 @@ from agent_sessions.claude.process import Claude, Output, clean_env
 from agent_sessions.claude.state import (
     RECORD_KIND,
     SHORT_ID,
+    SORT_ORDER,
     TRANSCRIPT_KIND,
     UUID,
     Session,
     State,
     parse_agents,
+    shown_state,
     sort_key,
 )
 from agent_sessions.claude.trust import ensure_trusted, grant, is_repo, is_trusted, trust_key
@@ -139,9 +141,17 @@ class Context:
         )
 
     def read(
-        self, *, include_all: bool = False, with_transcripts: bool | None = None
+        self,
+        *,
+        include_all: bool = False,
+        with_transcripts: bool | None = None,
+        with_subagents: bool = True,
     ) -> registry.Registry:
-        """Every source read once (spec §6)."""
+        """Every source read once (spec §6).
+
+        Actions that act on Claude's own state pass `with_subagents=False`; every listing and
+        row keeps the default, so the count has one source.
+        """
         try:
             records: dict[str, sessions.Record] | None = sessions.read(self.paths)
         except SourceUnreadableError:
@@ -156,6 +166,7 @@ class Context:
             agents=tmux.Server.named(self.config.tmux.socket, self.tmux_dir),
             records=records,
             home_account=self.config.accounts.home.name if self.config.accounts else "",
+            with_subagents=with_subagents,
         )
 
 
@@ -187,6 +198,7 @@ class Row:
     managed: bool = False  # its uuid is in sessions.json (on its account)
     bg_id: str = ""  # its background job's short id, live or ended ("" for none)
     crew: dict[str, object] | None = None
+    agents: int = 0  # background subagents running now (issue #65); 0 for none
     # When the sources were read; AGE is as of then (None: unknown). A field, not an InitVar, so
     # `replace(row, rc=...)` keeps it and never re-ages a row behind its caller's back.
     now: float | None = field(default=None, repr=False, compare=False)
@@ -196,8 +208,12 @@ class Row:
     repo: str = field(init=False)  # the REPO column: the folder's name, a worktree's repo's
     worktree: bool = field(init=False)  # it runs in a claude worktree (the card's `worktree`)
     age_s: int | None = field(init=False)  # seconds since it started (AGE); None when unknown
+    # The STATE every surface shows: Claude's, except idle with subagents running is busy. The
+    # send gate reads `session.state` instead, so such a session still takes queued input.
+    state: State = field(init=False)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "state", shown_state(self.session.state, self.agents))
         cwd = self.session.cwd
         started = self.session.started_at_ms
         in_worktree = bool(cwd) and worktrees.claude_worktree_root(Path(cwd)) is not None
@@ -222,7 +238,8 @@ class Row:
         if not raw:
             for name in RAW_CLAUDE_FIELDS:
                 data.pop(name, None)
-        data["state"] = self.session.state.value
+        data["state"] = self.state.value
+        data["agents"] = self.agents
         data["ref"] = self.session.ref
         data["rc"] = self.rc
         data["where"] = self.where
@@ -299,7 +316,7 @@ class Column:
 # with no `--json`/MCP field cannot exist (the parity test checks every key).
 COLUMNS: tuple[Column, ...] = (
     Column("NAME", "name", lambda row: row.session.name or "(unnamed)"),
-    Column("STATE", "state", lambda row: row.session.state.value),
+    Column("STATE", "state", lambda row: row.state.value),
     Column("RC", "rc", lambda row: row.rc),
     Column("BACKEND", "backend", lambda row: row.backend or NOT_APPLICABLE),
     Column("WHERE", "where", lambda row: row.where),
@@ -496,6 +513,7 @@ def _row(
         managed=managed,
         bg_id=reg.bg_ids.get(session.ref, session.id if session.background else ""),
         crew=crew,
+        agents=reg.agents.get(session.ref, 0),
         attached=_attached_of(reg, session),
         now=now,
     )
@@ -568,9 +586,15 @@ def list_sessions(
     days = ctx.config.list.show_stopped_days
     records = _records_tolerant(ctx, reg.sources)
     rows = tuple(
-        _row(ctx, reg, s, records, now)
-        for s in sorted(reg.sessions, key=sort_key)
-        if (every_age or _recent_enough(s, now, days)) and (not account or s.account == account)
+        sorted(
+            (
+                _row(ctx, reg, s, records, now)
+                for s in reg.sessions
+                if (every_age or _recent_enough(s, now, days))
+                and (not account or s.account == account)
+            ),
+            key=row_sort_key,
+        )
     )
     if not ctx.multi:
         return Listing(rows=rows, sources=reg.sources)
@@ -584,6 +608,11 @@ def list_sessions(
         override=override,
         notices=tuple(override_lines + notices),
     )
+
+
+def row_sort_key(row: Row) -> tuple[int, int]:
+    """`sort_key` on the STATE a row shows: busy with subagents sorts among the busy."""
+    return (SORT_ORDER[row.state], -(row.session.started_at_ms or 0))
 
 
 def age(started_at_ms: int | None, now: float) -> str:
@@ -1569,6 +1598,30 @@ def _crew_parent(
     return records, record, parent, depth
 
 
+def _crew_ceiling(ctx: Context, parent: Session, requested: str | None) -> tuple[str, str]:
+    settings = (
+        accounts.claude_paths(ctx.config, ctx.account(parent.account), ctx.paths.home).dir
+        / "settings.json"
+    )
+    saved = saved_options(ctx, parent)
+    if saved.settings_override:
+        msg = "parent uses alternate settings; cannot establish permission ceiling; remove override"
+        raise CcError(msg)
+    if saved.permission in {"", "settings"} and parent.cwd:
+        directory = Path(parent.cwd).expanduser()
+        if any(
+            (folder / ".claude" / filename).exists()
+            for folder in (directory, *directory.parents)
+            for filename in ("settings.json", "settings.local.json")
+        ):
+            msg = (
+                "parent uses project settings; cannot establish permission ceiling; "
+                "set an explicit permission mode"
+            )
+            raise CcError(msg)
+    return permissions.ceiling(saved.permission, requested, settings)
+
+
 def _crew_spawn(
     ctx: Context, caller: "Caller", request: CrewSpawnRequest, event: dict[str, object]
 ) -> CrewSpawnResult:
@@ -1578,13 +1631,7 @@ def _crew_spawn(
     mode = request.permission if request.permission is not None else ctx.config.new.permission
     notes: list[str] = []
     if parent:
-        settings = (
-            accounts.claude_paths(ctx.config, ctx.account(account), ctx.paths.home).dir
-            / "settings.json"
-        )
-        mode, note = permissions.ceiling(
-            saved_options(ctx, parent).permission, request.permission, settings
-        )
+        mode, note = _crew_ceiling(ctx, parent, request.permission)
         if note:
             notes.append(note)
     event["permission"] = mode
@@ -2531,7 +2578,7 @@ def resume_session(  # ruff: ignore[too-many-arguments] one keyword per CLI/MCP 
     running one).
     """
     with audit_lifecycle_failure(ctx, "resume", ref, audit_by):
-        reg = ctx.read(include_all=True, with_transcripts=True)
+        reg = ctx.read(include_all=True, with_transcripts=True, with_subagents=False)
         target = resolve_resumable(ref, reg)
         owner = session_account(ctx, target, account)
         if fork is not None:
@@ -2595,7 +2642,7 @@ def resume_held(
 
     It never takes the creation lock (issue #13 §4: creation, then uuid, never the other way).
     """
-    reg = ctx.read(include_all=True, with_transcripts=True)
+    reg = ctx.read(include_all=True, with_transcripts=True, with_subagents=False)
     target = resolve_resumable(uuid, reg)
     owner = session_account(ctx, target, account)
     done = _resume_held(ctx, target, owner, detach=detach, trust=False, pacing=pacing)
@@ -3012,7 +3059,7 @@ def drain_legacy(  # ruff: ignore[too-many-arguments] one keyword per `adopt --a
     `pending: …` with the reason, so `--retry` (after approving it, or with `--trust`) takes it.
     Nothing that is not Claude is touched; the tmux sessions are left to close by hand.
     """
-    reg = ctx.read()
+    reg = ctx.read(with_subagents=False)
     targets = {t.session.session_id: t for t in legacy_targets(reg)}
     if retry:
         loaded = json.loads(manifest.read_text(encoding="utf-8"))
@@ -3143,7 +3190,10 @@ def _supervisor_line(ctx: Context) -> tuple[str, bool]:
     try:
         data = json.loads(state.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return "supervisor: never ran (no state file)", bool(ctx.config.keepalive)
+        return (
+            "supervisor: never ran (no state file); pending crew mail will not be delivered",
+            bool(ctx.config.keepalive),
+        )
     except ValueError:
         return f"supervisor: {state} is not JSON", True
     at = data.get("at") if isinstance(data, dict) else None
@@ -3155,7 +3205,11 @@ def _supervisor_line(ctx: Context) -> tuple[str, bool]:
     )
     if age is None:
         return "supervisor: state file has no timestamp", True
-    return f"supervisor: last tick {age:.0f}s ago ({summary})", age > 4 * 15
+    return (
+        f"supervisor: last tick {age:.0f}s ago ({summary})"
+        + ("; pending crew mail will not be delivered while stopped" if age > 4 * 15 else ""),
+        age > 4 * 15,
+    )
 
 
 def _unknown_label(s: Session) -> str:
@@ -3539,11 +3593,11 @@ class Peek:
     def result(self, row: Row, sources: dict[str, str]) -> dict[str, object]:
         """The screen, with `row` and `sources` (`session_row`) as `session_result` gives them.
 
-        The top-level `state` is a deprecated copy of `session.state`, like the id fields.
+        The top-level `state` is a deprecated copy of `session.state` (the row's), like the ids.
         """
         return {
             **session_result(row, sources),
-            "state": row.session.state.value,
+            "state": row.state.value,
             "rows": list(self.rows),
             "view": self.view.as_dict(),
             "phone_link": self.phone_link,
@@ -3614,10 +3668,7 @@ def is_keepalive(ctx: Context, session: Session) -> bool:
 
 def attached_clients(session: Session) -> list[int]:
     """The pids of `claude attach <id|name>` clients for this session (spec S4: argv, via ps)."""
-    try:
-        lines = process_tree.command_lines()
-    except SourceUnreadableError:
-        return []
+    lines = process_tree.command_lines()
     try:  # ccs's own clients (a concurrent send's) are not terminals; checked against ps
         table: process_tree.ProcessTable | None = process_tree.read_process_table()
     except SourceUnreadableError:
@@ -3785,6 +3836,7 @@ def send_message_held(
     """
     if session.session_id:
         _record_of(ctx, session.session_id, session.name or session.id)
+    session_account(ctx, session)
     _gate_state(session)
     if not session.background:
         return _send_pane(ctx, session, request, pacing, expect)
@@ -4180,7 +4232,7 @@ def move_session(
     if to not in sessions.BACKENDS:
         msg = f"--to must be one of {', '.join(sessions.BACKENDS)}, not {to!r}"
         raise CcError(msg)
-    reg = ctx.read(include_all=True, with_transcripts=True)
+    reg = ctx.read(include_all=True, with_transcripts=True, with_subagents=False)
     target = resolve_resumable(ref, reg)
     owner = session_account(ctx, target, None)
     uuid = target.session_id
@@ -4254,6 +4306,7 @@ class SavedOptions:
     model: str | None = None
     agent: str | None = None
     effort: str | None = None
+    settings_override: bool = False
 
 
 def saved_options(ctx: Context, session: Session) -> SavedOptions:
@@ -4287,7 +4340,14 @@ def saved_options(ctx: Context, session: Session) -> SavedOptions:
                 values[key] = arg[len(flag) + 1 :] or None
     if "--dangerously-skip-permissions" in flags:
         values["permission"] = "danger"
-    return SavedOptions(**values)
+    return SavedOptions(
+        **values,
+        settings_override=any(
+            arg == flag or arg.startswith(flag + "=")
+            for arg in flags
+            for flag in accounts.SETTINGS_FLAGS
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -4399,7 +4459,7 @@ def crew_tree(ctx: Context, session: str | None = None) -> list[dict[str, object
         return {
             "session_id": key,
             "name": row.session.name if row else record.name,
-            "state": row.session.state.value if row else "unknown",
+            "state": row.state.value if row else "unknown",
             "account": row.session.account if row else record.account,
             "age": age(row.session.started_at_ms, time.time()) if row else "?",
             "independent": record.crew.independent if record.crew else False,

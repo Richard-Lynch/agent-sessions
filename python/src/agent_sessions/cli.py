@@ -19,10 +19,19 @@ from typing import Annotated, Literal
 import typer
 from typer.core import TyperGroup
 
-from agent_sessions import __version__, account_ops, aliases, core, picker, picker_keys, shell_init
+from agent_sessions import (
+    __version__,
+    account_ops,
+    aliases,
+    core,
+    picker,
+    picker_keys,
+    sessions,
+    shell_init,
+)
 from agent_sessions._output import _started
 from agent_sessions.config import PickerConfig, load_config
-from agent_sessions.crew import identity
+from agent_sessions.crew import identity, mailbox
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 
 EXIT_ERROR = 1
@@ -230,7 +239,9 @@ def _start_picked(
             raise CcError(msg)
         return core.new_session(ctx, core.NewRequest(dir=session.cwd, worktree=None))
     if picked.verb == "adopt":
-        found = core.resolve_adoptable(str(session.pid or session.ref), ctx.read())
+        found = core.resolve_adoptable(
+            str(session.pid or session.ref), ctx.read(with_subagents=False)
+        )
         typer.echo(f"adopt {session.name or session.pid}: pid {session.pid} in {found.where}")
         typer.echo("  it will be STOPPED (SIGTERM) and resumed as a background session, same id")
         if not typer.confirm("Continue?", default=False):
@@ -1183,7 +1194,13 @@ def crew_spawn_command(
         independent,
     )
     with _reporting():
-        result = core.crew_spawn(core.Context.load(), identity.Caller(None, "cli", "env"), request)
+        ctx = core.Context.load()
+
+        def spawning_caller() -> identity.Caller:
+            who = identity.caller(ctx)
+            return identity.Caller(None, "cli", "env") if who.origin == "unknown" else who
+
+        result = core.crew_spawn(ctx, spawning_caller, request)
         if json_output:
             data = _started(result.started)
             data["crew"] = result.crew
@@ -1206,6 +1223,68 @@ def crew_tree_command(
             core.serialize_crew_tree(trees, indent=2)
             if json_output
             else core.format_crew_tree(trees)
+        )
+
+
+@crew_app.command("send")
+def crew_send_command(
+    to: str,
+    text: Annotated[str, typer.Argument()] = "",
+    *,
+    on_stopped: str = "refuse",
+    reply_to: str = "",
+) -> None:
+    """Send durable crew mail, reading stdin when TEXT is omitted."""
+    with _reporting():
+        ctx = core.Context.load()
+        modes: dict[str, Literal["refuse", "resume", "queue"]] = {
+            "refuse": "refuse",
+            "resume": "resume",
+            "queue": "queue",
+        }
+
+        def caller() -> identity.Caller:
+            who = identity.caller(ctx)
+            if on_stopped not in modes:
+                msg = "choose refuse, resume or queue"
+                raise CcError(msg)
+            return who
+
+        mode = modes.get(on_stopped, "refuse")
+        typer.echo(
+            json.dumps(
+                mailbox.send(
+                    ctx,
+                    caller,
+                    to,
+                    text or sys.stdin.read(),
+                    mode,
+                    reply_to,
+                )
+            )
+        )
+
+
+@crew_app.command("inbox")
+def crew_inbox_command(session: Annotated[str, typer.Argument()] = "") -> None:
+    """Read a managed session's mail without marking it read."""
+    with _reporting():
+        ctx = core.Context.load()
+        who = identity.caller(ctx)
+        if not session and not who.uuid:
+            msg = "owner must specify a session"
+            raise CcError(msg)
+        uuid = mailbox.resolve(ctx, sessions.read(ctx.paths), session) if session else who.uuid
+        if uuid is None:
+            msg = "owner must specify a session"
+            raise CcError(msg)
+        if who.uuid and who.uuid != uuid:
+            msg = "session callers may only read their own inbox; specify your session"
+            raise CcError(msg)
+        if who.uuid:
+            mailbox.validate_caller(ctx, sessions.read(ctx.paths), who)
+        typer.echo(
+            json.dumps(mailbox.inbox(ctx, uuid, unread_only=False, mark_read=False), indent=2)
         )
 
 

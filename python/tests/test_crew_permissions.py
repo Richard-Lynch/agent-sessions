@@ -27,8 +27,7 @@ def test_settings_and_unknown(tmp_path: Path) -> None:
     path.write_text('{"permissions": {"defaultMode": "plan"}}')
     assert ceiling("", None, path) == ("plan", "")
     path.write_text("invalid")
-    mode, note = ceiling("settings", None, path)
-    assert mode == "manual"
-    assert "could not be determined" in note
-    with pytest.raises(CcError, match="parent mode manual"):
+    with pytest.raises(CcError, match="could not be determined"):
+        ceiling("settings", None, path)
+    with pytest.raises(CcError, match="could not be determined"):
         ceiling(None, "auto", path)

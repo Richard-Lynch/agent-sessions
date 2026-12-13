@@ -1,15 +1,15 @@
 """Resolve the MCP caller from the parent process and Claude's environment."""
 
+import json
 import os
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
 
-from agent_sessions import core
+from agent_sessions import core, keepalive
 from agent_sessions.claude.process import ambient_env
 from agent_sessions.claude.state import Session
-from agent_sessions.crew import events
 from agent_sessions.errors import CcError
 
 
@@ -21,6 +21,47 @@ class Caller:
     origin: Literal["session", "cli", "unknown"]
     via: Literal["ppid", "env"]
     session: Session | None = None
+
+
+def validate_audit(content: bytes, path: str) -> None:
+    msg = f"crew audit at {path} is unreadable; repair it and retry"
+    if content and not content.endswith(b"\n"):
+        raise CcError(msg)
+    for line in content.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError as error:
+            raise CcError(msg) from error
+        if not isinstance(event, dict):
+            raise CcError(msg)
+
+
+def append_audit_locked(ctx: core.Context, event: dict[str, object]) -> None:
+    """Append a validated audit record while holding the crew events lock."""
+    path = ctx.paths.state_dir / "crew" / "events.jsonl"
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.parent.chmod(0o700)
+        fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(os.dup(fd), "rb") as audit:
+                validate_audit(audit.read(), str(path))
+            data = (json.dumps(event, ensure_ascii=False) + "\n").encode()
+            if os.write(fd, data) != len(data):
+                msg = "short write"
+                raise OSError(msg)
+        finally:
+            os.close(fd)
+    except OSError as error:
+        msg = f"cannot write crew audit at {path}: {error}; repair its permissions and retry"
+        raise CcError(msg) from error
+
+
+def write_audit(ctx: core.Context, event: dict[str, object]) -> None:
+    """Lock and append an audit record."""
+    with keepalive.crew_events_lock(ctx.paths):
+        append_audit_locked(ctx, event)
 
 
 def caller(ctx: core.Context | None = None) -> Caller:
@@ -52,8 +93,8 @@ def caller(ctx: core.Context | None = None) -> Caller:
         raise CcError(msg)
     found = observed.session_id if observed else None
     if found and env and found != env and ctx is not None:
-        events.append(
-            ctx.paths,
+        write_audit(
+            ctx,
             {
                 "event": "identity-mismatch",
                 "ppid": found,

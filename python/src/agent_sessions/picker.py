@@ -47,6 +47,7 @@ PICKER_KEYS = ("name", "state", "account", "repo", "where", "attached", "age_s")
 # Each card label and the `Row.as_dict` field it shows (the parity test checks every one).
 CARD_FIELDS = {
     "state": "state",
+    "agents": "agents",
     "where": "where",
     "backend": "backend",
     "attached": "attached",
@@ -218,8 +219,8 @@ def _where_cell(row: core.Row) -> tuple[str, str]:
 def _drawn(row: core.Row, column: core.Column) -> tuple[str, str]:
     """(plain text, how it is drawn) for one picker column: the row's field, formatted."""
     if column.key == "state":
-        _, word, _ = _STATES[row.session.state]
-        return f"x {word}", short_state(row.session.state)
+        _, word, _ = _STATES[row.state]
+        return f"x {word}", short_state(row.state)
     if column.key == "where":
         return _where_cell(row)
     text = column.text(row)
@@ -253,9 +254,11 @@ def card(row: core.Row, action: str | None = None) -> list[str]:
     s = row.session
     lines = [
         f"{s.name or '(unnamed)'}",
-        f"state    {s.state.value}",
+        f"state    {row.state.value}",
         f"where    {row.where}",
     ]
+    if row.agents:
+        lines.append(f"agents   {row.agents} running")
     if row.backend:
         lines.append(f"backend  {row.backend}")
     lines.append(f"attached {_attached_line(row.attached)}")

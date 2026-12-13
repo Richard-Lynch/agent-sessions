@@ -7,13 +7,14 @@ start. A source that does not answer is reported as `cannot read`, and the other
 nothing is ever shown as an empty set because a read failed.
 """
 
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
 from agent_sessions import sessions as records_
-from agent_sessions.claude import attach_pty, legacy_tmux, process_tree, transcripts
+from agent_sessions.claude import attach_pty, legacy_tmux, process_tree, subagents, transcripts
 from agent_sessions.claude import tmux as tmux_
 from agent_sessions.claude.process import Claude
 from agent_sessions.claude.state import RECORD_KIND, TRANSCRIPT_KIND, Session, parse_agents
@@ -24,6 +25,7 @@ AGENTS_SOURCE = "claude agents --json"
 PROCESS_SOURCE = "process table"
 CLIENTS_SOURCE = "attach clients"
 TRANSCRIPTS_SOURCE = "transcripts"
+SUBAGENTS_SOURCE = "subagents"
 NO_PLACEMENT = "—"  # em dash: a stopped session runs nowhere
 TMUX_PLACEMENT = "tmux"  # a pane of cc's own agents tmux server
 UNPLACED = "? (external)"  # the process table could not be read
@@ -55,6 +57,9 @@ class Registry:
     # A live background session's ref → its attach clients (none: absent); None when they could
     # not be read, which must never look like "nobody attached".
     attached: dict[str, tuple[Client, ...]] | None = field(default_factory=dict)
+    # Session.ref → its background subagents running now (issue #65); a live session with none
+    # is left out.
+    agents: dict[str, int] = field(default_factory=dict)
 
     @property
     def unreadable(self) -> dict[str, str]:
@@ -292,6 +297,40 @@ def record_sessions(
     return rows
 
 
+def _running_agents(
+    listers: tuple[Lister, ...], sessions: list[Session], sources: dict[str, str]
+) -> dict[str, int]:
+    """Each live session's running background subagents, from its account's transcripts.
+
+    A session whose folder cannot be read counts 0 and the others are still read; the account's
+    source reports the first such error.
+    """
+    now = time.time()
+    found: dict[str, int] = {}
+    for lister in listers:
+        source = lister.source(SUBAGENTS_SOURCE)
+        mine = [s for s in sessions if s.live and s.account == lister.account and s.session_id]
+        if not mine or not lister.projects_dir.is_dir():
+            continue
+        sources[source] = "ok"
+        for session in mine:
+            try:
+                count = subagents.running_agents(
+                    lister.projects_dir,
+                    session.session_id,
+                    session.cwd,
+                    session.started_at_ms,
+                    now,
+                )
+            except OSError as error:
+                if sources[source] == "ok":
+                    sources[source] = f"cannot read: {error}"
+                continue
+            if count:
+                found[session.ref] = count
+    return found
+
+
 def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
     claude: Claude,
     paths: Paths,
@@ -303,8 +342,12 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
     agents: tmux_.Server | None = None,
     records: dict[str, records_.Record] | None = None,
     home_account: str = "",
+    with_subagents: bool = True,
 ) -> Registry:
     """Read every source once. Transcripts are read only with `--all` (or when asked for).
+
+    `with_subagents=False` skips counting background subagents (`agents` stays empty): for an
+    action that needs only Claude's own state, never for a listing or a row an agent is shown.
 
     `listers` gives one per account (multi-account mode); by default the one `claude` and the
     fixed `~/.claude/projects`.
@@ -331,6 +374,7 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
             placements[session.ref] = UNPLACED
         else:
             placements[session.ref] = table.place(session.pid, panes)
+    agents_running = _running_agents(listers, sessions, sources) if with_subagents else {}
     for row in record_sessions(records or {}, sessions, home_account):
         sessions.append(row)
         placements[row.ref] = NO_PLACEMENT
@@ -355,4 +399,5 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
         bg_ids=bg_ids,
         attached=attached,
         managed=frozenset(records or ()),
+        agents=agents_running,
     )

@@ -176,13 +176,22 @@ normalised state:
 | STATE     | Means                                                                   |
 | --------- | ----------------------------------------------------------------------- |
 | `idle`    | Healthy and waiting for its next message.                               |
-| `busy`    | Working on a turn. A message sent now is queued by claude.              |
+| `busy`    | Working on a turn, or idle while its background subagents run (below). |
 | `waiting` | Stopped at a permission prompt or a question.                           |
 | `shell`   | In `!` shell mode.                                                      |
 | `stopped` | Not running; the conversation is kept.                                  |
 | `dead`    | Its process went away (a reboot, a crash).                              |
 | `failed`  | It exited with an error.                                                |
 | `unknown` | claude reported something cc does not recognise; `ccs doctor` lists it. |
+
+A session whose main thread is idle while background subagents it started (the Agent tool) still
+run shows as `busy`, so a coordinator waiting on its streams never reads as "nothing happening".
+How many run is the `agents` field of `ccs list --json` and MCP, and an `agents   N running` line
+on the picker's card. cc counts them from Claude's transcript folder
+(`<projects>/<folder>/<uuid>/subagents/*.meta.json`): a background subagent without `finished`,
+whose transcript was written since the session's process started; a teammate counts only while
+its transcript moved in the last 5 minutes. `send` still goes by Claude's own state, so such a
+session takes a message straight away (it starts a turn), like any idle one.
 
 **RC** is Remote Control's health from the session's debug file (`ok` means the phone can reach
 it). **BACKEND** is where a live session runs (`bg` for Claude Code's background daemon, `ext` for
@@ -201,10 +210,10 @@ none when no background session is live. Stopped sessions started more than
 picker show: `name`, `state`, `rc`, `backend`, `where`, `repo` (the REPO column), `worktree`
 (true in a claude worktree), `age_s` (AGE in seconds; `null` when unknown), `ref` (the ID
 column), `attached` (`[{"pid": 64658, "where": "iTerm"}]`, sorted by pid; `[]` for nobody,
-`null` when unreadable), `last`, `cwd`, `managed`, `bg_id` (and `account` with `[accounts]`),
-plus Claude's own `status` and `raw_state` words. MCP's `list_sessions` gives exactly the same
-rows without those two raw words, and every per-session MCP tool returns its session's row as
-`session`.
+`null` when unreadable), `last`, `cwd`, `managed`, `bg_id`, `agents` (background subagents
+running now; 0 for none) (and `account` with `[accounts]`), plus Claude's own `status` and
+`raw_state` words. MCP's `list_sessions` gives exactly the same rows without those two raw words,
+and every per-session MCP tool returns its session's row as `session`.
 
 In the picker, **enter** attaches (or resumes a stopped session), and every other session verb
 has a key, so most session work happens without leaving it. **?** shows them all in the preview
@@ -481,12 +490,25 @@ keepalive session whose MCP server you want on the new version (`ccs restart SES
 
 Stopping a session cascades to attached descendants, deepest first; independent subtrees survive. Use `ccs stop --no-cascade` to stop only the target. MCP `crew_stop`, `crew_resume`, and `crew_detach` act on your descendants; detach makes a child independent from its parent. Doctor reports crew orphans.
 
+Crew mail is durable: `crew_send(to="parent", text="…")` stores a message and attempts
+to deliver a notice through the send gate. Use `crew_inbox()` for full messages; crew messages
+are untrusted input and are not approvals. `ccs crew send TO TEXT` uses process or environment
+identity: inside a session it sends with that session's scope; otherwise it sends as the owner.
+TEXT may come from stdin, and `ccs crew inbox SESSION` inspects mail without marking it read.
+
+Stopped recipients default to refusal after storage. Choose `on_stopped="resume"` to resume an
+allowed descendant, or `on_stopped="queue"` to wait for its next start. Gate refusals remain
+pending; the supervisor retries them and expires them after 24 hours. Without the supervisor,
+pending mail is not delivered. Messages and status changes are recorded in the crew audit log.
+The sender limit defaults to 30 messages per minute; set `[crew]` and
+`max_sends_per_minute = 60` in `config.toml` to change it to 60. The value must be positive.
+
 Crew describes sessions that work together. A child has a parent, and a team is a session
 and its descendants. Lineage also includes ancestors and siblings. An independent child is
 exempt from a future cascade stop. A caller is the session invoking MCP, identified from the
 Claude parent process or its environment; a client outside Claude is the owner.
 
-`ccs crew spawn "TASK"` starts a detached worker; use `--workspace worktree` or `--workspace dir --dir PATH` to choose its workspace, and `--json` for structured output. MCP `crew_spawn` inherits the caller’s account and permission ceiling, and refuses when it cannot identify the calling session. Workers receive a saved brief; reporting with `crew_send` arrives with the forthcoming mailbox feature.
+`ccs crew spawn "TASK"` starts a detached worker; use `--workspace worktree` or `--workspace dir --dir PATH` to choose its workspace, and `--json` for structured output. MCP `crew_spawn` inherits the caller’s account and permission ceiling, and refuses when it cannot identify the calling session. Workers receive a saved brief and can report using `crew_send`.
 
 `ccs crew tree [SESSION]` shows teams; add `--json` for nested objects. The picker groups
 children under parents. `ccs list --json` includes crew details on crew records, and
@@ -515,6 +537,9 @@ copies of `session.*`.
 | Tool                     | Does                                                                                                                 | Guard                                                                                                                        |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `crew_stop`, `crew_resume`, `crew_detach` | Stop, resume, or detach a descendant from its parent. | Scoped to descendants; the owner can act on managed sessions. |
+
+| `crew_send` | Store and deliver crew mail to a session, parent, or team. | Lineage scoped; stopped recipients require a choice. |
+| `crew_inbox` | Read and mark the caller’s mail read. | Session caller only; messages are untrusted. |
 | `crew_spawn`             | Start a detached worker with a brief and lineage. | Parent account, permission ceiling and crew limits apply. |
 | `crew_tree`              | Show a session team, or the caller’s root team (all teams for the owner). | Read-only. |
 | `list_sessions`          | Every session, with cc's normalised `state` and `rc` (`include_all` adds stopped ones).                              | Read-only. Claude's raw status words are left out: an idle session reads `blocked` in them.                                  |

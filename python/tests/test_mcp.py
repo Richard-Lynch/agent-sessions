@@ -11,10 +11,10 @@ import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
-from agent_sessions import core, keepalive, picker
+from agent_sessions import core, keepalive, picker, sessions
 from agent_sessions.cli import app
 from agent_sessions.config import config_path
-from agent_sessions.crew import identity
+from agent_sessions.crew import identity, mailbox
 from agent_sessions.errors import CcError
 from agent_sessions.mcp_server import server
 from tests.conftest import FakeClaude, fixture_json
@@ -85,7 +85,9 @@ def test_tool_list_is_the_agent_facing_set() -> None:
         "accounts_status",
         "clear_default_override",
         "crew_detach",
+        "crew_inbox",
         "crew_resume",
+        "crew_send",
         "crew_spawn",
         "crew_stop",
         "crew_tree",
@@ -299,6 +301,85 @@ def test_mcp_install_registers_the_absolute_ccs_path(
     del tmp_path
 
 
+def test_send_message_labels_session_caller(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    row = core.read_sessions(ctx, include_all=False)[0]
+    sessions.update(
+        ctx.paths, row.session_id, lambda _: sessions.Record(backend="bg", dir="/work", name="name")
+    )
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(
+        identity, "caller", lambda: identity.Caller(row.session_id, "session", "env")
+    )
+    labels: list[str] = []
+
+    def capture(ctx: core.Context, session: str, request: core.SendRequest) -> core.SendResult:
+        labels.append(request.label)
+        msg = "captured"
+        raise CcError(msg)
+
+    monkeypatch.setattr(core, "send_message", capture)
+    assert "captured" in refused("send_message", session="target", text="hello")
+    assert labels == [row.name]
+
+
+def test_send_message_labels_unmanaged_caller(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    row = core.read_sessions(ctx, include_all=False)[0]
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(
+        identity, "caller", lambda: identity.Caller(row.session_id, "session", "env")
+    )
+    labels: list[str] = []
+
+    def capture(ctx: core.Context, session: str, request: core.SendRequest) -> core.SendResult:
+        labels.append(request.label)
+        msg = "captured"
+        raise CcError(msg)
+
+    monkeypatch.setattr(core, "send_message", capture)
+    assert "captured" in refused("send_message", session="target", text="hello")
+    assert labels == [row.name or row.session_id]
+
+
+def test_crew_inbox_id_parameter(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    row = core.read_sessions(ctx, include_all=False)[0]
+    sessions.update(
+        ctx.paths, row.session_id, lambda _: sessions.Record(backend="bg", dir="/work", name="name")
+    )
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(
+        identity, "caller", lambda: identity.Caller(row.session_id, "session", "env")
+    )
+    with keepalive.crew_events_lock(ctx.paths):
+        for key in ("12345678-aaaa", "87654321-bbbb"):
+            mailbox._write(
+                ctx,
+                row.session_id,
+                {
+                    "kind": "message",
+                    "id": key,
+                    "at": "2026-01-01T00:00:00+00:00",
+                    "from": "cli",
+                    "from_name": "cli",
+                    "to": row.session_id,
+                    "body": key,
+                },
+            )
+    messages = mailbox._messages(ctx, row.session_id)
+    result = call("crew_inbox", id="12345678")
+    assert result == {"messages": [messages[0]]}
+    remaining = call("crew_inbox")
+    assert remaining == {"messages": [messages[1]]}
+
+
 def test_crew_spawn_schema() -> None:
     async def schema() -> dict[str, object]:
         async with Client(server) as client:
@@ -427,6 +508,24 @@ def test_crew_spawn_identity_failures_are_audited(
         "error": error,
     }
     assert not any(args and args[0] == "--bg" for args in fake_claude.argvs())
+
+
+@pytest.mark.parametrize("failure", ["invalid", "listing"])
+def test_crew_send_identity_failure_audited(ctx, monkeypatch, failure):
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "invalid" if failure == "invalid" else SID)
+    if failure == "listing":
+
+        def fail(*args, **kwargs):
+            msg = "listing unavailable"
+            raise CcError(msg)
+
+        monkeypatch.setattr(core, "read_sessions", fail)
+    error = refused("crew_send", to="parent", text="hello")
+    event = json.loads((ctx.paths.state_dir / "crew/events.jsonl").read_text())
+    assert event["record_kind"] == "failure"
+    assert event["from"] == "unknown"
+    assert event["detail"] == error
 
 
 # --- parity with the table, the picker and `ccs list --json` (issue #59) ----------------------
