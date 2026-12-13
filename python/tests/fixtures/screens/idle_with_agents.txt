@@ -1,0 +1,10 @@
+⏺ Two streams run in the background; I will report as each lands.
+
+  ◼ Stream A: implement the fix
+  ◼ Stream B: review the open PR
+  ◻ Stream C: release notes
+
+────────────────────────────────────────────────────────────────── demo-recording ─
+❯
+────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on · ← 2 agents · 1 shell

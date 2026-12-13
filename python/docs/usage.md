@@ -176,13 +176,22 @@ normalised state:
 | STATE     | Means                                                                   |
 | --------- | ----------------------------------------------------------------------- |
 | `idle`    | Healthy and waiting for its next message.                               |
-| `busy`    | Working on a turn. A message sent now is queued by claude.              |
+| `busy`    | Working on a turn, or idle while its background subagents run (below). |
 | `waiting` | Stopped at a permission prompt or a question.                           |
 | `shell`   | In `!` shell mode.                                                      |
 | `stopped` | Not running; the conversation is kept.                                  |
 | `dead`    | Its process went away (a reboot, a crash).                              |
 | `failed`  | It exited with an error.                                                |
 | `unknown` | claude reported something cc does not recognise; `ccs doctor` lists it. |
+
+A session whose main thread is idle while background subagents it started (the Agent tool) still
+run shows as `busy`, so a coordinator waiting on its streams never reads as "nothing happening".
+How many run is the `agents` field of `ccs list --json` and MCP, and an `agents   N running` line
+on the picker's card. cc counts them from Claude's transcript folder
+(`<projects>/<folder>/<uuid>/subagents/*.meta.json`): a background subagent without `finished`,
+whose transcript was written since the session's process started; a teammate counts only while
+its transcript moved in the last 5 minutes. `send` still goes by Claude's own state, so such a
+session takes a message straight away (it starts a turn), like any idle one.
 
 **RC** is Remote Control's health from the session's debug file (`ok` means the phone can reach
 it). **BACKEND** is where a live session runs (`bg` for Claude Code's background daemon, `ext` for
@@ -201,10 +210,10 @@ none when no background session is live. Stopped sessions started more than
 picker show: `name`, `state`, `rc`, `backend`, `where`, `repo` (the REPO column), `worktree`
 (true in a claude worktree), `age_s` (AGE in seconds; `null` when unknown), `ref` (the ID
 column), `attached` (`[{"pid": 64658, "where": "iTerm"}]`, sorted by pid; `[]` for nobody,
-`null` when unreadable), `last`, `cwd`, `managed`, `bg_id` (and `account` with `[accounts]`),
-plus Claude's own `status` and `raw_state` words. MCP's `list_sessions` gives exactly the same
-rows without those two raw words, and every per-session MCP tool returns its session's row as
-`session`.
+`null` when unreadable), `last`, `cwd`, `managed`, `bg_id`, `agents` (background subagents
+running now; 0 for none) (and `account` with `[accounts]`), plus Claude's own `status` and
+`raw_state` words. MCP's `list_sessions` gives exactly the same rows without those two raw words,
+and every per-session MCP tool returns its session's row as `session`.
 
 In the picker, **enter** attaches (or resumes a stopped session), and every other session verb
 has a key, so most session work happens without leaving it. **?** shows them all in the preview

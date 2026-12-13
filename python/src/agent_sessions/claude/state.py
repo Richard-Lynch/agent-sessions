@@ -100,6 +100,15 @@ def normalise(session: Session) -> State:
     return State.UNKNOWN
 
 
+def shown_state(state: State, agents: int) -> State:
+    """The STATE a listing shows (issue #65): idle with background subagents running is busy.
+
+    Only what a listing shows: the send gate, heal and restart keep reading `Session.state`, so
+    such a session still takes queued input.
+    """
+    return State.BUSY if state is State.IDLE and agents > 0 else state
+
+
 def _from_status(status: str | None) -> State:
     if status in LIVE_STATUSES:
         return State(status)

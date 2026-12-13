@@ -9,4 +9,7 @@ it from typed text; a permission prompt replaces the prompt line entirely.
 
 The `.txt` files are synthetic: `queued.txt` guesses the shape of a mid-turn screen with a queued
 message (not recorded yet), `typing.txt` is the prompt line holding pasted text (the fake shows it
-once a paste lands), `garbage.txt` is a screen with no prompt at all.
+once a paste lands), `garbage.txt` is a screen with no prompt at all. `idle_with_agents.txt` is a
+coordinator's screen as `ccs peek` showed it on 2026-12-13 (issue #65), its text replaced: an
+idle prompt, no spinner, and the `← 2 agents · 1 shell` status line of a session whose
+background subagents are still running.
