@@ -19,6 +19,7 @@ from agent_sessions.errors import CcError
 from agent_sessions.mcp_server import server
 from tests.conftest import FakeClaude, fixture_json
 from tests.test_cli import runner
+from tests.test_core_list import write_messages
 from tests.test_core_new import CONNECTED, ID, LINK, SID, record
 
 RAW_CLAUDE_KEYS = {"raw_state", "status"}
@@ -84,11 +85,14 @@ def test_tool_list_is_the_agent_facing_set() -> None:
     assert asyncio.run(names()) == [
         "accounts_status",
         "clear_default_override",
+        "crew_detach",
         "crew_events",
         "crew_inbox",
         "crew_replies",
+        "crew_resume",
         "crew_send",
         "crew_spawn",
+        "crew_stop",
         "crew_tree",
         "crew_wait",
         "heal_session",
@@ -197,6 +201,10 @@ def test_stop_session_guards(fake_claude: FakeClaude, home: Path) -> None:
         "backend": "bg",
         "sources": {},
         "stopped": True,
+        "stopped_sessions": ["00000000-0000-4000-8000-00000000000b"],
+        "skipped_independent": [],
+        "skipped": [],
+        "failed": [],
     }
     assert (row["ref"], row["backend"], row["managed"]) == ("0b0b0b0b", "bg", True)
     assert ["stop", "0b0b0b0b"] in fake_claude.argvs()
@@ -535,16 +543,17 @@ def rows_of(data: object) -> list[dict[str, object]]:
 
 
 def same_row(cli: dict[str, object], mcp: dict[str, object]) -> None:
-    """Equal apart from Claude's raw words (CLI only) and AGE ticking on in between."""
+    """Equal apart from Claude's raw words (CLI only) and the ages ticking on in between."""
     cli = {k: v for k, v in cli.items() if k not in core.RAW_CLAUDE_FIELDS}
     mcp = dict(mcp)
-    ages = cli.pop("age_s"), mcp.pop("age_s")
+    for key in ("age_s", "last_agent_s", "last_user_s"):
+        ages = cli.pop(key), mcp.pop(key)
+        if None in ages:
+            assert ages == (None, None), key
+        else:
+            assert all(isinstance(age, int) for age in ages), key
+            assert abs(int(str(ages[0])) - int(str(ages[1]))) <= 60, key  # a slow machine
     assert cli == mcp
-    if None in ages:
-        assert ages == (None, None)
-    else:
-        assert all(isinstance(age, int) for age in ages)
-        assert abs(int(str(ages[0])) - int(str(ages[1]))) <= 60  # a slow machine
 
 
 def test_list_sessions_rows_are_the_ccs_list_json_rows(fake_claude: FakeClaude) -> None:
@@ -554,6 +563,21 @@ def test_list_sessions_rows_are_the_ccs_list_json_rows(fake_claude: FakeClaude) 
     assert len(cli) == len(mcp) > 1
     for cli_row, mcp_row in zip(cli, mcp, strict=True):
         same_row(cli_row, mcp_row)
+
+
+def test_list_sessions_carries_the_three_times(fake_claude: FakeClaude, home: Path) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    ctx = core.Context.load(home)
+    write_messages(ctx, "00000000-0000-4000-8000-00000000000c", "/home/user/widgets", 120, 600)
+    cli = rows_of(json.loads(runner.invoke(app, ["list", "--json"]).output))
+    mcp = rows_of(call("list_sessions"))
+    for cli_row, mcp_row in zip(cli, mcp, strict=True):
+        same_row(cli_row, mcp_row)
+    widgets = next(row for row in mcp if row["ref"] == "0c0c0c0c")
+    assert {"started_at", "last_agent_at", "last_user_at"} <= set(widgets)
+    assert all(isinstance(widgets[k], str) for k in ("started_at", "last_agent_at", "last_user_at"))
+    demo = next(row for row in mcp if row["ref"] == ID)
+    assert (demo["last_agent_at"], demo["last_user_at"]) == (None, None)
 
 
 SHOWN = {c.key for c in core.COLUMNS} | set(picker.CARD_FIELDS.values())

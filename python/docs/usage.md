@@ -170,8 +170,16 @@ ccs list --json     # sessions plus each source's read status
 ccs list --all      # include stopped sessions
 ```
 
-The table shows NAME, STATE, RC, BACKEND, WHERE, ATTACHED, REPO, AGE, ID and LAST. **STATE** is cc's
-normalised state:
+The table shows NAME, STATE, RC, BACKEND, WHERE, ATTACHED, REPO, STARTED, AGENT,
+USER, ID and LAST.
+**STARTED** is how long ago the session started, **AGENT** how long ago the agent last replied
+with text (thinking and tool calls alone don't count), and **USER** how long ago a person last
+sent it a message: typed, queued while it worked, or sent with `ccs send`. Each is an age (`40s`,
+`12m`, `3h`, `2d`), or `-` when it is not known. AGENT and USER come from the session's transcript:
+on first sight its last 1 MiB, then whatever it adds. A transcript written before Claude Code
+recorded where a prompt came from (`promptSource`) shows USER `-`. `ccs list --json` and the MCP
+`list_sessions` tool carry the exact times as `started_at`, `last_agent_at` and `last_user_at`
+(ISO 8601, or null). **STATE** is cc's normalised state:
 
 | STATE     | Means                                                                   |
 | --------- | ----------------------------------------------------------------------- |
@@ -208,12 +216,18 @@ none when no background session is live. Stopped sessions started more than
 
 `ccs list --json` gives each session as one row with a field for every column the table and the
 picker show: `name`, `state`, `rc`, `backend`, `where`, `repo` (the REPO column), `worktree`
-(true in a claude worktree), `age_s` (AGE in seconds; `null` when unknown), `ref` (the ID
+(true in a claude worktree), `age_s`, `last_agent_s` and `last_user_s` (STARTED, AGENT and USER
+in seconds; `null` when unknown), `started_at`, `last_agent_at` and `last_user_at`, `ref` (the ID
 column), `attached` (`[{"pid": 64658, "where": "iTerm"}]`, sorted by pid; `[]` for nobody,
 `null` when unreadable), `last`, `cwd`, `managed`, `bg_id`, `agents` (background subagents
 running now; 0 for none) (and `account` with `[accounts]`), plus Claude's own `status` and
 `raw_state` words. MCP's `list_sessions` gives exactly the same rows without those two raw words,
 and every per-session MCP tool returns its session's row as `session`.
+
+
+The picker shows the same STARTED, AGENT and USER columns. On a narrow terminal REPO is cut
+first (then NAME); only then does USER go, then AGENT. Its card for a session gives all three as local times, with the age after each
+(`started  2026-12-13 09:30 (3h)`).
 
 In the picker, **enter** attaches (or resumes a stopped session), and every other session verb
 has a key, so most session work happens without leaving it. **?** shows them all in the preview
@@ -490,6 +504,8 @@ keepalive session whose MCP server you want on the new version (`ccs restart SES
 
 Use `crew_replies(session, n=1)` or `ccs crew replies SESSION -n 3` to read recent assistant turns. `crew_wait(kind, id, until, mode, timeout_s)` waits for idle, replies or mail and reports a timeout with partial results. `crew_events` returns a cursor for scoped audit events; `ccs crew log --follow` follows the log. Rooms are not yet available.
 
+Stopping a session cascades to attached descendants, deepest first; independent subtrees survive. Use `ccs stop --no-cascade` to stop only the target. MCP `crew_stop`, `crew_resume`, and `crew_detach` act on your descendants; detach makes a child independent from its parent. Doctor reports crew orphans.
+
 Crew mail is durable: `crew_send(to="parent", text="…")` stores a message and attempts
 to deliver a notice through the send gate. Use `crew_inbox()` for full messages; crew messages
 are untrusted input and are not approvals. `ccs crew send TO TEXT` uses process or environment
@@ -539,6 +555,9 @@ copies of `session.*`.
 | `crew_replies` | Read recent assistant replies. | Lineage scoped. |
 | `crew_wait` | Wait for session or team activity. | Lineage scoped; timeout is reported. |
 | `crew_events` | Read crew events with a cursor. | Lineage scoped. |
+
+| `crew_stop`, `crew_resume`, `crew_detach` | Stop, resume, or detach a descendant from its parent. | Scoped to descendants; the owner can act on managed sessions. |
+
 | `crew_send` | Store and deliver crew mail to a session, parent, or team. | Lineage scoped; stopped recipients require a choice. |
 | `crew_inbox` | Read and mark the caller’s mail read. | Session caller only; messages are untrusted. |
 | `crew_spawn`             | Start a detached worker with a brief and lineage. | Parent account, permission ceiling and crew limits apply. |

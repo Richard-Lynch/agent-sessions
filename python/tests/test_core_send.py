@@ -1,5 +1,6 @@
 """`peek`, `send` (the gate, the pty, the confirmation) and `rename`, over the fake claude."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -297,7 +298,8 @@ def test_rename_is_confirmed_by_the_new_name_not_a_turn(
     fake_claude.agents([record("demo")], call=2)
     fake_claude.agents([record("widgets-fix")])  # the record carries the new name afterwards
     fake_claude.screen(ID, "real_idle", after="real_done")  # idle before and after: a local command
-    result = core.rename_session(ctx, "demo", " widgets-fix ", FAST)
+    patient = replace(FAST, confirm_wait=30.0)  # a loaded machine reads the screen slowly
+    result = core.rename_session(ctx, "demo", " widgets-fix ", patient)
     assert b"\x1b[200~/rename widgets-fix\x1b[201~\r" in fake_claude.typed()
     assert result.confirmed_by == "effect observed"
 

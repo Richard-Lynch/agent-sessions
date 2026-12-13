@@ -62,6 +62,11 @@ def test_copied_conversation_cannot_send_or_read(ctx, fake_claude, monkeypatch, 
     assert result.exit_code != 0
     assert "copied by hand" in result.output
     assert "copied by hand" in refused("crew_inbox")
+    assert "copied by hand" in refused("crew_replies", session=ids[0])
+    assert "copied by hand" in refused("crew_events")
+    assert "copied by hand" in refused(
+        "crew_wait", kind="session", id=ids[0], until="idle", timeout_s=1
+    )
 
 
 @pytest.mark.parametrize("retry", [False, True])
@@ -788,7 +793,7 @@ def test_delivery_lock_errors_are_actionable(
 ) -> None:
     delivery = ctx.paths.state_dir / "crew" / "delivery"
     original_mkdir = Path.mkdir
-    original_open = Path.open
+    original_open = keepalive.os.open
 
     def mkdir(path: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False) -> None:
         if failure == "mkdir" and path == delivery:
@@ -796,15 +801,14 @@ def test_delivery_lock_errors_are_actionable(
             raise PermissionError(msg)
         original_mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
 
-    def open_lock(path: Path, mode: str = "r"):
-
-        if failure == "open" and path.parent == delivery:
+    def open_lock(path: str | bytes | Path, flags: int, mode: int = 0o777) -> int:
+        if failure == "open" and Path(keepalive.os.fsdecode(path)).parent == delivery:
             msg = "denied"
             raise PermissionError(msg)
-        return original_open(path, mode)
+        return original_open(path, flags, mode)
 
     monkeypatch.setattr(Path, "mkdir", mkdir)
-    monkeypatch.setattr(Path, "open", open_lock)
+    monkeypatch.setattr(keepalive.os, "open", open_lock)
     with (
         pytest.raises(CcError, match="repair permissions and retry"),
         keepalive.crew_delivery_lock(ctx.paths, "recipient"),

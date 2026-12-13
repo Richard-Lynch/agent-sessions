@@ -74,8 +74,15 @@ def _who(session: Session) -> str:
 def _stop(ctx: core.Context, session: Session, term: Terminal) -> bool:
     if not term.confirm(f"stop {_who(session)}?"):
         return False
-    stopped = core.stop_session(ctx, session.ref)  # a keepalive session is refused, as in the CLI
+    result = core.StopResult()
+    stopped = core.stop_session(ctx, session.ref, result=result)
+    for uuid in result.stopped[:-1]:
+        term.say(f"stopped {uuid}")
     term.say(f"stopped {_who(stopped)}")
+    for uuid in result.skipped_independent:
+        term.say(f"skipped {uuid}: independent")
+    for item in result.skipped + result.failed:
+        term.say(f"{item['session']}: {item['reason']}")
     return True
 
 

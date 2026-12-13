@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, TypedDict
 
-from agent_sessions import core, sessions
+from agent_sessions import core, registry, sessions
 from agent_sessions.crew import identity, lineage, mailbox
 from agent_sessions.errors import CcError
 
@@ -33,9 +33,7 @@ class EventPage(TypedDict):
 def _scope(
     ctx: core.Context, records: dict[str, sessions.Record], who: identity.Caller, ref: str
 ) -> str:
-    if who.uuid and (who.uuid not in records or records[who.uuid].conflict):
-        msg = "caller is not managed; repair caller identity and retry"
-        raise CcError(msg)
+    mailbox.validate_caller(ctx, records, who)
     target = mailbox.resolve(ctx, records, ref)
     if who.uuid and not lineage.in_lineage(records, who.uuid, target):
         msg = "outside your lineage; request access to the session"
@@ -60,12 +58,16 @@ def _transcript(ctx: core.Context, record: sessions.Record, uuid: str) -> Path |
     return paths[0] if paths else None
 
 
-def _turns(data: bytes) -> tuple[list[dict[str, object]], int | None, bool]:
+def _turns(
+    data: bytes,
+) -> tuple[list[dict[str, object]], int | None, bool, int | None, dict[str, object] | None]:
     turns: list[dict[str, object]] = []
     text = ""
     at: object = None
     position = 0
     marker = None
+    closed_marker = None
+    closed_reply = None
     pending_tool = False
     for line in data.splitlines(keepends=True):
         line_start = position
@@ -83,7 +85,9 @@ def _turns(data: bytes) -> tuple[list[dict[str, object]], int | None, bool]:
                 isinstance(block, dict) and block.get("type") == "tool_result" for block in content
             )
             if not tool_result and text:
-                turns.append(_reply(at, text))
+                closed_reply = _reply(at, text)
+                closed_marker = marker
+                turns.append(closed_reply)
                 text = ""
         elif row.get("type") == "assistant" and isinstance(content, list):
             pending_tool = any(
@@ -104,7 +108,7 @@ def _turns(data: bytes) -> tuple[list[dict[str, object]], int | None, bool]:
                 at = row.get("timestamp")
     if text:
         turns.append(_reply(at, text))
-    return turns, marker, not pending_tool
+    return turns, marker, not pending_tool, closed_marker, closed_reply
 
 
 def _reply(at: object, text: str) -> dict[str, object]:
@@ -122,7 +126,7 @@ def _reply(at: object, text: str) -> dict[str, object]:
 
 def _replies(
     ctx: core.Context, who: identity.Caller, session: str, n: int = 1
-) -> tuple[ReplyPage, int | None, bool]:
+) -> tuple[ReplyPage, int | None, bool, int | None, dict[str, object] | None]:
     if not 1 <= n <= MAX_REPLIES:
         msg = "n must be between 1 and 20"
         raise CcError(msg)
@@ -130,7 +134,7 @@ def _replies(
     uuid = _scope(ctx, records, who, session)
     path = _transcript(ctx, records[uuid], uuid)
     if path is None:
-        return {"replies": []}, None, False
+        return {"replies": []}, None, False, None, None
     try:
         with path.open("rb") as stream:
             stream.seek(0, 2)
@@ -140,6 +144,8 @@ def _replies(
             found: list[dict[str, object]] = []
             marker = None
             complete = False
+            closed_marker = None
+            closed_reply = None
             while start > max(0, end - MAX_READ):
                 size = min(CHUNK, start, MAX_READ - len(data))
                 start -= size
@@ -149,15 +155,17 @@ def _replies(
                 usable_start = start + len(data) - len(usable)
                 if not usable.endswith(b"\n"):
                     usable = usable.rpartition(b"\n")[0]
-                found, marker, complete = _turns(usable)
+                found, marker, complete, closed_marker, closed_reply = _turns(usable)
                 if marker is not None:
                     marker += usable_start
+                if closed_marker is not None:
+                    closed_marker += usable_start
                 if len(found) > n:
                     break
     except OSError as error:
         msg = f"cannot read transcript: {error}; repair permissions"
         raise CcError(msg) from error
-    return {"replies": found[-n:] if end else []}, marker, complete
+    return {"replies": found[-n:] if end else []}, marker, complete, closed_marker, closed_reply
 
 
 def replies(ctx: core.Context, who: identity.Caller, session: str, n: int = 1) -> ReplyPage:
@@ -172,16 +180,18 @@ def events(
     limit: int = 100,
 ) -> EventPage:
     records = sessions.read(ctx.paths)
-    if who.uuid and (who.uuid not in records or records[who.uuid].conflict):
-        msg = "caller is not managed; repair caller identity and retry"
-        raise CcError(msg)
+    mailbox.validate_caller(ctx, records, who)
     if since and (not since.isascii() or not since.isdecimal()):
         msg = "invalid cursor; use a cursor returned by crew_events"
         raise CcError(msg)
     if not 1 <= limit <= MAX_EVENTS:
         msg = "limit must be between 1 and 1000"
         raise CcError(msg)
-    offset = int(since or "0")
+    try:
+        offset = int(since or "0")
+    except ValueError as error:
+        msg = "invalid cursor; use a cursor returned by crew_events"
+        raise CcError(msg) from error
     path = ctx.paths.state_dir / "crew" / "events.jsonl"
     try:
         with path.open("rb") as stream:
@@ -283,14 +293,25 @@ async def wait(
     next_progress = 20.0
     satisfied: set[str] = set()
     while True:
-        current = {s.session_id: s for s in core.read_sessions(ctx, include_all=True)}
+        rows, _, _ = registry.by_conversation(core.read_sessions(ctx, include_all=True))
+        home = ctx.config.accounts.home.name if ctx.config.accounts else ""
+        current = {
+            s.session_id: s
+            for s in rows
+            if s.session_id in records
+            and (not home or records[s.session_id].owner(home) == s.account)
+        }
         mail = mailbox.read_messages(ctx, who.uuid) if who.uuid else []
         result: list[dict[str, object]] = []
         for target in targets:
             row = current.get(target)
             state = str(row.state) if row else "stopped"
-            page, marker, complete = _replies(ctx, who, target)
+            page, marker, complete, closed_marker, closed_reply = _replies(ctx, who, target)
             last = page["replies"]
+            previous = baseline[target]
+            closed_new = closed_marker is not None and (
+                previous is None or closed_marker > previous
+            )
             new = [
                 str(m["id"])
                 for m in mail
@@ -300,11 +321,16 @@ async def wait(
                 (until in ("idle", "any") and state in ("idle", "stopped", "dead"))
                 or (
                     until in ("reply", "any")
-                    and marker is not None
-                    and marker != baseline[target]
-                    and complete
-                    and state in ("idle", "stopped", "dead")
-                    and last
+                    and (
+                        closed_new
+                        or (
+                            marker is not None
+                            and marker != previous
+                            and complete
+                            and state in ("idle", "stopped", "dead")
+                            and last
+                        )
+                    )
                 )
                 or (until in ("message", "any") and new)
             ):
@@ -314,7 +340,13 @@ async def wait(
                     "session": target,
                     "name": records[target].name,
                     "state": state,
-                    "last_reply": last[-1] if last else None,
+                    "last_reply": (
+                        last[-1]
+                        if last and complete and state in ("idle", "stopped", "dead")
+                        else closed_reply
+                        if closed_new
+                        else (last[-1] if last else None)
+                    ),
                     "new_messages": new,
                 }
             )

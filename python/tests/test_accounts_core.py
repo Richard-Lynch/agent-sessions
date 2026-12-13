@@ -901,6 +901,10 @@ def test_mcp_stop_needs_the_recorded_account(multi: core.Context, fake_claude: F
         "backend": "bg",
         "sources": {},
         "stopped": True,
+        "stopped_sessions": [SID],
+        "skipped_independent": [],
+        "skipped": [],
+        "failed": [],
     }
     assert (row["backend"], row["account"]) == ("bg", "sub2")
 

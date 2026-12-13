@@ -2,11 +2,13 @@
 
 import json
 
+import pytest
+
 from agent_sessions import core, registry
 from agent_sessions.claude.state import State
 from agent_sessions.config import parse_config
 from tests.conftest import FIXTURES, FakeClaude, fixture_json
-from tests.test_transcripts import SID, write_transcript
+from tests.test_transcripts import SID, agent, stamp, user, write_transcript
 
 
 def test_placement_and_statuses(ctx: core.Context, fake_claude: FakeClaude) -> None:
@@ -83,6 +85,41 @@ def test_transcripts_join_only_with_all(ctx: core.Context, fake_claude: FakeClau
     assert reg.last[SID] == "please fix the gallery grid"
     assert ctx.paths.transcript_cache.exists()
     assert ctx.read(include_all=True).unreadable == {}
+
+
+def _listers(ctx: core.Context) -> tuple[registry.Lister, ...]:
+    return (registry.Lister("", ctx.claude, ctx.paths.projects_dir, ctx.paths.transcript_cache),)
+
+
+def test_message_times_come_from_each_sessions_transcript(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.agents(fixture_json("agents_all.json"), include_all=True)
+    live = "00000000-0000-4000-8000-00000000000a"  # job 0a0a0a0a, in /home/user/project
+    path = write_transcript(ctx.paths.projects_dir, live)
+    with path.open("a") as out:
+        out.write(agent(1, "text") + "\n" + user(2, promptSource="typed") + "\n")
+    write_transcript(ctx.paths.projects_dir)  # a transcript cc never managed
+    reg = ctx.read()
+    assert reg.messages == {}  # no transcript read
+    assert registry.message_times(_listers(ctx), reg.sessions) == {"0a0a0a0a": (stamp(1), stamp(2))}
+    every = ctx.read(include_all=True)
+    assert every.messages == {SID: ("", "")}  # a transcript read brings its own times
+    assert every.unreadable == {}
+
+
+def test_an_unreadable_transcript_folder_leaves_the_times_out(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+
+    def boom(*_: object) -> object:
+        msg = "disk went away"
+        raise OSError(msg)
+
+    monkeypatch.setattr(registry.transcripts, "lookup", boom)
+    assert registry.message_times(_listers(ctx), ctx.read().sessions) == {}
 
 
 def test_transcripts_not_present(ctx: core.Context, fake_claude: FakeClaude) -> None:

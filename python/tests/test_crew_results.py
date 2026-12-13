@@ -203,6 +203,8 @@ def test_events_errors_and_filters(
     assert results.events(ctx, owner)["cursor"] == "0"
     with pytest.raises(CcError, match="cursor"):
         results.events(ctx, owner, "not a cursor")
+    with pytest.raises(CcError, match="cursor"):
+        results.events(ctx, owner, "9" * 10000)
     path = ctx.paths.state_dir / "crew" / "events.jsonl"
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({"kind": "mail", "to": ids[0]}) + "\ninvalid\n", encoding="utf-8")
@@ -459,6 +461,111 @@ def test_wait_for_completed_turn(
     assert rows[0]["last_reply"]["text"] == "Thinking. STATUS: done\nFinal"
 
 
+@pytest.mark.parametrize("live_first", [True, False])
+def test_wait_prefers_live_row(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch, live_first: bool
+) -> None:
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    live[1] = replace(live[1], kind="interactive", status="busy")
+    old = replace(live[1], kind="transcript", pid=None, status=None)
+    live.insert(2 if live_first else 1, old)
+    elapsed = [0.0]
+    monkeypatch.setattr(results, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+
+    async def sleep(seconds: float) -> None:
+        elapsed[0] += seconds
+
+    async def progress(current: float, total: float) -> None:
+        pass
+
+    monkeypatch.setattr(results.asyncio, "sleep", sleep)
+    who = identity.Caller(ids[0], "session", "env")
+    response = asyncio.run(
+        results.wait(ctx, who, results.WaitRequest("session", ids[1], "idle", "any", 2), progress)
+    )
+    assert response["outcome"] == "timeout"
+    rows = response["results"]
+    assert isinstance(rows, list)
+    assert rows[0]["state"] == "busy"
+
+
+def test_wait_two_turns_complete_between_polls(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    live[1] = replace(live[1], kind="interactive", status="busy")
+    path = ctx.paths.projects_dir / "project" / f"{ids[1]}.jsonl"
+    path.parent.mkdir(parents=True)
+    elapsed = [0.0]
+    monkeypatch.setattr(results, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+
+    async def sleep(seconds: float) -> None:
+        elapsed[0] += seconds
+        rows = [
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "first"}]}},
+            {"type": "user", "message": {"content": "again"}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "latest"}]}},
+        ]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        live[1] = replace(live[1], status="idle")
+
+    async def progress(current: float, total: float) -> None:
+        pass
+
+    monkeypatch.setattr(results.asyncio, "sleep", sleep)
+    who = identity.Caller(ids[0], "session", "env")
+    response = asyncio.run(
+        results.wait(ctx, who, results.WaitRequest("session", ids[1], "reply", "any", 5), progress)
+    )
+    assert response["outcome"] == "satisfied"
+    assert response["waited_s"] == 2
+    rows = response["results"]
+    assert isinstance(rows, list)
+    assert rows[0]["last_reply"]["text"] == "latest"
+
+
+def test_wait_reply_completed_before_next_busy_turn(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    live[1] = replace(live[1], kind="interactive", status="busy")
+    path = ctx.paths.projects_dir / "project" / f"{ids[1]}.jsonl"
+    path.parent.mkdir(parents=True)
+    elapsed = [0.0]
+    monkeypatch.setattr(results, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+
+    async def sleep(seconds: float) -> None:
+        elapsed[0] += seconds
+        rows = [
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "finished"}]}},
+            {"type": "user", "message": {"content": "again"}},
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "text", "text": "working"},
+                        {"type": "tool_use", "id": "x"},
+                    ]
+                },
+            },
+        ]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+    async def progress(current: float, total: float) -> None:
+        pass
+
+    monkeypatch.setattr(results.asyncio, "sleep", sleep)
+    who = identity.Caller(ids[0], "session", "env")
+    response = asyncio.run(
+        results.wait(ctx, who, results.WaitRequest("session", ids[1], "reply", "any", 5), progress)
+    )
+    assert response["outcome"] == "satisfied"
+    assert response["waited_s"] == 2
+    rows = response["results"]
+    assert isinstance(rows, list)
+    assert rows[0]["last_reply"]["text"] == "finished"
+
+
 def test_mail_events_include_statuses_in_scope(
     ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -521,6 +628,8 @@ def test_wait_reads_partial_mail_tail(
     )
     assert response["outcome"] == "satisfied"
     assert response["waited_s"] == 2
+    path.write_text(message + message[:20], encoding="utf-8")
+    assert [item["id"] for item in mailbox.read_messages(ctx, ids[0])] == ["new"]
     path.write_text("invalid\npartial", encoding="utf-8")
     with pytest.raises(CcError, match="mailbox"):
         mailbox.read_messages(ctx, ids[0])

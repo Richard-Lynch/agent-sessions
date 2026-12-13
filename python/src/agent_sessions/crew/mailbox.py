@@ -122,7 +122,8 @@ def _read(ctx: core.Context, uuid: str, *, snapshot: bool = False) -> list[dict[
         with path.open("rb") as stream:
             content = stream.read()
         if snapshot and not content.endswith(b"\n"):
-            content = content.rpartition(b"\n")[0]
+            head, delimiter, _ = content.rpartition(b"\n")
+            content = head + delimiter
     except FileNotFoundError:
         return []
     except (OSError, UnicodeError, ValueError) as error:
