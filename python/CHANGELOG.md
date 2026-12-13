@@ -6,6 +6,38 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.21.0] - 2026-12-13
+
+Three times for every session (#57): when it started, when the agent last replied and when a
+person last sent it a message.
+
+### Added
+
+- `ccs list` and the picker show STARTED, AGENT and USER in place of AGE, as ages (`40s`, `12m`,
+  `3h`, `2d`), `-` when unknown. AGENT is the agent's last reply with text (thinking or tool
+  calls alone don't count, nor do replies Claude makes up for API errors); USER is the last
+  prompt typed or queued, which includes text sent with `ccs send` and typed slash commands (not
+  meta prompts, tool results or task notifications). On a narrow terminal the picker cuts REPO
+  (then NAME) first, and only then leaves out USER, then AGENT.
+- The picker's card shows all three as local times with their ages
+  (`started  2026-12-13 09:30 (3h)`).
+- `ccs list --json` and MCP `list_sessions` rows (and the `session` row of every per-session MCP
+  result) gain `started_at`, `last_agent_at` and `last_user_at` (ISO 8601, or null), and
+  `last_agent_s` and `last_user_s` (seconds, like `age_s`).
+- `transcripts.Transcript` gains `last_agent_at` and `last_user_at`, read from the tail of the
+  transcript and, when the tail has neither, further back: up to 1 MiB on a first read, and only
+  the bytes added since on later ones (a time not among them is kept). `transcripts.lookup` finds
+  and caches the transcripts of given sessions (and which have none, for an hour); `list` uses it
+  for the sessions it shows.
+
+### Changed
+
+- The transcript cache (`~/.cache/cc/transcripts.json`) moves to version 3: each transcript is
+  read once more. It is now written through a temporary file, so a concurrent `list` never reads
+  half of it.
+- The table's and the picker's AGE column is now STARTED, and shows `-` rather than `?` when the
+  start time is unknown.
+
 ## [0.20.0] - 2026-12-13
 
 ### Added

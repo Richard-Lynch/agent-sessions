@@ -3,6 +3,15 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.21.0 (2026-12-13)
+
+**When did it last talk, and when did you?** `ccs list` and the picker now show three times for
+every session in place of AGE: STARTED, AGENT (the agent's last reply) and USER (the last message
+you typed, queued or sent with `ccs send`). The picker's card gives the exact local times.
+`ccs list --json` and the MCP `list_sessions` tool carry them as `started_at`, `last_agent_at`
+and `last_user_at`. On a narrow terminal the picker cuts REPO, ATTACHED and NAME before
+it drops USER, then AGENT.
+
 ## 0.20.0 (2026-12-13)
 
 **Crew mailbox.** Send durable messages with `crew_send` or `ccs crew send`, and read them with `crew_inbox` or `ccs crew inbox`. The supervisor retries queued delivery.
