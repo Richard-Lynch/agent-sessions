@@ -88,14 +88,17 @@ def test_tree_resolves_ids_before_names_and_uses_live_names(
         core.crew_tree(ctx, "old-name")
 
 
-def test_records_tree_listing_and_doctor(ctx: core.Context, fake_claude: FakeClaude) -> None:
+@pytest.mark.parametrize("backend", [sessions.BG, sessions.TMUX])
+def test_records_tree_listing_and_doctor(
+    ctx: core.Context, fake_claude: FakeClaude, backend: str
+) -> None:
     fake_claude.agents(fixture_json("agents_live.json"))
     fake_claude.agents(fixture_json("agents_live.json"), include_all=True)
     listing = core.list_sessions(ctx)
     parent, child = listing.rows[:2]
     p, c = parent.session.session_id, child.session.session_id
     sessions.update(ctx.paths, p, lambda _: replace(record(), name="parent", crew=None))
-    sessions.update(ctx.paths, c, lambda _: replace(record(p), name="child"))
+    sessions.update(ctx.paths, c, lambda _: replace(record(p), name="child", backend=backend))
     listing = core.list_sessions(ctx)
     child_row = next(row for row in listing.rows if row.session.session_id == c)
     assert child_row.as_dict()["crew"] == {
@@ -184,7 +187,10 @@ def test_cli_and_mcp_tree(
     parent_mcp = next(row for row in listed["sessions"] if row["session_id"] == parent.session_id)
     assert child_mcp["crew"] == {
         "parent": parent.session_id,
-        **snapshot({"parent_name": "name", "depth": 1, "independent": False, "children": 0}),
+        "parent_name": "name",
+        "depth": 1,
+        "independent": False,
+        "children": 0,
     }
     assert "crew" not in parent_mcp
     cli_list = runner.invoke(cli.app, ["list", "--json"])
