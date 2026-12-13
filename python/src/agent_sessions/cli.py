@@ -230,7 +230,9 @@ def _start_picked(
             raise CcError(msg)
         return core.new_session(ctx, core.NewRequest(dir=session.cwd, worktree=None))
     if picked.verb == "adopt":
-        found = core.resolve_adoptable(str(session.pid or session.ref), ctx.read())
+        found = core.resolve_adoptable(
+            str(session.pid or session.ref), ctx.read(with_subagents=False)
+        )
         typer.echo(f"adopt {session.name or session.pid}: pid {session.pid} in {found.where}")
         typer.echo("  it will be STOPPED (SIGTERM) and resumed as a background session, same id")
         if not typer.confirm("Continue?", default=False):

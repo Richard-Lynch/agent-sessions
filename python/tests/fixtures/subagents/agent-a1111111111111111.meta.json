@@ -1,0 +1,13 @@
+{
+  "agentType": "general-purpose",
+  "isBuiltIn": true,
+  "worktreePath": "/home/user/project/.claude/worktrees/agent-a1111111111111111",
+  "spawnedWithWorktree": true,
+  "worktreeBranch": "worktree-agent-a1111111111111111",
+  "launchedWithDefaults": true,
+  "description": "Implement the fix",
+  "toolUseId": "toolu_00000000000000000000001",
+  "spawnDepth": 1,
+  "requestShape": "background",
+  "requestNonInteractive": true
+}

@@ -3,6 +3,14 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.19.0 (2026-12-13)
+
+**Busy means busy, subagents included.** A session that handed its work to background subagents
+and is waiting on them could read `idle`, which looked like nothing was happening. It now shows
+as `busy` in `ccs list`, the picker, `ccs list --json` and MCP, and the new `agents` field (and an
+`agents   N running` line on the picker's card) says how many are running. You can still send it
+a message straight away, as before.
+
 ## 0.18.1 (2026-12-13)
 
 **Security fix for crew spawning.** MCP `crew_spawn` now refuses when it cannot tell which session

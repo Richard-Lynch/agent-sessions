@@ -1,0 +1,14 @@
+{
+  "agentType": "general-purpose",
+  "isBuiltIn": true,
+  "model": "opus",
+  "name": "scout-one",
+  "color": "blue",
+  "teamName": "session-0a0a0a0a",
+  "permissionMode": "auto",
+  "planModeRequired": false,
+  "taskKind": "teammate",
+  "spawnDepth": 1,
+  "requestShape": "background",
+  "requestNonInteractive": true
+}
