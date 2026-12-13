@@ -333,6 +333,18 @@ def clear_default_override() -> dict[str, object]:
     return {"override": None, "message": line}
 
 
+def _spawning_session(ctx: core.Context) -> identity.Caller:
+    """The session calling crew_spawn; an MCP caller with no session is refused, never the owner.
+
+    The permission ceiling comes from the parent session, so spawning without one would run
+    uncapped. Only the CLI command spawns as the owner.
+    """
+    who = identity.caller(ctx)
+    if who.uuid is None or who.origin != "session":
+        raise CcError(core.UNIDENTIFIED_SPAWNER)
+    return who
+
+
 @server.tool
 @_guarded
 def crew_spawn(
@@ -368,7 +380,7 @@ def crew_spawn(
         independent,
     )
     ctx = core.Context.load()
-    result = core.crew_spawn(ctx, lambda: identity.caller(ctx), request)
+    result = core.crew_spawn(ctx, lambda: _spawning_session(ctx), request)
     data = _started(ctx, result.started)
     data["crew"] = result.crew
     return data
