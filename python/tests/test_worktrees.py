@@ -363,15 +363,17 @@ def test_real_claude_opens_a_worktree_of_a_trusted_repo(tmp_path: Path) -> None:
     paths = ctx.paths_for(ctx.account(name))
     repo = make_repo(tmp_path / "live-repo")
     trust.grant(trust.trust_key(repo), paths)  # the repo only: claude must accept the worktree
+    session = "ccs-live-wt"
     try:
         done = subprocess.run(
-            [ccs, "new", str(repo), "-d", "--no-trust", "--account", name, "-n", "ccs-live-wt"],
+            [ccs, "new", str(repo), "-d", "--no-trust", "--account", name, "-n", session,
+             "-w", session],  # named: whatever the real `[new] worktree` says
             capture_output=True, text=True, timeout=180, check=False,
         )  # fmt: skip
         assert done.returncode == 0, done.stdout + done.stderr
-        assert (repo / ".claude" / "worktrees" / "ccs-live-wt").is_dir()
-        subprocess.run([ccs, "stop", "ccs-live-wt"], timeout=60, check=False)
+        assert (repo / ".claude" / "worktrees" / session).is_dir()
     finally:
+        subprocess.run([ccs, "stop", session], capture_output=True, timeout=60, check=False)
         data = json.loads(paths.claude_json.read_text(encoding="utf-8"))
         for key in [k for k in data.get("projects", {}) if k.startswith(str(repo))]:
             del data["projects"][key]
