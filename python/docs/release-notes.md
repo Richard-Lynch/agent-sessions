@@ -3,9 +3,13 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
-## 0.23.0 (2026-12-13)
+## 0.24.0 (2026-12-13)
 
 **Which account am I on?** With `[accounts]`, every claude cc starts now has `CCS_ACCOUNT` set to its account's name (the home account too), so hooks, scripts and statuslines can tell. Without `[accounts]` it is never set.
+
+## 0.23.0 (2026-12-13)
+
+**Crew results and waiting.** Read replies, wait for sessions or teams, and follow the crew event log.
 
 ## 0.22.0 (2026-12-13)
 
