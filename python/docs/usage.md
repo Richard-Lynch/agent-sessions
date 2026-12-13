@@ -20,10 +20,11 @@ screen. `ccs` drives exactly those commands, and adds:
 - **keepalive** sessions that a supervisor keeps running and reachable from your phone;
 - an MCP server so a Claude session can do the same through typed tools.
 
-A session runs on one of two **backends**. **bg** (the default for now) is Claude Code's own
-background daemon, as above. **tmux** is cc's own tmux server (`tmux -L agents`), with one tmux
+A session runs on one of two **backends**. **tmux** (the default since 0.16) is cc's own tmux
+server (`tmux -L agents`), with one tmux
 session per conversation (`agents-<first 12 hex of its id>`) whose pane runs claude itself; you get
-your own tmux.conf, scrollback and splits there. Both have Remote Control on, both are listed,
+your own tmux.conf, scrollback and splits there. **bg** is Claude Code's own background
+daemon, as above (MCP and keepalive sessions always use it). Both have Remote Control on, both are listed,
 attached, peeked, messaged, stopped and resumed the same way. See [Backends](#backends-bg-and-tmux).
 
 Sessions left in other tmux servers' panes are listed as `tmux:<server> (legacy)` and can be moved
@@ -36,8 +37,8 @@ ccs new --tmux ~/code/my-repo   # in cc's tmux server, then `tmux attach` to it
 ccs new --bg ~/code/my-repo     # in Claude Code's background daemon, then `claude attach`
 ```
 
-`[new] backend` (`"bg"` or `"tmux"`) picks the default; `--tmux`/`--bg` pick for one session.
-Without tmux on PATH a configured `tmux` falls back to bg with a note (an explicit `--tmux` is
+`[new] backend` (`"tmux"`, the default, or `"bg"`) picks where `ccs`/`ccs new` start a session;
+`--tmux`/`--bg` pick for one session. Without tmux on PATH the default falls back to bg with a note (an explicit `--tmux` is
 refused). MCP `new_session` always defaults to bg (a session started from the phone is driven from
 the phone); its `backend` argument takes `"tmux"`. Keepalive sessions always run on bg.
 
@@ -188,6 +189,13 @@ it). **BACKEND** is where a live session runs (`bg` for Claude Code's background
 one running outside cc), and where `resume` starts a stopped one cc manages (`bg`). **WHERE** is `background` for a background session, or where an interactive one runs, found
 by process ancestry: `VS Code (external)`, `iTerm (external)`, `tmux:<server> (legacy)` or
 `Unknown (external)`. Stopped sessions started more than `[list] show_stopped_days` days ago are left out.
+
+`ccs list --json` gives each session as one row with a field for every column the table and the
+picker show: `name`, `state`, `rc`, `backend`, `where`, `repo` (the REPO column), `worktree`
+(true in a claude worktree), `age_s` (AGE in seconds; `null` when unknown), `ref` (the ID
+column), `last`, `cwd`, `managed`, `bg_id` (and `account` with `[accounts]`), plus Claude's
+own `status` and `raw_state` words. MCP's `list_sessions` gives exactly the same rows without
+those two raw words, and every per-session MCP tool returns its session's row as `session`.
 
 In the picker, **enter** attaches (or resumes a stopped session), and every other session verb
 has a key, so most session work happens without leaving it. **?** shows them all in the preview
@@ -350,7 +358,7 @@ detached_default_dir = "~"    # where `ccs -d` with no DIR starts a session
 code_dir = "~/code"           # where a bare name or owner/repo resolves (default "~")
 rc_wait = 30.0                # seconds `new` waits for Remote Control to connect
 worktree = "auto"             # "auto": each session in a repo gets its own git worktree; "never"
-backend = "bg"                # where `new` starts a session: "bg" or "tmux" (MCP and keepalive: bg)
+backend = "tmux"              # where `new` starts a session: "tmux" or "bg" (MCP and keepalive: bg)
 
 [tmux]
 socket = "agents"             # cc's tmux server (`tmux -L agents`), shared by every account
@@ -478,6 +486,8 @@ and its descendants. Lineage also includes ancestors and siblings. An independen
 exempt from a future cascade stop. A caller is the session invoking MCP, identified from the
 Claude parent process or its environment; a client outside Claude is the owner.
 
+`ccs crew spawn "TASK"` starts a detached worker; use `--workspace worktree` or `--workspace dir --dir PATH` to choose its workspace, and `--json` for structured output. MCP `crew_spawn` inherits the caller’s account and permission ceiling. Workers receive a saved brief; reporting with `crew_send` arrives with the forthcoming mailbox feature.
+
 `ccs crew tree [SESSION]` shows teams; add `--json` for nested objects. The picker groups
 children under parents. `ccs list --json` includes crew details on crew records, and
 `ccs doctor` reports cycles and missing parents.
@@ -494,12 +504,19 @@ with permission mode `settings` or in auto mode needs allow rules for them, for 
 in the `permissions.allow` list of `~/.claude/settings.json`.
 
 Each tool is a thin layer over the same function the CLI calls. A refusal reaches the agent as a
-tool error with its reason.
+tool error with its reason. Every tool that acts on one session (`stop_session`, `peek`,
+`send_message`, `heal_session`, `resume_session`, `new_session`, `move_session`) returns
+that session's `list_sessions` row, read after the action, as `session`; `peek` adds the
+`phone_link` (or
+`null`), and `sources` lists any source the re-read could not read (`{}` when all answered).
+Their top-level `id`, `session_id`, `name`, `cwd`, `account` and `backend` are deprecated
+copies of `session.*`.
 
 | Tool                     | Does                                                                                                                 | Guard                                                                                                                        |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `crew_send` | Store and deliver crew mail to a session, parent, or team. | Lineage scoped; stopped recipients require a choice. |
 | `crew_inbox` | Read and mark the caller’s mail read. | Session caller only; messages are untrusted. |
+| `crew_spawn`             | Start a detached worker with a brief and lineage. | Parent account, permission ceiling and crew limits apply. |
 | `crew_tree`              | Show a session team, or the caller’s root team (all teams for the owner). | Read-only. |
 | `list_sessions`          | Every session, with cc's normalised `state` and `rc` (`include_all` adds stopped ones).                              | Read-only. Claude's raw status words are left out: an idle session reads `blocked` in them.                                  |
 | `new_session`            | Start a background session (directory, prompt, name, permission, model, agent, effort, worktree, create_dir, trust). | Never attaches. `trust` only when the user asked for a session there. In a repo, its own worktree unless `worktree="never"`. |
@@ -533,6 +550,27 @@ fi
 `ccs doctor` reports which `cc` is on PATH. Anything non-interactive (launchd, hotkey tools, Claude's
 Bash tool) should call `ccs` by absolute path. Hidden short forms exist for typing: `ccs a`
 (attach), `ccs r` (resume) and `ccs ls` (list).
+
+## Shell completion: the cached zsh init file
+
+Every ccs run that keeps the `cli_alias` commands in sync (see below) also keeps
+`~/.cache/ccs/init.zsh` (under `$XDG_CACHE_HOME` when that is set) up to date: zsh completion for
+`ccs`, `cc` and each `cli_alias`, written from ccs's own command tree. It is rewritten only when
+its text would change, and its first line names the ccs version that wrote it (`# ccs 0.14.0`).
+Source it from `~/.zshrc`, after `compinit`:
+
+```zsh
+# ~/.zshrc
+[[ -r ${XDG_CACHE_HOME:-$HOME/.cache}/ccs/init.zsh ]] && source ${XDG_CACHE_HOME:-$HOME/.cache}/ccs/init.zsh
+```
+
+Commands, options and paths complete without starting Python. Only a value ccs has to look up (a
+session, an account or pool, a keepalive entry, a folder under `[new] code_dir`) runs ccs, the
+same way Typer's completion always has. A `cli_alias` such as `cc2` completes like `claude`
+itself, since that is what it runs. `ccs shell-init` prints the same text, for
+`eval "$(ccs shell-init)"` or a file of your own. The file is not written under `python -m`, while
+completing, or for a ccs that PATH does not reach (set `[accounts] shim_dir`), the same rules the
+`cli_alias` commands follow; run any `ccs` command (`ccs --version` will do) to write it.
 
 ## Accounts
 
@@ -719,6 +757,7 @@ sessions between accounts.
 | `~/.local/state/cc/locks/`                     | One lifecycle lock per conversation (`<uuid>.lock`), so a stop, restart or resume never races another. |
 | `~/.config/cc/overrides.toml`                  | The default override (`ccs account use`); written only by cc, mode 0600.                         |
 | `~/.local/state/cc/accounts.json`              | Each account's pinned login fingerprint (a hash), mode 0600.                                     |
+| `~/.cache/ccs/init.zsh`                        | zsh completion for `ccs`, `cc` and each `cli_alias`, kept by every run (`$XDG_CACHE_HOME` when set). |
 
 ## Troubleshooting: `ccs doctor`
 

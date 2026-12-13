@@ -9,7 +9,8 @@ from uuid import UUID
 
 from agent_sessions import core, keepalive
 from agent_sessions.claude.process import ambient_env
-from agent_sessions.errors import CcError, ClaudeFailedError, SourceUnreadableError
+from agent_sessions.claude.state import Session
+from agent_sessions.errors import CcError
 
 
 @dataclass(frozen=True)
@@ -17,9 +18,10 @@ class Caller:
     uuid: str | None
     origin: Literal["session", "cli"]
     via: Literal["ppid", "env"]
+    session: Session | None = None
 
 
-def _validate_audit(content: bytes, path: str) -> None:
+def validate_audit(content: bytes, path: str) -> None:
     msg = f"crew audit at {path} is unreadable; repair it and retry"
     if content and not content.endswith(b"\n"):
         raise CcError(msg)
@@ -42,7 +44,7 @@ def append_audit_locked(ctx: core.Context, event: dict[str, object]) -> None:
         try:
             os.fchmod(fd, 0o600)
             with os.fdopen(os.dup(fd), "rb") as audit:
-                _validate_audit(audit.read(), str(path))
+                validate_audit(audit.read(), str(path))
             data = (json.dumps(event, ensure_ascii=False) + "\n").encode()
             if os.write(fd, data) != len(data):
                 msg = "short write"
@@ -70,17 +72,24 @@ def caller(ctx: core.Context | None = None) -> Caller:
             raise CcError(msg) from error
     try:
         ctx = ctx or core.Context.load()
-        found = next(
-            (
-                s.session_id
-                for s in core.read_sessions(ctx, include_all=False)
-                if s.pid == os.getppid() and s.session_id
-            ),
-            None,
-        )
-    except (ClaudeFailedError, SourceUnreadableError) as error:
+        matches = [
+            s
+            for s in core.read_sessions(ctx, include_all=False)
+            if s.pid == os.getppid() and s.live
+        ]
+    except Exception as error:
         msg = f"cannot establish caller identity: {error}; repair the account listings and retry"
         raise CcError(msg) from error
+    if len(matches) > 1:
+        msg = "cannot establish caller identity: ambiguous parent process; repair listings"
+        raise CcError(msg)
+    observed = matches[0] if matches else None
+    if observed and not observed.session_id:
+        msg = (
+            "cannot establish caller identity: parent process has no session UUID; repair listings"
+        )
+        raise CcError(msg)
+    found = observed.session_id if observed else None
     if found and env and found != env and ctx is not None:
         write_audit(
             ctx,
@@ -92,5 +101,5 @@ def caller(ctx: core.Context | None = None) -> Caller:
             },
         )
     if found:
-        return Caller(found, "session", "ppid")
+        return Caller(found, "session", "ppid", observed)
     return Caller(env, "session" if env else "cli", "env")

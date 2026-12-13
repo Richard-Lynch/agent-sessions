@@ -376,6 +376,7 @@ class Supervisor:
             permission=entry.permission,
             agent=entry.agent or None,
             account=self.account_of(entry) or None,  # never the override, never a .cc.toml
+            backend="bg",  # keepalive always runs on bg, whatever `[new] backend` says (#13 §6)
         )
         try:
             result = core.new_session_held(self.ctx, request, self.pacing)

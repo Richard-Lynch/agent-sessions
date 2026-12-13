@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 
 from agent_sessions import __version__, accounts, keepalive, registry, sessions, worktrees
 from agent_sessions.claude import attach_pty, jobs, process_tree, screen, tmux, view
@@ -47,7 +48,10 @@ from agent_sessions.claude.state import (
 )
 from agent_sessions.claude.trust import ensure_trusted, grant, is_repo, is_trusted, trust_key
 from agent_sessions.config import Account, Config, Keepalive, Paths, expand, load_config
-from agent_sessions.crew import lineage
+from agent_sessions.crew import brief, events, lineage, permissions, workspace
+
+if TYPE_CHECKING:
+    from agent_sessions.crew.identity import Caller
 from agent_sessions.dirs import resolve_dir
 from agent_sessions.errors import (
     CcError,
@@ -157,7 +161,12 @@ RAW_CLAUDE_FIELDS = ("status", "raw_state")
 
 @dataclass(frozen=True)
 class Row:
-    """One session as `cc list` shows it."""
+    """One session as every surface sees it: the table, the picker, `--json` and MCP (issue #59).
+
+    Every fact a surface shows is a field here, computed once, when the row is made (the derived
+    ones from `session` and `now`). The surfaces only format the fields, and `as_dict` is the one
+    serializer, so no column can be missing from `--json` or MCP.
+    """
 
     session: Session
     rc: str
@@ -170,6 +179,23 @@ class Row:
     managed: bool = False  # its uuid is in sessions.json (on its account)
     bg_id: str = ""  # its background job's short id, live or ended ("" for none)
     crew: dict[str, object] | None = None
+    # When the sources were read; AGE is as of then (None: unknown). A field, not an InitVar, so
+    # `replace(row, rc=...)` keeps it and never re-ages a row behind its caller's back.
+    now: float | None = field(default=None, repr=False, compare=False)
+    repo: str = field(init=False)  # the REPO column: the folder's name, a worktree's repo's
+    worktree: bool = field(init=False)  # it runs in a claude worktree (the card's `worktree`)
+    age_s: int | None = field(init=False)  # seconds since it started (AGE); None when unknown
+
+    def __post_init__(self) -> None:
+        cwd = self.session.cwd
+        started = self.session.started_at_ms
+        in_worktree = bool(cwd) and worktrees.claude_worktree_root(Path(cwd)) is not None
+        object.__setattr__(self, "repo", worktrees.repo_label(cwd))
+        object.__setattr__(self, "worktree", in_worktree)
+        age = None
+        if started is not None and self.now is not None:
+            age = age_seconds(started, self.now)
+        object.__setattr__(self, "age_s", age)
 
     def as_dict(self, *, raw: bool = True) -> dict[str, object]:
         """The row as JSON. `raw=False` leaves out Claude's own `status` and `state` words.
@@ -186,6 +212,7 @@ class Row:
             for name in RAW_CLAUDE_FIELDS:
                 data.pop(name, None)
         data["state"] = self.session.state.value
+        data["ref"] = self.session.ref
         data["rc"] = self.rc
         data["where"] = self.where
         data["last"] = self.last
@@ -194,7 +221,79 @@ class Row:
         data["bg_id"] = self.bg_id or None
         if self.crew is not None:
             data["crew"] = self.crew
+        data["repo"] = self.repo
+        data["worktree"] = self.worktree
+        data["age_s"] = self.age_s
         return data
+
+
+# The top-level fields a per-session MCP result had in 0.10 (issue #59, decision 4): copies of
+# `session.*`, deprecated, to be dropped in a later release (`account` only with `[accounts]`).
+DEPRECATED_RESULT_FIELDS = ("id", "session_id", "name", "cwd", "account", "backend")
+
+
+def session_result(row: Row, sources: dict[str, str]) -> dict[str, object]:
+    """What a per-session result says about its session: its row, as MCP lists it, as `session`.
+
+    `sources` is the re-read's status: every source that did not answer is listed, so a row
+    read without one (an unknown placement, no backend) is never mistaken for a clean read.
+    """
+    data = row.as_dict(raw=False)
+    copies = {name: data[name] for name in DEPRECATED_RESULT_FIELDS if name in data}
+    copies["id"] = data["id"] or None  # as 0.10/0.11 gave it: null for a session with no job id
+    unread = {name: status for name, status in sources.items() if status != "ok"}
+    return {**copies, "session": data, "sources": unread}
+
+
+def age_seconds(started_at_ms: int, now: float) -> int:
+    return max(0, int(now - started_at_ms / 1000))
+
+
+def format_age(seconds: int | None) -> str:
+    """`42s`, `5m`, `3h`, `9d`, or `?`."""
+    if seconds is None:
+        return "?"
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds >= size:
+            return f"{seconds // size}{unit}"
+    return f"{seconds}s"
+
+
+@dataclass(frozen=True)
+class Column:
+    """A column of the table and the picker.
+
+    Its header, the `Row.as_dict` key it shows, and the table's text for it (the picker draws
+    the same field its own way).
+    """
+
+    header: str
+    key: str
+    text: Callable[[Row], str]
+
+
+# Every column a surface shows, in the table's order. Each names the field it shows, so a column
+# with no `--json`/MCP field cannot exist (the parity test checks every key).
+COLUMNS: tuple[Column, ...] = (
+    Column("NAME", "name", lambda row: row.session.name or "(unnamed)"),
+    Column("STATE", "state", lambda row: row.session.state.value),
+    Column("RC", "rc", lambda row: row.rc),
+    Column("BACKEND", "backend", lambda row: row.backend or NOT_APPLICABLE),
+    Column("WHERE", "where", lambda row: row.where),
+    Column("ACCOUNT", "account", lambda row: row.session.account),
+    Column("REPO", "repo", lambda row: row.repo),
+    Column("AGE", "age_s", lambda row: format_age(row.age_s)),
+    Column("ID", "ref", lambda row: row.session.ref),
+    Column("LAST", "last", lambda row: row.last[:40]),
+)
+ACCOUNT_KEY = "account"  # the column shown only when there is more than one account
+TABLE_KEYS = tuple(column.key for column in COLUMNS)  # `ccs list --plain` shows every column
+
+
+def columns(keys: tuple[str, ...], *, account: bool) -> tuple[Column, ...]:
+    """The `COLUMNS` that `keys` name, in that order; ACCOUNT only with `account`."""
+    by_key = {column.key: column for column in COLUMNS}
+    return tuple(by_key[key] for key in keys if account or key != ACCOUNT_KEY)
 
 
 @dataclass(frozen=True)
@@ -373,7 +472,31 @@ def _row(
         managed=managed,
         bg_id=reg.bg_ids.get(session.ref, session.id if session.background else ""),
         crew=crew,
+        now=now,
     )
+
+
+def session_row(ctx: Context, session: Session) -> tuple[Row, dict[str, str]]:
+    """`session` as `ccs list --json` shows it now, and how each source's read went.
+
+    Every source is read again: a full `--all` listing without transcripts (every account's
+    `claude agents --json --all`, `ps`, the legacy tmux servers, sessions.json), about as slow as
+    `ccs list`. That is the price of a per-session MCP result matching the listing exactly.
+
+    The registry's record for the same job stands for it, else one for the same conversation
+    (live first; never matched on an empty conversation id), else `session` itself. So a session
+    just stopped or started reads as `ccs list` would show it next.
+    """
+    now = time.time()
+    reg = ctx.read(include_all=True, with_transcripts=False)
+    sources = dict(reg.sources)
+    records = _records_tolerant(ctx, sources)
+    mine = [s for s in reg.sessions if s.account == session.account]
+    by_job = [s for s in mine if session.id and s.id == session.id]
+    by_uuid = [s for s in mine if session.session_id and s.session_id == session.session_id]
+    found = by_job or by_uuid
+    current = min(found, key=lambda s: (not s.live, -(s.started_at_ms or 0)), default=session)
+    return _row(ctx, reg, current, records, now), sources
 
 
 def _recent_enough(session: Session, now: float, days: int) -> bool:
@@ -433,46 +556,25 @@ def list_sessions(
 
 def age(started_at_ms: int | None, now: float) -> str:
     """`42s`, `5m`, `3h`, `9d`, or `?`."""
-    if started_at_ms is None:
-        return "?"
-    seconds = max(0, int(now - started_at_ms / 1000))
-    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
-        if seconds >= size:
-            return f"{seconds // size}{unit}"
-    return f"{seconds}s"
+    return format_age(None if started_at_ms is None else age_seconds(started_at_ms, now))
+
+
+def aged(listing: Listing, now: float | None) -> Listing:
+    """`listing` with every row's AGE as of `now` (None: as read)."""
+    if now is None:
+        return listing
+    return replace(listing, rows=tuple(replace(row, now=now) for row in listing.rows))
 
 
 def format_plain(listing: Listing, now: float | None = None) -> str:
-    """The `--plain` table, followed by one line per source that is not `ok`."""
-    now = time.time() if now is None else now
-    header: tuple[str, ...] = (
-        "NAME",
-        "STATE",
-        "RC",
-        "BACKEND",
-        "WHERE",
-        "REPO",
-        "AGE",
-        "ID",
-        "LAST",
-    )
-    if listing.account_column:
-        header = (*header[:5], "ACCOUNT", *header[5:])
-    table = [
-        (
-            row.session.name or "(unnamed)",
-            row.session.state.value,
-            row.rc,
-            row.backend or NOT_APPLICABLE,
-            row.where,
-            *((row.session.account,) if listing.account_column else ()),
-            worktrees.repo_label(row.session.cwd),
-            age(row.session.started_at_ms, now),
-            row.session.ref,
-            row.last[:40],
-        )
-        for row in listing.rows
-    ]
+    """The `--plain` table, followed by one line per source that is not `ok`.
+
+    AGE is as of the listing's read, or of `now` when given.
+    """
+    listing = aged(listing, now)
+    shown = columns(TABLE_KEYS, account=listing.account_column)
+    header = tuple(column.header for column in shown)
+    table = [tuple(column.text(row) for column in shown) for row in listing.rows]
     lines: list[str] = []
     if table:
         widths = [max(len(cells[i]) for cells in (header, *table)) for i in range(len(header))]
@@ -846,6 +948,7 @@ class NewRequest:
     # agent, effort and `extra` are then not added.
     options: tuple[str, ...] | None = None
     backend: str | None = None  # "bg" or "tmux"; None: `[new] backend` (issue #13)
+    crew: sessions.Crew | None = None
 
 
 @dataclass(frozen=True)
@@ -1132,6 +1235,220 @@ def choose_account(ctx: Context, request: NewRequest, work_dir: Path) -> Account
     )
 
 
+@dataclass(frozen=True)
+class CrewSpawnRequest:
+    task: str
+    name: str = ""
+    done_when: str = ""
+    context: str = ""
+    deliver: str = ""
+    workspace: Literal["parent", "worktree", "dir"] = "parent"
+    base_ref: str = ""
+    directory: str = ""
+    permission: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    agent: str | None = None
+    independent: bool = False
+
+
+@dataclass(frozen=True)
+class CrewSpawnResult:
+    started: NewResult
+    crew: dict[str, object]
+
+
+def crew_spawn(
+    ctx: Context, caller: "Caller | Callable[[], Caller]", request: CrewSpawnRequest
+) -> CrewSpawnResult:
+    """Start a delegated session and record its outcome in the crew audit."""
+    event: dict[str, object] = {
+        "at": sessions.now_iso(),
+        "kind": "spawn",
+        "parent": None if callable(caller) else caller.uuid,
+        "child": None,
+        "depth": 1,
+        "workspace": request.workspace,
+        "permission": request.permission,
+        "ok": False,
+    }
+    try:
+        if callable(caller):
+            caller = caller()
+            event["parent"] = caller.uuid
+        with keepalive.creation_lock(ctx.paths):
+            result = _crew_spawn(ctx, caller, request, event)
+    except CcError as error:
+        event["error"] = str(error)
+        try:
+            events.append(ctx.paths, event)
+        except CcError as audit_error:
+            msg = f"{error}; additionally, audit persistence failed: {audit_error}"
+            raise CcError(msg) from error
+        raise
+    try:
+        events.append(ctx.paths, event)
+    except CcError as error:
+        message = f"audit persistence failed: {error}; inspect the worker before retrying"
+        result.crew["partial_success"] = message
+        result = replace(
+            result, started=replace(result.started, notes=(*result.started.notes, message))
+        )
+    return result
+
+
+def _crew_parent(
+    ctx: Context, caller: "Caller", event: dict[str, object] | None = None
+) -> tuple[dict[str, sessions.Record], sessions.Record | None, Session | None, int]:
+    records = sessions.read(ctx.paths)
+    record = _record_of(ctx, caller.uuid, "caller") if caller.uuid else None
+    depth = (record.crew.depth if record and record.crew else 0) + 1
+    if event is not None:
+        event["depth"] = depth
+    if depth > ctx.config.crew.max_depth:
+        msg = (
+            f"crew depth {depth} exceeds max_depth {ctx.config.crew.max_depth}; "
+            "choose a shallower parent"
+        )
+        raise CcError(msg)
+    if not caller.uuid:
+        return records, record, None, depth
+    listed = read_sessions(ctx, include_all=True)
+    children = {
+        key
+        for key, child in records.items()
+        if not child.conflict and child.crew and child.crew.parent == caller.uuid
+    }
+    count = len(
+        {
+            s.session_id
+            for s in listed
+            if s.session_id in children and s.live and s.state != State.STOPPED
+        }
+    )
+    if count >= ctx.config.crew.max_children:
+        msg = (
+            f"crew has {count} live children (max_children {ctx.config.crew.max_children}); "
+            "stop a child first"
+        )
+        raise CcError(msg)
+    matches = [
+        s for s in listed if s.session_id == caller.uuid and s.live and s.state != State.STOPPED
+    ]
+    if caller.session is not None:
+        matches = [
+            s
+            for s in matches
+            if s.pid == caller.session.pid
+            and s.account == caller.session.account
+            and s.id == caller.session.id
+        ]
+    if len(matches) != 1:
+        msg = "cannot uniquely identify the live caller session; repair its listing and retry"
+        raise CcError(msg)
+    parent = matches[0]
+    session_account(ctx, parent)
+    return records, record, parent, depth
+
+
+def _crew_spawn(
+    ctx: Context, caller: "Caller", request: CrewSpawnRequest, event: dict[str, object]
+) -> CrewSpawnResult:
+    _records, parent_record, parent, depth = _crew_parent(ctx, caller, event)
+    event["depth"] = depth
+    account = parent.account if parent else ""
+    mode = request.permission if request.permission is not None else ctx.config.new.permission
+    notes: list[str] = []
+    if parent:
+        settings = (
+            accounts.claude_paths(ctx.config, ctx.account(account), ctx.paths.home).dir
+            / "settings.json"
+        )
+        mode, note = permissions.ceiling(
+            saved_options(ctx, parent).permission, request.permission, settings
+        )
+        if note:
+            notes.append(note)
+    event["permission"] = mode
+    parent_dir = parent_record.dir if parent_record else parent.cwd if parent else ""
+    target = Path(parent_dir or ctx.config.new.detached_default_dir).expanduser()
+    name = unique_name(request.name or default_name(target), _live_names(ctx))
+    branch = ""
+    if request.workspace == "dir":
+        if not request.directory:
+            msg = "workspace dir requires --dir/directory; provide a directory"
+            raise CcError(msg)
+        target = Path(request.directory).expanduser().resolve()
+        if not target.is_dir():
+            msg = f"workspace directory {target} does not exist; provide an existing directory"
+            raise CcError(msg)
+    elif request.workspace == "worktree":
+        tree = workspace.create(target, name, request.base_ref or ctx.config.crew.base_ref)
+        target, branch = tree.path, tree.branch
+        notes.extend(tree.notes)
+    elif request.workspace != "parent":
+        msg = "invalid workspace; choose parent, worktree or dir"
+        raise CcError(msg)
+    text = brief.Brief(
+        parent=(parent_record.name if parent_record else parent.name if parent else "owner")
+        or "owner",
+        parent_uuid=caller.uuid or "owner",
+        child=name,
+        depth=depth,
+        max_depth=ctx.config.crew.max_depth,
+        task=request.task,
+        workspace=target,
+        branch=branch or worktrees.git(target, "branch", "--show-current") or "",
+        done_when=request.done_when,
+        deliver=request.deliver,
+        context=request.context,
+    ).render()
+    crew = sessions.Crew(
+        caller.uuid, caller.origin, depth, request.independent, sessions.now_iso(), request.task
+    )
+    events.validate(ctx.paths)
+    brief.validate(ctx.paths)
+    result = new_session_held(
+        ctx,
+        NewRequest(
+            dir=str(target),
+            prompt=text,
+            name=name,
+            detach=True,
+            worktree="never",
+            trust=False,
+            permission=mode,
+            model=request.model,
+            effort=request.effort,
+            agent=request.agent,
+            account=account or None,
+            crew=crew,
+            backend=sessions.BG,
+        ),
+    )
+    event["child"] = result.session.session_id
+    path: Path | None = None
+    failure = ""
+    try:
+        path = brief.write(ctx.paths, result.session.session_id, text)
+    except CcError as error:
+        failure = f"brief persistence failed: {error}; inspect the worker before retrying"
+        notes.append(failure)
+        event["error"] = failure
+    result = replace(result, notes=(*notes, *result.notes))
+    event["ok"] = not failure
+    info: dict[str, object] = {
+        "parent": caller.uuid,
+        "depth": depth,
+        "independent": request.independent,
+        "workspace": request.workspace,
+        "brief_path": str(path) if path else None,
+    }
+    if failure:
+        info["partial_success"] = failure
+    return CrewSpawnResult(result, info)
+
+
 def new_session(ctx: Context, request: NewRequest, pacing: Pacing = Pacing()) -> NewResult:
     """Start a background session (`claude --bg --remote-control --name …`) and say how it went.
 
@@ -1191,6 +1508,7 @@ def _plan_new(ctx: Context, request: NewRequest, *, unique: bool) -> tuple["Laun
         chosen_by=chosen.chosen_by,
         detach=request.detach,
         checked=True,
+        crew=request.crew,
         backend=backend,
         worktree=tree.name or "",
         prompt=request.prompt,
@@ -1446,6 +1764,7 @@ class Launch:
     backend: str = sessions.BG
     worktree: str = ""  # `--worktree NAME` for a new tmux session (bg has it in `args`)
     prompt: str = ""  # the first message, for a new tmux session (bg has it in `args`)
+    crew: sessions.Crew | None = None
 
 
 @dataclass(frozen=True)
@@ -1544,6 +1863,7 @@ def _launch(
             argv=launch.options,
             account=launch.account.name if launch.account else "",
             chosen_by=launch.chosen_by,
+            crew=launch.crew,
         )
         # A resume's caller holds the uuid's lock. A new conversation's uuid was unknown to
         # anyone until claude printed it, so there is nothing to exclude yet: no lock to take.
@@ -2959,13 +3279,35 @@ class Peek:
     raw: str
     view: view.View
 
+    @property
+    def phone_link(self) -> str | None:
+        """The Remote Control link `claude logs` printed, if it did."""
+        return phone_link(self.raw)
+
     def as_dict(self) -> dict[str, object]:
+        """Deprecated: 0.10's shape, kept one release for API compatibility; use `result`.
+
+        `result` is what `ccs peek --json` and MCP give.
+        """
         return {
             "id": self.session.id,
             "name": self.session.name,
             "state": self.session.state.value,
             "rows": list(self.rows),
             "view": self.view.as_dict(),
+        }
+
+    def result(self, row: Row, sources: dict[str, str]) -> dict[str, object]:
+        """The screen, with `row` and `sources` (`session_row`) as `session_result` gives them.
+
+        The top-level `state` is a deprecated copy of `session.state`, like the id fields.
+        """
+        return {
+            **session_result(row, sources),
+            "state": row.session.state.value,
+            "rows": list(self.rows),
+            "view": self.view.as_dict(),
+            "phone_link": self.phone_link,
         }
 
 
@@ -3524,7 +3866,14 @@ def _replacement(ctx: Context, session: Session, entry: Keepalive | None) -> New
     A keepalive entry's own permission and agent win. Otherwise the options are the record's
     (issue #13 §1), else the ones the job saved, minus identity and lifecycle flags.
     """
-    keep = NewRequest(name=session.name, detach=True, account=session.account or None)
+    # The replacement stays where the session was: bg here (a tmux restart says tmux itself), and
+    # a keepalive entry's always (issue #13 §6), whatever `[new] backend` says.
+    keep = NewRequest(
+        name=session.name,
+        detach=True,
+        account=session.account or None,
+        backend=sessions.BG,
+    )
     record = _records_or_none(ctx.paths).get(session.session_id)
     options: tuple[str, ...] | None = None
     if record is not None and record.argv:
@@ -3662,19 +4011,29 @@ def saved_options(ctx: Context, session: Session) -> SavedOptions:
     The replacement is the same session minus the conversation; with no saved record the config
     decides, as for a new session.
     """
-    job = _jobs_of(ctx, ctx.account(session.account)).jobs.get(session.id)
-    if job is None:
-        return SavedOptions()
-    flags = list(job.respawn_flags)
-    values: dict[str, str | None] = {}
+    if not session.background:
+        record = sessions.read(ctx.paths).get(session.session_id)
+        if record is None:
+            return SavedOptions()
+        flags = list(record.argv)
+    else:
+        job = _jobs_of(ctx, ctx.account(session.account)).jobs.get(session.id)
+        if job is None or not job.respawn_flags_valid:
+            return SavedOptions()
+        flags = list(job.respawn_flags)
+    values: dict[str, str | None] = {"permission": ""}
     for key, flag in (
         ("permission", "--permission-mode"),
         ("model", "--model"),
         ("agent", "--agent"),
         ("effort", "--effort"),
     ):
-        if flag in flags and flags.index(flag) + 1 < len(flags):
-            values[key] = flags[flags.index(flag) + 1]
+        for index, arg in enumerate(flags):
+            if arg == flag:
+                value = flags[index + 1] if index + 1 < len(flags) else ""
+                values[key] = value if value and not value.startswith("--") else None
+            elif arg.startswith(flag + "="):
+                values[key] = arg[len(flag) + 1 :] or None
     if "--dangerously-skip-permissions" in flags:
         values["permission"] = "danger"
     return SavedOptions(**values)

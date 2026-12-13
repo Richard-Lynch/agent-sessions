@@ -4,12 +4,13 @@ import json
 import os
 import time
 import unicodedata
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4
 
-from agent_sessions import core, keepalive, sessions
+from agent_sessions import core, keepalive, registry, sessions
 from agent_sessions.claude.state import State
 from agent_sessions.crew import identity, lineage
 from agent_sessions.errors import CcError, SourceUnreadableError
@@ -46,7 +47,62 @@ def _append(path: Path, record: dict[str, object]) -> None:
         os.close(fd)
 
 
+def _audit_record(record: dict[str, object]) -> dict[str, object]:
+    audit = dict(record)
+    if isinstance(audit.get("body"), str):
+        body = str(audit.pop("body"))
+        audit["body_length"] = len(body)
+        audit["body_preview"] = body[:80]
+    audit["record_kind"] = audit.get("kind")
+    audit["kind"] = "mail"
+    return audit
+
+
+def _audit(ctx: core.Context, record: dict[str, object]) -> None:
+    identity.append_audit_locked(ctx, _audit_record(record))
+
+
+def _reconcile(ctx: core.Context, uuid: str) -> None:
+    """Validate both destinations and mirror any interrupted mailbox writes under the lock."""
+    records = _read(ctx, uuid)
+    path = ctx.paths.state_dir / "crew" / "events.jsonl"
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.parent.chmod(0o700)
+        fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(os.dup(fd), "rb") as stream:
+                content = stream.read()
+            identity.validate_audit(content, str(path))
+            events = Counter(
+                json.dumps(json.loads(line), sort_keys=True) for line in content.splitlines()
+            )
+            missing = []
+            for record in records:
+                event = _audit_record(record)
+                encoded = json.dumps(event, sort_keys=True)
+                if events[encoded]:
+                    events[encoded] -= 1
+                else:
+                    missing.append(event)
+            # Open the mailbox before any mutation, including reconciliation.
+            mail = _path(ctx, uuid)
+            mail.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            mail.parent.chmod(0o700)
+            mail_fd = os.open(mail, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+            os.close(mail_fd)
+            for event in missing:
+                identity.append_audit_locked(ctx, event)
+        finally:
+            os.close(fd)
+    except OSError as error:
+        msg = f"cannot write crew mailbox or audit: {error}; repair permissions and retry"
+        raise CcError(msg) from error
+
+
 def _write(ctx: core.Context, uuid: str, record: dict[str, object]) -> None:
+    _reconcile(ctx, uuid)
     try:
         _append(_path(ctx, uuid), record)
         _audit(ctx, record)
@@ -55,25 +111,22 @@ def _write(ctx: core.Context, uuid: str, record: dict[str, object]) -> None:
         raise CcError(msg) from error
 
 
-def _audit(ctx: core.Context, record: dict[str, object]) -> None:
-    audit = dict(record)
-    if isinstance(audit.get("body"), str):
-        body = str(audit.pop("body"))
-        audit["body_length"] = len(body)
-        audit["body_preview"] = body[:80]
-    audit["record_kind"] = audit.get("kind")
-    audit["kind"] = "mail"
-    identity.append_audit_locked(ctx, audit)
-
-
 def _read(ctx: core.Context, uuid: str) -> list[dict[str, object]]:
     path = _path(ctx, uuid)
     try:
         with path.open(encoding="utf-8") as stream:
-            values: list[object] = [json.loads(line) for line in stream]
+            content = stream.read()
     except FileNotFoundError:
         return []
     except (OSError, UnicodeError, ValueError) as error:
+        msg = f"cannot read crew mailbox {path}: {error}"
+        raise SourceUnreadableError(msg) from error
+    if content and not content.endswith("\n"):
+        msg = f"cannot read crew mailbox {path}: incomplete final record"
+        raise SourceUnreadableError(msg)
+    try:
+        values: list[object] = [json.loads(line) for line in content.split("\n")[:-1]]
+    except ValueError as error:
         msg = f"cannot read crew mailbox {path}: {error}"
         raise SourceUnreadableError(msg) from error
     result: list[dict[str, object]] = []
@@ -119,12 +172,22 @@ def _status(ctx: core.Context, uuid: str, key: str, status: str, detail: str = "
     )
 
 
-def resolve(records: dict[str, sessions.Record], ref: str) -> str:
+def resolve(ctx: core.Context, records: dict[str, sessions.Record], ref: str) -> str:
     matches = [key for key, record in records.items() if ref in (key, record.name)]
-    if len(matches) != 1 or records[matches[0]].conflict:
+    if len(matches) == 1 and not records[matches[0]].conflict:
+        return matches[0]
+    if matches:
         msg = f"{ref!r} does not identify one managed session; use its uuid"
         raise CcError(msg)
-    return matches[0]
+    rows, aliases, bg_ids = registry.by_conversation(core.read_sessions(ctx, include_all=True))
+    reg = registry.Registry(
+        rows, {}, {}, [], None, aliases=aliases, bg_ids=bg_ids, managed=frozenset(records)
+    )
+    found = core.resolve_resumable(ref, reg)
+    if found.session_id not in records or records[found.session_id].conflict:
+        msg = f"{ref!r} does not identify one managed session; use its uuid"
+        raise CcError(msg)
+    return found.session_id
 
 
 def _notice(message: dict[str, object]) -> str:
@@ -133,16 +196,23 @@ def _notice(message: dict[str, object]) -> str:
 
     def safe(value: str) -> str:
         return "".join(
-            c if not unicodedata.category(c).startswith("C") else f"\\u{ord(c):04x}" for c in value
+            c
+            if not (unicodedata.category(c).startswith("C") or c in "\u2028\u2029")
+            else f"\\u{ord(c):04x}"
+            for c in value
         )
 
-    sender = safe(str(message["from_name"]))
+    sender = safe(str(message["from_name"]))[:300]
     header = f"[crew mail {key} from {sender}] "
     displayed = safe(body)
-    if "\n" not in body and "\r" not in body and len(header + displayed) <= NOTICE_LIMIT:
+    if (
+        not any(c in body for c in "\n\r\u0085\u2028\u2029")
+        and len(header + displayed) <= NOTICE_LIMIT
+    ):
         return header + displayed
-    first = safe(body.splitlines()[0][:200]) if body.splitlines() else ""
-    return f'{header}{first} … ({len(body)} chars) — read it with crew_inbox(id="{key}")'
+    suffix = f' … ({len(body)} chars) — read it with crew_inbox(id="{key}")'
+    first = safe(body.splitlines()[0]) if body.splitlines() else ""
+    return header + first[: min(200, NOTICE_LIMIT - len(header) - len(suffix))] + suffix
 
 
 def _deliver(ctx: core.Context, uuid: str, message: dict[str, object]) -> tuple[str, str]:
@@ -153,7 +223,9 @@ def _deliver(ctx: core.Context, uuid: str, message: dict[str, object]) -> tuple[
     return "delivered", ""
 
 
-def _targets(records: dict[str, sessions.Record], who: identity.Caller, to: str) -> list[str]:
+def _targets(
+    ctx: core.Context, records: dict[str, sessions.Record], who: identity.Caller, to: str
+) -> list[str]:
     if who.uuid and who.uuid not in records:
         msg = "caller is not managed; repair caller identity and retry"
         raise CcError(msg)
@@ -170,7 +242,7 @@ def _targets(records: dict[str, sessions.Record], who: identity.Caller, to: str)
         else:
             targets = lineage.descendants_of(records, who.uuid)
     else:
-        targets = [resolve(records, to)]
+        targets = [resolve(ctx, records, to)]
     for uuid in targets:
         if who.uuid and not lineage.in_lineage(records, who.uuid, uuid):
             msg = "outside your lineage; request access with the future access-request tool"
@@ -202,16 +274,18 @@ def _store(
             )
             for old in recent
         )
-        _write(ctx, uuid, message)
         if duplicate or len(recent) >= ctx.config.crew.max_sends_per_minute:
             detail = (
                 "duplicate message within 60 seconds"
                 if duplicate
                 else "[crew] max_sends_per_minute"
             )
+            message["rejection"] = detail
+            _write(ctx, uuid, message)
             _status(ctx, uuid, key, "failed", detail)
             msg = f"{detail}; wait before retrying"
             raise CcError(msg)
+        _write(ctx, uuid, message)
         _status(ctx, uuid, key, "stored")
 
 
@@ -300,9 +374,10 @@ def _send(
         msg = "invalid on_stopped; choose refuse, resume or queue"
         raise CcError(msg)
     records = sessions.read(ctx.paths)
-    targets = _targets(records, who, to)
+    targets = _targets(ctx, records, who, to)
     live = core.read_sessions(ctx, include_all=True)
-    by_id = {s.session_id: s for s in live if s.session_id}
+    rows, _, _ = registry.by_conversation(live)
+    by_id = {s.session_id: s for s in rows if s.session_id}
     if to == "team":
         targets = [key for key in targets if key in by_id and by_id[key].live]
     results: list[dict[str, object]] = []
@@ -326,12 +401,18 @@ def _send(
             "room": None,
             "body": text,
             "reply_to": reply_to or None,
+            "on_stopped": on_stopped,
         }
         try:
-            _store(ctx, records, uuid, message)
-            target = by_id.get(uuid)
-            stopped = target is None or target.state in (State.STOPPED, State.DEAD, State.FAILED)
-            status, detail = _finish_delivery(ctx, uuid, message, on_stopped, stopped=stopped)
+            with keepalive.crew_delivery_lock(ctx.paths, uuid):
+                _store(ctx, records, uuid, message)
+                target = by_id.get(uuid)
+                stopped = target is None or target.state in (
+                    State.STOPPED,
+                    State.DEAD,
+                    State.FAILED,
+                )
+                status, detail = _finish_delivery(ctx, uuid, message, on_stopped, stopped=stopped)
         except CcError as error:
             if to != "team":
                 raise
@@ -360,6 +441,7 @@ def inbox(
     mark_read: bool = True,
 ) -> dict[str, object]:
     with keepalive.crew_events_lock(ctx.paths):
+        _reconcile(ctx, uuid)
         messages = _messages(ctx, uuid)
         selected = [
             m
@@ -376,15 +458,22 @@ def inbox(
 
 def retry(ctx: core.Context, now: float) -> None:
     records = sessions.read(ctx.paths)
-    current = {s.session_id: s for s in core.read_sessions(ctx, include_all=True) if s.session_id}
+    rows, _, _ = registry.by_conversation(core.read_sessions(ctx, include_all=True))
+    current = {s.session_id: s for s in rows if s.session_id}
     errors: list[str] = []
     for uuid in records:
         try:
-            with keepalive.crew_events_lock(ctx.paths):
-                pending = [m for m in _messages(ctx, uuid) if m.get("delivery_status") == "pending"]
-            _retry_recipient(ctx, uuid, pending, current, now)
-        except SourceUnreadableError as error:
-            errors.append(str(error))
+            with keepalive.crew_delivery_lock(ctx.paths, uuid, wait=0):
+                with keepalive.crew_events_lock(ctx.paths):
+                    _reconcile(ctx, uuid)
+                    pending = [
+                        m
+                        for m in _messages(ctx, uuid)
+                        if m.get("delivery_status") in (None, "stored", "pending")
+                    ]
+                _retry_recipient(ctx, uuid, pending, current, now)
+        except CcError as error:
+            errors.append(f"{uuid}: {error}")
     if errors:
         raise SourceUnreadableError("; ".join(errors))
 
@@ -398,6 +487,13 @@ def _retry_recipient(
 ) -> None:
     count = 0
     for message in pending:
+        if message.get("rejection"):
+            with keepalive.crew_events_lock(ctx.paths):
+                _status(ctx, uuid, str(message["id"]), "failed", str(message["rejection"]))
+            continue
+        if message.get("delivery_status") is None:
+            with keepalive.crew_events_lock(ctx.paths):
+                _status(ctx, uuid, str(message["id"]), "stored")
         try:
             expired = now - datetime.fromisoformat(str(message["at"])).timestamp() >= EXPIRY_SECONDS
         except ValueError as error:
@@ -409,6 +505,12 @@ def _retry_recipient(
         elif target and target.state in (State.IDLE, State.BUSY) and count < RETRY_LIMIT:
             status, detail = _deliver(ctx, uuid, message)
             count += 1
+        elif (
+            target is None or target.state in (State.STOPPED, State.DEAD, State.FAILED)
+        ) and message.get("delivery_status") in (None, "stored"):
+            policy = str(message.get("on_stopped", "refuse"))
+            _finish_delivery(ctx, uuid, message, policy, stopped=True)
+            continue
         else:
             continue
         with keepalive.crew_events_lock(ctx.paths):

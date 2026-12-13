@@ -14,6 +14,7 @@ supervisor); one creation lock, held while a new session's name is picked; and `
 
 import fcntl
 import json
+import os
 import time
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
@@ -163,9 +164,18 @@ def set_paused(paths: Paths, key: str, *, paused: bool) -> None:
 
 
 @contextmanager
-def _flock(path: Path, *, wait: float, what: str) -> Generator[None]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle = path.open("a+")
+def _flock(path: Path, *, wait: float, what: str, private: bool = False) -> Generator[None]:
+    handle = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("a+")
+        if private:
+            os.fchmod(handle.fileno(), 0o600)
+    except OSError as error:
+        if handle is not None:
+            handle.close()
+        msg = f"cannot access {what} lock {path}: {error}; repair permissions and retry"
+        raise CcError(msg) from error
     deadline = time.monotonic() + wait
     try:
         while True:
@@ -177,6 +187,9 @@ def _flock(path: Path, *, wait: float, what: str) -> Generator[None]:
                     msg = f"{what} is locked by another cc process ({path}); try again shortly"
                     raise CcError(msg) from error
                 time.sleep(0.05)
+            except OSError as error:
+                msg = f"cannot acquire {what} lock {path}: {error}; repair permissions and retry"
+                raise CcError(msg) from error
         yield
     finally:
         handle.close()  # closing releases the flock
@@ -201,6 +214,31 @@ def creation_lock(paths: Paths, *, wait: float = LOCK_WAIT) -> Generator[None]:
 def sessions_lock(paths: Paths, *, wait: float = LOCK_WAIT) -> Generator[None]:
     """`sessions.json`'s writer lock: the innermost lock, never held while waiting for another."""
     with _flock(paths.state_dir / "sessions.lock", wait=wait, what="sessions.json"):
+        yield
+
+
+@contextmanager
+def crew_delivery_lock(paths: Paths, session_id: str, *, wait: float = 130) -> Generator[None]:
+    """Serialize delivery attempts for one recipient across processes."""
+    crew = paths.state_dir / "crew"
+    delivery = crew / "delivery"
+    try:
+        crew.mkdir(mode=0o700, parents=True, exist_ok=True)
+        crew.chmod(0o700)
+        delivery.mkdir(mode=0o700, exist_ok=True)
+        delivery.chmod(0o700)
+    except OSError as error:
+        msg = (
+            f"cannot access crew delivery directory {delivery}: {error}; "
+            "repair permissions and retry"
+        )
+        raise CcError(msg) from error
+    with _flock(
+        delivery / f"{session_id}.lock",
+        wait=wait,
+        what=f"crew delivery {session_id}",
+        private=True,
+    ):
         yield
 
 

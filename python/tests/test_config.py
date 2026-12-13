@@ -81,6 +81,23 @@ def test_an_int_is_accepted_where_a_float_is_expected() -> None:
     assert parse_config("[new]\nrc_wait = 10\n").new.rc_wait == 10
 
 
+def test_crew_defaults_and_overrides() -> None:
+    defaults = parse_config("").crew
+    assert (defaults.max_depth, defaults.max_children, defaults.base_ref) == (
+        5,
+        50,
+        "upstream-default",
+    )
+    crew = parse_config('[crew]\nmax_depth = 3\nmax_children = 7\nbase_ref = "main"\n').crew
+    assert (crew.max_depth, crew.max_children, crew.base_ref) == (3, 7, "main")
+
+
+@pytest.mark.parametrize("key", ["max_depth", "max_children"])
+def test_crew_limits_must_be_positive(key: str) -> None:
+    with pytest.raises(ConfigError, match="crew limits must be positive"):
+        parse_config(f"[crew]\n{key} = 0\n")
+
+
 def test_unreadable_file_is_an_error_not_defaults(home: Path) -> None:
     config_path(home).mkdir(parents=True)  # a directory where the file should be
     with pytest.raises(ConfigError, match="cannot read"):

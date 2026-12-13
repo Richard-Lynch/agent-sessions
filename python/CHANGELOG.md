@@ -6,11 +6,96 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
-## [0.14.0] - 2026-12-13
+## [0.18.0] - 2026-12-13
 
 ### Added
 
 - Durable crew mail, delivery through the send gate, supervisor retries and audit records.
+
+## [0.17.0] - 2026-12-13
+
+### Added
+
+- Delegate work with `ccs crew spawn` and MCP `crew_spawn`, with limits, permission ceilings, workspaces, briefs and audit events.
+
+## [0.16.0] - 2026-12-13
+
+tmux by default (#13, PR 4 of 4).
+
+### Changed
+
+- **`[new] backend` defaults to `"tmux"`**: `ccs` and `ccs new` start sessions in ccs's tmux
+  server. Without tmux on PATH they start on bg, with a note. `--bg` or `[new] backend = "bg"`
+  keeps the old behaviour. MCP `new_session` still defaults to bg, and keepalive always runs on
+  bg: the supervisor's fresh start and a bg session's `restart --fresh` now ask for bg explicitly,
+  whatever the default.
+
+### Fixed
+
+- Trust outside a git repo: claude records `hasTrustDialogAccepted: false` for a folder it opened
+  through a trusted parent, and opens it again without asking. ccs read that `false` as
+  "untrusted" and refused the next `resume` or `move` there (on either backend). The nearest
+  ancestor's entry now decides unless the folder's own entry is `true`; a git repo still needs
+  its own.
+
+### Added
+
+- `tests/test_live_tmux.py`: tmux → bg → tmux → bg round trips with the real claude and tmux
+  (`make test-live` with `CCS_LIVE_ACCOUNT` and `CCS_LIVE_DIR`; it skips where they are missing).
+
+## [0.15.0] - 2026-12-13
+
+MCP parity by construction (#59): one row model and one serializer feed the `ccs list` table, the
+picker, `ccs list --json`, MCP `list_sessions` and every per-session MCP result.
+
+### Added
+
+- `ccs list --json` and MCP `list_sessions` rows gain `ref` (the ID column), `repo` (the REPO
+  column, worktree-aware), `worktree` (the card's worktree/folder line) and `age_s` (AGE, in
+  seconds). Every column and card line is now a field.
+- `stop_session`, `send_message`, `heal_session`, `resume_session`, `new_session` and `peek`
+  return the session's `list_sessions` row, read after the action, as `session`, and that
+  re-read's unreadable `sources` (`{}` when every source answered). `peek` adds `phone_link` (or
+  null). `ccs peek --json` gives the same shape.
+
+### Changed
+
+- `core.COLUMNS` is the one column spec: the table's and the picker's headers and cells come from
+  it, reading `Row` fields only. The table and the picker look the same as in 0.14.
+
+### Fixed
+
+- A per-session MCP result's `backend` no longer disagrees with `ccs list`: it was guessed from
+  the session's kind (`bg` for any background session), where `ccs list` shows where `resume`
+  starts a stopped managed one (`tmux`, say).
+
+### Deprecated
+
+- The top-level `id`, `session_id`, `name`, `cwd`, `account` (with `[accounts]`) and `backend`
+  of the per-session MCP results (and `peek`'s `state`) are now copies of `session.*`, kept for
+  one release; read `session.*`. The top-level `backend` is now the listed one too.
+- `core.Peek.as_dict()` (0.10's peek shape, without the session row) is kept one release for
+  API compatibility; use `Peek.result(row, sources)`.
+
+## [0.14.0] - 2026-12-13
+
+Faster startup and completion without Python on every TAB (#45).
+
+### Added
+
+- `~/.cache/ccs/init.zsh` (`$XDG_CACHE_HOME/ccs/init.zsh` when set): static zsh completion for
+  `ccs`, `cc` and each `cli_alias`, generated from the Typer command tree. Commands, options and
+  paths complete in zsh alone; only session, account, pool, keepalive and `code_dir` values call
+  ccs (Typer's protocol). A `cli_alias` completes as `claude`. Every run that syncs the
+  `cli_alias` shims writes it, by the same rules, atomically and only when its text changes; its
+  first line is `# ccs <version>`. `.zshrc` sources it: see the usage page.
+- `ccs shell-init` prints the same text to stdout.
+
+### Changed
+
+- `import agent_sessions.cli` no longer imports the MCP server (fastmcp, mcp): `ccs mcp` imports
+  it when it runs, so every other command starts several times faster (`ccs --version`: about
+  1.4 s to 0.2 s measured on the Mac). A test keeps `mcp`/`fastmcp` out of the CLI's imports.
 
 ## [0.13.0] - 2026-12-13
 

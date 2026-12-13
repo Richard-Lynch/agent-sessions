@@ -2,8 +2,12 @@
 
 import json
 import multiprocessing
+import threading
 import time
+from collections.abc import Generator
+from contextlib import contextmanager, suppress
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 import time_machine
@@ -347,6 +351,175 @@ def test_mail_mirror_refuses_corrupt_audit(
     with pytest.raises(CcError, match="unreadable"):
         mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "hello")
     assert path.read_text() == '{"incomplete":'
+    assert mailbox._read(ctx, ids[0]) == []
+    path.write_text("")
+    mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "recovered")
+    assert len(mailbox._read(ctx, ids[0])) == len(path.read_text().splitlines())
+
+
+def test_missing_newline_refuses_send_and_inbox(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "first")
+    path = mailbox._path(ctx, ids[0])
+    content = path.read_text().rstrip("\n")
+    path.write_text(content)
+    with pytest.raises(SourceUnreadableError):
+        mailbox.inbox(ctx, ids[0])
+    with pytest.raises(SourceUnreadableError):
+        mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "second")
+    assert path.read_text() == content
+
+
+def test_interrupted_mirror_and_delivery_recover(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    original = mailbox._audit
+
+    def interrupt(*args: object, **kwargs: object) -> None:
+        msg = "interrupted"
+        raise OSError(msg)
+
+    monkeypatch.setattr(mailbox, "_audit", interrupt)
+    with pytest.raises(CcError, match="interrupted"):
+        mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "recover")
+    monkeypatch.setattr(mailbox, "_audit", original)
+    mailbox.retry(ctx, time.time())
+    records = mailbox._read(ctx, ids[0])
+    assert records[-1]["status"] == "delivered"
+    events = [
+        json.loads(line)
+        for line in (ctx.paths.state_dir / "crew" / "events.jsonl").read_text().splitlines()
+    ]
+    assert sum(event.get("record_kind") == "message" for event in events) == 1
+
+
+def test_interrupted_gate_recovers_stored_intent(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = identity.Caller(None, "cli", "env")
+
+    def interrupt(*args: object, **kwargs: object) -> None:
+        msg = "process stopped"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(core, "send_message", interrupt)
+    with pytest.raises(RuntimeError, match="process stopped"):
+        mailbox.send(ctx, who, ids[0], "recover gate", "queue")
+    assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "stored"
+    live[0] = replace(live[0], kind="transcript", pid=None)
+    mailbox.retry(ctx, time.time())
+    assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "pending"
+    live[0] = replace(live[0], kind="interactive", pid=1, status="idle")
+    delivered: list[str] = []
+    monkeypatch.setattr(
+        core, "send_message", lambda ctx, uuid, request: delivered.append(request.text)
+    )
+    mailbox.retry(ctx, time.time())
+    assert len(delivered) == 1
+    assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "delivered"
+
+
+def test_interrupted_throttle_does_not_deliver(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = identity.Caller(None, "cli", "env")
+    mailbox.send(ctx, who, ids[0], "duplicate")
+    original = mailbox._status
+
+    def interrupt(*args: object, **kwargs: object) -> None:
+        msg = "interrupted"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(mailbox, "_status", interrupt)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        mailbox.send(ctx, who, ids[0], "duplicate")
+    monkeypatch.setattr(mailbox, "_status", original)
+    sent: list[str] = []
+    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: sent.append(request.text))
+    mailbox.retry(ctx, time.time())
+    assert not sent
+    assert mailbox._messages(ctx, ids[0])[-1]["delivery_status"] == "failed"
+
+
+def test_cli_session_identity_and_scope(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    sessions.update(ctx.paths, ids[2], lambda _: replace(record(), name="outsider", crew=None))
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", ids[1])
+    monkeypatch.setattr(identity.os, "getppid", lambda: -1)
+    runner = CliRunner()
+    assert runner.invoke(cli.app, ["crew", "send", ids[2], "no"]).exit_code != 0
+    assert (
+        runner.invoke(cli.app, ["crew", "send", "parent", "no", "--on-stopped", "resume"]).exit_code
+        != 0
+    )
+    assert runner.invoke(cli.app, ["crew", "inbox", ids[0]]).exit_code != 0
+    assert runner.invoke(cli.app, ["crew", "send", "parent", "yes"]).exit_code == 0
+    assert mailbox._messages(ctx, ids[0])[0]["from"] == ids[1]
+
+
+@pytest.mark.parametrize("env", ["", "00000000-0000-4000-8000-000000000999"])
+def test_cli_refuses_identity_listing_failure(
+    ctx: core.Context, monkeypatch: pytest.MonkeyPatch, env: str
+) -> None:
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    if env:
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", env)
+    else:
+        monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+
+    def fail(*args: object, **kwargs: object) -> list[core.Session]:
+        msg = "account unreadable"
+        raise SourceUnreadableError(msg)
+
+    monkeypatch.setattr(core, "read_sessions", fail)
+    runner = CliRunner()
+    for args in (["crew", "send", "target", "body"], ["crew", "inbox", "target"]):
+        result = runner.invoke(cli.app, args)
+        assert result.exit_code != 0
+        assert "cannot establish caller identity" in result.output
+
+
+def test_notice_escaped_boundaries() -> None:
+    message: dict[str, object] = {
+        "id": "12345678-rest",
+        "from_name": "x" * 2000,
+        "body": "\t" * 200,
+    }
+    notice = mailbox._notice(message)
+    assert len(notice) <= 700
+    assert len(notice.split("] ", 1)[1].split(" …", 1)[0]) <= 200
+    for separator in ("\u0085", "\u2028", "\u2029"):
+        message["from_name"] = "sender" + separator
+        message["body"] = "first" + separator + "second"
+        notice = mailbox._notice(message)
+        assert separator not in notice
+        assert "first …" in notice
+
+
+def test_short_id_and_name_alias(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    row = live[0]
+    assert row.id
+    owner = identity.Caller(None, "cli", "env")
+    assert mailbox.send(ctx, owner, row.id, "short")["to"] == ids[0]
+    assert mailbox.send(ctx, owner, "node0", "alias")["to"] == ids[0]
+    live.append(replace(row, id="eeeeeeee", pid=None))
+    assert mailbox.send(ctx, owner, "eeeeeeee", "old job")["to"] == ids[0]
+    result = CliRunner().invoke(cli.app, ["crew", "inbox", row.id])
+    assert result.exit_code == 0
+    assert len(json.loads(result.stdout)["messages"]) == 3
+    assert CliRunner().invoke(cli.app, ["crew", "inbox", "eeeeeeee"]).exit_code == 0
 
 
 def test_delivery_passes_through_real_send_gate(ctx: core.Context, fake_claude: FakeClaude) -> None:
@@ -358,3 +531,155 @@ def test_delivery_passes_through_real_send_gate(ctx: core.Context, fake_claude: 
     assert result["status"] == "pending"
     assert "permission prompt" in str(result["detail"])
     assert fake_claude.typed() == b""
+
+
+def test_send_and_retry_serialize_delivery(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    entered = threading.Event()
+    release = threading.Event()
+    retry_waiting = threading.Event()
+    attempts: list[str] = []
+    delivery_lock = keepalive.crew_delivery_lock
+
+    @contextmanager
+    def observed_lock(paths: config.Paths, uuid: str, *, wait: float = 130) -> Generator[None]:
+        if threading.current_thread().name == "mail-retry":
+            retry_waiting.set()
+        with delivery_lock(paths, uuid, wait=wait):
+            yield
+
+    monkeypatch.setattr(keepalive, "crew_delivery_lock", observed_lock)
+
+    def deliver(ctx: core.Context, uuid: str, request: core.SendRequest) -> None:
+        attempts.append(request.text)
+        entered.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(core, "send_message", deliver)
+    sender = threading.Thread(
+        target=mailbox.send, args=(ctx, identity.Caller(None, "cli", "env"), ids[0], "once")
+    )
+    sender.start()
+    assert entered.wait(5)
+
+    def retry_once() -> None:
+        with suppress(CcError):  # The sender may still hold the delivery lock.
+            mailbox.retry(ctx, time.time())
+
+    retry = threading.Thread(target=retry_once, name="mail-retry")
+    retry.start()
+    assert retry_waiting.wait(5)
+    release.set()
+    sender.join(10)
+    retry.join(10)
+    assert not sender.is_alive()
+    assert not retry.is_alive()
+    assert len(attempts) == 1
+    assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "delivered"
+
+
+def test_retry_defers_stored_for_waiting_and_budget(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = identity.Caller(None, "cli", "env")
+
+    def interrupt(*args: object, **kwargs: object) -> None:
+        msg = "interrupted"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(core, "send_message", interrupt)
+    for i in range(7):
+        with pytest.raises(RuntimeError, match="interrupted"):
+            mailbox.send(ctx, who, ids[0], str(i))
+    live[0] = replace(live[0], kind="interactive", status="waiting")
+    mailbox.retry(ctx, time.time())
+    assert all(m["delivery_status"] == "stored" for m in mailbox._messages(ctx, ids[0]))
+    live[0] = replace(live[0], kind="interactive", status="idle")
+    sent: list[str] = []
+    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: sent.append(request.text))
+    mailbox.retry(ctx, time.time())
+    assert len(sent) == 5
+    assert [m["delivery_status"] for m in mailbox._messages(ctx, ids[0])] == [
+        *(["delivered"] * 5),
+        "stored",
+        "stored",
+    ]
+    mailbox.retry(ctx, time.time())
+    assert len(sent) == 7
+
+
+def test_cli_inbox_defaults_to_session_and_never_marks_read(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[1], "hello")
+    monkeypatch.setattr(identity, "caller", lambda ctx: identity.Caller(ids[1], "session", "env"))
+    runner = CliRunner()
+    for args in (["crew", "inbox"], ["crew", "inbox", ids[1]]):
+        result = runner.invoke(cli.app, args)
+        assert result.exit_code == 0
+        assert len(json.loads(result.stdout)["messages"]) == 1
+    assert mailbox.inbox(ctx, ids[1])["messages"]
+    monkeypatch.setattr(identity, "caller", lambda ctx: identity.Caller(None, "cli", "env"))
+    assert "specify a session" in runner.invoke(cli.app, ["crew", "inbox"]).output
+
+
+@pytest.mark.parametrize("failure", ["mkdir", "open"])
+def test_delivery_lock_errors_are_actionable(
+    ctx: core.Context, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    delivery = ctx.paths.state_dir / "crew" / "delivery"
+    original_mkdir = Path.mkdir
+    original_open = Path.open
+
+    def mkdir(path: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False) -> None:
+        if failure == "mkdir" and path == delivery:
+            msg = "denied"
+            raise PermissionError(msg)
+        original_mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    def open_lock(path: Path, mode: str = "r"):
+
+        if failure == "open" and path.parent == delivery:
+            msg = "denied"
+            raise PermissionError(msg)
+        return original_open(path, mode)
+
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+    monkeypatch.setattr(Path, "open", open_lock)
+    with (
+        pytest.raises(CcError, match="repair permissions and retry"),
+        keepalive.crew_delivery_lock(ctx.paths, "recipient"),
+    ):
+        pass
+
+
+def test_retry_skips_locked_recipient_and_secures_paths(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    owner = identity.Caller(None, "cli", "env")
+    for i in (0, 1):
+        live[i] = replace(live[i], kind="transcript", pid=None)
+        mailbox.send(ctx, owner, ids[i], f"queued {i}", "queue")
+        live[i] = replace(live[i], kind="interactive", pid=1, status="idle")
+    crew = ctx.paths.state_dir / "crew"
+    delivery = crew / "delivery"
+    lock = delivery / f"{ids[0]}.lock"
+    for path in (crew, delivery, lock):
+        path.chmod(0o777)
+    with (
+        keepalive.crew_delivery_lock(ctx.paths, ids[0]),
+        pytest.raises(CcError, match="locked by another cc process"),
+    ):
+        mailbox.retry(ctx, time.time())
+    assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "pending"
+    assert mailbox._messages(ctx, ids[1])[0]["delivery_status"] == "delivered"
+    assert crew.stat().st_mode & 0o777 == 0o700
+    assert delivery.stat().st_mode & 0o777 == 0o700
+    assert lock.stat().st_mode & 0o777 == 0o600
+    assert (delivery / f"{ids[1]}.lock").stat().st_mode & 0o777 == 0o600

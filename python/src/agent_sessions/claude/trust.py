@@ -111,12 +111,15 @@ def _accepted(entry: object) -> bool:
 def is_trusted(key: Path, paths: Paths, *, in_repo: bool = True) -> bool:
     """Would Claude open `key` without the trust prompt?
 
-    An explicit entry decides (an explicit false overrides a trusted parent). Outside a repo, trust
-    also inherits from the nearest ancestor with an entry; a git repo needs its own.
+    A git repo needs its own entry. Outside a repo, a folder's own `true` or the nearest
+    ancestor's entry decides: claude records `false` for a folder it opened through a trusted
+    parent, and opens it again without asking (seen on 2.1.311, issue #13), so that `false` does
+    not override the parent.
     """
     projects = _projects(paths)
-    if str(key) in projects:
-        return _accepted(projects[str(key)])
+    own = projects.get(str(key))
+    if own is not None and (_accepted(own) or in_repo):
+        return _accepted(own)
     if in_repo:
         return False
     for parent in key.parents:

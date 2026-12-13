@@ -359,6 +359,8 @@ def test_entry_warns_on_stderr_and_still_runs(
     write_config(home)
     (ccs.parent / "cc2").write_text("not mine\n", encoding="utf-8")
     seen: list[list[str]] = []
+    tree = cli._command_tree()  # the zsh init is written from the real tree, `app` stubbed below
+    monkeypatch.setattr(cli, "_command_tree", lambda: tree)
     monkeypatch.setattr(cli, "app", seen.append)
     monkeypatch.setattr(sys, "argv", [str(ccs), "list"])
     cli.entry()

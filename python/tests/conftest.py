@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 from hypothesis import settings
 
-from agent_sessions import core
+from agent_sessions import config, core
 from agent_sessions.claude import trust
 
 # Profiles: `standard` by default. Pick another on the command line: `make test
@@ -46,6 +46,16 @@ def pytest_configure(config: pytest.Config) -> None:
     """
 
 
+@pytest.fixture(autouse=True)
+def bg_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The package default is tmux (issue #13); a test starts on bg unless it asks for tmux."""
+    init = config.NewDefaults.__init__
+    names = init.__code__.co_varnames[1 : init.__code__.co_argcount]
+    defaults = list(init.__defaults__ or ())
+    defaults[names.index("backend") - (len(names) - len(defaults))] = "bg"
+    monkeypatch.setattr(init, "__defaults__", tuple(defaults))
+
+
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
@@ -57,6 +67,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = tmp_path / "home"
     path.mkdir()
     monkeypatch.setenv("HOME", str(path))
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)  # the zsh init file goes under HOME too
     monkeypatch.setattr(trust, "GRANT_SETTLE", 0.0)
     return path
 

@@ -83,9 +83,9 @@ class NewDefaults:
     code_dir: str = "~"
     rc_wait: float = 30.0
     worktree: str = "auto"  # "auto": a git worktree per session in a repo (issue #30); or "never"
-    # Where `new` starts a session (issue #13): "bg" (Claude Code's background daemon) or "tmux"
-    # (the agents tmux server). MCP's `new_session` and keepalive always use bg.
-    backend: str = "bg"
+    # Where `new` starts a session (issue #13): "tmux" (cc's agents tmux server; bg when tmux is
+    # not on PATH) or "bg" (Claude Code's background daemon). MCP and keepalive always use bg.
+    backend: str = "tmux"
 
 
 @dataclass(frozen=True)
@@ -150,9 +150,12 @@ class SuperviseConfig:
 
 @dataclass(frozen=True)
 class CrewConfig:
-    """`[crew]` mailbox limits."""
+    """Limits for crew mail and delegated worker sessions."""
 
     max_sends_per_minute: int = 30
+    max_depth: int = 5
+    max_children: int = 50
+    base_ref: str = "upstream-default"
 
 
 @dataclass(frozen=True)
@@ -605,6 +608,9 @@ def parse_config(text: str, path: Path | None = None) -> Config:
     except ValueError as error:
         msg = f"config: picker.options must be shell-quoted fzf options: {error}"
         raise ConfigError(msg) from error
+    if crew.max_depth < 1 or crew.max_children < 1:
+        msg = "config: crew limits must be positive"
+        raise ConfigError(msg)
     return Config(
         new=new,
         list=_fill(ListDefaults, _table(data.get("list", {}), "list"), "list"),

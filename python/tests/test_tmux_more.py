@@ -188,7 +188,16 @@ def test_a_claude_that_registers_late_stays_managed(
     def late(*args: object, **kwargs: object) -> list[core.Session]:
         return [] if hidden[0] else real(*args, **kwargs)  # pyrefly: ignore[bad-argument-type] a pass-through
 
+    real_records = core._account_records
+
+    def late_records(
+        ctx: core.Context, uuid: str, account: core.Account | None
+    ) -> tuple[list[core.Session], list[str]] | str:
+        return ([], []) if hidden[0] else real_records(ctx, uuid, account)
+
     monkeypatch.setattr(core, "read_account_sessions", late)
+    # observe's own read too: a fast runner registers within the wait, which is then a success
+    monkeypatch.setattr(core, "_account_records", late_records)
     quick = core.Pacing(rc_wait=0.1, find_wait=0.5, poll=0.05)
     request = core.NewRequest(dir=str(agents), name="t1", detach=True, backend="tmux")
     with pytest.raises(CcError, match=f"recorded as {UUID}"):
