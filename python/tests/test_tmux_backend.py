@@ -41,6 +41,7 @@ def agents(
 ) -> Iterator[Path]:
     """The agents server's socket directory (0700), a fixed uuid, a claude that connects RC."""
     monkeypatch.setenv("CCS_FAKE_PS_REAL", "1")
+    monkeypatch.setattr(tmux, "TIMEOUT", 20.0)  # the fake tmux is a python script: slow under load
     fake_claude.tools.tmux_dir.mkdir(parents=True, exist_ok=True)
     fake_claude.tools.tmux_dir.chmod(0o700)
     monkeypatch.setattr(core, "mint_uuid", lambda: UUID)

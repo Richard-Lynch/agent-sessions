@@ -11,6 +11,7 @@ Every command has a timeout: a server that does not answer is unreadable ("canno
 `agent_sessions.core.observe` does, from claude's listing, `ps` and these panes together.
 """
 
+import contextlib
 import os
 import secrets
 import stat
@@ -125,7 +126,7 @@ class Server:
     @classmethod
     def named(cls, name: str, directory: Path | None = None, exe: str = "tmux") -> "Server":
         """The server `tmux -L <name>` talks to: `<name>` in tmux's socket directory."""
-        return cls((directory or legacy_tmux.socket_dir()) / name, exe)
+        return cls((directory or legacy_tmux.socket_dir()) / name, exe, TIMEOUT)
 
     @property
     def name(self) -> str:
@@ -223,6 +224,8 @@ class Server:
     ) -> str:
         """Run `argv` in a new pane of session `name` (made when missing); its pane id.
 
+        Raises only when no pane was made.
+
         argv is executed directly, without `sh -c`. The pane keeps a failed program's last screen
         (`remain-on-exit failed`), carries `@agents_uuid` and, with accounts, its session carries
         `@agents_account` (hints for people; cc never reads them to decide anything).
@@ -239,9 +242,12 @@ class Server:
             pane = self.run("new-window", "-t", window_of(name), *where).strip()
         else:
             pane = self.run("new-session", "-d", "-s", name, *where).strip()
-        if account:
-            self.run("set-option", "-t", window_of(name), ACCOUNT_OPTION, account)
-        self.run(*CTRL_Z_BINDING)
+        # Once the pane exists, nothing may fail the start: claude is running in it. The account
+        # hint and the Ctrl+Z binding are best effort (the binding is set again at every start).
+        with contextlib.suppress(SourceUnreadableError):
+            if account:
+                self.run("set-option", "-t", window_of(name), ACCOUNT_OPTION, account)
+            self.run(*CTRL_Z_BINDING)
         return pane
 
     def kill_if_dead(self, pane: str) -> None:

@@ -1375,6 +1375,9 @@ def stop_held(ctx: Context, uuid: str, account: Account | None, pacing: Pacing =
     _record_of(ctx, uuid, who)  # unreadable or a conflict: refused
     seen.refuse_unsure(who)
     if seen.where is Where.STOPPED or seen.live is None:
+        if seen.pane is not None and seen.pane.dead:  # a crashed claude's kept pane: cleared
+            agents_server(ctx).kill_if_dead(seen.pane.id)
+            return f"{who} was not running; removed its dead pane {seen.pane.id}"
         return f"{who} was not running"
     live = seen.live
     if seen.where is Where.EXTERNAL:

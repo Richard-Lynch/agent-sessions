@@ -231,3 +231,30 @@ def test_a_pane_that_cannot_be_made_leaves_no_record(
         start(ctx, agents)
     assert UUID not in sessions.read(ctx.paths)
     del fake_claude
+
+
+def test_stop_clears_a_crashed_pane_and_a_late_hint_never_fails_the_start(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = core.tmux.Server.run
+
+    def no_binding(self: core.tmux.Server, *args: str, stdin: str | None = None) -> str:
+        if args[:1] == ("bind-key",):
+            msg = "tmux bind-key on agents exited 1: refused"
+            raise SourceUnreadableError(msg)
+        return real(self, *args, stdin=stdin)
+
+    monkeypatch.setattr(core.tmux.Server, "run", no_binding)
+    start(ctx, agents)  # the binding failed after the pane existed: the start still counts
+    assert sessions.read(ctx.paths)[UUID].backend == "tmux"
+    path = fake_claude.tools.root / "tmuxstate.json"
+    data = json.loads(path.read_text())
+    for pane in data["panes"]:
+        core.os.kill(pane["pid"], 9)
+        pane.update(dead=True, status=1)
+    path.write_text(json.dumps(data))
+    for listed in (fake_claude.root / "interactive").glob("*.json"):
+        listed.unlink()
+    evidence = core.stop_held(ctx, UUID, None, PACE)
+    assert evidence.endswith("was not running; removed its dead pane %1")
+    assert json.loads(path.read_text())["panes"] == []
