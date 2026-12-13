@@ -625,6 +625,8 @@ and `plugins`. The optional `share` list selects from these seven names. A sessi
 account it started on for its whole life; switching accounts means starting a NEW session there.
 Each session appears in the phone app of its own account.
 
+With `[accounts]`, every claude cc starts has `CCS_ACCOUNT=<account name>` in its environment (the home account too); an inherited value is replaced, and none is set without `[accounts]`.
+
 Without an `[accounts]` table cc behaves exactly as in 0.1.1: nothing changes and nothing extra
 is read. To configure accounts in `~/.config/cc/config.toml`:
 

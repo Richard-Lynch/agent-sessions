@@ -679,6 +679,27 @@ def test_cli_claude_passthrough_picks_the_account(
     del multi
 
 
+def test_cli_claude_passthrough_names_the_account_and_drops_a_stale_one(
+    multi: core.Context,
+    execve: list[tuple[list[str], dict[str, str]]],
+    work: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("CCS_ACCOUNT", "stale")
+    for chosen in ("sub1", "sub2"):
+        result = runner.invoke(cli.app, ["claude", "--account", chosen, "--version"])
+        assert result.exit_code == 0, result.output
+        assert execve[-1][1]["CCS_ACCOUNT"] == chosen
+    del multi
+
+
+def test_the_tmux_launch_environment_carries_the_account(multi: core.Context) -> None:
+    sub2 = core.accounts.get(multi.config, "sub2")
+    path = core._launch_env_file(multi, "u1", sub2)
+    assert core.read_launch_env(path)["CCS_ACCOUNT"] == "sub2"
+
+
 def test_cli_account_commands(
     multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:

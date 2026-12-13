@@ -1070,7 +1070,7 @@ def claude_passthrough(ctx: typer.Context) -> None:
         context = core.Context.load()
         if not context.multi:
             argv = context.claude.passthrough_argv(tuple(ctx.args))
-            _exec(argv)
+            _exec_in(argv, context.exec_env(None))
             return
         argv, env = core.passthrough_command(context, list(ctx.args), Path.cwd())
     _execve(argv, env)
