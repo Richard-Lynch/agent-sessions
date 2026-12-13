@@ -207,6 +207,19 @@ def stop_session(session: str) -> dict[str, object]:
 
 @server.tool
 @_guarded
+def move_session(session: str, to: str) -> dict[str, object]:
+    """Run a session cc started on the other backend: `to` is "tmux" or "bg".
+
+    The same conversation, name, folder, options and account; it is stopped where it runs and
+    resumed on the other, and Remote Control comes back. Refused for a keepalive session (it
+    always runs on bg), mid-turn, or with a terminal attached.
+    """
+    ctx = core.Context.load()
+    return _started(core.move_session(ctx, session, to))
+
+
+@server.tool
+@_guarded
 def peek(session: str, lines: int = 40) -> dict[str, object]:
     """A session's screen without attaching: the last `lines` rows and what the parser saw."""
     return core.peek(core.Context.load(), session, lines=lines).as_dict()
