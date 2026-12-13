@@ -580,21 +580,21 @@ def test_picker_attaches_on_enter(
     assert "waiting-one" in first
     assert first.split("\t")[1] == "0c0c0c0c"
     argv = (fake_claude.tools.root / "fzf_argv.txt").read_text().splitlines()
-    assert "--expect=ctrl-x" in argv
-    assert any(a.startswith("--preview=") and a.endswith(" _preview -- {2} {3} {4}") for a in argv)
+    # fork, adopt and new end the picker; stop runs inside it, then the list reloads.
+    assert "--expect=ctrl-alt-f,ctrl-alt-a,alt-n" in argv
+    assert any(
+        a.startswith("--bind=ctrl-x:execute(") and " _key stop -- {2})+reload(" in a for a in argv
+    )
+    preview = next(a for a in argv if a.startswith("--preview="))
+    assert " _preview --state " in preview
+    assert preview.endswith(" -- {2} {3} {4}")
 
 
-def test_picker_stops_on_ctrl_x_and_cancel_does_nothing(
+def test_picker_cancel_does_nothing(
     fake_claude: FakeClaude, execs: list[list[str]], tty: None
 ) -> None:
     del tty
     fake_claude.agents(fixture_json("agents_live.json"))
-    fake_claude.tools.fzf_picks("ctrl-x", "demo  idle\t0a0a0a0a\tdemo")
-    result = runner.invoke(app, ["ls"])
-    assert result.exit_code == 0, result.output
-    assert result.output == f"stopped demo ({ID})\n"
-    assert fake_claude.argvs()[-1] == ["stop", ID]
-    (fake_claude.tools.root / "fzf_out.txt").unlink(missing_ok=True)
     cancelled = runner.invoke(app, ["list"])
     assert cancelled.exit_code == 0
     assert cancelled.output == ""
@@ -636,13 +636,13 @@ def test_picker_is_skipped_without_fzf_or_a_terminal(fake_claude: FakeClaude, tt
 def test_picker_reports_unreadable_sources_first(
     fake_claude: FakeClaude, tty: None, execs: list[list[str]]
 ) -> None:
-    del tty, execs
+    del tty
     fake_claude.agents(fixture_json("agents_live.json"))
     fake_claude.tools.tmux_server("hung")
-    fake_claude.tools.fzf_picks("ctrl-x", "demo  idle\t0a0a0a0a\tdemo")
+    fake_claude.tools.fzf_picks("", "demo  idle\t0a0a0a0a\tdemo")
     result = runner.invoke(app, ["list"])
-    assert "(tmux:hung) cannot read" in result.output
-    assert f"stopped demo ({ID})" in result.output
+    assert result.output.startswith("(tmux:hung) cannot read")
+    assert execs[0][-2:] == ["attach", ID]  # then the pick, as usual
 
 
 # --- peek, send, rename (PR 3) --------------------------------------------------------------------

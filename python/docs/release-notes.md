@@ -3,6 +3,14 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.6.0 (2026-12-13)
+
+**A key for everything in the picker.** Restart, heal, send, rename, peek, fork, adopt, start a
+new session in the same folder, copy the phone link, open the folder, keepalive on/off, show
+stopped sessions or one account's: each has a key in `ccs list` and the agents view, so you rarely
+need to leave it. Press **?** to see them all. Stop and restart ask first, and ctrl-x now keeps
+you in the picker. Change any key in `[picker] keys`.
+
 ## 0.5.0 (2026-12-13)
 
 **`ccs new <TAB>` offers your repos.** From any folder, `ccs new my<TAB>` completes the folders

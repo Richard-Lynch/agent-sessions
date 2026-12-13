@@ -19,7 +19,7 @@ uv tool install code-is-magic-agent-sessions   # installs the `ccs` command
 
 ```bash
 ccs ~/code/my-repo          # new background session there, attached; Ctrl+Z detaches, it keeps running
-ccs list                    # every session: a picker on a terminal (enter attaches, ctrl-x stops)
+ccs list                    # every session: a picker on a terminal (enter attaches, ? lists its keys)
 ccs attach my-repo-0930     # back into a session by name or id
 ccs peek my-repo-0930       # its screen, without attaching
 ccs send my-repo-0930 "run the tests"   # type a message into it, confirmed
