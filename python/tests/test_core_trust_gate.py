@@ -9,11 +9,13 @@ granted first, then adopted or resumed.
 import json
 import signal
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from agent_sessions import core
+from agent_sessions.config import TrustConfig, parse_config
 from agent_sessions.errors import UntrustedError
 from tests.conftest import FIXTURES, FakeClaude
 from tests.test_core_new import CONNECTED, FAST, ID, SID
@@ -173,3 +175,20 @@ def test_resume_with_trust_approves_and_resumes(
     core.resume_session(ctx, "t1", detach=True, trust=True, pacing=FAST)
     assert str(work.resolve()) in ctx.paths.trusted_dirs.read_text()
     assert granted(ctx, work)
+
+
+def test_resume_with_trust_auto_grants_an_unlisted_folder(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    arm_resume(fake_claude, work)
+    auto = replace(ctx, config=replace(ctx.config, trust=TrustConfig(auto=True)))
+    result = core.resume_session(auto, "t1", detach=True, pacing=FAST)
+    assert result.notes[0] == f"trusted {work.resolve()} for Claude Code (auto)"
+    assert granted(ctx, work)
+    assert not ctx.paths.trusted_dirs.exists()
+    assert bg_calls(fake_claude) == [["--bg", "--resume", SID]]
+
+
+def test_trust_config_parses_and_defaults_off() -> None:
+    assert parse_config("").trust == TrustConfig(auto=False)
+    assert parse_config("[trust]\nauto = true\n").trust == TrustConfig(auto=True)

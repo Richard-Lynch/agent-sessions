@@ -80,6 +80,15 @@ class AttachConfig:
 
 
 @dataclass(frozen=True)
+class TrustConfig:
+    """`[trust]`: whether cc may trust any folder for Claude Code without a trusted-dirs entry."""
+
+    auto: bool = (
+        False  # true: every folder counts as approved (its hooks and settings load unasked)
+    )
+
+
+@dataclass(frozen=True)
 class LogsConfig:
     """`[logs]`: where each session's debug file goes, and for how long."""
 
@@ -159,6 +168,7 @@ class Config:
     accounts: Accounts | None = None  # None: single-account mode, exactly as before accounts
     picker: PickerConfig = field(default_factory=PickerConfig)  # new fields last: positional order
     attach: AttachConfig = field(default_factory=AttachConfig)
+    trust: TrustConfig = field(default_factory=TrustConfig)
 
 
 def config_path(home: Path) -> Path:
@@ -192,6 +202,7 @@ def _fill[
         ListDefaults,
         PickerConfig,
         AttachConfig,
+        TrustConfig,
         LogsConfig,
         SuperviseConfig,
         Keepalive,
@@ -432,6 +443,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         "list",
         "picker",
         "attach",
+        "trust",
         "logs",
         "supervise",
         "keepalive",
@@ -460,6 +472,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         list=_fill(ListDefaults, _table(data.get("list", {}), "list"), "list"),
         picker=picker,
         attach=_fill(AttachConfig, _table(data.get("attach", {}), "attach"), "attach"),
+        trust=_fill(TrustConfig, _table(data.get("trust", {}), "trust"), "trust"),
         logs=_fill(LogsConfig, _table(data.get("logs", {}), "logs"), "logs"),
         supervise=_fill(
             SuperviseConfig, _table(data.get("supervise", {}), "supervise"), "supervise"

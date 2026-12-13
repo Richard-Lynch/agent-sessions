@@ -61,9 +61,17 @@ that.
 
 **Workspace trust.** A background session cannot show Claude's "do you trust this folder" prompt,
 so it refuses an untrusted folder. cc keeps one approvals file, `~/.config/cc/trusted-dirs` (one
-absolute path or glob per line, `~` expanded, `#` comments, for example `~/code/*`). For an approved
-folder cc sets Claude's documented `hasTrustDialogAccepted` in `~/.claude.json` before it starts
-anything. `new --trust` (the default) appends the folder to trusted-dirs.
+absolute path or glob per line, `~` expanded, `#` comments, for example `~/code/*`). `*` matches
+within one folder name; a whole `**` segment matches any depth, so `~/code/**` approves `~/code`
+and every folder and worktree below it, and `/**` approves every folder. For an approved folder cc
+sets Claude's documented `hasTrustDialogAccepted` in `~/.claude.json` before it starts anything.
+`new --trust` (the default) appends the folder to trusted-dirs.
+
+`[trust] auto = true` approves every folder without an entry, for `new`, `resume`, `adopt`,
+keepalive restarts and the MCP tools alike; each grant is noted as `(auto)`. It is off by default
+for a reason: trusting a folder lets Claude load that repo's hooks, MCP servers, settings and
+`CLAUDE.md` without asking, so with auto on, `ccs new owner/repo` on a hostile repo runs its hooks
+straight away.
 
 ## Find sessions
 
@@ -219,6 +227,10 @@ options = ""                  # more fzf options, shell-quoted; they come last, 
 [attach]
 view = true                   # Ctrl+Z from a session ccs attached lands on the agents view
                               # (needs fzf); false: back to the shell, as before 0.4
+
+[trust]
+auto = false                  # true: trust every folder without a trusted-dirs entry (see
+                              # "Workspace trust": a cloned repo's hooks then run unasked)
 
 [logs]
 dir = "~/.local/state/cc/logs"   # per-session debug files and the supervisor's log

@@ -3,6 +3,16 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.6.0 (2026-12-13)
+
+**Trust every folder, if you want to.** Set `[trust] auto = true` in `config.toml` and ccs no
+longer refuses folders you have not approved: new, resumed and adopted sessions, keepalive
+restarts and sessions started from your phone all just start. It is off by default, because a
+trusted repo's hooks and settings run without asking.
+
+**Trust a whole tree.** A `**` line in `~/.config/cc/trusted-dirs`, such as `~/code/**`, approves
+every folder and worktree below it.
+
 ## 0.5.0 (2026-12-13)
 
 **`ccs new <TAB>` offers your repos.** From any folder, `ccs new my<TAB>` completes the folders

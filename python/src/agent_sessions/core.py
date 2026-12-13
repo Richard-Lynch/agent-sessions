@@ -894,7 +894,12 @@ def new_session(ctx: Context, request: NewRequest, pacing: Pacing = Pacing()) ->
     )
     chosen = choose_account(ctx, request, work_dir)
     notes.extend(chosen.notes)
-    trust_note = ensure_trusted(work_dir, ctx.paths_for(chosen.account), approve_now=request.trust)
+    trust_note = ensure_trusted(
+        work_dir,
+        ctx.paths_for(chosen.account),
+        approve_now=request.trust,
+        auto=ctx.config.trust.auto,
+    )
     if trust_note:
         notes.append(trust_note)
     name = unique_name(request.name or default_name(work_dir), _live_names(ctx))
@@ -1156,7 +1161,9 @@ def _resume_locked(  # ruff: ignore[too-many-arguments] resume_session's keyword
         msg = f"cannot resume {target.name or target.ref}: its directory {work_dir} is gone"
         raise CcError(msg)
     notes: list[str] = []
-    trust_note = ensure_trusted(work_dir, ctx.paths_for(owner), approve_now=trust)
+    trust_note = ensure_trusted(
+        work_dir, ctx.paths_for(owner), approve_now=trust, auto=ctx.config.trust.auto
+    )
     if trust_note:
         notes.append(trust_note)
     if fork is None and target.background:
@@ -1317,7 +1324,9 @@ def adopt_session(  # ruff: ignore[too-many-arguments] one keyword per CLI flag
     if owner is not None:
         # Before anything is stopped: a session that could not come back must keep running.
         accounts.check_launch(_gate(ctx, owner), owner, work_dir)
-    trust_note = ensure_trusted(work_dir, ctx.paths_for(owner), approve_now=trust)
+    trust_note = ensure_trusted(
+        work_dir, ctx.paths_for(owner), approve_now=trust, auto=ctx.config.trust.auto
+    )
     live_now = read_account_sessions(ctx, owner, include_all=False)
     # Names are unique across accounts: every account that answers is consulted.
     everyone = read_sessions_tolerant(ctx, include_all=False)[0] if ctx.multi else live_now
