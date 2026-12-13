@@ -2,9 +2,10 @@
 # agent-sessions
 
 Run, list, attach to and supervise Claude Code sessions. `ccs` is one command line and an MCP
-server over the same functions, built on Claude Code's own background sessions (`claude --bg`):
-every session it starts has Remote Control on, so it shows up in the Claude app on your phone, and
-you attach to it, detach with Ctrl+Z and leave it running. It adds names, defaults, a picker,
+server over the same functions. Each session runs in ccs's own tmux server (the default) or as
+one of Claude Code's own background sessions (`claude --bg`), and moves between the two keeping its
+conversation; every session it starts has Remote Control on, so it shows up in the Claude app on
+your phone, and you attach to it, detach (Ctrl+Z) and leave it running. It adds names, defaults, a picker,
 safe message delivery, supervision of always-on "keepalive" sessions, and an MCP surface so one
 Claude session can start and manage others.
 

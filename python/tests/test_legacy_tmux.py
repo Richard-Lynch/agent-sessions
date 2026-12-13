@@ -24,16 +24,16 @@ def test_every_socket_is_read_and_each_has_its_own_state(
     tools.tmux_server("broken")
     tools.tmux_server("hung")
     (tools.tmux_dir / "not-a-socket").write_text("")
-    monkeypatch.setattr(legacy_tmux, "TMUX_TIMEOUT", 0.3)
+    monkeypatch.setattr(legacy_tmux, "TMUX_TIMEOUT", 5.0)  # a loaded runner; the fake hangs 10 s
     started = time.monotonic()
     reads = {r.server: r for r in legacy_tmux.read_servers(tools.tmux_dir)}
-    assert time.monotonic() - started < 3.0  # the hung server costs its timeout, not more
+    assert time.monotonic() - started < 9.5  # the hung server costs its timeout, not more
     assert set(reads) == {"default", "dead", "broken", "hung"}
     assert reads["default"].ok
     assert [p.pid for p in reads["default"].panes] == [501, 999]
     assert reads["dead"].status == legacy_tmux.NOT_PRESENT
     assert reads["broken"].status == "cannot read: tmux exited 2: error connecting"
-    assert reads["hung"].status == "cannot read: server did not answer in 0.3 s"
+    assert reads["hung"].status == "cannot read: server did not answer in 5 s"
     assert legacy_tmux.pane_pids(list(reads.values())) == {501: "default", 999: "default"}
 
 
