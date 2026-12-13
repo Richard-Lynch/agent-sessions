@@ -3,6 +3,11 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.32.0 (2026-12-13)
+
+**Crew stops and rooms.** An explicitly stopped idle child now shows as stopped. Room member
+listings show each live member's state and hide stopped or gone members until they return.
+
 ## 0.31.0 (2026-12-13)
 
 **Crew mail delivery.** Unconfirmed notices are checked against the recipient transcript and

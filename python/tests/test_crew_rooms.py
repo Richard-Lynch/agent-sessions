@@ -57,6 +57,24 @@ def test_rooms_fanout(ctx, fake_claude, monkeypatch):
     assert len(rooms.members(data)) == 2
 
 
+def test_visible_members_keep_membership_across_stop_and_resume(ctx, fake_claude, monkeypatch):
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    for uuid in ids:
+        rooms.join(ctx, identity.Caller(uuid, "session", "env"), "review")
+    data = rooms.read(ctx, "review")
+    assert data is not None
+    live[1] = replace(live[1], pid=None)
+    live.pop(2)
+    shown = rooms.visible_members(ctx, data, live)
+    assert [member["uuid"] for member in shown] == [ids[0]]
+    assert shown[0]["state"] == live[0].state.value
+    stored = rooms.read(ctx, "review")
+    assert stored is not None
+    assert len(rooms.members(stored)) == 3
+    live[1] = replace(live[1], pid=123, status="idle", raw_state=None)
+    assert [member["uuid"] for member in rooms.visible_members(ctx, data, live)] == ids[:2]
+
+
 def test_room_cap(ctx, fake_claude, monkeypatch):
     _, ids = setup_mail(ctx, fake_claude, monkeypatch)
     ctx = replace(

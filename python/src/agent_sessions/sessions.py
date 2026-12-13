@@ -2,9 +2,9 @@
 
 A record holds what cannot be re-derived (issue #13 §1): which backend `resume` starts the session
 on, the directory it runs in, its display name, its launch options and, with `[accounts]`, the
-account it belongs to for its whole life. It never says anything about a process: whether and
-where a session runs is read from claude's listing, `ps` and tmux each time (§2), so the file
-cannot go stale about one.
+account it belongs to for its whole life. Whether and where a session runs is read from Claude's
+listing, `ps` and tmux each time (§2). A verified stop records the particular job id so a
+pidless job can be distinguished from an unexpected exit; a new launch clears that evidence.
 
 The file replaced `started.json`, an append-only list with one entry per start. On the first read
 without a `sessions.json` the old file is folded into one record per uuid; it is then only read,
@@ -59,6 +59,7 @@ class Record:
     # transcript copied by hand does that): every lifecycle command refuses it.
     conflict: tuple[str, ...] = field(default=())
     crew: Crew | None = None
+    stopped_job: str = ""  # verified explicit stop of this particular background job
 
     def as_json(self) -> dict[str, object]:
         data: dict[str, object] = {
@@ -75,6 +76,8 @@ class Record:
             data["conflict"] = list(self.conflict)
         if self.crew is not None:
             data["crew"] = asdict(self.crew)
+        if self.stopped_job:
+            data["stopped_job"] = self.stopped_job
         return data
 
     def owner(self, home_account: str) -> str:
@@ -96,7 +99,7 @@ def _problem(raw: object) -> str:
     """Why `raw` is not a record, or ""."""
     if not isinstance(raw, dict):
         return "not an object"
-    for key in ("backend", "dir", "name", "since", "account", "chosen_by"):
+    for key in ("backend", "dir", "name", "since", "account", "chosen_by", "stopped_job"):
         if not isinstance(raw.get(key, ""), str):
             return f"{key} is not a string"
     if raw.get("backend") not in BACKENDS:
@@ -146,6 +149,7 @@ def _record(uuid: str, raw: object, path: Path) -> Record:
         chosen_by=str(raw.get("chosen_by", "")),
         conflict=_strings(raw.get("conflict", [])) or (),
         crew=crew,
+        stopped_job=str(raw.get("stopped_job", "")),
     )
 
 
@@ -269,7 +273,9 @@ def update(
     return new
 
 
-def commit(paths: Paths, uuid: str, seen: Record, *, keep_argv: bool = False) -> Record:
+def commit(
+    paths: Paths, uuid: str, seen: Record, *, keep_argv: bool = False, preserve_stop: bool = False
+) -> Record:
     """Write what a start learned: `seen`'s backend, dir, name and (unless `keep_argv`) argv.
 
     `account`, `chosen_by` and `since` are taken from `seen` on creation only: a session never
@@ -286,6 +292,7 @@ def commit(paths: Paths, uuid: str, seen: Record, *, keep_argv: bool = False) ->
             dir=seen.dir or current.dir,
             name=seen.name or current.name,
             argv=current.argv if keep_argv else seen.argv,
+            stopped_job=current.stopped_job if preserve_stop else "",
         )
 
     written = update(paths, uuid, change)

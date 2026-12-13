@@ -273,6 +273,52 @@ def test_mcp_results_and_wait(
     assert "join the room" in refused("crew_wait", kind="room", id="x")
 
 
+def test_mcp_wait_reports_verified_stopped_job(ctx, fake_claude, monkeypatch):
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    live[1] = replace(live[1], kind="background", pid=None, status=None, raw_state="blocked")
+    assert str(live[1].state) == "dead"
+    sessions.update(ctx.paths, ids[1], lambda r: replace(r, stopped_job=live[1].id) if r else None)
+    monkeypatch.setattr(core.Context, "load", lambda *args: ctx)
+    monkeypatch.setattr(identity, "caller", lambda *args: identity.Caller(ids[0], "session", "env"))
+    result = call("crew_wait", kind="session", id=ids[1], until="idle", timeout_s=1)
+    assert isinstance(result, dict)
+    rows = result["results"]
+    assert isinstance(rows, list)
+    assert rows[0]["state"] == "stopped"
+
+
+@pytest.mark.parametrize("kind", ["session", "team"])
+def test_wait_refreshes_stop_evidence_during_wait(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    live[1] = replace(live[1], kind="interactive", status="busy")
+    elapsed = [0.0]
+    monkeypatch.setattr(results, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+
+    async def sleep(seconds: float) -> None:
+        elapsed[0] += seconds
+        live[1] = replace(live[1], kind="background", pid=None, status=None, raw_state="blocked")
+        sessions.update(
+            ctx.paths, ids[1], lambda r: replace(r, stopped_job=live[1].id) if r else None
+        )
+
+    async def progress(current: float, total: float) -> None:
+        pass
+
+    monkeypatch.setattr(results.asyncio, "sleep", sleep)
+    who = identity.Caller(ids[0], "session", "env")
+    ref = ids[1] if kind == "session" else ""
+    response = asyncio.run(
+        results.wait(ctx, who, results.WaitRequest(kind, ref, "idle", "any", 5), progress)
+    )
+    assert response["outcome"] == "satisfied"
+    assert response["waited_s"] == 2
+    rows = response["results"]
+    assert isinstance(rows, list)
+    assert next(row for row in rows if row["session"] == ids[1])["state"] == "stopped"
+
+
 def test_mcp_wait_reports_progress(
     ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:

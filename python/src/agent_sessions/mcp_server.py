@@ -615,7 +615,7 @@ def crew_room_members(room: str) -> list[dict[str, str]]:
     if data is None:
         msg = "room does not exist; join it first"
         raise CcError(msg)
-    return rooms.members(data)
+    return rooms.visible_members(ctx, data, core.read_sessions(ctx, include_all=True))
 
 
 @server.tool

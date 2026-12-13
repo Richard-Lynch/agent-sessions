@@ -190,6 +190,27 @@ def test_resume_onto_the_other_backend_repoints_a_stopped_session(
     assert sessions.read(ctx.paths)[UUID].backend == "tmux"
 
 
+def test_failed_tmux_resume_preserves_stop_evidence(ctx, fake_claude, agents, monkeypatch):
+    live_bg(fake_claude, agents)
+    managed(ctx, agents)
+    core.stop_session(ctx, "t1", pacing=PACE)
+    (fake_claude.root / "stopped.json").unlink()
+    fake_claude.agents(
+        [record("t1", sessionId=UUID, cwd=str(agents), state="blocked", pid=None, status=None)],
+        include_all=True,
+    )
+
+    def fail(*args, **kwargs):
+        msg = "pane start failed"
+        raise CcError(msg)
+
+    monkeypatch.setattr(core.tmux.Server, "start", fail)
+    with pytest.raises(CcError, match="pane start failed"):
+        core.resume_session(ctx, "t1", detach=True, pacing=PACE, backend="tmux")
+    assert sessions.read(ctx.paths)[UUID].stopped_job == ID
+    assert core.crew_tree(ctx, UUID)[0]["state"] == "stopped"
+
+
 def test_mcp_cli_and_the_picker_key_move_it(
     ctx: core.Context,
     fake_claude: FakeClaude,
