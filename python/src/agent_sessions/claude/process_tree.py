@@ -9,6 +9,8 @@ talking to the process it read.
 
 import shutil
 import subprocess
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
@@ -82,13 +84,13 @@ def parse_ps(text: str) -> ProcessTable:
     return ProcessTable(processes)
 
 
-def _ps(*args: str) -> str:
+def _run_ps(*args: str) -> "subprocess.CompletedProcess[str]":
     exe = shutil.which("ps")
     if exe is None:
         msg = "cannot read: no `ps` on PATH"
         raise SourceUnreadableError(msg)
     try:
-        done = subprocess.run(
+        return subprocess.run(
             [exe, *args], capture_output=True, text=True, timeout=PS_TIMEOUT, check=False
         )
     except subprocess.TimeoutExpired as error:
@@ -97,6 +99,10 @@ def _ps(*args: str) -> str:
     except OSError as error:
         msg = f"cannot read: `{exe}` could not be run: {error}"
         raise SourceUnreadableError(msg) from error
+
+
+def _ps(*args: str) -> str:
+    done = _run_ps(*args)
     if done.returncode != 0:
         msg = f"cannot read: `ps {' '.join(args)}` exited {done.returncode}: {done.stderr.strip()}"
         raise SourceUnreadableError(msg)
@@ -115,6 +121,40 @@ def start_time(pid: int) -> str | None:
     except SourceUnreadableError:
         return None
     return text or None
+
+
+def started_at(pid: int) -> str | None:
+    """`pid`'s start time, None when no process has that pid. Fails closed, unlike `start_time`.
+
+    `ps -p` exits 1 and prints nothing for a pid with no process; anything else it cannot answer
+    raises SourceUnreadableError, so "cannot tell" is never read as "gone" (issue #13 §2).
+    """
+    done = _run_ps("-o", "lstart=", "-p", str(pid))
+    text = done.stdout.strip()
+    if done.returncode == 0 and text:
+        return text
+    if done.returncode == 1 and not text and not done.stderr.strip():
+        return None
+    msg = f"cannot read: `ps -p {pid}` exited {done.returncode}: {done.stderr.strip()}"
+    raise SourceUnreadableError(msg)
+
+
+def running(pid: int, started: str | None = None) -> bool:
+    """Whether `pid` runs (with `started`, as the process that started then). Fails closed."""
+    now = started_at(pid)
+    return now is not None and (started is None or now == started)
+
+
+def wait_gone(
+    pid: int, started: str | None, *, wait: float, sleep: Callable[[float], None] = time.sleep
+) -> bool:
+    """Poll until `pid` (started at `started`) no longer runs; False when `wait` ran out first."""
+    deadline = time.monotonic() + wait
+    while running(pid, started):
+        if time.monotonic() >= deadline:
+            return False
+        sleep(0.2)
+    return True
 
 
 def command_lines() -> dict[int, str]:

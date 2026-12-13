@@ -128,9 +128,8 @@ def test_new_on_an_account_runs_there_and_records_it(
     assert {"cwd": str(work.resolve()), "config_dir": str(home / SUB2_DIR)} in [
         {"cwd": c["cwd"], "config_dir": c["config_dir"]} for c in checks
     ]
-    started = json.loads(multi.paths.started_file.read_text())
-    assert started[0]["account"] == "sub2"
-    assert started[0]["chosen_by"] == "cli"
+    (recorded,) = core.sessions.read(multi.paths).values()
+    assert (recorded.account, recorded.chosen_by) == ("sub2", "cli")
     # Trust went to sub2's own global config file, never the home one.
     sub2_json = json.loads((home / SUB2_DIR / ".claude.json").read_text())
     assert sub2_json["projects"][str(work.resolve())]["hasTrustDialogAccepted"] is True
@@ -307,11 +306,11 @@ def test_resume_runs_on_the_sessions_account(
     (home / SUB2_DIR / ".claude.json").write_text(
         json.dumps({"projects": {str(tmp_path.resolve()): {"hasTrustDialogAccepted": True}}})
     )
-    agents_on(fake_claude, [stopped(tmp_path)], include_all=True)
+    agents_on(fake_claude, [record("t1", cwd=str(tmp_path))], include_all=True)
     fake_claude.set("bg", stdout=BG_LINE, debug_lines=CONNECTED)
     fake_claude.logs(ID, "idle\n")
     folder = fake_claude.root / "accounts" / SUB2_DIR
-    (folder / "agents_all.2.json").write_text(json.dumps([record("t1", cwd=str(tmp_path))]))
+    (folder / "agents_all.before.json").write_text(json.dumps([stopped(tmp_path)]))
     result = core.resume_session(multi, "t1", detach=True, pacing=FAST)
     assert result.account == "sub2"
     assert fake_claude.bg_call()["config_dir"] == str(home / SUB2_DIR)
@@ -402,7 +401,14 @@ def test_list_shows_the_account(multi: core.Context, fake_claude: FakeClaude, ho
         "t1": "sub2",
     }
     text = core.format_plain(listing)
-    assert text.splitlines()[0].split()[:5] == ["NAME", "STATE", "RC", "WHERE", "ACCOUNT"]
+    assert text.splitlines()[0].split()[:6] == [
+        "NAME",
+        "STATE",
+        "RC",
+        "BACKEND",
+        "WHERE",
+        "ACCOUNT",
+    ]
     assert "default override: sub2 until cleared" in text
     data = listing.as_dict()
     assert data["override"]["target"] == "sub2"  # pyrefly: ignore[bad-index] JSON-shaped
@@ -856,9 +862,20 @@ def test_mcp_stop_needs_the_recorded_account(multi: core.Context, fake_claude: F
     core._record_started(multi.paths, session, "sub1", "cli")
     assert not core.started_by_cc(multi.paths, session, "sub1")
     assert "was not started by cc" in refused("stop_session", session="t1")
+    # A record's account is written once: a second start never moves it to another account.
+    core._record_started(multi.paths, session, "sub2", "cli")
+    assert not core.started_by_cc(multi.paths, session, "sub1")
+    core.sessions.update(multi.paths, SID, lambda _: None)
     core._record_started(multi.paths, session, "sub2", "cli")
     assert core.started_by_cc(multi.paths, session, "sub1")
-    assert call("stop_session", session="t1") == {"id": ID, "name": "t1", "stopped": True}
+    assert call("stop_session", session="t1") == {
+        "id": ID,
+        "session_id": SID,
+        "name": "t1",
+        "backend": "bg",
+        "stopped": True,
+        "account": "sub2",
+    }
 
 
 def test_legacy_records_count_as_the_home_account(
@@ -888,7 +905,12 @@ def test_adopt_reserves_names_across_accounts(
         json.dumps({"projects": {str(tmp_path.resolve()): {"hasTrustDialogAccepted": True}}})
     )
     fake_claude.agents([record("t1", id="0b0b0b0b", sessionId=SID.replace("a", "b"))])
-    monkeypatch.setattr(core, "stop_process", lambda *_a, **_k: "exited after SIGTERM")
+
+    def stop_process(*_a: object, **_k: object) -> str:
+        fake_claude.tools.gone(4242)
+        return "exited after SIGTERM"
+
+    monkeypatch.setattr(core, "stop_process", stop_process)
     arm_sub2(fake_claude, tmp_path)
     interactive = core.Session(
         kind="interactive",
@@ -903,6 +925,9 @@ def test_adopt_reserves_names_across_accounts(
         account="sub2",
     )
     target = core.AdoptTarget(interactive, "iTerm (external)", "Mon  5 Jan 09:00:00 2026")
+    listed = {**record("t1", cwd=str(tmp_path)), "kind": "interactive", "id": "", "pid": 4242}
+    folder = fake_claude.root / "accounts" / SUB2_DIR
+    (folder / "agents_all.before.json").write_text(json.dumps([listed]))
     core.adopt_session(multi, target, core.NewRequest(detach=True), pacing=FAST)
     bg = fake_claude.bg_call()["argv"]
     assert isinstance(bg, list)

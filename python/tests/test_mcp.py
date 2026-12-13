@@ -166,20 +166,30 @@ def test_stop_session_guards(fake_claude: FakeClaude, home: Path) -> None:
     assert not any(a[0] == "stop" for a in fake_claude.argvs())
     core._record_started(ctx.paths, core.resolve("busy-one", sessions))
     data = call("stop_session", session="busy-one")
-    assert data == {"id": "0b0b0b0b", "name": "busy-one", "stopped": True}
-    assert fake_claude.argvs()[-1] == ["stop", "0b0b0b0b"]
+    assert data == {
+        "id": "0b0b0b0b",
+        "session_id": "00000000-0000-4000-8000-00000000000b",
+        "name": "busy-one",
+        "backend": "bg",
+        "stopped": True,
+    }
+    assert ["stop", "0b0b0b0b"] in fake_claude.argvs()
     assert "no session named 'nothing'" in refused("stop_session", session="nothing")
 
 
-def test_started_by_cc_reads_started_json(home: Path) -> None:
+def test_managed_reads_sessions_json_migrating_started_json(home: Path) -> None:
     ctx_paths = core.Paths.build(home, core.Config())
     session = core.parse_agents(json.dumps([record("t1")]))[0]
     assert not core.started_by_cc(ctx_paths, session)
     ctx_paths.started_file.parent.mkdir(parents=True)
     ctx_paths.started_file.write_text("{bad")
-    assert not core.started_by_cc(ctx_paths, session)
+    assert not core.started_by_cc(ctx_paths, session)  # unreadable: counts nothing
+    assert not ctx_paths.sessions_file.exists()
     ctx_paths.started_file.write_text(json.dumps([3, {"id": "zzzzzzzz"}, {"session_id": SID}]))
     assert core.started_by_cc(ctx_paths, session)
+    assert core.sessions.read(ctx_paths)[SID].backend == "bg"  # migrated once, then read
+    ctx_paths.sessions_file.write_text("[]")
+    assert not core.started_by_cc(ctx_paths, session)
 
 
 @pytest.mark.usefixtures("trusted_tmp")
@@ -189,7 +199,7 @@ def test_resume_session_is_bare_and_detached(
     del fast
     stopped = record("t1", state="stopped", pid=None, status=None, cwd=str(tmp_path))
     fake_claude.agents([])
-    fake_claude.agents([stopped], include_all=True, call=1)
+    fake_claude.agents([stopped], include_all=True, before_start=True)
     fake_claude.agents([record("t1", cwd=str(tmp_path))], include_all=True)
     fake_claude.set("bg", stdout=f"backgrounded · {ID} · t1 (idle)\n", debug_lines=CONNECTED)
     fake_claude.logs(ID, "")

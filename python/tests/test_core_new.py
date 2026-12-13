@@ -77,14 +77,17 @@ def test_detached_session_rc_connected(
     assert bg[:4] == ["--bg", "--remote-control=t1", "--name", "t1"]
     assert pending.parent == ctx.paths.log_dir
     assert pending.name.startswith("pending-")
-    # The debug file is renamed to <id>.debug.log and the saved path keeps pointing at it.
-    assert result.debug_log == ctx.paths.debug_log(ID)
+    # The debug file is renamed to <uuid>.debug.log and the saved path keeps pointing at it.
+    assert result.debug_log == ctx.paths.debug_log(SID)
     assert result.debug_log.is_file()
     assert pending.is_symlink()
     assert pending.resolve() == result.debug_log
-    started = json.loads(ctx.paths.started_file.read_text())
-    assert started[0]["id"] == ID
-    assert started[0]["session_id"] == SID
+    # The conversation is managed: one record, with its launch options and no identity flags.
+    record_ = core.sessions.read(ctx.paths)[SID]
+    assert (record_.backend, record_.name, record_.dir) == ("bg", "t1", "/home/user/project")
+    assert record_.since
+    assert "--name" not in record_.argv
+    assert not record_.account  # no [accounts]: no account field
     bg_call = fake_claude.bg_call()
     assert bg_call["cwd"] == str(work.resolve())
 
@@ -180,17 +183,21 @@ def test_connected_then_torn_down_is_pending(
     assert result.notes[-1] == "bridge connected then went torn_down; not reporting connected"
 
 
-def test_started_file_survives_concurrent_appends(ctx: core.Context) -> None:
-    session = core.parse_agents(json.dumps([record("t1")]))[0]
+def test_sessions_file_survives_concurrent_writes(ctx: core.Context) -> None:
+    sessions = [
+        core.parse_agents(json.dumps([record("t1", sessionId=f"{SID[:-1]}{n}")]))[0]
+        for n in range(8)
+    ]
     threads = [
-        threading.Thread(target=core._record_started, args=(ctx.paths, session)) for _ in range(8)
+        threading.Thread(target=core._record_started, args=(ctx.paths, session))
+        for session in sessions
     ]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    assert len(json.loads(ctx.paths.started_file.read_text())) == 8
-    assert not ctx.paths.started_file.with_suffix(".tmp").exists()
+    assert len(json.loads(ctx.paths.sessions_file.read_text())) == 8
+    assert not ctx.paths.sessions_file.with_suffix(".tmp").exists()
 
 
 def test_record_found_by_name_when_no_id_is_printed(
@@ -289,15 +296,19 @@ def test_settle_debug_log_when_claude_has_not_written_yet(tmp_path: Path) -> Non
     assert pending.resolve() == final
 
 
-def test_started_file_accumulates_and_tolerates_junk(
+def test_old_started_junk_migrates_to_nothing_and_a_corrupt_store_refuses(
     ctx: core.Context, fake_claude: FakeClaude, work: Path
 ) -> None:
     ctx.paths.started_file.parent.mkdir(parents=True)
     ctx.paths.started_file.write_text("{}")
     arm(fake_claude)
     core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
-    core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
-    assert len(json.loads(ctx.paths.started_file.read_text())) == 2
+    assert list(json.loads(ctx.paths.sessions_file.read_text())) == [SID]
+    ctx.paths.sessions_file.write_text("{broken")
+    starts = len([a for a in fake_claude.argvs() if a[0] == "--bg"])
+    with pytest.raises(CcError, match="is not JSON"):
+        core.new_session(ctx, core.NewRequest(dir=str(work), name="t2", detach=True), FAST)
+    assert len([a for a in fake_claude.argvs() if a[0] == "--bg"]) == starts  # nothing started
 
 
 def test_start_timeout_is_unreadable(

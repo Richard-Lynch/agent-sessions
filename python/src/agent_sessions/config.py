@@ -581,8 +581,13 @@ class Paths:
 
     @property
     def started_file(self) -> Path:
-        """The ids of sessions cc started (what MCP `stop_session` may act on, spec §5)."""
+        """0.7's list of the sessions cc started: read once, to migrate into `sessions_file`."""
         return self.state_dir / "started.json"
+
+    @property
+    def sessions_file(self) -> Path:
+        """One record per conversation cc manages (issue #13 §1; `agent_sessions.sessions`)."""
+        return self.state_dir / "sessions.json"
 
     @property
     def projects_dir(self) -> Path:

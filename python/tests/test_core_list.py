@@ -103,11 +103,22 @@ def test_format_plain(ctx: core.Context, fake_claude: FakeClaude) -> None:
     fake_claude.agents(fixture_json("agents_live.json"))
     text = core.format_plain(core.list_sessions(ctx, now=NOW), now=NOW)
     lines = text.splitlines()
-    assert lines[0].split() == ["NAME", "STATE", "RC", "WHERE", "REPO", "AGE", "ID", "LAST"]
+    assert lines[0].split() == [
+        "NAME",
+        "STATE",
+        "RC",
+        "BACKEND",
+        "WHERE",
+        "REPO",
+        "AGE",
+        "ID",
+        "LAST",
+    ]
     assert lines[1].split() == [
         "waiting-one",
         "waiting",
         "?",
+        "bg",
         "background",
         "widgets",
         "5h",
@@ -186,7 +197,7 @@ def test_attach_argv_and_stop(ctx: core.Context, fake_claude: FakeClaude) -> Non
     assert core.attach_argv(ctx, "busy-one") == [str(ctx.claude.exe), "attach", "0b0b0b0b"]
     stopped = core.stop_session(ctx, "demo")
     assert stopped.id == "0a0a0a0a"
-    assert fake_claude.argvs()[-1] == ["stop", "0a0a0a0a"]
+    assert ["stop", "0a0a0a0a"] in fake_claude.argvs()
 
 
 def test_stop_failure_surfaces_claudes_words(ctx: core.Context, fake_claude: FakeClaude) -> None:

@@ -47,8 +47,8 @@ def test_bare_resume_keeps_the_id_and_passes_no_flags(
     monkeypatch.setenv("CCS_FAKE_RESUME_DEBUG_FILE", str(ctx.paths.debug_log(ID)))
     stopped = bg_record("t1", state="stopped", pid=None, status=None, cwd=str(tmp_path))
     fake_claude.agents([])
-    fake_claude.agents([stopped], include_all=True, call=1)
-    # The resumed record shows up live in --all from the next read on.
+    fake_claude.agents([stopped], include_all=True, before_start=True)
+    # The resumed record shows up live in --all once it started.
     fake_claude.agents([bg_record("t1", cwd=str(tmp_path))], include_all=True)
     fake_claude.set("bg", stdout=BG_LINE, debug_lines=CONNECTED)
     fake_claude.logs(ID, (FIXTURES / "logs_with_link.txt").read_text())
@@ -66,13 +66,11 @@ def test_bare_resume_keeps_the_id_and_passes_no_flags(
 def test_resume_by_id_after_stop_continues_the_same_id(
     ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path
 ) -> None:
-    fake_claude.agents([bg_record("t1", cwd=str(tmp_path))], call=1)
-    core.stop_session(ctx, "t1")
-    assert fake_claude.argvs()[-1] == ["stop", ID]
-    stopped = bg_record("t1", state="stopped", pid=None, status=None, cwd=str(tmp_path))
-    fake_claude.agents([])
-    fake_claude.agents([stopped], include_all=True, call=1)
+    fake_claude.agents([bg_record("t1", cwd=str(tmp_path))])
     fake_claude.agents([bg_record("t1", cwd=str(tmp_path))], include_all=True)
+    core.stop_session(ctx, "t1", pacing=FAST)
+    assert ["stop", ID] in fake_claude.argvs()
+    # The fake now lists it stopped, until `--bg` brings it back.
     fake_claude.set("bg", stdout=BG_LINE, debug_lines=CONNECTED)
     fake_claude.logs(ID, "")
     result = core.resume_session(ctx, ID, detach=False, pacing=FAST)
@@ -138,7 +136,15 @@ def test_resume_lists_stopped_sessions_sharing_a_name(
     fake_claude.agents([])
     twins = [
         bg_record("t1", state="stopped", pid=None, status=None, cwd=str(tmp_path)),
-        bg_record("t1", id="0b0b0b0b", state="stopped", pid=None, status=None, cwd="/home/user/x"),
+        bg_record(
+            "t1",
+            id="0b0b0b0b",
+            sessionId="00000000-0000-4000-8000-00000000000b",
+            state="stopped",
+            pid=None,
+            status=None,
+            cwd="/home/user/x",
+        ),
     ]
     fake_claude.agents(twins, include_all=True)
     with pytest.raises(
@@ -186,7 +192,7 @@ def test_resume_of_a_transcript_passes_the_full_flags(
     path = write_transcript(ctx.paths.projects_dir)
     path.write_text(path.read_text().replace("/home/user/project", str(tmp_path / "project")))
     fake_claude.agents([])
-    fake_claude.agents([], include_all=True, call=1)
+    fake_claude.agents([], include_all=True, before_start=True)
     fake_claude.set("bg", stdout=BG_LINE, debug_lines=CONNECTED)
     fake_claude.logs(ID, (FIXTURES / "logs_with_link.txt").read_text())
     woken = bg_record(
@@ -203,7 +209,7 @@ def test_resume_of_a_transcript_passes_the_full_flags(
     assert result.notes[0].startswith("resuming a transcript")
 
 
-def test_a_copy_started_by_claude_is_called_out(
+def test_a_copy_started_by_claude_is_stopped_and_refused(
     ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path
 ) -> None:
     fake_claude.agents([])
@@ -216,16 +222,17 @@ def test_a_copy_started_by_claude_is_called_out(
         status=None,
         cwd=str(tmp_path),
     )
-    fake_claude.agents([original], include_all=True, call=1)
+    fake_claude.agents([original], include_all=True, before_start=True)
     fake_claude.agents([original, bg_record("t1", cwd=str(tmp_path))], include_all=True)
     copy_line = (
         f"0b0b0b0b keeps its own saved options, so the flags you passed started a copy as {ID}"
     )
     fake_claude.set("bg", stdout=f"{copy_line}\n{BG_LINE}", debug_lines=CONNECTED)
     fake_claude.logs(ID, "")
-    result = core.resume_session(ctx, "0b0b0b0b", detach=True, pacing=FAST)
-    assert result.session.id == ID
-    assert any(note.startswith("claude started a COPY") for note in result.notes)
+    with pytest.raises(CcError, match=r"claude started a COPY of t1 .*cc stopped the copy"):
+        core.resume_session(ctx, "0b0b0b0b", detach=True, pacing=FAST)
+    assert ["stop", ID] in fake_claude.argvs()  # the copy, by its own id: never the original
+    assert SID not in core.sessions.read(ctx.paths)  # nothing recorded for the copy
 
 
 # --- adopt ----------------------------------------------------------------------------------------
@@ -261,6 +268,9 @@ def arm_adopt(fake: FakeClaude, pid: int, work: Path, *, status: str = "idle") -
     fake.tools.ps_table(f"    1     0 /sbin/launchd\n  501     1 -zsh\n {pid}   501 claude\n")
     fake.tools.tmux_server("default", f"501\tdeck\t0.0\t{work}\n")
     fake.agents([interactive(pid, cwd=str(work), status=status)])
+    fake.agents(
+        [interactive(pid, cwd=str(work), status=status)], include_all=True, before_start=True
+    )
     fake.set("bg", stdout=BG_LINE, debug_lines=CONNECTED)
     fake.logs(ID, (FIXTURES / "logs_with_link.txt").read_text())
     fake.agents(
@@ -393,6 +403,11 @@ def test_drain_writes_the_manifest_first_then_adopts_and_retries(
         "sessionId": "00000000-0000-4000-8000-000000000203",
     }
     fake_claude.agents([interactive(victim.pid, cwd=str(tmp_path)), busy, outside])
+    fake_claude.agents(
+        [interactive(victim.pid, cwd=str(tmp_path)), busy, outside],
+        include_all=True,
+        before_start=True,
+    )
     fake_claude.tools.lstart(busy_pid)
     fake_claude.tools.lstart(2001)
     fake_claude.set("bg", stdout=BG_LINE, debug_lines=CONNECTED)

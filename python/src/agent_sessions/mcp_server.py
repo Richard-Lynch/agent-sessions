@@ -4,8 +4,8 @@ Spec §4.2 lists which operations agents get and §5 the guards. Interactive-onl
 the picker, `cc claude`, tabs) and the CLI-only overrides (`--force`, `--wait-idle`, `--fork`,
 `rename`, `restart`, `keep`, `adopt`) are not here on purpose:
 
-- `stop_session` acts only on sessions cc started (`~/.local/state/cc/started.json`) and never on
-  a keepalive session, so the launcher cannot kill itself. There is no `confirm` argument: a flag
+- `stop_session` acts only on sessions cc manages (`~/.local/state/cc/sessions.json`) and never
+  on a keepalive session, so the launcher cannot kill itself. There is no `confirm` argument: a flag
   the agent sets itself guards nothing (Fable 21).
 - `send_message` goes through the send gate with no override: never a keepalive session, never one
   with a terminal attached, never a non-empty prompt.
@@ -50,6 +50,7 @@ def _started(result: core.NewResult) -> dict[str, object]:
         "session_id": result.session.session_id,
         "name": result.session.name,
         "cwd": str(result.work_dir),
+        "backend": "bg",
         "outcome": result.outcome,
         "phone_link": result.link,
         "notes": list(result.notes),
@@ -180,8 +181,17 @@ def stop_session(session: str) -> dict[str, object]:
         who = target.name or target.id
         msg = f"{who} was not started by cc; MCP only stops sessions cc started"
         raise ToolError(msg)
-    stopped = core.stop_session(ctx, target.id)
-    return {"id": stopped.id, "name": stopped.name, "stopped": True}
+    stopped = core.stop_session(ctx, target.session_id or target.id)
+    data: dict[str, object] = {
+        "id": stopped.id or None,
+        "session_id": stopped.session_id,
+        "name": stopped.name,
+        "backend": "bg",
+        "stopped": True,
+    }
+    if ctx.multi:
+        data["account"] = stopped.account
+    return data
 
 
 @server.tool

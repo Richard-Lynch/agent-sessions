@@ -34,6 +34,10 @@ class Registry:
     tmux: list[legacy_tmux.ServerRead]
     table: process_tree.ProcessTable | None
     sources: dict[str, str] = field(default_factory=dict)
+    # A record left out because another one stands for its conversation: its ref → the kept
+    # one's, so a stopped job's short id still names the conversation (issue #13 §5 REF).
+    aliases: dict[str, str] = field(default_factory=dict)
+    bg_ids: dict[str, str] = field(default_factory=dict)  # kept ref → its conversation's job id
 
     @property
     def unreadable(self) -> dict[str, str]:
@@ -144,6 +148,37 @@ def _transcripts(
     return [t for t in found if t.session_id not in known]
 
 
+def _rank(session: Session) -> tuple[bool, bool, int]:
+    return (not session.live, not session.background, -(session.started_at_ms or 0))
+
+
+def by_conversation(
+    sessions: list[Session],
+) -> tuple[list[Session], dict[str, str], dict[str, str]]:
+    """One record per (account, conversation uuid): rows keyed by uuid (issue #13 §5).
+
+    The one kept is the live record, else a background one, else the newest; the others are left
+    out, each ref mapped to the kept one's. Also returned: the job id (a background record's short
+    id) of every kept record that has one, live or ended.
+    """
+    groups: dict[tuple[str, str], list[Session]] = {}
+    for session in sessions:
+        if session.session_id:
+            groups.setdefault((session.account, session.session_id), []).append(session)
+    kept: set[int] = set()
+    aliases: dict[str, str] = {}
+    bg_ids: dict[str, str] = {}
+    for group in groups.values():
+        best = min(group, key=_rank)
+        kept.add(id(best))
+        jobs = sorted((s for s in group if s.background and s.id), key=_rank)
+        if jobs:
+            bg_ids[best.ref] = jobs[0].id
+        aliases.update({s.ref: best.ref for s in group if s is not best and s.ref != best.ref})
+    rows = [s for s in sessions if not s.session_id or id(s) in kept]
+    return rows, aliases, bg_ids
+
+
 def read_registry(
     claude: Claude,
     paths: Paths,
@@ -161,7 +196,9 @@ def read_registry(
     sources: dict[str, str] = {}
     if listers is None:
         listers = (Lister("", claude, paths.projects_dir, paths.transcript_cache),)
-    sessions = _agents(listers, include_all=include_all, sources=sources)
+    sessions, aliases, bg_ids = by_conversation(
+        _agents(listers, include_all=include_all, sources=sources)
+    )
     table = _table(sources)
     tmux = _tmux(sources, tmux_dir)
     panes = legacy_tmux.pane_pids(tmux)
@@ -185,5 +222,12 @@ def read_registry(
                 placements[session.ref] = NO_PLACEMENT
                 last[session.ref] = transcript.first_message
     return Registry(
-        sessions=sessions, placements=placements, last=last, tmux=tmux, table=table, sources=sources
+        sessions=sessions,
+        placements=placements,
+        last=last,
+        tmux=tmux,
+        table=table,
+        sources=sources,
+        aliases=aliases,
+        bg_ids=bg_ids,
     )

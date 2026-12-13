@@ -5,7 +5,6 @@ it at a fake `claude` and a scratch home, and returns data the wrappers print.
 """
 
 import contextlib
-import fcntl
 import json
 import os
 import re
@@ -21,9 +20,9 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 
-from agent_sessions import __version__, accounts, keepalive, registry, worktrees
+from agent_sessions import __version__, accounts, keepalive, registry, sessions, worktrees
 from agent_sessions.claude import attach_pty, jobs, process_tree, screen, view
-from agent_sessions.claude.argv import NewArgv, permission_args
+from agent_sessions.claude.argv import NewArgv, launch_options, permission_args
 from agent_sessions.claude.debug_log import (
     CONNECTED,
     HEARTBEAT_STALE,
@@ -59,6 +58,8 @@ AGENTS_SOURCE = registry.AGENTS_SOURCE
 BACKGROUNDED_RE = re.compile(r"^backgrounded · (?P<id>[0-9a-f]{8}) ·", re.MULTILINE)
 FIND_WAIT = 5.0  # seconds for the new record to appear in `claude agents --json`
 NOT_APPLICABLE = "—"  # an em dash: the RC column for a session with no bridge to read
+SESSIONS_SOURCE = "sessions.json"
+EXTERNAL = "ext"  # the BACKEND of a session running outside cc
 
 
 @dataclass(frozen=True)
@@ -151,6 +152,11 @@ class Row:
     where: str
     last: str = ""
     multi: bool = False  # multi-account mode: the row carries its `account`
+    # Where it runs when live (`bg`, `ext`), where `resume` starts it when stopped; `?` when
+    # sessions.json cannot be read, "" for a transcript cc never managed.
+    backend: str = ""
+    managed: bool = False  # its uuid is in sessions.json (on its account)
+    bg_id: str = ""  # its background job's short id, live or ended ("" for none)
 
     def as_dict(self, *, raw: bool = True) -> dict[str, object]:
         """The row as JSON. `raw=False` leaves out Claude's own `status` and `state` words.
@@ -170,6 +176,9 @@ class Row:
         data["rc"] = self.rc
         data["where"] = self.where
         data["last"] = self.last
+        data["backend"] = self.backend or None
+        data["managed"] = self.managed
+        data["bg_id"] = self.bg_id or None
         return data
 
 
@@ -265,12 +274,74 @@ def _override_line(ctx: Context) -> tuple[accounts.Override | None, list[str]]:
     return override, ([f"default override: {override.describe()}"] if override else [])
 
 
+def debug_log_of(paths: Paths, session: Session) -> Path:
+    """A session's debug file: `<uuid>.debug.log` (issue #13 §1), else its job's `<id>.debug.log`.
+
+    A job started before 0.8 keeps writing to the short-id file its saved `--debug-file` names.
+    """
+    if session.session_id:
+        by_uuid = paths.debug_log(session.session_id)
+        if by_uuid.exists() or not session.id:
+            return by_uuid
+    return paths.debug_log(session.id)
+
+
 def _rc(ctx: Context, session: Session, now: float) -> str:
     if not (session.background and session.live):
         return NOT_APPLICABLE
     since = (session.started_at_ms or 0) / 1000
-    bridge = read_bridge(ctx.paths.debug_log(session.id), since)
+    bridge = read_bridge(debug_log_of(ctx.paths, session), since)
     return "?" if bridge is None else bridge.rc(now)
+
+
+def _records_tolerant(ctx: Context, sources: dict[str, str]) -> dict[str, sessions.Record] | None:
+    """sessions.json, its status in `sources`; None when it cannot be read."""
+    try:
+        records = sessions.read(ctx.paths)
+    except SourceUnreadableError as error:
+        sources[SESSIONS_SOURCE] = str(error)
+        return None
+    sources[SESSIONS_SOURCE] = "ok"
+    return records
+
+
+def _home_name(ctx: Context) -> str:
+    return ctx.config.accounts.home.name if ctx.config.accounts else ""
+
+
+def _backend_of(
+    session: Session, records: dict[str, sessions.Record] | None, *, managed: bool
+) -> str:
+    """The BACKEND cell: where it runs when live, where `resume` starts it when stopped."""
+    if session.live:
+        return sessions.BG if session.background else EXTERNAL
+    if records is None:
+        return "?"
+    if managed:
+        return records[session.session_id].backend
+    return sessions.BG if session.background else ""
+
+
+def _row(
+    ctx: Context,
+    reg: registry.Registry,
+    session: Session,
+    records: dict[str, sessions.Record] | None,
+    now: float,
+) -> Row:
+    managed = records is not None and sessions.managed(
+        records, session.session_id, session.account, _home_name(ctx)
+    )
+    return Row(
+        session=session,
+        rc=_rc(ctx, session, now),
+        where=reg.placements.get(session.ref, registry.UNPLACED),
+        last=reg.last.get(session.ref, ""),
+        multi=ctx.multi,
+        backend=_backend_of(session, records, managed=managed),
+        managed=managed,
+        bg_id=reg.bg_ids.get(session.ref, session.id if session.background else ""),
+    )
 
 
 def _recent_enough(session: Session, now: float, days: int) -> bool:
@@ -308,14 +379,9 @@ def list_sessions(
         reg = ctx.read(include_all=include_all)
     follow_rotation(ctx.paths.log_dir)
     days = ctx.config.list.show_stopped_days
+    records = _records_tolerant(ctx, reg.sources)
     rows = tuple(
-        Row(
-            session=s,
-            rc=_rc(ctx, s, now),
-            where=reg.placements.get(s.ref, registry.UNPLACED),
-            last=reg.last.get(s.ref, ""),
-            multi=ctx.multi,
-        )
+        _row(ctx, reg, s, records, now)
         for s in sorted(reg.sessions, key=sort_key)
         if (every_age or _recent_enough(s, now, days)) and (not account or s.account == account)
     )
@@ -347,14 +413,25 @@ def age(started_at_ms: int | None, now: float) -> str:
 def format_plain(listing: Listing, now: float | None = None) -> str:
     """The `--plain` table, followed by one line per source that is not `ok`."""
     now = time.time() if now is None else now
-    header: tuple[str, ...] = ("NAME", "STATE", "RC", "WHERE", "REPO", "AGE", "ID", "LAST")
+    header: tuple[str, ...] = (
+        "NAME",
+        "STATE",
+        "RC",
+        "BACKEND",
+        "WHERE",
+        "REPO",
+        "AGE",
+        "ID",
+        "LAST",
+    )
     if listing.account_column:
-        header = (*header[:4], "ACCOUNT", *header[4:])
+        header = (*header[:5], "ACCOUNT", *header[5:])
     table = [
         (
             row.session.name or "(unnamed)",
             row.session.state.value,
             row.rc,
+            row.backend or NOT_APPLICABLE,
             row.where,
             *((row.session.account,) if listing.account_column else ()),
             worktrees.repo_label(row.session.cwd),
@@ -394,8 +471,8 @@ def resolve(ref: str, sessions: list[Session]) -> Session:
     if len(owners) > 1:
         msg = f"{ref} matches sessions on {', '.join(owners)}; cc will not guess which one"
         raise CcError(msg)
-    if by_id:
-        return by_id[0]
+    if by_id:  # one conversation can have an ended job and a live one: the live one stands for it
+        return min(by_id, key=lambda s: (not s.live, -(s.started_at_ms or 0)))
     by_name = [s for s in background if s.name == ref]
     if len(by_name) == 1:
         return by_name[0]
@@ -425,11 +502,14 @@ def attach_command(ctx: Context, ref: str) -> tuple[list[str], dict[str, str] | 
     return ctx.claude_for(account).attach_argv(session.id), ctx.exec_env(account)
 
 
-def stop_session(ctx: Context, ref: str, *, force: bool = False) -> Session:
-    """`claude stop <id>`: the conversation is kept. Returns the session it stopped.
+def stop_session(
+    ctx: Context, ref: str, *, force: bool = False, pacing: "Pacing | None" = None
+) -> Session:
+    """Stop a session, and wait until its process is gone; the conversation is kept.
 
     A keepalive session needs `force`, which writes its pause flag BEFORE the stop so the
     supervisor cannot resume it in between (spec §5); the lifecycle lock is taken after the flag.
+    Returns the session it stopped.
     """
     session = resolve(ref, read_sessions(ctx, include_all=False))
     entry = keepalive_entry(ctx, session)
@@ -441,8 +521,8 @@ def stop_session(ctx: Context, ref: str, *, force: bool = False) -> Session:
             )
             raise CcError(msg)
         keepalive.set_paused(ctx.paths, entry.key, paused=True)
-    with keepalive.session_lock(ctx.paths, session.id):
-        ctx.claude_for(session.account).stop(session.id)
+    with keepalive.session_lock(ctx.paths, session.session_id or session.id):
+        stop_held(ctx, session.session_id, ctx.account(session.account), pacing or Pacing())
     return session
 
 
@@ -618,6 +698,7 @@ class Pacing:
     sleep: Callable[[float], None] = time.sleep
     attach_wait: float = 15.0  # seconds for `claude attach` to draw a recognisable prompt
     confirm_wait: float = 10.0  # seconds for typed text to be accepted or queued
+    stop_wait: float = 30.0  # seconds for a stopped session's process to be gone
 
 
 @dataclass(frozen=True)
@@ -641,6 +722,9 @@ class NewRequest:
     account: str | None = None  # multi-account mode: `--account`
     pool: str | None = None  # multi-account mode: `--pool`
     force_settings: bool = False  # launch with --settings / --setting-sources anyway
+    # A session's own launch options, passed as they are (`restart --fresh`): permission, model,
+    # agent, effort and `extra` are then not added.
+    options: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -673,70 +757,42 @@ def unique_name(base: str, taken: set[str]) -> str:
 
 
 def _record_started(paths: Paths, session: Session, account: str = "", chosen_by: str = "") -> None:
-    """Append to `started.json`: MCP `stop_session` may only stop what cc started (spec §5)."""
-    file = paths.started_file
-    file.parent.mkdir(parents=True, exist_ok=True)
-    # Concurrent `cc new`s append too: lock the read-modify-write and publish with a rename, so
-    # a reader never sees a truncated file and no entry is lost.
-    with file.with_suffix(".lock").open("a+") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        entries: list[object] = []
-        if file.exists():
-            try:
-                loaded = json.loads(file.read_text(encoding="utf-8"))
-            except ValueError:
-                loaded = []
-            entries = loaded if isinstance(loaded, list) else []
-        entry: dict[str, object] = {
-            "id": session.id,
-            "session_id": session.session_id,
-            "name": session.name,
-            "cwd": session.cwd,
-            "started": datetime.now(tz=UTC).isoformat(timespec="seconds"),
-        }
-        if account:  # multi-account mode only: the session's account, fixed for its life
-            entry["account"] = account
-            entry["chosen_by"] = chosen_by
-        entries.append(entry)
-        tmp = file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(entries, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(file)
+    """Make `session` managed: a bg record in sessions.json (0.7 appended to `started.json`)."""
+    seen = sessions.Record(
+        backend=sessions.BG,
+        dir=session.cwd,
+        name=session.name,
+        account=account,
+        chosen_by=chosen_by,
+    )
+    sessions.commit(paths, session.session_id, seen, keep_argv=True)
 
 
-def _started_entries(paths: Paths, session: Session) -> list[dict[str, object]]:
+def _records_or_none(paths: Paths) -> dict[str, sessions.Record]:
     try:
-        loaded = json.loads(paths.started_file.read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError):
-        return []
-    if not isinstance(loaded, list):
-        return []
-    return [
-        entry
-        for entry in loaded
-        if isinstance(entry, dict)
-        and (
-            (session.id and entry.get("id") == session.id)
-            or (session.session_id and entry.get("session_id") == session.session_id)
-        )
-    ]
+        return sessions.read(paths)
+    except SourceUnreadableError:
+        return {}
 
 
 def started_by_cc(paths: Paths, session: Session, home_account: str = "") -> bool:
-    """Did cc start (or resume, or adopt) this session? From `started.json` (spec §5).
+    """Is this session managed by cc (its uuid in sessions.json, issue #13 §1)?
 
     In multi-account mode (`home_account` given) the record must also name the account the
     session is seen on (no `account` field: the home account), so a conversation cc started on
-    one account and someone copied to another does not count.
+    one account and someone copied to another does not count. An unreadable file counts nothing.
     """
-    entries = _started_entries(paths, session)
-    if not home_account:
-        return bool(entries)
-    return any(str(e.get("account") or home_account) == session.account for e in entries)
+    return sessions.managed(
+        _records_or_none(paths), session.session_id, session.account, home_account
+    )
 
 
 def recorded_accounts(paths: Paths, session: Session, home_account: str) -> set[str]:
-    """The accounts `started.json` recorded for this conversation (no field: the home account)."""
-    return {str(entry.get("account") or home_account) for entry in _started_entries(paths, session)}
+    """The accounts sessions.json records for this conversation (no field: the home account)."""
+    record = _records_or_none(paths).get(session.session_id) if session.session_id else None
+    if record is None:
+        return set()
+    return set(record.conflict) or {record.owner(home_account)}
 
 
 def _settle_debug_log(pending: Path, final: Path) -> None:
@@ -921,9 +977,29 @@ def choose_account(ctx: Context, request: NewRequest, work_dir: Path) -> Account
 def new_session(ctx: Context, request: NewRequest, pacing: Pacing = Pacing()) -> NewResult:
     """Start a background session (`claude --bg --remote-control --name …`) and say how it went.
 
+    The name is picked under the creation lock, held until the session is recorded, so two
+    `new`s in one folder never take the same name. The RC evidence is gathered after it.
+
     Raises:
         CcError: a refused argument, an untrusted directory, or claude failing to start it.
     """
+    with keepalive.creation_lock(ctx.paths):
+        launch, notes = _plan_new(ctx, request, unique=True)
+        started = _launch(ctx, launch, notes, pacing)
+    return _finish(ctx, started, pacing)
+
+
+def new_session_held(ctx: Context, request: NewRequest, pacing: Pacing = Pacing()) -> NewResult:
+    """`new_session` for a caller holding a lifecycle lock (`restart --fresh`, the supervisor).
+
+    It never takes the creation lock (issue #13 §4: creation, then uuid, never the other way),
+    and keeps `request.name` as it is: the caller is replacing the session that had it.
+    """
+    launch, notes = _plan_new(ctx, request, unique=False)
+    return _finish(ctx, _launch(ctx, launch, notes, pacing), pacing)
+
+
+def _plan_new(ctx: Context, request: NewRequest, *, unique: bool) -> tuple["Launch", list[str]]:
     cfg = ctx.config.new
     target = request.dir or (cfg.detached_default_dir if request.detach else ".")
     work_dir, notes = resolve_dir(
@@ -939,25 +1015,25 @@ def new_session(ctx: Context, request: NewRequest, pacing: Pacing = Pacing()) ->
     )
     if trust_note:
         notes.append(trust_note)
-    name = unique_name(request.name or default_name(work_dir), _live_names(ctx))
+    base = request.name or default_name(work_dir)
+    name = unique_name(base, _live_names(ctx)) if unique else base
     tree = _worktree_plan(ctx, request, work_dir, name)
     if tree.name:
         notes.append(f"worktree: {tree.path or tree.name} ({tree.reason})")
     pending = _pending_debug_file(ctx)
-    argv = _session_argv(ctx, replace(request, worktree=tree.name), name, pending)
-    return _start(
-        ctx,
-        argv,
-        work_dir,
-        name,
-        pending,
-        notes,
-        detach=request.detach,
-        pacing=pacing,
+    built = _new_argv(ctx, replace(request, worktree=tree.name), name, pending)
+    launch = Launch(
+        work_dir=work_dir,
+        name=name,
+        args=built.build(),
+        options=built.options(),
+        pending=pending,
         account=chosen.account,
         chosen_by=chosen.chosen_by,
+        detach=request.detach,
         checked=True,
     )
+    return launch, notes
 
 
 def explain_new(ctx: Context, request: NewRequest) -> list[str]:
@@ -981,59 +1057,278 @@ def _worktree_plan(ctx: Context, request: NewRequest, work_dir: Path, name: str)
     return worktrees.plan(work_dir, wanted or worktrees.NEVER, name)
 
 
-def _start(  # ruff: ignore[too-many-arguments] the one place every start goes through
-    ctx: Context,
-    argv: tuple[str, ...],
-    work_dir: Path,
-    name: str,
-    pending: Path | None,
-    notes: list[str],
-    *,
-    detach: bool,
-    pacing: Pacing,
-    session_id: str = "",
-    account: Account | None = None,
-    chosen_by: str = "",
-    checked: bool = False,
-    original_id: str = "",
-) -> NewResult:
-    """`claude --bg <argv>` in `work_dir`, then the record, the debug file and the RC evidence.
+# --- the lifecycle primitives (issue #13 §2, §4) --------------------------------------------------
 
-    In multi-account mode it runs as `account`, after the identity check (unless the caller just
-    ran it: `checked`), and the session's account is recorded in `started.json`.
+
+class Where(StrEnum):
+    """Where `observe` found a conversation running."""
+
+    BG = "bg"
+    TMUX = "tmux"
+    EXTERNAL = "external"
+    STOPPED = "stopped"
+    UNKNOWN = "cannot tell"
+
+
+RUNNING = frozenset({Where.BG, Where.TMUX, Where.EXTERNAL})
+
+
+@dataclass(frozen=True)
+class Observed:
+    """What `observe` read about one conversation, fresh from the sources that own the answer."""
+
+    uuid: str
+    where: Where
+    live: Session | None = None  # the record of its running process
+    job: Session | None = None  # its background record, live or ended (what a bare resume uses)
+    why: str = ""  # cannot tell: the source that did not answer
+    problem: str = ""  # two live processes, or seen on another account: every lifecycle refuses
+
+    @property
+    def running(self) -> bool:
+        return self.where in RUNNING
+
+    def refuse_unsure(self, who: str) -> None:
+        """Raise unless the answer can be acted on: never on a problem or a cannot-tell."""
+        if self.problem:
+            msg = f"{who}: {self.problem}; cc refuses to act on it (`ccs doctor`)"
+            raise CcError(msg)
+        if self.where is Where.UNKNOWN:
+            msg = f"cannot tell whether {who} is running ({self.why}); `ccs ls` when it answers"
+            raise SourceUnreadableError(msg)
+
+
+def _account_records(
+    ctx: Context, uuid: str, account: Account | None
+) -> tuple[list[Session], list[str]] | str:
+    """`uuid`'s records on `account`, and the other accounts it is seen on; or why not readable."""
+    mine = account.name if account else ""
+    if not ctx.multi:
+        try:
+            found = read_sessions(ctx, include_all=True)
+        except CcError as error:
+            return str(error)
+        return [s for s in found if s.session_id == uuid], []
+    found, unreadable = read_sessions_tolerant(ctx, include_all=True)
+    if mine in unreadable:
+        return f"{mine}: {unreadable[mine]}"
+    records = [s for s in found if s.session_id == uuid]
+    elsewhere = sorted({s.account for s in records if s.account != mine})
+    return [s for s in records if s.account == mine], elsewhere
+
+
+def observe(ctx: Context, uuid: str, account: Account | None = None) -> Observed:
+    """Where `uuid` runs now (issue #13 §2): on bg, outside cc, stopped, or cannot tell.
+
+    Read fresh from the account's `claude agents --json --all` and `ps`, never from sessions.json.
+    A record is live only when `ps` shows its pid. With `[accounts]` the uuid's own account
+    decides: unreadable there is "cannot tell" even when the others answered, and the uuid seen on
+    another account too is a problem.
     """
-    claude = ctx.claude_for(account)
-    if account is not None and not checked:
-        accounts.check_launch(_gate(ctx, account), account, work_dir)
-    since = time.time()
-    output = claude.start_background(argv, work_dir)
-    if "started a copy" in output.stdout + output.stderr:
-        notes.append("claude started a COPY under a new id (it kept the original's saved options)")
-    session = _find_started(
-        ctx, output, _Expected(name, session_id, since, str(work_dir)), pacing, account
+    read = _account_records(ctx, uuid, account)
+    if isinstance(read, str):
+        return Observed(uuid, Where.UNKNOWN, why=read)
+    records, elsewhere = read
+    jobs_ = sorted(
+        (s for s in records if s.background),
+        key=lambda s: (not s.live, -(s.started_at_ms or 0)),
     )
-    debug_log = ctx.paths.debug_log(session.id)
+    job = jobs_[0] if jobs_ else None
+    try:
+        live = [s for s in records if s.pid is not None and process_tree.running(s.pid)]
+    except SourceUnreadableError as error:
+        return Observed(uuid, Where.UNKNOWN, job=job, why=str(error))
+    problems: list[str] = []
+    if elsewhere:
+        problems.append(f"it is also seen on {', '.join(elsewhere)}")
+    if len(live) > 1:
+        pids = ", ".join(str(s.pid) for s in live)
+        problems.append(f"{len(live)} processes run this one conversation (pids {pids})")
+    problem = "; ".join(problems)
+    if not live:
+        return Observed(uuid, Where.STOPPED, job=job, problem=problem)
+    where = Where.BG if live[0].background else Where.EXTERNAL
+    return Observed(uuid, where, live=live[0], job=job, problem=problem)
+
+
+def _wait_job_stopped(
+    ctx: Context, account: Account | None, job: Session, started: str | None, pacing: Pacing
+) -> None:
+    """After `claude stop`: its pid is gone from `ps` AND claude lists no pid for it (fail closed).
+
+    `claude stop` returns before the process has exited; a resume in that window makes claude
+    start a copy (issue #35), so nothing is started until both say it is gone.
+    """
+    who = job.name or job.id
+    if job.pid is not None and not process_tree.wait_gone(
+        job.pid, started, wait=pacing.stop_wait, sleep=pacing.sleep
+    ):
+        msg = (
+            f"`claude stop {job.id}` returned, but pid {job.pid} still runs after "
+            f"{pacing.stop_wait:g} s: cannot verify {who} stopped"
+        )
+        raise NotConfirmedError(msg)
+    deadline = time.monotonic() + pacing.stop_wait
+    while True:
+        listed = read_account_sessions(ctx, account, include_all=True)
+        if not any(s.pid is not None for s in listed if s.id == job.id):
+            return
+        if time.monotonic() >= deadline:
+            msg = f"claude still lists a process for {who} after `claude stop`: cannot verify it"
+            raise NotConfirmedError(msg)
+        pacing.sleep(pacing.poll)
+
+
+def _stop_job(ctx: Context, account: Account | None, job: Session, pacing: Pacing) -> None:
+    """`claude stop <id>` on the account's claude, then wait until it is verifiably gone."""
+    started = process_tree.started_at(job.pid) if job.pid is not None else None
+    ctx.claude_for(account).stop(job.id)
+    _wait_job_stopped(ctx, account, job, started, pacing)
+
+
+def stop_held(ctx: Context, uuid: str, account: Account | None, pacing: Pacing = Pacing()) -> str:
+    """`stop(uuid)` (issue #13 §4) for a caller holding the uuid's lock; returns the evidence.
+
+    On bg: `claude stop` with the account's claude, then the pid gone and no pid listed. Outside
+    cc: refused (that is `adopt`). Stopped: nothing to do. Cannot tell: refused.
+    """
+    seen = observe(ctx, uuid, account)
+    shown = seen.live or seen.job
+    who = (shown.name or shown.ref) if shown else uuid
+    _record_of(ctx, uuid, who)  # unreadable or a conflict: refused
+    seen.refuse_unsure(who)
+    if seen.where is Where.STOPPED or seen.live is None:
+        return f"{who} was not running"
+    live = seen.live
+    if seen.where is Where.EXTERNAL:
+        msg = f"{who} runs outside cc (pid {live.pid}); stop it where it runs, or `ccs adopt` it"
+        raise CcError(msg)
+    _stop_job(ctx, account, live, pacing)
+    return f"stopped {who} ({live.id}): pid {live.pid} is gone"
+
+
+@dataclass(frozen=True)
+class Launch:
+    """One start of one conversation, as its caller planned it (issue #13 §4 `start`)."""
+
+    work_dir: Path
+    name: str
+    args: tuple[str, ...]  # after `claude --bg`, for a launch that passes its options
+    options: tuple[str, ...]  # what the record keeps (`sessions.Record.argv`)
+    pending: Path | None  # the debug file `args` names, until the conversation id is known
+    account: Account | None = None
+    uuid: str = ""  # the conversation resumed; "" starts a new one
+    fork: bool = False  # resume `uuid` as a NEW conversation (`--fork-session`)
+    chosen_by: str = ""
+    detach: bool = False
+    checked: bool = False  # the caller ran the identity check for this very launch
+    backend: str = sessions.BG
+
+
+@dataclass(frozen=True)
+class Started:
+    """What `_launch` started, for `_finish` to gather the RC evidence on."""
+
+    launch: Launch
+    session: Session
+    debug_log: Path
+    since: float
+    notes: tuple[str, ...]
+
+
+def _check_keepalive_backend(ctx: Context, launch: Launch) -> None:
+    """A conversation a keepalive entry is bound to only ever runs on bg (issue #13 §6)."""
+    if launch.backend == sessions.BG:
+        return
+    for key, binding in keepalive.read_bindings(ctx.paths).items():
+        if binding.session_id == launch.uuid:
+            msg = f"{launch.name or launch.uuid} is the keepalive session {key!r}: it runs on bg"
+            raise CcError(msg)
+
+
+def _launch(
+    ctx: Context, launch: Launch, notes: list[str], pacing: Pacing, seen: Observed | None = None
+) -> Started:
+    """`start` (issue #13 §4): checked, launched, validated and recorded.
+
+    For a resume the caller holds the uuid's lock, and the uuid must be verifiably not running
+    anywhere: this is where "one process per conversation" is enforced, for every caller. A
+    conversation with a job is resumed bare (`--resume <uuid>` alone): its saved options are kept,
+    and claude's copy rule cannot fire. A launch that comes back as another conversation is a
+    copy: it is stopped, nothing is recorded for it, and the error names both.
+    """
+    notes = list(notes)
+    who = launch.name or launch.uuid
+    resuming = bool(launch.uuid) and not launch.fork
+    args, pending = launch.args, launch.pending
+    sessions.read(ctx.paths)  # unreadable: refused before anything starts (issue #13 §1)
+    if resuming:
+        seen = seen or observe(ctx, launch.uuid, launch.account)
+        seen.refuse_unsure(who)
+        if seen.running:
+            msg = (
+                f"{who} is already running ({seen.where.value}); "
+                f"cc never starts a second process for one conversation"
+            )
+            raise CcError(msg)
+        _check_keepalive_backend(ctx, launch)
+        if seen.job is not None:
+            args, pending = ("--resume", launch.uuid), None
+    if launch.account is not None and not launch.checked:
+        accounts.check_launch(_gate(ctx, launch.account), launch.account, launch.work_dir)
+    claude = ctx.claude_for(launch.account)
+    since = time.time()
+    output = claude.start_background(args, launch.work_dir)
+    expected = _Expected(launch.name, launch.uuid if resuming else "", since, str(launch.work_dir))
+    session = _find_started(ctx, output, expected, pacing, launch.account)
+    copied = "started a copy" in output.stdout + output.stderr
+    if resuming and (copied or session.session_id != launch.uuid):
+        # Issue #13 §4 step 4: never a second writer. The copy is stopped by its own id, both
+        # transcripts are kept, and the next resume (the supervisor's backoff) tries again.
+        _stop_job(ctx, launch.account, session, pacing)
+        msg = (
+            f"claude started a COPY of {who} as conversation {session.session_id} "
+            f"({session.id}) instead of resuming {launch.uuid}; cc stopped the copy and kept "
+            f"both transcripts. `ccs resume {launch.uuid}` tries again"
+        )
+        raise CcError(msg)
     if pending is not None:
+        debug_log = ctx.paths.debug_log(session.session_id or session.id)
         _settle_debug_log(pending, debug_log)
-    elif session_id and session.session_id != session_id:
-        # A copy writes to the original's saved --debug-file: read it under the copy's id too.
-        original = ctx.paths.debug_log(original_id)
-        if original_id and original.exists() and not debug_log.exists():
-            debug_log.symlink_to(original.name)
-        notes.append(f"resumed as a copy under a new id: {session.id}")
-    name_of = account.name if account else ""
-    _record_started(ctx.paths, session, name_of, chosen_by)
-    outcome, link, rc_notes = _wait_for_rc(ctx, session, debug_log, since, pacing, claude)
+    else:
+        debug_log = debug_log_of(ctx.paths, session)
+    if session.session_id:
+        seen_record = sessions.Record(
+            backend=launch.backend,
+            dir=session.cwd or str(launch.work_dir),
+            name=session.name or launch.name,
+            argv=launch.options,
+            account=launch.account.name if launch.account else "",
+            chosen_by=launch.chosen_by,
+        )
+        # A resume's caller holds the uuid's lock. A new conversation's uuid was unknown to
+        # anyone until claude printed it, so there is nothing to exclude yet: no lock to take.
+        sessions.commit(ctx.paths, session.session_id, seen_record, keep_argv=pending is None)
+    return Started(launch, session, debug_log, since, tuple(notes))
+
+
+def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
+    """The RC evidence for what `_launch` started, and what `new`/`resume`/`adopt` report."""
+    launch, session = started.launch, started.session
+    claude = ctx.claude_for(launch.account)
+    outcome, link, rc_notes = _wait_for_rc(
+        ctx, session, started.debug_log, started.since, pacing, claude
+    )
     return NewResult(
         session=session,
-        work_dir=work_dir,
-        debug_log=debug_log,
+        work_dir=launch.work_dir,
+        debug_log=started.debug_log,
         outcome=outcome,
         link=link,
-        notes=tuple(notes + rc_notes),
-        attach=None if detach else claude.attach_argv(session.id),
-        account=name_of,
-        attach_env=None if detach else ctx.exec_env(account),
+        notes=(*started.notes, *rc_notes),
+        attach=None if launch.detach else claude.attach_argv(session.id),
+        account=launch.account.name if launch.account else "",
+        attach_env=None if launch.detach else ctx.exec_env(launch.account),
     )
 
 
@@ -1045,7 +1340,20 @@ def _pending_debug_file(ctx: Context) -> Path:
 
 def _session_argv(ctx: Context, request: NewRequest, name: str, pending: Path) -> tuple[str, ...]:
     """The flags `new`, a flagged `resume` and `adopt` share: config defaults, request overrides."""
+    return _new_argv(ctx, request, name, pending).build()
+
+
+def _new_argv(ctx: Context, request: NewRequest, name: str, pending: Path) -> NewArgv:
     cfg = ctx.config.new
+    if request.options is not None:  # a session's own options, as they are
+        return NewArgv(
+            name=name,
+            permission="",
+            debug_file=pending,
+            worktree=request.worktree or "",
+            prompt=request.prompt,
+            saved=request.options,
+        )
     return NewArgv(
         name=name,
         permission=cfg.permission if request.permission is None else request.permission,
@@ -1056,7 +1364,7 @@ def _session_argv(ctx: Context, request: NewRequest, name: str, pending: Path) -
         worktree=request.worktree or "",
         prompt=request.prompt,
         extra=request.extra,
-    ).build()
+    )
 
 
 def passthrough_command(
@@ -1156,11 +1464,43 @@ def resume_session(  # ruff: ignore[too-many-arguments] one keyword per CLI/MCP 
 
     A session runs on the account it started on, for its whole life (issue #14 §4): `account`,
     when given, must be that account, and is otherwise refused.
+
+    The conversation's lock is held from the check that it is not running until it is recorded
+    (issue #13 §4); a name cc picks (a fork's, a transcript's) is picked under the creation lock.
     """
-    with keepalive.creation_lock(ctx.paths):
-        return _resume_locked(
-            ctx, ref, detach=detach, fork=fork, trust=trust, pacing=pacing, account=account
-        )
+    reg = ctx.read(include_all=True, with_transcripts=True)
+    target = resolve_resumable(ref, reg)
+    owner = session_account(ctx, target, account)
+    if fork is not None:
+        with keepalive.creation_lock(ctx.paths):
+            request = replace(fork, detach=detach, trust=trust)
+            started = _fork(ctx, target, owner, request, pacing)
+        return _finish(ctx, started, pacing)
+    with contextlib.ExitStack() as held:
+        if not target.background:  # a transcript: cc picks its name
+            held.enter_context(keepalive.creation_lock(ctx.paths))
+        held.enter_context(keepalive.session_lock(ctx.paths, target.session_id))
+        done = _resume_held(ctx, target, owner, detach=detach, trust=trust, pacing=pacing)
+    return done if isinstance(done, NewResult) else _finish(ctx, done, pacing)
+
+
+def resume_held(
+    ctx: Context,
+    uuid: str,
+    *,
+    detach: bool = True,
+    pacing: Pacing = Pacing(),
+    account: str | None = None,
+) -> NewResult:
+    """`resume_session` for a caller that already holds `uuid`'s lifecycle lock (the supervisor).
+
+    It never takes the creation lock (issue #13 §4: creation, then uuid, never the other way).
+    """
+    reg = ctx.read(include_all=True, with_transcripts=True)
+    target = resolve_resumable(uuid, reg)
+    owner = session_account(ctx, target, account)
+    done = _resume_held(ctx, target, owner, detach=detach, trust=False, pacing=pacing)
+    return done if isinstance(done, NewResult) else _finish(ctx, done, pacing)
 
 
 def session_account(ctx: Context, session: Session, wanted: str | None = None) -> Account | None:
@@ -1188,82 +1528,142 @@ def session_account(ctx: Context, session: Session, wanted: str | None = None) -
     return found
 
 
-def _resume_locked(  # ruff: ignore[too-many-arguments] resume_session's keywords, passed on
+def _record_of(ctx: Context, uuid: str, who: str) -> sessions.Record | None:
+    """The uuid's record; one migration marked `conflict` is refused (issue #13 §1)."""
+    record = sessions.get(ctx.paths, uuid)
+    if record is not None and record.conflict:
+        msg = (
+            f"{who} was recorded on {', '.join(record.conflict)} (a transcript copied by hand?); "
+            f"cc refuses to act on it"
+        )
+        raise CcError(msg)
+    return record
+
+
+def _work_dir(directory: str, who: str) -> Path:
+    if not directory:
+        msg = f"cannot resume {who}: its directory is not recorded"
+        raise CcError(msg)
+    work_dir = Path(directory)
+    if not work_dir.is_dir():
+        msg = f"cannot resume {who}: its directory {work_dir} is gone"
+        raise CcError(msg)
+    return work_dir
+
+
+def _already_running(
+    ctx: Context, target: Session, seen: Observed, owner: Account | None, *, detach: bool
+) -> NewResult:
+    who = target.name or target.ref
+    live = seen.live
+    if live is None or seen.where is not Where.BG:
+        msg = f"{who} is running outside cc (pid {live.pid if live else '?'}); attach where it runs"
+        raise CcError(msg)
+    return NewResult(
+        session=live,
+        work_dir=Path(live.cwd),
+        debug_log=debug_log_of(ctx.paths, live),
+        outcome="already running",
+        link=None,
+        notes=(f"{who} is running; attaching instead",),
+        attach=None if detach else ctx.claude_for(owner).attach_argv(live.id),
+        account=owner.name if owner else "",
+        attach_env=None if detach else ctx.exec_env(owner),
+    )
+
+
+def _resume_held(
     ctx: Context,
-    ref: str,
+    target: Session,
+    owner: Account | None,
     *,
     detach: bool,
-    fork: NewRequest | None,
     trust: bool,
     pacing: Pacing,
-    account: str | None = None,
-) -> NewResult:
-    reg = ctx.read(include_all=True, with_transcripts=True)
-    target = resolve_resumable(ref, reg)
-    owner = session_account(ctx, target, account)
-    if target.live and fork is None:
-        return NewResult(
-            session=target,
-            work_dir=Path(target.cwd),
-            debug_log=ctx.paths.debug_log(target.id),
-            outcome="already running",
-            link=None,
-            notes=(f"{target.name or target.ref} is running; attaching instead",),
-            attach=None if detach else ctx.claude_for(owner).attach_argv(target.id),
-            account=owner.name if owner else "",
-            attach_env=None if detach else ctx.exec_env(owner),
-        )
-    if not target.cwd:
-        msg = f"cannot resume {target.name or target.ref}: its directory is not recorded"
-        raise CcError(msg)
-    work_dir = Path(target.cwd)
-    if not work_dir.is_dir():
-        msg = f"cannot resume {target.name or target.ref}: its directory {work_dir} is gone"
-        raise CcError(msg)
+) -> NewResult | Started:
+    """Resume `target` (not a fork); the caller holds its uuid's lock. Running: attach instead."""
+    uuid = target.session_id
+    who = target.name or target.ref
+    record = _record_of(ctx, uuid, who)
+    seen = observe(ctx, uuid, owner)
+    seen.refuse_unsure(who)
+    if seen.running:
+        return _already_running(ctx, target, seen, owner, detach=detach)
+    work_dir = _work_dir(record.dir if record and record.dir else target.cwd, who)
     notes: list[str] = []
     trust_note = ensure_trusted(
         work_dir, ctx.paths_for(owner), approve_now=trust, auto=ctx.config.trust.auto
     )
     if trust_note:
         notes.append(trust_note)
-    if fork is None and target.background:
-        argv: tuple[str, ...] = ("--resume", target.session_id)
-        return _start(
-            ctx,
-            argv,
-            work_dir,
-            target.name,
-            None,
-            notes,
-            detach=detach,
-            pacing=pacing,
-            session_id=target.session_id,
+    if seen.job is not None:  # bare: the job's saved options, and no copy
+        launch = Launch(
+            work_dir=work_dir,
+            name=target.name,
+            args=("--resume", uuid),
+            options=record.argv if record else (),
+            pending=None,
             account=owner,
+            uuid=uuid,
             chosen_by="session",
-            original_id=target.id,
+            detach=detach,
         )
-    request = fork or NewRequest()
-    base = request.name or (f"{target.name}-fork" if fork and target.name else target.name)
+        return _launch(ctx, launch, notes, pacing, seen)
+    name = unique_name(target.name or default_name(work_dir), _live_names(ctx))
+    pending = _pending_debug_file(ctx)
+    request = NewRequest(options=record.argv) if record and record.argv else NewRequest()
+    built = _new_argv(ctx, request, name, pending)
+    notes.append(
+        "resuming with its recorded options (no job saved them)"
+        if record
+        else "resuming a transcript with cc's options (nothing was saved)"
+    )
+    launch = Launch(
+        work_dir=work_dir,
+        name=name,
+        args=("--resume", uuid, *built.build()),
+        options=built.options(),
+        pending=pending,
+        account=owner,
+        uuid=uuid,
+        chosen_by="session",
+        detach=detach,
+    )
+    return _launch(ctx, launch, notes, pacing, seen)
+
+
+def _fork(
+    ctx: Context, target: Session, owner: Account | None, request: NewRequest, pacing: Pacing
+) -> Started:
+    """A deliberate copy: `--resume <uuid> --fork-session` with new options (a new conversation)."""
+    who = target.name or target.ref
+    work_dir = _work_dir(target.cwd, who)
+    notes: list[str] = []
+    trust_note = ensure_trusted(
+        work_dir, ctx.paths_for(owner), approve_now=request.trust, auto=ctx.config.trust.auto
+    )
+    if trust_note:
+        notes.append(trust_note)
+    base = request.name or (f"{target.name}-fork" if target.name else "")
     name = unique_name(base or default_name(work_dir), _live_names(ctx))
     pending = _pending_debug_file(ctx)
+    built = _new_argv(ctx, request, name, pending)
     # `--fork-session` says "a new conversation id" explicitly: a transcript has no saved options
     # whose override would make claude start a copy on its own.
-    forked: tuple[str, ...] = ("--fork-session",) if fork else ()
-    argv = ("--resume", target.session_id, *forked, *_session_argv(ctx, request, name, pending))
-    notes.append("copy" if fork else "resuming a transcript with cc's options (nothing was saved)")
-    return _start(
-        ctx,
-        argv,
-        work_dir,
-        name,
-        pending,
-        notes,
-        detach=detach,
-        pacing=pacing,
-        session_id="" if fork else target.session_id,
+    notes.append("copy")
+    launch = Launch(
+        work_dir=work_dir,
+        name=name,
+        args=("--resume", target.session_id, "--fork-session", *built.build()),
+        options=built.options(),
+        pending=pending,
         account=owner,
+        uuid=target.session_id,
+        fork=True,
         chosen_by="session",
+        detach=request.detach,
     )
+    return _launch(ctx, launch, notes, pacing)
 
 
 # --- adopt ----------------------------------------------------------------------------------------
@@ -1321,7 +1721,8 @@ def resolve_adoptable(ref: str, reg: registry.Registry) -> AdoptTarget:
 
 
 def _still_same(pid: int, start_time: str) -> bool:
-    return process_tree.start_time(pid) == start_time
+    """The pid still runs as the process read earlier; `ps` failing raises (fail closed)."""
+    return process_tree.running(pid, start_time)
 
 
 def stop_process(
@@ -1333,7 +1734,8 @@ def stop_process(
 ) -> str:
     """SIGCONT + SIGTERM, `grace` seconds, then SIGKILL: exactly the pid whose start time matches.
 
-    Returns how it ended. Never touches a parent (a tmux session), only this pid.
+    Returns how it ended, once the process is verifiably gone: after a SIGKILL too (issue #13
+    §3), and unreadable evidence fails closed. Never touches a parent (a tmux session).
     """
     if not _still_same(pid, start_time):
         msg = f"pid {pid} is not the process read earlier (it exited or the pid was reused)"
@@ -1347,6 +1749,9 @@ def stop_process(
         sleep(0.2)
     if _still_same(pid, start_time):
         os.kill(pid, signal.SIGKILL)
+        if not process_tree.wait_gone(pid, start_time, wait=grace, sleep=sleep):
+            msg = f"pid {pid} still runs after SIGKILL: cannot verify it stopped"
+            raise NotConfirmedError(msg)
         return f"killed after {grace:g} s"
     return "exited after SIGTERM"
 
@@ -1382,6 +1787,12 @@ def adopt_session(  # ruff: ignore[too-many-arguments] one keyword per CLI flag
         msg = f"cannot adopt {s.name or s.pid}: its directory {work_dir} is gone"
         raise CcError(msg)
     owner = session_account(ctx, s)
+    if sessions.managed(sessions.read(ctx.paths), s.session_id, s.account, _home_name(ctx)):
+        msg = (
+            f"{s.name or s.pid} is a session cc manages; adopt only takes sessions started "
+            f"outside cc. Stop it where it runs, then `ccs resume` it"
+        )
+        raise CcError(msg)
     if owner is not None:
         # Before anything is stopped: a session that could not come back must keep running.
         accounts.check_launch(_gate(ctx, owner), owner, work_dir)
@@ -1403,28 +1814,37 @@ def adopt_session(  # ruff: ignore[too-many-arguments] one keyword per CLI flag
     if current is not None and current.state is State.BUSY and not force:
         msg = f"{s.name or s.pid} went mid-turn (busy) meanwhile; wait, or pass --force"
         raise CcError(msg)
-    with keepalive.session_lock(ctx.paths, s.session_id):
-        ended = stop_process(s.pid or 0, target.start_time, grace=grace, sleep=pacing.sleep)
-    notes = [
-        *([trust_note] if trust_note else []),
-        f"stopped pid {s.pid} ({target.where}): {ended}",
-    ]
     pending = _pending_debug_file(ctx)
-    argv = ("--resume", s.session_id, *_session_argv(ctx, request, name, pending))
-    return _start(
-        ctx,
-        argv,
-        work_dir,
-        name,
-        pending,
-        notes,
-        detach=request.detach,
-        pacing=pacing,
-        session_id=s.session_id,
+    built = _new_argv(ctx, request, name, pending)
+    launch = Launch(
+        work_dir=work_dir,
+        name=name,
+        args=("--resume", s.session_id, *built.build()),
+        options=built.options(),
+        pending=pending,
         account=owner,
+        uuid=s.session_id,
         chosen_by="adopt",
+        detach=request.detach,
         checked=True,
     )
+    # One lock from the check that it is still that process to the record (issue #13 §4).
+    with keepalive.session_lock(ctx.paths, s.session_id):
+        seen = observe(ctx, s.session_id, owner)
+        seen.refuse_unsure(s.name or str(s.pid))
+        if seen.where is not Where.EXTERNAL or seen.live is None or seen.live.pid != s.pid:
+            msg = (
+                f"{s.name or s.pid} is not the process read earlier any more "
+                f"({seen.where.value}); nothing was stopped"
+            )
+            raise CcError(msg)
+        ended = stop_process(s.pid or 0, target.start_time, grace=grace, sleep=pacing.sleep)
+        notes = [
+            *([trust_note] if trust_note else []),
+            f"stopped pid {s.pid} ({target.where}): {ended}",
+        ]
+        started = _launch(ctx, launch, notes, pacing)
+    return _finish(ctx, started, pacing)
 
 
 def legacy_targets(reg: registry.Registry) -> list[AdoptTarget]:
@@ -1644,6 +2064,8 @@ def doctor(ctx: Context) -> Report:
     )
     for line, bad in _keepalive_lines(ctx, reg, read):
         add(line, problem=bad)
+    for line, bad in _sessions_lines(ctx, reg):
+        add(line, problem=bad)
     found = shutil.which("cc")
     add(f"cc on PATH: {found or 'none'}", problem=bool(found) and found != "/usr/bin/cc")
     legacy = legacy_targets(reg)
@@ -1659,6 +2081,48 @@ def doctor(ctx: Context) -> Report:
         for line, bad in _account_doctor_lines(ctx):
             add(line, problem=bad)
     return Report(lines=tuple(lines), problems=tuple(problems))
+
+
+ORPHANS_SHOWN = 5
+
+
+def _sessions_lines(ctx: Context, reg: registry.Registry) -> list[tuple[str, bool]]:
+    """sessions.json (issue #13 §6): readable, conflicts, orphans, accounts, two writers."""
+    try:
+        records = sessions.read(ctx.paths)
+    except SourceUnreadableError as error:
+        return [(f"sessions.json: {error}", True)]
+    home = _home_name(ctx)
+    out: list[tuple[str, bool]] = [
+        (f"sessions.json: {len(records)} managed conversation(s)", False)
+    ]
+    out.extend(
+        (f"sessions.json: {uuid} was recorded on {', '.join(r.conflict)}; refused", True)
+        for uuid, r in records.items()
+        if r.conflict
+    )
+    known = {(s.account, s.session_id) for s in reg.sessions}
+    orphans = sorted(
+        uuid for uuid, r in records.items() if not r.conflict and (r.owner(home), uuid) not in known
+    )
+    if orphans:
+        more = len(orphans) - ORPHANS_SHOWN
+        shown = ", ".join(orphans[:ORPHANS_SHOWN]) + (f" and {more} more" if more > 0 else "")
+        out.append((f"sessions.json: no job or transcript left for {shown}", False))
+    if ctx.multi:
+        configured = {a.name for a in accounts.table(ctx.config).accounts}
+        gone = sorted({r.owner(home) for r in records.values()} - configured - {""})
+        if gone:
+            out.append(
+                (f"sessions.json names accounts no longer configured: {', '.join(gone)}", True)
+            )
+    bound = {b.session_id for b in keepalive.read_bindings(ctx.paths).values()}
+    out.extend(
+        (f"sessions.json: keepalive session {uuid} resumes on {r.backend}, not bg (warning)", False)
+        for uuid, r in records.items()
+        if uuid in bound and r.backend != sessions.BG
+    )
+    return out
 
 
 def _mcp_registered(global_config: Path) -> str:
@@ -1772,18 +2236,6 @@ def _environment_findings(ctx: Context) -> list[Finding]:
             (a.name for a in table.accounts if accounts.config_dir(a, home) == caller), "no account"
         )
         out.append((f"CLAUDE_CONFIG_DIR: {caller} (called from {match}; never passed on)", False))
-    known = {a.name for a in table.accounts}
-    orphans = sorted(
-        {
-            str(e["account"])
-            for e in _all_started(ctx.paths)
-            if e.get("account") not in {None, *known}
-        }
-    )
-    if orphans:
-        out.append(
-            (f"started.json names accounts no longer configured: {', '.join(orphans)}", True)
-        )
     return out
 
 
@@ -1814,14 +2266,6 @@ def _account_doctor_lines(ctx: Context) -> list[Finding]:
     out.extend(_override_findings(ctx, datetime.now(tz=UTC)))
     out.extend(_environment_findings(ctx))
     return out
-
-
-def _all_started(paths: Paths) -> list[dict[str, object]]:
-    try:
-        loaded = json.loads(paths.started_file.read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError):
-        return []
-    return [e for e in loaded if isinstance(e, dict)] if isinstance(loaded, list) else []
 
 
 # --- peek, send, rename (spec §9) -----------------------------------------------------------------
@@ -2006,8 +2450,23 @@ def send_message(
         who = session.name or session.id
         msg = f"{who} is the keepalive session {entry.key!r}; --force sends anyway"
         raise CcError(msg)
-    if request.wait_idle:
+    if request.wait_idle:  # before the lock: a stop must not wait on someone's turn
         session = _wait_idle(ctx, session, request.wait_idle, pacing)
+    with keepalive.session_lock(ctx.paths, session.session_id or session.id):
+        return send_message_held(ctx, session, request, pacing, expect)
+
+
+def send_message_held(
+    ctx: Context,
+    session: Session,
+    request: SendRequest,
+    pacing: Pacing = Pacing(),
+    expect: Callable[[], bool] | None = None,
+) -> SendResult:
+    """`send_message` for a caller holding the session's lock (heal, rename, the supervisor).
+
+    The keepalive refusal and `wait_idle` are the caller's; the gate and the confirmation are here.
+    """
     _gate_state(session)
     others = attached_clients(session)
     if others and not request.force:
@@ -2077,7 +2536,17 @@ def rename_session(ctx: Context, ref: str, new_name: str, pacing: Pacing = Pacin
         except CcError:
             return False
 
-    return send_message(ctx, ref, SendRequest(text=f"/rename {wanted}"), pacing, expect=renamed)
+    with keepalive.session_lock(ctx.paths, session.session_id or session.id):
+        result = send_message_held(
+            ctx, session, SendRequest(text=f"/rename {wanted}"), pacing, expect=renamed
+        )
+        if session.session_id:  # the record's name is a cache: the new one, once it shows
+            sessions.update(
+                ctx.paths,
+                session.session_id,
+                lambda r: None if r is None else replace(r, name=wanted),
+            )
+    return result
 
 
 # --- heal, restart, keep (spec §4.2, §5) ----------------------------------------------------------
@@ -2099,7 +2568,7 @@ def _fresh_heartbeat(
     """A heartbeat newer than `since` in the session's debug log, within `wait` seconds."""
     deadline = time.monotonic() + wait
     while True:
-        bridge = read_bridge(ctx.paths.debug_log(session.id), since)
+        bridge = read_bridge(debug_log_of(ctx.paths, session), since)
         if bridge is not None and bridge.heartbeat is not None and bridge.heartbeat >= since:
             return f"heartbeat at {bridge.heartbeat:.0f}"
         if time.monotonic() >= deadline:
@@ -2118,7 +2587,7 @@ def heal_session(
     session = resolve(ref, read_sessions(ctx, include_all=False))
     since = (session.started_at_ms or 0) / 1000
     follow_rotation(ctx.paths.log_dir)
-    bridge = read_bridge(ctx.paths.debug_log(session.id), since)
+    bridge = read_bridge(debug_log_of(ctx.paths, session), since)
     now = time.time()
     if (
         bridge is not None
@@ -2133,7 +2602,7 @@ def heal_session(
             evidence=f"heartbeat {now - bridge.heartbeat:.0f}s ago",
         )
     attached = attached_clients(session)
-    with keepalive.session_lock(ctx.paths, session.id):
+    with keepalive.session_lock(ctx.paths, session.session_id or session.id):
         if attached or session.state is State.BUSY:
             step = "type_rc"
             if session.state is State.BUSY:
@@ -2142,8 +2611,8 @@ def heal_session(
             # `/remote-control` starts no turn and queues nothing, so the message confirmation
             # proves nothing either way: the heartbeat below is the evidence that counts.
             with contextlib.suppress(NotConfirmedError):
-                send_message(
-                    ctx, session.id, SendRequest(text="/remote-control", force=True), pacing
+                send_message_held(
+                    ctx, session, SendRequest(text="/remote-control", force=True), pacing
                 )
         else:
             step = "respawn"
@@ -2189,33 +2658,48 @@ def restart_session(
             )
             raise CcError(msg)
     entry = keepalive_entry(ctx, session)
-    claude = ctx.claude_for(session.account)
-    with keepalive.session_lock(ctx.paths, session.id):
+    account = ctx.account(session.account)
+    with keepalive.session_lock(ctx.paths, session.session_id or session.id):
         if not fresh:
             check_session_account(ctx, session)
-            claude.respawn(session.id)
+            ctx.claude_for(account).respawn(session.id)
             return session
         # Stop, replace and rebind under the one lock: a supervisor tick must not resume the old
         # conversation while the replacement is starting. The replacement's account is checked
         # BEFORE the stop, so a refusal leaves the session running.
-        saved = saved_options(ctx, session)
+        request = _replacement(ctx, session, entry)
         replacement_dir = expand(entry.dir, ctx.paths.home) if entry else Path(session.cwd)
         check_session_account(ctx, session, replacement_dir)
-        claude.stop(session.id)
-        request = NewRequest(
-            dir=entry.dir if entry else session.cwd,
-            name=session.name,
-            detach=True,
-            permission=entry.permission if entry else saved.permission,
-            agent=(entry.agent or None) if entry else saved.agent,
-            model=saved.model,
-            effort=saved.effort,
-            account=session.account or None,  # the replacement stays on the session's account
-        )
-        result = new_session(ctx, request, pacing)
+        stop_held(ctx, session.session_id, account, pacing)
+        result = new_session_held(ctx, request, pacing)
         if entry is not None:
             keepalive.bind(ctx.paths, entry.key, result.session)
     return result
+
+
+def _replacement(ctx: Context, session: Session, entry: Keepalive | None) -> NewRequest:
+    """What `restart --fresh` starts: the same name, folder, account and launch options.
+
+    A keepalive entry's own permission and agent win. Otherwise the options are the record's
+    (issue #13 §1), else the ones the job saved, minus identity and lifecycle flags.
+    """
+    keep = NewRequest(name=session.name, detach=True, account=session.account or None)
+    if entry is not None:
+        saved = saved_options(ctx, session)
+        return replace(
+            keep,
+            dir=entry.dir,
+            permission=entry.permission,
+            agent=entry.agent or None,
+            model=saved.model,
+            effort=saved.effort,
+        )
+    record = _records_or_none(ctx.paths).get(session.session_id)
+    if record is not None and record.argv:
+        return replace(keep, dir=record.dir or session.cwd, options=record.argv)
+    job = _jobs_of(ctx, ctx.account(session.account)).jobs.get(session.id)
+    flags = launch_options(job.respawn_flags) if job is not None else None
+    return replace(keep, dir=session.cwd, options=flags)
 
 
 @dataclass(frozen=True)

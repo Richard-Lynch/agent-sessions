@@ -93,7 +93,7 @@ def test_heal_by_remote_control_is_judged_on_the_heartbeat(
         msg = "no turn, nothing queued"
         raise NotConfirmedError(msg)
 
-    monkeypatch.setattr(core, "send_message", typed_but_unconfirmed)
+    monkeypatch.setattr(core, "send_message_held", typed_but_unconfirmed)
     result = core.heal_session(ctx, "demo", wait=2.0, pacing=QUICK)
     assert result.step == "type_rc"
     assert result.healed

@@ -142,7 +142,7 @@ def test_drain_with_trust_approves_and_adopts(
 def arm_resume(fake: FakeClaude, work: Path) -> None:
     stopped = bg_record("t1", state="stopped", pid=None, status=None, cwd=str(work))
     fake.agents([])
-    fake.agents([stopped], include_all=True, call=1)
+    fake.agents([stopped], include_all=True, before_start=True)
     fake.agents([bg_record("t1", cwd=str(work))], include_all=True)
     fake.set("bg", stdout=BG_LINE, debug_lines=CONNECTED)
     fake.logs(ID, (FIXTURES / "logs_with_link.txt").read_text())
