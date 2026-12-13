@@ -6,7 +6,7 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
-## [0.14.0] - 2026-12-13
+## [0.15.0] - 2026-12-13
 
 tmux by default (#13, PR 4 of 4).
 
@@ -30,6 +30,26 @@ tmux by default (#13, PR 4 of 4).
 
 - `tests/test_live_tmux.py`: tmux → bg → tmux → bg round trips with the real claude and tmux
   (`make test-live` with `CCS_LIVE_ACCOUNT` and `CCS_LIVE_DIR`; it skips where they are missing).
+
+## [0.14.0] - 2026-12-13
+
+Faster startup and completion without Python on every TAB (#45).
+
+### Added
+
+- `~/.cache/ccs/init.zsh` (`$XDG_CACHE_HOME/ccs/init.zsh` when set): static zsh completion for
+  `ccs`, `cc` and each `cli_alias`, generated from the Typer command tree. Commands, options and
+  paths complete in zsh alone; only session, account, pool, keepalive and `code_dir` values call
+  ccs (Typer's protocol). A `cli_alias` completes as `claude`. Every run that syncs the
+  `cli_alias` shims writes it, by the same rules, atomically and only when its text changes; its
+  first line is `# ccs <version>`. `.zshrc` sources it: see the usage page.
+- `ccs shell-init` prints the same text to stdout.
+
+### Changed
+
+- `import agent_sessions.cli` no longer imports the MCP server (fastmcp, mcp): `ccs mcp` imports
+  it when it runs, so every other command starts several times faster (`ccs --version`: about
+  1.4 s to 0.2 s measured on the Mac). A test keeps `mcp`/`fastmcp` out of the CLI's imports.
 
 ## [0.13.0] - 2026-12-13
 

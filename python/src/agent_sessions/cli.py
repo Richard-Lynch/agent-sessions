@@ -17,11 +17,11 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
+from typer.core import TyperGroup
 
-from agent_sessions import __version__, account_ops, aliases, core, picker, picker_keys
+from agent_sessions import __version__, account_ops, aliases, core, picker, picker_keys, shell_init
 from agent_sessions.config import PickerConfig, load_config
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
-from agent_sessions.mcp_server import server
 
 EXIT_ERROR = 1
 EXIT_UNREADABLE = 2
@@ -794,7 +794,7 @@ def supervise(
     """The supervisor loop (run by launchd): keeps every keepalive entry alive and reachable."""
     with _reporting():
         context = core.Context.load()
-    from agent_sessions import supervise as loop  # ruff: ignore[import-outside-top-level] only this command needs the loop
+    from agent_sessions import supervise as loop
 
     raise typer.Exit(loop.run(context, once=once, tick=float(context.config.supervise.tick)))
 
@@ -1140,6 +1140,9 @@ def crew_tree_command(
 def mcp(ctx: typer.Context) -> None:
     """Serve the same operations as MCP tools over stdio (`ccs mcp install` registers it)."""
     if ctx.invoked_subcommand is None:
+        # Here, not at the top: the server (fastmcp, mcp, pydantic) is most of an import's cost.
+        from agent_sessions.mcp_server import server
+
         server.run()
 
 
@@ -1297,6 +1300,24 @@ def account_aliases(
         raise typer.Exit(EXIT_PROBLEMS)
 
 
+@app.command("shell-init")
+def shell_init_command() -> None:
+    """Print the zsh init file: completion for ccs, cc and each cli_alias, no Python per TAB.
+
+    ccs keeps the same text in ~/.cache/ccs/init.zsh, so `.zshrc` can source that instead.
+    """
+    executable = aliases.running_executable()
+    with _reporting():
+        config = load_config(Path.home())
+    text = shell_init.render(
+        _command_tree(),
+        str(executable) if executable else shell_init.NAME,
+        aliases.alias_names(config),
+        __version__,
+    )
+    sys.stdout.write(text)
+
+
 # Every command name, hidden aliases included (a test keeps this equal to what is registered).
 COMMANDS = frozenset(
     {
@@ -1329,15 +1350,43 @@ COMMANDS = frozenset(
         "_lines",
         "_help",
         "_exec",
+        "shell-init",
     }
 )
 
 
+def _command_tree() -> TyperGroup:
+    """The app's Click command tree, which the zsh completion is written from."""
+    command = typer.main.get_command(app)
+    if not isinstance(command, TyperGroup):  # pragma: no cover - the app is always a group
+        msg = "the command tree is not a group"
+        raise TypeError(msg)
+    return command
+
+
+def _refresh_init(run: aliases.Run) -> list[str]:
+    """Rewrite the cached zsh init file when its text would change; problems back as lines."""
+    path = shell_init.cache_path(run.home)
+    text = shell_init.render(
+        _command_tree(), str(run.executable), aliases.alias_names(run.config), __version__
+    )
+    try:
+        shell_init.write(path, text)
+    except OSError as error:
+        return [f"zsh init {path}: {error.strerror or error}"]
+    return []
+
+
 def entry() -> None:
-    """The `ccs` console script: `app`, after the `ccs DIR` rewrite and the `cli_alias` sync."""
+    """The `ccs` console script: `app`, after the `ccs DIR` rewrite, the shims and the zsh init."""
     argv = rewrite_argv(sys.argv[1:], COMMANDS)
-    # `account aliases` shows its own sync; `mcp` runs from the uv tool's venv, off PATH.
+    # `account aliases` shows its own sync; `mcp` runs from the uv tool's venv, off PATH. The
+    # cached zsh init file is kept in the same step, by the same rules.
     if argv[:2] != ["account", "aliases"] and argv[:1] != ["mcp"]:
-        for line in aliases.autosync():
-            typer.echo(f"ccs: {line} (see `ccs account aliases`)", err=True)
+        run = aliases.this_run()
+        if run is not None:
+            for line in aliases.sync_run(run):
+                typer.echo(f"ccs: {line} (see `ccs account aliases`)", err=True)
+            for line in _refresh_init(run):
+                typer.echo(f"ccs: {line}", err=True)
     app(argv)
