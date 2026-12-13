@@ -1,15 +1,21 @@
 """Open, durable crew rooms. All mutations share the crew events lock."""
 
+from __future__ import annotations
+
 import json
 import os
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from agent_sessions import core, keepalive, sessions
+from agent_sessions import keepalive, sessions
 from agent_sessions.crew import identity, mailbox
 from agent_sessions.errors import CcError, SourceUnreadableError
+
+if TYPE_CHECKING:
+    from agent_sessions import core
 
 
 def path(ctx: core.Context, name: str) -> Path:

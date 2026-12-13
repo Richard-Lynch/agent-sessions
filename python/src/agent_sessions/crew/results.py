@@ -1,5 +1,7 @@
 """Scoped transcript replies, audit cursors, and asynchronous crew waits."""
 
+from __future__ import annotations
+
 import asyncio
 import json
 import re
