@@ -1284,6 +1284,9 @@ class CrewSpawnRequest:
     independent: bool = False
 
 
+UNIDENTIFIED_SPAWNER = "cannot identify the calling session; refusing to spawn"
+
+
 @dataclass(frozen=True)
 class CrewSpawnResult:
     started: NewResult
@@ -1344,6 +1347,10 @@ def _crew_parent(
         )
         raise CcError(msg)
     if not caller.uuid:
+        if caller.origin != "cli":
+            # Fail closed: with no parent there is no permission ceiling, so only the CLI
+            # command (the owner at a terminal) may spawn without one.
+            raise CcError(UNIDENTIFIED_SPAWNER)
         return records, record, None, depth
     listed = read_sessions(ctx, include_all=True)
     children = {
@@ -1436,7 +1443,12 @@ def _crew_spawn(
         context=request.context,
     ).render()
     crew = sessions.Crew(
-        caller.uuid, caller.origin, depth, request.independent, sessions.now_iso(), request.task
+        caller.uuid,
+        "session" if parent else "cli",
+        depth,
+        request.independent,
+        sessions.now_iso(),
+        request.task,
     )
     events.validate(ctx.paths)
     brief.validate(ctx.paths)
