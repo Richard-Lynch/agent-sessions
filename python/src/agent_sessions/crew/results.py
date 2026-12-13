@@ -1,0 +1,364 @@
+"""Scoped transcript replies, audit cursors, and asynchronous crew waits."""
+
+import asyncio
+import json
+import re
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import BinaryIO, TypedDict
+
+from agent_sessions import core, registry, sessions
+from agent_sessions.crew import identity, lineage, mailbox
+from agent_sessions.errors import CcError
+
+CHUNK = 64 * 1024
+MAX_READ = 8 * 1024 * 1024
+MAX_REPLY = 16 * 1024
+MAX_REPLIES = 20
+MAX_EVENTS = 1000
+MAX_TIMEOUT = 1800
+
+
+class ReplyPage(TypedDict):
+    replies: list[dict[str, object]]
+
+
+class EventPage(TypedDict):
+    events: list[dict[str, object]]
+    cursor: str
+
+
+def _scope(
+    ctx: core.Context, records: dict[str, sessions.Record], who: identity.Caller, ref: str
+) -> str:
+    mailbox.validate_caller(ctx, records, who)
+    target = mailbox.resolve(ctx, records, ref)
+    if who.uuid and not lineage.in_lineage(records, who.uuid, target):
+        msg = "outside your lineage; request access to the session"
+        raise CcError(msg)
+    return target
+
+
+def _transcript(ctx: core.Context, record: sessions.Record, uuid: str) -> Path | None:
+    account = ctx.account(record.account)
+    if record.account and account is None:
+        msg = "session account is unavailable; repair account configuration"
+        raise CcError(msg)
+    projects = ctx.lister(account).projects_dir if account else ctx.paths.projects_dir
+    try:
+        paths = list(projects.glob(f"*/{uuid}.jsonl"))
+    except OSError as error:
+        msg = f"cannot read transcripts: {error}; repair permissions"
+        raise CcError(msg) from error
+    if len(paths) > 1:
+        msg = "multiple transcripts for session; resolve the duplicate"
+        raise CcError(msg)
+    return paths[0] if paths else None
+
+
+def _turns(
+    data: bytes,
+) -> tuple[list[dict[str, object]], int | None, bool, int | None, dict[str, object] | None]:
+    turns: list[dict[str, object]] = []
+    text = ""
+    at: object = None
+    position = 0
+    marker = None
+    closed_marker = None
+    closed_reply = None
+    pending_tool = False
+    for line in data.splitlines(keepends=True):
+        line_start = position
+        position += len(line)
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        message = row.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if row.get("type") == "user":
+            tool_result = isinstance(content, list) and any(
+                isinstance(block, dict) and block.get("type") == "tool_result" for block in content
+            )
+            if not tool_result and text:
+                closed_reply = _reply(at, text)
+                closed_marker = marker
+                turns.append(closed_reply)
+                text = ""
+        elif row.get("type") == "assistant" and isinstance(content, list):
+            pending_tool = any(
+                isinstance(block, dict) and block.get("type") == "tool_use" for block in content
+            )
+            if text:
+                at = row.get("timestamp")
+            blocks = [
+                block.get("text")
+                for block in content
+                if isinstance(block, dict)
+                and block.get("type") == "text"
+                and isinstance(block.get("text"), str)
+            ]
+            if blocks:
+                marker = line_start
+                text += "".join(blocks)
+                at = row.get("timestamp")
+    if text:
+        turns.append(_reply(at, text))
+    return turns, marker, not pending_tool, closed_marker, closed_reply
+
+
+def _reply(at: object, text: str) -> dict[str, object]:
+    match = re.match(r"^STATUS: (done|partial|failed|blocked)(?:\r?\n|$)", text)
+    encoded = text.encode("utf-8")
+    result: dict[str, object] = {
+        "at": at,
+        "text": encoded[:MAX_REPLY].decode("utf-8", errors="ignore"),
+        "status": match.group(1) if match else None,
+    }
+    if len(encoded) > MAX_REPLY:
+        result["truncated"] = True
+    return result
+
+
+def _replies(
+    ctx: core.Context, who: identity.Caller, session: str, n: int = 1
+) -> tuple[ReplyPage, int | None, bool, int | None, dict[str, object] | None]:
+    if not 1 <= n <= MAX_REPLIES:
+        msg = "n must be between 1 and 20"
+        raise CcError(msg)
+    records = sessions.read(ctx.paths)
+    uuid = _scope(ctx, records, who, session)
+    path = _transcript(ctx, records[uuid], uuid)
+    if path is None:
+        return {"replies": []}, None, False, None, None
+    try:
+        with path.open("rb") as stream:
+            stream.seek(0, 2)
+            end = stream.tell()
+            start = end
+            data = b""
+            found: list[dict[str, object]] = []
+            marker = None
+            complete = False
+            closed_marker = None
+            closed_reply = None
+            while start > max(0, end - MAX_READ):
+                size = min(CHUNK, start, MAX_READ - len(data))
+                start -= size
+                stream.seek(start)
+                data = stream.read(size) + data
+                usable = data if start == 0 else data.partition(b"\n")[2]
+                usable_start = start + len(data) - len(usable)
+                if not usable.endswith(b"\n"):
+                    usable = usable.rpartition(b"\n")[0]
+                found, marker, complete, closed_marker, closed_reply = _turns(usable)
+                if marker is not None:
+                    marker += usable_start
+                if closed_marker is not None:
+                    closed_marker += usable_start
+                if len(found) > n:
+                    break
+    except OSError as error:
+        msg = f"cannot read transcript: {error}; repair permissions"
+        raise CcError(msg) from error
+    return {"replies": found[-n:] if end else []}, marker, complete, closed_marker, closed_reply
+
+
+def replies(ctx: core.Context, who: identity.Caller, session: str, n: int = 1) -> ReplyPage:
+    return _replies(ctx, who, session, n)[0]
+
+
+def events(
+    ctx: core.Context,
+    who: identity.Caller,
+    since: str = "",
+    kinds: list[str] | None = None,
+    limit: int = 100,
+) -> EventPage:
+    records = sessions.read(ctx.paths)
+    mailbox.validate_caller(ctx, records, who)
+    if since and (not since.isascii() or not since.isdecimal()):
+        msg = "invalid cursor; use a cursor returned by crew_events"
+        raise CcError(msg)
+    if not 1 <= limit <= MAX_EVENTS:
+        msg = "limit must be between 1 and 1000"
+        raise CcError(msg)
+    try:
+        offset = int(since or "0")
+    except ValueError as error:
+        msg = "invalid cursor; use a cursor returned by crew_events"
+        raise CcError(msg) from error
+    path = ctx.paths.state_dir / "crew" / "events.jsonl"
+    try:
+        with path.open("rb") as stream:
+            return _event_page(stream, offset, records, who, kinds, limit)
+    except FileNotFoundError:
+        if offset:
+            msg = "event log is missing; restart from an empty cursor"
+            raise CcError(msg) from None
+        return {"events": [], "cursor": "0"}
+    except OSError as error:
+        msg = f"cannot read crew event log: {error}; repair permissions"
+        raise CcError(msg) from error
+
+
+def _event_page(
+    stream: BinaryIO,
+    offset: int,
+    records: dict[str, sessions.Record],
+    who: identity.Caller,
+    kinds: list[str] | None,
+    limit: int,
+) -> EventPage:
+    stream.seek(0, 2)
+    if offset > stream.tell():
+        msg = "cursor is beyond the event log; restart from an empty cursor"
+        raise CcError(msg)
+    if offset:
+        stream.seek(offset - 1)
+        if stream.read(1) != b"\n":
+            msg = "cursor is not at a record boundary; use a returned cursor"
+            raise CcError(msg)
+    stream.seek(offset)
+    selected: list[dict[str, object]] = []
+    while len(selected) < limit:
+        line = stream.readline()
+        if not line or not line.endswith(b"\n"):
+            break
+        try:
+            event = json.loads(line)
+        except ValueError as error:
+            msg = "crew event log is unreadable; repair it"
+            raise CcError(msg) from error
+        if not isinstance(event, dict):
+            msg = "crew event log is unreadable; repair it"
+            raise CcError(msg)
+        offset = stream.tell()
+        visible = not who.uuid or any(
+            isinstance(event.get(key), str)
+            and lineage.in_lineage(records, who.uuid, str(event[key]))
+            for key in ("session", "session_id", "from", "to", "parent", "child")
+        )
+        if visible and (not kinds or event.get("kind", event.get("event")) in kinds):
+            selected.append(event)
+    return {"events": selected, "cursor": str(offset)}
+
+
+@dataclass(frozen=True)
+class WaitRequest:
+    kind: str
+    ref: str
+    until: str
+    mode: str
+    timeout_s: int
+
+
+async def wait(
+    ctx: core.Context,
+    who: identity.Caller,
+    request: WaitRequest,
+    progress: Callable[[float, float], Awaitable[None]],
+) -> dict[str, object]:
+    kind, ref, until, mode, timeout_s = (
+        request.kind,
+        request.ref,
+        request.until,
+        request.mode,
+        request.timeout_s,
+    )
+    if kind == "room":
+        msg = "rooms are not available yet"
+        raise CcError(msg)
+    if (
+        kind not in ("session", "team")
+        or until not in ("idle", "reply", "message", "any")
+        or mode not in ("any", "all")
+        or not 1 <= timeout_s <= MAX_TIMEOUT
+    ):
+        msg = "invalid wait options; check kind, until, mode and timeout_s"
+        raise CcError(msg)
+    records = sessions.read(ctx.paths)
+    root = _scope(ctx, records, who, ref or (who.uuid or ""))
+    targets = [root] if kind == "session" else lineage.descendants_of(records, root)
+    if not targets:
+        msg = "team has no descendants; choose a session with children"
+        raise CcError(msg)
+    baseline = {target: _replies(ctx, who, target)[1] for target in targets}
+    old_mail = {str(m["id"]) for m in mailbox.read_messages(ctx, who.uuid)} if who.uuid else set()
+    started = time.monotonic()
+    next_progress = 20.0
+    satisfied: set[str] = set()
+    while True:
+        rows, _, _ = registry.by_conversation(core.read_sessions(ctx, include_all=True))
+        home = ctx.config.accounts.home.name if ctx.config.accounts else ""
+        current = {
+            s.session_id: s
+            for s in rows
+            if s.session_id in records
+            and (not home or records[s.session_id].owner(home) == s.account)
+        }
+        mail = mailbox.read_messages(ctx, who.uuid) if who.uuid else []
+        result: list[dict[str, object]] = []
+        for target in targets:
+            row = current.get(target)
+            state = str(row.state) if row else "stopped"
+            page, marker, complete, closed_marker, closed_reply = _replies(ctx, who, target)
+            last = page["replies"]
+            previous = baseline[target]
+            closed_new = closed_marker is not None and (
+                previous is None or closed_marker > previous
+            )
+            new = [
+                str(m["id"])
+                for m in mail
+                if m.get("from") == target and str(m["id"]) not in old_mail
+            ]
+            if (
+                (until in ("idle", "any") and state in ("idle", "stopped", "dead"))
+                or (
+                    until in ("reply", "any")
+                    and (
+                        closed_new
+                        or (
+                            marker is not None
+                            and marker != previous
+                            and complete
+                            and state in ("idle", "stopped", "dead")
+                            and last
+                        )
+                    )
+                )
+                or (until in ("message", "any") and new)
+            ):
+                satisfied.add(target)
+            result.append(
+                {
+                    "session": target,
+                    "name": records[target].name,
+                    "state": state,
+                    "last_reply": (
+                        last[-1]
+                        if last and complete and state in ("idle", "stopped", "dead")
+                        else closed_reply
+                        if closed_new
+                        else (last[-1] if last else None)
+                    ),
+                    "new_messages": new,
+                }
+            )
+        elapsed = time.monotonic() - started
+        done = bool(satisfied) if mode == "any" else len(satisfied) == len(targets)
+        if done or elapsed >= timeout_s:
+            return {
+                "outcome": "satisfied" if done else "timeout",
+                "waited_s": elapsed,
+                "results": result,
+            }
+        if elapsed >= next_progress:
+            await progress(elapsed, float(timeout_s))
+            next_progress += 20
+        await asyncio.sleep(min(2, timeout_s - elapsed, max(0, next_progress - elapsed)))

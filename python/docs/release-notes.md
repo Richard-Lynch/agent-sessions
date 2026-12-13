@@ -3,6 +3,10 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.23.0 (2026-12-13)
+
+**Crew results and waiting.** Read replies, wait for sessions or teams, and follow the crew event log.
+
 ## 0.22.0 (2026-12-13)
 
 **Crew lifecycle.** Stopping a session stops attached descendants first. Detach a child from its parent to keep it running; doctor reports orphans.
