@@ -15,4 +15,11 @@ ifeq ($(IN_DEVCONTAINER),1)
 # .PHONY: seed
 # seed: ## load example data
 # 	uv --directory python run python -m mypackage.seed
+
+# This is an application: its API is the `ccs` CLI and the MCP tools, so api-check checks those
+# modules, not every config dataclass (a deliberate default change cannot pass the whole-package
+# check). Remove once template-core gives a project-owned scope:
+# https://github.com/Richard-Lynch/template-core/issues/119
+api-check:
+	dk python api-check agent_sessions.cli agent_sessions.mcp_server
 endif
