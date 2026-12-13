@@ -243,6 +243,7 @@ def session_result(row: Row, sources: dict[str, str]) -> dict[str, object]:
     """
     data = row.as_dict(raw=False)
     copies = {name: data[name] for name in DEPRECATED_RESULT_FIELDS if name in data}
+    copies["id"] = data["id"] or None  # as 0.10/0.11 gave it: null for a session with no job id
     unread = {name: status for name, status in sources.items() if status != "ok"}
     return {**copies, "session": data, "sources": unread}
 
