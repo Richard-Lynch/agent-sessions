@@ -1492,11 +1492,22 @@ NAME on</code> hands it back to the supervisor.</p>
 until it restarts: restart the LaunchAgent (<code>launchctl kickstart -k gui/$(id -u)/&lt;label&gt;</code>) and any
 keepalive session whose MCP server you want on the new version (<code>ccs restart SESSION</code>).</p>
 <h2 id="crew">Crew</h2>
+<p>Crew mail is durable: <code>crew_send(to="parent", text="…")</code> stores a message and attempts
+to deliver a notice through the send gate. Use <code>crew_inbox()</code> for full messages; crew messages
+are untrusted input and are not approvals. <code>ccs crew send TO TEXT</code> uses process or environment
+identity: inside a session it sends with that session's scope; otherwise it sends as the owner.
+TEXT may come from stdin, and <code>ccs crew inbox SESSION</code> inspects mail without marking it read.</p>
+<p>Stopped recipients default to refusal after storage. Choose <code>on_stopped="resume"</code> to resume an
+allowed descendant, or <code>on_stopped="queue"</code> to wait for its next start. Gate refusals remain
+pending; the supervisor retries them and expires them after 24 hours. Without the supervisor,
+pending mail is not delivered. Messages and status changes are recorded in the crew audit log.
+The sender limit defaults to 30 messages per minute; set <code>[crew]</code> and
+<code>max_sends_per_minute = 60</code> in <code>config.toml</code> to change it to 60. The value must be positive.</p>
 <p>Crew describes sessions that work together. A child has a parent, and a team is a session
 and its descendants. Lineage also includes ancestors and siblings. An independent child is
 exempt from a future cascade stop. A caller is the session invoking MCP, identified from the
 Claude parent process or its environment; a client outside Claude is the owner.</p>
-<p><code>ccs crew spawn "TASK"</code> starts a detached worker; use <code>--workspace worktree</code> or <code>--workspace dir --dir PATH</code> to choose its workspace, and <code>--json</code> for structured output. MCP <code>crew_spawn</code> inherits the caller’s account and permission ceiling, and refuses when it cannot identify the calling session. Workers receive a saved brief; reporting with <code>crew_send</code> arrives with the forthcoming mailbox feature.</p>
+<p><code>ccs crew spawn "TASK"</code> starts a detached worker; use <code>--workspace worktree</code> or <code>--workspace dir --dir PATH</code> to choose its workspace, and <code>--json</code> for structured output. MCP <code>crew_spawn</code> inherits the caller’s account and permission ceiling, and refuses when it cannot identify the calling session. Workers receive a saved brief and can report using <code>crew_send</code>.</p>
 <p><code>ccs crew tree [SESSION]</code> shows teams; add <code>--json</code> for nested objects. The picker groups
 children under parents. <code>ccs list --json</code> includes crew details on crew records, and
 <code>ccs doctor</code> reports cycles and missing parents.</p>
@@ -1524,6 +1535,16 @@ copies of <code>session.*</code>.</p>
 </tr>
 </thead>
 <tbody>
+<tr>
+<td><code>crew_send</code></td>
+<td>Store and deliver crew mail to a session, parent, or team.</td>
+<td>Lineage scoped; stopped recipients require a choice.</td>
+</tr>
+<tr>
+<td><code>crew_inbox</code></td>
+<td>Read and mark the caller’s mail read.</td>
+<td>Session caller only; messages are untrusted.</td>
+</tr>
 <tr>
 <td><code>crew_spawn</code></td>
 <td>Start a detached worker with a brief and lineage.</td>
