@@ -1,6 +1,11 @@
 # managed by template-core: the python stack's targets. The root Makefile includes every */stack.mk;
 # this one feeds the aggregates (`make setup`, `lint`, `check`, `fix`, `test`, `audit`, `upgrade`).
 # Stack-internal targets are `python-*`; lifecycle and CI verbs keep their plain names.
+HOST_TARGETS += release-pr
+
+release-pr: ## host: open or update the one release PR (release/next, rebuilt from origin/main) from python/changelog.d/: [ARGS=--dry-run]
+	@python3 tools/dev.py dk release pr --lock "uv lock --directory python" $(ARGS)
+
 ifeq ($(IN_DEVCONTAINER),1)
 UV := uv --directory python
 STACK_SETUP += python-setup
@@ -11,6 +16,7 @@ STACK_FIX += python-fix
 STACK_TEST += python-test
 STACK_AUDIT += python-audit
 STACK_UPGRADE += python-upgrade
+STACK_CHECK_CORE += python-fragments
 
 .PHONY: python-setup python-check python-lint python-types python-test python-fix python-audit
 .PHONY: python-upgrade
@@ -53,12 +59,27 @@ test-on: ## python: tests on another interpreter in its own venv: PYTHON=3.13 [A
 	$(if $(PYTHON),,$(error PYTHON is required, e.g. make test-on PYTHON=3.13))
 	UV_PROJECT_ENVIRONMENT=/tmp/venv-$(PYTHON) $(UV) run --locked --all-groups --python $(PYTHON) pytest $(ARGS)
 
-.PHONY: build api-check
+.PHONY: build api-check fragment python-fragments
 build: ## python: sdist + wheel into python/dist/
 	$(UV) build
 
 api-check: ## python: fail on a breaking public-API change since the last release tag (griffe)
 	dk python api-check
+
+fragment: ## python: add this PR's changelog fragment to python/changelog.d/ (its README lists the types): TYPE=fixed TEXT="Fix the parser." [ARGS="--slug name"]
+	$(if $(value TYPE),,$(error TYPE is required, e.g. make fragment TYPE=fixed TEXT="Fix the parser."))
+	$(if $(value TEXT),,$(error TEXT is required, e.g. make fragment TYPE=fixed TEXT="Fix the parser."))
+	dk release fragment "$$FRAGMENT_TYPE" "$$FRAGMENT_TEXT" $(ARGS)
+# Through the environment, verbatim, as `make module` passes its NAME and DESCRIPTION.
+fragment: export FRAGMENT_TYPE := $(value TYPE)
+fragment: export FRAGMENT_TEXT := $(value TEXT)
+
+# The PR gate for changelog fragments (in `make check-core`, which CI runs with the full history):
+# a shipped change needs a fragment (or the `no-changelog` label); the version and the CHANGELOG
+# move only in the release PR. A repo never pushed has no origin/main to compare with.
+python-fragments: ## python: changelog fragments against origin/main (CI's core job; `make fragment` adds one)
+	@if git rev-parse --quiet --verify origin/main > /dev/null; then dk release check-fragments; \
+	else echo "python-fragments: no origin/main to compare with yet: not checked"; fi
 
 .PHONY: python-docs python-docs-build docs-deploy
 python-docs: ## python: docs with live reload on :8001; `make urls` for the address

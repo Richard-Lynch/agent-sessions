@@ -12,12 +12,13 @@ concurrency:
   cancel-in-progress: true
 jobs:
   python:
-    uses: Richard-Lynch/workflows-python/.github/workflows/python.yml@v3.2.1
+    uses: Richard-Lynch/workflows-python/.github/workflows/python.yml@v4.0.0
     # The ceiling the called workflow declares (its image-cache job writes packages); with
     # `image: false` that job never runs here, and every job that does keeps read-only tokens.
     permissions:
       contents: read
       packages: write
+      pull-requests: read # workflows-python's gate job asks for it (the core's fragments check)
     with:
       target: python-check
       audit: python-audit
