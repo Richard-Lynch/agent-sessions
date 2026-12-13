@@ -1076,7 +1076,11 @@ def crew_tree_command(
     """Show every team, or one session and its descendants."""
     with _reporting():
         trees = core.crew_tree(core.Context.load(), session)
-        typer.echo(json.dumps(trees, indent=2) if json_output else core.format_crew_tree(trees))
+        typer.echo(
+            core.serialize_crew_tree(trees, indent=2)
+            if json_output
+            else core.format_crew_tree(trees)
+        )
 
 
 @mcp_app.callback()

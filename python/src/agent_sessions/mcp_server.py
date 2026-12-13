@@ -329,4 +329,6 @@ def crew_tree(session: str | None = None) -> list[dict[str, object]]:
         records = sessions.read(ctx.paths)
         ancestors = lineage.ancestors_of(records, who.uuid)
         session = ancestors[-1] if ancestors else who.uuid
-    return core.crew_tree(ctx, session)
+    trees = core.crew_tree(ctx, session)
+    core.serialize_crew_tree(trees)
+    return trees

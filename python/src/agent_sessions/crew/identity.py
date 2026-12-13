@@ -37,30 +37,38 @@ def caller(ctx: core.Context | None = None) -> Caller:
             ),
             None,
         )
-    except (ClaudeFailedError, SourceUnreadableError):
-        found = None
+    except (ClaudeFailedError, SourceUnreadableError) as error:
+        msg = f"cannot establish caller identity: {error}; repair the account listings and retry"
+        raise CcError(msg) from error
     if found and env and found != env and ctx is not None:
         directory = ctx.paths.state_dir / "crew"
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with keepalive.crew_events_lock(ctx.paths):
-            fd = os.open(directory / "events.jsonl", os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
-            try:
-                os.write(
-                    fd,
-                    (
-                        json.dumps(
-                            {
-                                "event": "identity-mismatch",
-                                "ppid": found,
-                                "env": env,
-                                "at": datetime.now(tz=UTC).isoformat(),
-                            }
-                        )
-                        + "\n"
-                    ).encode(),
-                )
-            finally:
-                os.close(fd)
+        path = directory / "events.jsonl"
+        try:
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            directory.chmod(0o700)
+            with keepalive.crew_events_lock(ctx.paths):
+                fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+                try:
+                    os.fchmod(fd, 0o600)
+                    os.write(
+                        fd,
+                        (
+                            json.dumps(
+                                {
+                                    "event": "identity-mismatch",
+                                    "ppid": found,
+                                    "env": env,
+                                    "at": datetime.now(tz=UTC).isoformat(),
+                                }
+                            )
+                            + "\n"
+                        ).encode(),
+                    )
+                finally:
+                    os.close(fd)
+        except OSError as error:
+            msg = f"cannot write crew audit at {path}: {error}; repair its permissions and retry"
+            raise CcError(msg) from error
     if found:
         return Caller(found, "session", "ppid")
     return Caller(env, "session" if env else "cli", "env")

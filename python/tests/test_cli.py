@@ -349,7 +349,9 @@ def test_exec_replaces_the_process(monkeypatch: pytest.MonkeyPatch) -> None:
     assert seen == [("/bin/echo", ["/bin/echo", "hi"])]
 
 
-def test_mcp_version_tool() -> None:
+def test_mcp_version_tool(fake_claude: FakeClaude) -> None:
+    fake_claude.agents("[]")
+
     async def call() -> str:
         async with Client(server) as client:
             result = await client.call_tool("version", {})

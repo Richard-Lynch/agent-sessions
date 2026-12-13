@@ -17,14 +17,13 @@ def descendants_of(records: dict[str, Record], uuid: str) -> list[str]:
     seen = {uuid}
     result: list[str] = []
 
-    def visit(parent: str) -> None:
-        for child in children_of(records, parent):
-            if child not in seen:
-                seen.add(child)
-                result.append(child)
-                visit(child)
-
-    visit(uuid)
+    stack = list(reversed(children_of(records, uuid)))
+    while stack:
+        child = stack.pop()
+        if child not in seen:
+            seen.add(child)
+            result.append(child)
+            stack.extend(reversed(children_of(records, child)))
     return result
 
 

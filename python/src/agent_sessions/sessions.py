@@ -40,6 +40,9 @@ class Crew:
     spawned_at: str
     task: str
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "task", self.task[:200])
+
 
 @dataclass(frozen=True)
 class Record:
@@ -103,6 +106,7 @@ def _problem(raw: object) -> str:
     crew = raw.get("crew")
     if crew is not None and (
         not isinstance(crew, dict)
+        or "parent" not in crew
         or not (crew.get("parent") is None or isinstance(crew.get("parent"), str))
         or crew.get("origin") not in ("session", "cli")
         or type(crew.get("depth")) is not int

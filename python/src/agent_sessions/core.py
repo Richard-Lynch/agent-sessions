@@ -3630,7 +3630,6 @@ def crew_tree(ctx: Context, session: str | None = None) -> list[dict[str, object
     seen: set[str] = set()
 
     def node(key: str) -> dict[str, object]:
-        seen.add(key)
         record = records[key]
         row = rows.get(key)
         return {
@@ -3640,14 +3639,30 @@ def crew_tree(ctx: Context, session: str | None = None) -> list[dict[str, object
             "account": row.session.account if row else record.account,
             "age": age(row.session.started_at_ms, time.time()) if row else "?",
             "independent": record.crew.independent if record.crew else False,
-            "children": [
-                node(child) for child in lineage.children_of(records, key) if child not in seen
-            ],
+            "children": [],
         }
 
-    result = [node(key) for key in roots if key not in seen]
-    if session is None:
-        result.extend(node(key) for key in records if key not in seen)
+    result: list[dict[str, object]] = []
+    candidates = roots if session else [*roots, *records]
+    for root in candidates:
+        if root in seen:
+            continue
+        root_node = node(root)
+        result.append(root_node)
+        stack = [(root, root_node)]
+        seen.add(root)
+        while stack:
+            key, current = stack.pop()
+            children: list[dict[str, object]] = []
+            pending = []
+            for child in lineage.children_of(records, key):
+                if child not in seen:
+                    seen.add(child)
+                    child_node = node(child)
+                    children.append(child_node)
+                    pending.append((child, child_node))
+            current["children"] = children
+            stack.extend(reversed(pending))
     return result
 
 
@@ -3655,7 +3670,9 @@ def format_crew_tree(trees: list[dict[str, object]]) -> str:
     """Render nested teams as a terminal tree."""
     lines: list[str] = []
 
-    def draw(node: dict[str, object], prefix: str, branch: str) -> None:
+    stack = [(tree, "", "") for tree in reversed(trees)]
+    while stack:
+        node, prefix, branch = stack.pop()
         independent = "  independent" if node["independent"] else ""
         lines.append(
             f"{prefix}{branch}{node['name'] or '(unnamed)'}  {node['state']}  "
@@ -3663,15 +3680,20 @@ def format_crew_tree(trees: list[dict[str, object]]) -> str:
         )
         children = node["children"]
         if isinstance(children, list):
-            for index, child in enumerate(children):
+            child_prefix = prefix + ("   " if branch == "└─ " else "│  " if branch else "")
+            for index in reversed(range(len(children))):
+                child = children[index]
                 if isinstance(child, dict):
-                    last = index == len(children) - 1
-                    draw(
-                        child,
-                        prefix + ("   " if branch == "└─ " else "│  " if branch else ""),
-                        "└─ " if last else "├─ ",
+                    stack.append(
+                        (child, child_prefix, "└─ " if index == len(children) - 1 else "├─ ")
                     )
-
-    for tree in trees:
-        draw(tree, "", "")
     return "\n".join(lines)
+
+
+def serialize_crew_tree(trees: list[dict[str, object]], *, indent: int | None = None) -> str:
+    """Serialize a tree, refusing clearly when JSON nesting exceeds Python's limit."""
+    try:
+        return json.dumps(trees, indent=indent)
+    except RecursionError as error:
+        msg = "crew tree is too deep to serialize; select a smaller subtree"
+        raise CcError(msg) from error

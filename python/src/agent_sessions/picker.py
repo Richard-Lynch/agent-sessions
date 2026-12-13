@@ -252,55 +252,53 @@ def _crew_cells(
     listing: core.Listing, *, account: bool, now: float
 ) -> tuple[list[core.Row], list[list[tuple[str, str]]]]:
     rows = list(listing.rows)
-    by_id = {row.session.session_id: row for row in rows if row.session.session_id}
-    ordered: list[core.Row] = []
-    seen: set[str] = set()
-
-    def visit(row: core.Row) -> None:
-        key = row.session.session_id
-        if key and key in seen:
-            return
-        if key:
-            seen.add(key)
-        ordered.append(row)
-        for child in rows:
-            if child.crew and child.crew.get("parent") == key and key:
-                visit(child)
-
-    for row in rows:
-        visit(_shown_root(row, by_id))
-    return ordered, _indent_cells(ordered, by_id, account=account, now=now)
-
-
-def _shown_root(row: core.Row, by_id: dict[str, core.Row]) -> core.Row:
-    seen = {row.session.session_id}
-    parent = row.crew.get("parent") if row.crew else None
-    while isinstance(parent, str) and parent in by_id and parent not in seen:
-        seen.add(parent)
-        row = by_id[parent]
+    by_id = {row.session.session_id: i for i, row in enumerate(rows) if row.managed}
+    parents: dict[int, int] = {}
+    for i, row in enumerate(rows):
         parent = row.crew.get("parent") if row.crew else None
-    return row
+        if isinstance(parent, str) and parent in by_id:
+            parents[i] = by_id[parent]
+    children: dict[int, list[int]] = {}
+    for child, parent in parents.items():
+        children.setdefault(parent, []).append(child)
+    ordered_indices: list[int] = []
+    seen: set[int] = set()
+    for i in range(len(rows)):
+        root = i
+        ancestors: set[int] = set()
+        while root in parents and root not in ancestors:
+            ancestors.add(root)
+            root = parents[root]
+        stack = [root]
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            ordered_indices.append(current)
+            stack.extend(reversed(children.get(current, [])))
+    ordered = [rows[i] for i in ordered_indices]
+    return ordered, _crew_indent(rows, ordered_indices, parents, account=account, now=now)
 
 
-def _indent_cells(
-    ordered: list[core.Row], by_id: dict[str, core.Row], *, account: bool, now: float
+def _crew_indent(
+    rows: list[core.Row],
+    ordered_indices: list[int],
+    parents: dict[int, int],
+    *,
+    account: bool,
+    now: float,
 ) -> list[list[tuple[str, str]]]:
     table = []
-    for row in ordered:
-        cells = _cells(row, account=account, now=now)
-        parent = row.crew.get("parent") if row.crew else None
+    for i in ordered_indices:
+        cells = _cells(rows[i], account=account, now=now)
         depth = 0
-        visited: set[str] = set()
-        while (
-            isinstance(parent, str)
-            and parent in by_id
-            and parent not in visited
-            and depth < MAX_CREW_INDENT
-        ):
-            visited.add(parent)
+        current = i
+        visited = {i}
+        while current in parents and parents[current] not in visited and depth < MAX_CREW_INDENT:
+            current = parents[current]
+            visited.add(current)
             depth += 1
-            ancestor = by_id[parent]
-            parent = ancestor.crew.get("parent") if ancestor.crew else None
         if depth:
             plain, shown = cells[0]
             cells[0] = ("  " * depth + plain, "  " * depth + shown)
@@ -618,7 +616,9 @@ def _position(listing: core.Listing, current: str) -> int:
     """The 1-based row of the session `current` names (its ref, id or name), else 0."""
     if not current:
         return 0
-    for index, row in enumerate(listing.rows, start=1):
+    for index, row in enumerate(
+        _crew_cells(listing, account=listing.account_column, now=time.time())[0], start=1
+    ):
         s = row.session
         if current in {s.ref, s.id, s.session_id, s.name}:
             return index

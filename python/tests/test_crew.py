@@ -6,11 +6,12 @@ from dataclasses import replace
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
+from inline_snapshot import snapshot
 from typer.testing import CliRunner
 
 from agent_sessions import cli, core, picker, sessions
 from agent_sessions.crew import identity, lineage
-from agent_sessions.errors import CcError
+from agent_sessions.errors import CcError, SourceUnreadableError
 from tests.conftest import FakeClaude, fixture_json
 from tests.test_mcp import call
 
@@ -24,18 +25,36 @@ def record(parent: str | None = None) -> sessions.Record:
     )
 
 
-@given(st.lists(st.integers(min_value=0, max_value=20), max_size=20))
+@given(st.lists(st.integers(min_value=0, max_value=30), max_size=25))
 def test_forest_walks(parents: list[int]) -> None:
-    records = {str(i): record(str(parent % i) if i else None) for i, parent in enumerate(parents)}
+    records = {
+        str(i): record(str(value % i) if i and value % 3 else None)
+        for i, value in enumerate(parents)
+    }
+    links = {key: value.crew.parent if value.crew else None for key, value in records.items()}
     for key in records:
-        descendants = lineage.descendants_of(records, key)
-        assert len(descendants) == len(set(descendants))
-        for child in descendants:
-            assert key in lineage.ancestors_of(records, child)
-            assert lineage.in_lineage(records, key, child)
-        for sibling in lineage.siblings_of(records, key):
-            assert lineage.in_lineage(records, key, sibling)
-        assert lineage.team_of(records, key) == [key, *descendants]
+        expected: list[str] = []
+        pending = [key]
+        while pending:
+            current = pending.pop()
+            if current != key:
+                expected.append(current)
+            pending.extend(reversed([k for k in records if links[k] == current]))
+        ancestors = []
+        current = links[key]
+        while current is not None:
+            ancestors.append(current)
+            current = links[current]
+        parent = links[key]
+        siblings = [k for k in records if parent is not None and links[k] == parent and k != key]
+        assert lineage.descendants_of(records, key) == expected
+        assert lineage.ancestors_of(records, key) == ancestors
+        assert lineage.siblings_of(records, key) == siblings
+        assert lineage.team_of(records, key) == [key, *expected]
+        for target in records:
+            assert lineage.in_lineage(records, key, target) == (
+                target in [key, *expected, *ancestors, *siblings]
+            )
 
 
 def test_cycles_and_orphans() -> None:
@@ -75,7 +94,9 @@ def test_records_tree_listing_and_doctor(ctx: core.Context, fake_claude: FakeCla
     sessions.update(ctx.paths, p, lambda _: record(c))
     assert any("crew lineage cycle" in line for line in core.doctor(ctx).lines)
     sessions.update(ctx.paths, c, lambda _: record("missing"))
-    assert any("crew orphan" in line for line in core.doctor(ctx).lines)
+    diagnostics = core.doctor(ctx).lines
+    assert "crew orphans: 1" in diagnostics
+    assert f"crew orphan parents: {c} (see `ccs crew tree`)" in diagnostics
     assert json.loads(ctx.paths.sessions_file.read_text())[c]["crew"]["parent"] == "missing"
 
 
@@ -113,6 +134,8 @@ def test_cli_and_mcp_tree(
     parent, child = rows[0].session, rows[1].session
     sessions.update(ctx.paths, parent.session_id, lambda _: replace(record(), crew=None))
     sessions.update(ctx.paths, child.session_id, lambda _: record(parent.session_id))
+    other = rows[2].session
+    sessions.update(ctx.paths, other.session_id, lambda _: replace(record(), crew=None))
     monkeypatch.setattr(core.Context, "load", lambda: ctx)
     monkeypatch.setattr(identity.os, "getppid", lambda: -1)
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
@@ -125,11 +148,196 @@ def test_cli_and_mcp_tree(
     assert json.loads(result.stdout)[0]["session_id"] == child.session_id
     owner_tree = call("crew_tree")
     assert isinstance(owner_tree, list)
-    assert len(owner_tree) == 1
+    assert {tree["session_id"] for tree in owner_tree} == {parent.session_id, other.session_id}
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", child.session_id)
     caller_tree = call("crew_tree")
     assert isinstance(caller_tree, list)
     assert len(caller_tree) == 1
+    assert caller_tree[0]["session_id"] == parent.session_id
+    assert [item["session_id"] for item in caller_tree[0]["children"]] == [child.session_id]
     listed = call("list_sessions")
     assert isinstance(listed, dict)
-    assert any("crew" in row for row in listed["sessions"])
+    child_mcp = next(row for row in listed["sessions"] if row["session_id"] == child.session_id)
+    parent_mcp = next(row for row in listed["sessions"] if row["session_id"] == parent.session_id)
+    assert child_mcp["crew"] == {
+        "parent": parent.session_id,
+        **snapshot({"parent_name": "name", "depth": 1, "independent": False, "children": 0}),
+    }
+    assert "crew" not in parent_mcp
+    cli_list = runner.invoke(cli.app, ["list", "--json"])
+    assert cli_list.exit_code == 0
+    assert (
+        next(
+            row
+            for row in json.loads(cli_list.stdout)["sessions"]
+            if row["session_id"] == child.session_id
+        )["crew"]
+        == child_mcp["crew"]
+    )
+
+
+def test_identity_listing_failure_refuses_all_fallbacks(
+    ctx: core.Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*args: object, **kwargs: object) -> list[core.Session]:
+        msg = "account two: unreadable"
+        raise SourceUnreadableError(msg)
+
+    monkeypatch.setattr(core, "read_sessions", fail)
+    for env in (None, "00000000-0000-4000-8000-000000000999"):
+        if env is None:
+            monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+        else:
+            monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", env)
+        with pytest.raises(CcError, match=r"account two.*repair"):
+            identity.caller(ctx)
+
+
+def test_identity_audit_permissions_and_failure(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    target = core.read_sessions(ctx, include_all=False)[0]
+    monkeypatch.setattr(identity.os, "getppid", lambda: target.pid)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "00000000-0000-4000-8000-000000000999")
+    directory = ctx.paths.state_dir / "crew"
+    directory.mkdir(mode=0o777, parents=True)
+    directory.chmod(0o777)
+    path = directory / "events.jsonl"
+    path.write_text("")
+    path.chmod(0o666)
+    identity.caller(ctx)
+    assert directory.stat().st_mode & 0o777 == 0o700
+    assert path.stat().st_mode & 0o777 == 0o600
+
+    def fail(*args: object, **kwargs: object) -> int:
+        msg = "denied"
+        raise OSError(msg)
+
+    monkeypatch.setattr(core, "read_sessions", lambda *args, **kwargs: [target])
+    monkeypatch.setattr(identity.os, "open", fail)
+    with pytest.raises(CcError, match=r"events.jsonl.*denied.*repair"):
+        identity.caller(ctx)
+
+
+def test_missing_parent_and_task_round_trip(ctx: core.Context) -> None:
+    path = ctx.paths.sessions_file
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = record().as_json()
+    crew_raw = raw["crew"]
+    assert isinstance(crew_raw, dict)
+    del crew_raw["parent"]
+    path.write_text(json.dumps({"id": raw}))
+    with pytest.raises(SourceUnreadableError, match="invalid crew"):
+        sessions.read(ctx.paths)
+    path.unlink()
+    crew = record().crew
+    assert crew is not None
+    long = replace(record(), crew=replace(crew, task="x" * 201))
+    sessions.update(ctx.paths, "id", lambda _: long)
+    sessions.update(ctx.paths, "id", lambda old: replace(old or long, name="updated"))
+    assert json.loads(path.read_text())["id"]["crew"]["task"] == "x" * 200
+    loaded = sessions.read(ctx.paths)["id"].crew
+    assert loaded is not None
+    assert loaded.task == "x" * 200
+
+
+def test_deep_lineage_and_serialization(ctx: core.Context, monkeypatch: pytest.MonkeyPatch) -> None:
+    records = {str(i): record(str(i - 1) if i else None) for i in range(1200)}
+    assert lineage.descendants_of(records, "0") == [str(i) for i in range(1, 1200)]
+    monkeypatch.setattr(sessions, "read", lambda _: records)
+    listing = core.Listing(rows=(), sources={})
+    monkeypatch.setattr(core, "list_sessions", lambda *args, **kwargs: listing)
+    trees = core.crew_tree(ctx)
+    assert len(core.format_crew_tree(trees).splitlines()) == 1200
+
+    def too_deep(*args: object, **kwargs: object) -> str:
+        msg = "maximum recursion depth"
+        raise RecursionError(msg)
+
+    monkeypatch.setattr(core.json, "dumps", too_deep)
+    with pytest.raises(CcError, match="too deep to serialize"):
+        core.serialize_crew_tree(trees)
+
+
+def test_picker_account_rows_order_indent_and_position(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    base = core.list_sessions(ctx)
+    template = base.rows[0]
+    rows = []
+    for i in range(8):
+        session = replace(template.session, session_id=str(i), name=f"node{i}", account="a")
+        rows.append(
+            replace(
+                template, session=session, managed=True, crew={"parent": str(i - 1)} if i else None
+            )
+        )
+    duplicate = replace(rows[0], session=replace(rows[0].session, account="b"), managed=False)
+    listing = replace(base, rows=(rows[1], duplicate, *rows[2:], rows[0]))
+    ordered, cells = picker._crew_cells(listing, account=True, now=0)
+    assert len(ordered) == 9
+    assert ordered[:2] == rows[:2]
+    assert duplicate in ordered
+    assert cells[1][0][0].startswith("  node1")
+    assert cells[7][0][0].startswith("          node7")
+    assert not cells[7][0][0].startswith("            ")
+    assert picker._position(listing, "node1") == 2
+
+
+def test_cli_tree_snapshots(ctx: core.Context, monkeypatch: pytest.MonkeyPatch) -> None:
+    trees: list[dict[str, object]] = [
+        {
+            "session_id": "root",
+            "name": "root",
+            "state": "idle",
+            "account": "work",
+            "age": "1m",
+            "independent": False,
+            "children": [
+                {
+                    "session_id": "child",
+                    "name": "child",
+                    "state": "working",
+                    "account": "work",
+                    "age": "2m",
+                    "independent": True,
+                    "children": [],
+                }
+            ],
+        }
+    ]
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(core, "crew_tree", lambda *args, **kwargs: trees)
+    runner = CliRunner()
+    plain = runner.invoke(cli.app, ["crew", "tree"])
+    assert plain.exit_code == 0
+    assert plain.stdout == snapshot(
+        "root  idle  work  1m\n└─ child  working  work  2m  independent\n"
+    )
+    result = runner.invoke(cli.app, ["crew", "tree", "--json"])
+    assert result.exit_code == 0
+    assert json.loads(result.stdout) == snapshot(
+        [
+            {
+                "session_id": "root",
+                "name": "root",
+                "state": "idle",
+                "account": "work",
+                "age": "1m",
+                "independent": False,
+                "children": [
+                    {
+                        "session_id": "child",
+                        "name": "child",
+                        "state": "working",
+                        "account": "work",
+                        "age": "2m",
+                        "independent": True,
+                        "children": [],
+                    }
+                ],
+            }
+        ]
+    )
