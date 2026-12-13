@@ -199,15 +199,22 @@ class Row:
     bg_id: str = ""  # its background job's short id, live or ended ("" for none)
     crew: dict[str, object] | None = None
     agents: int = 0  # background subagents running now (issue #65); 0 for none
-    # When the sources were read; AGE is as of then (None: unknown). A field, not an InitVar, so
-    # `replace(row, rc=...)` keeps it and never re-ages a row behind its caller's back.
+    # From its transcript (issue #57): the agent's last reply with text, and the last message a
+    # person typed or queued (`ccs send` too); ISO 8601, "" when unknown.
+    last_agent_at: str = ""
+    last_user_at: str = ""
+    # When the sources were read; the ages are as of then (None: unknown). A field, not an
+    # InitVar, so `replace(row, rc=...)` keeps it and never re-ages a row behind its caller's back.
     now: float | None = field(default=None, repr=False, compare=False)
     # Its `claude attach` clients, by pid (a live background session's; () for any other); None
     # when they could not be read.
     attached: tuple[registry.Client, ...] | None = ()
     repo: str = field(init=False)  # the REPO column: the folder's name, a worktree's repo's
     worktree: bool = field(init=False)  # it runs in a claude worktree (the card's `worktree`)
-    age_s: int | None = field(init=False)  # seconds since it started (AGE); None when unknown
+    age_s: int | None = field(init=False)  # seconds since it started (STARTED); None: unknown
+    started_at: str = field(init=False)  # ISO 8601 (UTC) when it started, "" when unknown
+    last_agent_s: int | None = field(init=False)  # seconds since `last_agent_at` (AGENT)
+    last_user_s: int | None = field(init=False)  # seconds since `last_user_at` (USER)
     # The STATE every surface shows: Claude's, except idle with subagents running is busy. The
     # send gate reads `session.state` instead, so such a session still takes queued input.
     state: State = field(init=False)
@@ -223,6 +230,13 @@ class Row:
         if started is not None and self.now is not None:
             age = age_seconds(started, self.now)
         object.__setattr__(self, "age_s", age)
+        object.__setattr__(self, "started_at", "" if started is None else iso_from_ms(started))
+        agent_s = user_s = None
+        if self.now is not None:
+            agent_s = seconds_since(self.last_agent_at, self.now)
+            user_s = seconds_since(self.last_user_at, self.now)
+        object.__setattr__(self, "last_agent_s", agent_s)
+        object.__setattr__(self, "last_user_s", user_s)
 
     def as_dict(self, *, raw: bool = True) -> dict[str, object]:
         """The row as JSON. `raw=False` leaves out Claude's own `status` and `state` words.
@@ -253,6 +267,11 @@ class Row:
         data["worktree"] = self.worktree
         data["age_s"] = self.age_s
         data["attached"] = None if self.attached is None else [asdict(c) for c in self.attached]
+        data["started_at"] = self.started_at or None
+        data["last_agent_at"] = self.last_agent_at or None
+        data["last_agent_s"] = self.last_agent_s
+        data["last_user_at"] = self.last_user_at or None
+        data["last_user_s"] = self.last_user_s
         return data
 
 
@@ -289,6 +308,28 @@ def attached_cell(clients: tuple[registry.Client, ...] | None) -> str:
     return "+".join(labels) or NOBODY
 
 
+def iso_from_ms(epoch_ms: int) -> str:
+    """`2026-12-13T09:30:00.000Z`: the form Claude's transcripts use."""
+    moment = datetime.fromtimestamp(epoch_ms / 1000, UTC)
+    return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def seconds_since(iso: str, now: float) -> int | None:
+    """Whole seconds from `iso` to `now` (never negative); None for "" or a time not understood."""
+    try:
+        moment = datetime.fromisoformat(iso)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return max(0, int(now - moment.timestamp()))
+
+
+def ago(seconds: int | None) -> str:
+    """A time column's cell: `format_age`, or `-` when the time is not known."""
+    return "-" if seconds is None else format_age(seconds)
+
+
 def format_age(seconds: int | None) -> str:
     """`42s`, `5m`, `3h`, `9d`, or `?`."""
     if seconds is None:
@@ -323,7 +364,9 @@ COLUMNS: tuple[Column, ...] = (
     Column("ATTACHED", "attached", lambda row: attached_cell(row.attached)),
     Column("ACCOUNT", "account", lambda row: row.session.account),
     Column("REPO", "repo", lambda row: row.repo),
-    Column("AGE", "age_s", lambda row: format_age(row.age_s)),
+    Column("STARTED", "age_s", lambda row: ago(row.age_s)),
+    Column("AGENT", "last_agent_s", lambda row: ago(row.last_agent_s)),
+    Column("USER", "last_user_s", lambda row: ago(row.last_user_s)),
     Column("ID", "ref", lambda row: row.session.ref),
     Column("LAST", "last", lambda row: row.last[:40]),
 )
@@ -503,6 +546,7 @@ def _row(
             "independent": record.crew.independent,
             "children": len(lineage.children_of(records, session.session_id)),
         }
+    agent_at, user_at = reg.messages.get(session.ref, ("", ""))
     return Row(
         session=session,
         rc=_rc(ctx, session, now),
@@ -515,6 +559,8 @@ def _row(
         crew=crew,
         agents=reg.agents.get(session.ref, 0),
         attached=_attached_of(reg, session),
+        last_agent_at=agent_at,
+        last_user_at=user_at,
         now=now,
     )
 
@@ -524,6 +570,17 @@ def _attached_of(reg: registry.Registry, session: Session) -> tuple[registry.Cli
     if not (session.background and session.live):
         return ()
     return None if reg.attached is None else reg.attached.get(session.ref, ())
+
+
+def _with_message_times(
+    ctx: Context, reg: registry.Registry, shown: list[Session]
+) -> registry.Registry:
+    """`reg` with the message times of every session in `shown`, from its transcript (#57)."""
+    listers = ctx.listers() or (
+        registry.Lister("", ctx.claude, ctx.paths.projects_dir, ctx.paths.transcript_cache),
+    )
+    wanted = [s for s in shown if s.ref not in reg.messages]
+    return replace(reg, messages={**registry.message_times(listers, wanted), **reg.messages})
 
 
 def session_row(ctx: Context, session: Session) -> tuple[Row, dict[str, str]]:
@@ -546,7 +603,7 @@ def session_row(ctx: Context, session: Session) -> tuple[Row, dict[str, str]]:
     by_uuid = [s for s in mine if session.session_id and s.session_id == session.session_id]
     found = by_job or by_uuid
     current = min(found, key=lambda s: (not s.live, -(s.started_at_ms or 0)), default=session)
-    return _row(ctx, reg, current, records, now), sources
+    return _row(ctx, _with_message_times(ctx, reg, [current]), current, records, now), sources
 
 
 def _recent_enough(session: Session, now: float, days: int) -> bool:
@@ -585,17 +642,13 @@ def list_sessions(
     follow_rotation(ctx.paths.log_dir)
     days = ctx.config.list.show_stopped_days
     records = _records_tolerant(ctx, reg.sources)
-    rows = tuple(
-        sorted(
-            (
-                _row(ctx, reg, s, records, now)
-                for s in reg.sessions
-                if (every_age or _recent_enough(s, now, days))
-                and (not account or s.account == account)
-            ),
-            key=row_sort_key,
-        )
-    )
+    shown = [
+        s
+        for s in reg.sessions
+        if (every_age or _recent_enough(s, now, days)) and (not account or s.account == account)
+    ]
+    reg = _with_message_times(ctx, reg, shown)
+    rows = tuple(sorted((_row(ctx, reg, s, records, now) for s in shown), key=row_sort_key))
     if not ctx.multi:
         return Listing(rows=rows, sources=reg.sources)
     override, override_lines = _override_line(ctx)
@@ -621,7 +674,7 @@ def age(started_at_ms: int | None, now: float) -> str:
 
 
 def aged(listing: Listing, now: float | None) -> Listing:
-    """`listing` with every row's AGE as of `now` (None: as read)."""
+    """`listing` with every row's ages as of `now` (None: as read)."""
     if now is None:
         return listing
     return replace(listing, rows=tuple(replace(row, now=now) for row in listing.rows))
@@ -630,7 +683,7 @@ def aged(listing: Listing, now: float | None) -> Listing:
 def format_plain(listing: Listing, now: float | None = None) -> str:
     """The `--plain` table, followed by one line per source that is not `ok`.
 
-    AGE is as of the listing's read, or of `now` when given.
+    The ages are as of the listing's read, or of `now` when given.
     """
     listing = aged(listing, now)
     shown = columns(TABLE_KEYS, account=listing.account_column)
