@@ -293,9 +293,13 @@ def test_identity_audit_permissions_and_failure(
     assert directory.stat().st_mode & 0o777 == 0o700
     assert path.stat().st_mode & 0o777 == 0o600
 
-    def fail(*args: object, **kwargs: object) -> int:
-        msg = "denied"
-        raise OSError(msg)
+    original_open = identity.os.open
+
+    def fail(file: str | bytes, flags: int, mode: int = 0o777) -> int:
+        if identity.os.fsdecode(file) == str(path):
+            msg = "denied"
+            raise OSError(msg)
+        return original_open(file, flags, mode)
 
     monkeypatch.setattr(core, "read_sessions", lambda *args, **kwargs: [target])
     monkeypatch.setattr(identity.os, "open", fail)

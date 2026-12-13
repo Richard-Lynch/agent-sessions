@@ -122,9 +122,12 @@ def account_dir(account: Account, home: Path) -> Path:
 def adjust_env(
     base: Mapping[str, str], config: Config, account: Account | None, home: Path
 ) -> dict[str, str]:
-    """`base` with only the account variables changed (none at all with no `[accounts]`)."""
+    """`base` with only the account variables changed.
+
+    With no `[accounts]`, or no account chosen, only a stale `CCS_ACCOUNT` is dropped.
+    """
     if config.accounts is None or account is None:
-        return dict(base)
+        return {key: value for key, value in base.items() if key != "CCS_ACCOUNT"}
     env = {key: value for key, value in base.items() if not _IDENTITY_ENV.match(key)}
     env["CCS_ACCOUNT"] = account.name
     if not account.home:

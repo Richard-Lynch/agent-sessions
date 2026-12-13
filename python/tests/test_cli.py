@@ -97,6 +97,29 @@ def test_version_flag_prints_the_version() -> None:
     assert result.stdout == f"ccs {agent_sessions.__version__}\n"
 
 
+def test_claude_passthrough_without_accounts_drops_a_stale_ccs_account(
+    fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CCS_ACCOUNT", "stale")
+    monkeypatch.setenv("CCS_KEEP", "yes")
+    seen: list[tuple[list[str], dict[str, str]]] = []
+    monkeypatch.setattr(cli, "_execve", lambda argv, env: seen.append((argv, env)))
+    result = runner.invoke(cli.app, ["claude", "--version"])
+    assert result.exit_code == 0, result.output
+    argv, env = seen[0]
+    assert argv[1:] == ["--version"]
+    assert "CCS_ACCOUNT" not in env
+    assert env["CCS_KEEP"] == "yes"  # nothing else changes
+
+
+def test_claude_passthrough_without_accounts_execs_unchanged_when_nothing_is_stale(
+    execs: list[list[str]], fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CCS_ACCOUNT", raising=False)
+    assert runner.invoke(cli.app, ["claude", "--version"]).exit_code == 0
+    assert execs == [[str(fake_claude.bin_dir / "claude"), "--version"]]
+
+
 def test_no_arguments_without_a_terminal_refuses_to_start(fake_claude: FakeClaude) -> None:
     result = runner.invoke(app, [])
     assert result.exit_code == 2

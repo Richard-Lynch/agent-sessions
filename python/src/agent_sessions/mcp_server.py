@@ -187,8 +187,17 @@ def resume_session(
     a new session there instead).
     """
     ctx = core.Context.load()
+    caller = _caller.get()
     return _started(
-        ctx, core.resume_session(ctx, session, detach=True, trust=trust, account=account)
+        ctx,
+        core.resume_session(
+            ctx,
+            session,
+            detach=True,
+            trust=trust,
+            account=account,
+            audit_by=caller.uuid if caller and caller.uuid else "cli",
+        ),
     )
 
 
@@ -201,19 +210,100 @@ def stop_session(session: str) -> dict[str, object]:
     not start itself: those are someone's terminal.
     """
     ctx = core.Context.load()
-    target = core.resolve_session(ctx, session, core.read_sessions(ctx, include_all=False))
-    entry = core.keepalive_entry(ctx, target)
+    caller = _crew_caller()
+    by = caller.uuid or "cli"
+    with core.audit_lifecycle_failure(ctx, "stop-failed", session, by):
+        target = core.resolve_session(ctx, session, core.read_sessions(ctx, include_all=False))
+        entry = core.keepalive_entry(ctx, target)
     if entry is not None:
         who = target.name or target.id
         msg = f"{who} is the keepalive session {entry.key!r}; MCP never stops it"
+        core.lifecycle_event(
+            ctx,
+            "stop-skipped",
+            target.session_id or target.id,
+            by,
+            target.session_id or target.id,
+            msg,
+        )
         raise ToolError(msg)
     home = ctx.config.accounts.home.name if ctx.config.accounts else ""
-    if not core.started_by_cc(ctx.paths, target, home):
+    with core.audit_lifecycle_failure(ctx, "stop-failed", target.session_id or target.id, by):
+        started = core.started_by_cc(ctx.paths, target, home)
+    if not started:
         who = target.name or target.id
         msg = f"{who} was not started by cc; MCP only stops sessions cc started"
+        core.lifecycle_event(
+            ctx,
+            "stop-failed",
+            target.session_id or target.id,
+            by,
+            target.session_id or target.id,
+            msg,
+        )
         raise ToolError(msg)
-    stopped = core.stop_session(ctx, target.session_id or target.id)
-    return {**_about(ctx, stopped), "stopped": True}
+    result = core.StopResult(by=by)
+    stopped = core.stop_session(ctx, target.session_id or target.id, result=result)
+    return {
+        **_about(ctx, stopped),
+        "stopped": True,
+        "stopped_sessions": result.stopped,
+        "skipped_independent": result.skipped_independent,
+        "skipped": result.skipped,
+        "failed": result.failed,
+    }
+
+
+def _crew_caller() -> identity.Caller:
+    caller = _caller.get()
+    if caller is None:
+        msg = "cannot establish caller identity; retry through MCP"
+        raise CcError(msg)
+    return caller
+
+
+@server.tool
+@_guarded
+def crew_stop(session: str) -> dict[str, object]:
+    """Stop a descendant and its attached descendants."""
+    ctx = core.Context.load()
+    caller = _crew_caller()
+    try:
+        uuid = core.crew_target(ctx, caller, session)
+    except CcError as error:
+        core.lifecycle_event(ctx, "stop-failed", session, caller.uuid or "cli", session, str(error))
+        raise
+    result = core.StopResult(by=caller.uuid or "cli")
+    core.stop_session(ctx, uuid, result=result)
+    return {
+        "stopped": result.stopped,
+        "skipped_independent": result.skipped_independent,
+        "skipped": result.skipped,
+        "failed": result.failed,
+    }
+
+
+@server.tool
+@_guarded
+def crew_resume(session: str) -> dict[str, object]:
+    """Resume one managed descendant."""
+    ctx = core.Context.load()
+    caller = _crew_caller()
+    try:
+        uuid = core.crew_target(ctx, caller, session)
+    except CcError as error:
+        core.lifecycle_event(ctx, "resume", session, caller.uuid or "cli", session, str(error))
+        raise
+    result = core.resume_session(ctx, uuid, detach=True, audit_by=caller.uuid or "cli")
+    return _started(ctx, result)
+
+
+@server.tool
+@_guarded
+def crew_detach(session: str) -> dict[str, object]:
+    """Detach a descendant from its parent's stop cascade."""
+    uuid = core.crew_detach(core.Context.load(), _crew_caller(), session)
+    return {"session": uuid, "independent": True}
 
 
 @server.tool
