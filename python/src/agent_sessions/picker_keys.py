@@ -1,14 +1,15 @@
 """The picker's keys that keep it open: `ccs _key VERB REF`, which fzf runs (`execute`).
 
 fzf's own output is captured (it says what was picked), so these talk to the terminal itself
-(`/dev/tty`), never to stdout. A verb that only shows something (peek, copy, open) returns at once
-when it works; any other prints what it did and waits for enter, so you can read it before the
-list comes back. Stop and restart ask first (default no). An error is printed, never raised: fzf
-would only show an exit status.
+(`/dev/tty`), never to stdout. A verb that only shows something returns without waiting: peek
+when its pager closes, copy and open after saying what they did for a moment. Any other prints
+what it did and waits for enter, so you can read it before the list comes back. Stop and restart
+ask first (default no). An error is printed, never raised: fzf would only show an exit status.
 """
 
 import shutil
 import subprocess
+import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -23,6 +24,8 @@ from agent_sessions.claude.state import Session
 CLIPBOARDS = (("pbcopy",), ("wl-copy",), ("xclip", "-selection", "clipboard"))
 OPENERS = ("open", "xdg-open")
 PEEK_ROWS = 1000
+# How long copy and open show what they did before the list comes back (tests set 0).
+FLASH_SECONDS = 1.0
 
 
 @dataclass(frozen=True)
@@ -46,6 +49,11 @@ class Terminal:
 
     def pause(self) -> None:
         self.ask("(enter to go back) ")
+
+    def flash(self, text: str) -> None:
+        """Say `text` and leave it up for a moment, without waiting for enter."""
+        self.say(text)
+        time.sleep(FLASH_SECONDS)
 
 
 @contextmanager
@@ -140,6 +148,7 @@ def _copy(ctx: core.Context, session: Session, term: Terminal) -> bool:
         found = shutil.which(tool[0])
         if found is not None:
             subprocess.run([found, *tool[1:]], input=text, text=True, check=True, timeout=10)
+            term.flash(f"copied {'the phone link' if link else 'the id'}: {text}")
             return False
     term.say(f"no clipboard tool (pbcopy, wl-copy, xclip); here it is:\n{text}")
     return True
@@ -153,6 +162,7 @@ def _open(_ctx: core.Context, session: Session, term: Terminal) -> bool:
         found = shutil.which(opener)
         if found is not None:
             subprocess.run([found, session.cwd], check=True, timeout=30)
+            term.flash(f"opened {session.cwd}")
             return False
     term.say(f"nothing to open folders with (open, xdg-open); the folder is:\n{session.cwd}")
     return True

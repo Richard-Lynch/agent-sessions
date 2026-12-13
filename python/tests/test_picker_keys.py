@@ -49,6 +49,7 @@ class Screen:
                 yield picker_keys.Terminal(read=io.StringIO(self.answers), write=out)
 
         monkeypatch.setattr(picker_keys, "open_terminal", opened)
+        monkeypatch.setattr(picker_keys, "FLASH_SECONDS", 0)
 
     @property
     def shown(self) -> str:
@@ -125,6 +126,51 @@ def test_ccs_list_binds_every_verb(
     assert "--expect=ctrl-alt-f,ctrl-alt-a,alt-n" in argv
     assert "--header=enter attach · ^X stop · ? keys" in argv
     assert "alt-1" not in bound  # one account: nothing to choose between
+
+
+def test_on_fzf_071_a_reload_keeps_the_cursor_on_its_session(
+    fake_claude: FakeClaude, tty: None, execs: list[list[str]]
+) -> None:
+    del tty, execs
+    fake_claude.tools.fzf_version("0.74.2 (Homebrew)\n")
+    fake_claude.agents(fixture_json("agents_live.json"))
+    runner.invoke(cli.app, ["list"])
+    argv = fzf_argv(fake_claude)
+    assert "--id-nth=2" in argv  # a row is its ref, the hidden field 2
+    bound = binds(argv)
+    # Every reload first tracks the session under the cursor; fzf finds it again by its ref.
+    for verb in ("stop", "restart", "heal", "send", "rename", "keep"):
+        assert bound[PICKER_KEYS[verb]].startswith("track-current+execute("), verb
+        assert f"_key {verb} -- {{2}})+reload(" in bound[PICKER_KEYS[verb]]
+    for reloading in ("f5", "alt-a"):
+        assert bound[reloading].startswith("track-current+reload("), reloading
+    for verb in ("peek", "copy", "open"):  # nothing is reloaded: nothing to track
+        assert bound[PICKER_KEYS[verb]].startswith("execute(")
+    assert bound["?"].startswith("execute-silent(")
+    assert bound["ctrl-/"] == "toggle-preview"
+
+
+def test_an_older_or_unreadable_fzf_reloads_untracked(
+    fake_claude: FakeClaude, tty: None, execs: list[list[str]]
+) -> None:
+    del tty, execs
+    fake_claude.agents(fixture_json("agents_live.json"))
+    for version in ("0.70.0\n", "0.9 (devel)\n", "not a version\n", ""):
+        fake_claude.tools.fzf_version(version)
+        runner.invoke(cli.app, ["list"])
+        argv = fzf_argv(fake_claude)
+        assert "--id-nth=2" not in argv, version
+        assert not any("track-current" in action for action in binds(argv).values()), version
+
+
+def test_choosing_an_account_tracks_too(tmp_path: Path) -> None:
+    bindings = picker.keys(
+        PickerConfig(), "ccs", tmp_path / "s.json", action=None, view=False, accounts=2
+    )
+    bound = {
+        k: action for k, _, action in (b.partition(":") for b in picker.tracked(bindings.binds))
+    }
+    assert all(bound[f"alt-{n}"].startswith("track-current+reload(") for n in range(10))
 
 
 def test_a_left_out_session_binds_only_what_acts_on_no_session(
@@ -317,11 +363,12 @@ def test_copy_puts_the_id_or_phone_link_on_the_clipboard(
     assert shown.rstrip().endswith(ID) or ID in shown
     record = tmp_path / "copied.txt"
     tool(fake_claude.bin_dir, "pbcopy", record)
-    key("copy", screen=screen)
+    # It says what it copied, and returns without waiting for enter (no answers are typed).
+    assert key("copy", screen=screen) == f"copied the id: {ID}\n"
     assert record.read_text() == f"|{ID}"
     link = "https://claude.ai/code/session_0000000000000000"
     fake_claude.logs(ID, f"Remote Control: {link}\n")
-    key("copy", screen=screen)
+    assert key("copy", screen=screen) == f"copied the phone link: {link}\n"
     assert record.read_text() == f"|{link}"
 
 
@@ -330,7 +377,7 @@ def test_open_opens_the_folder(fake_claude: FakeClaude, screen: Screen, tmp_path
     assert "/home/user/project" in key("open", answers="\n", screen=screen)
     record = tmp_path / "opened.txt"
     tool(fake_claude.bin_dir, "open", record)
-    key("open", screen=screen)
+    assert key("open", screen=screen) == "opened /home/user/project\n"
     assert record.read_text().startswith("/home/user/project|")
 
 

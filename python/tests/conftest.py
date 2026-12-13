@@ -108,6 +108,10 @@ class FakeTools:
     def fzf_input(self) -> str:
         return (self.root / "fzf_in.txt").read_text(encoding="utf-8")
 
+    def fzf_version(self, text: str) -> None:
+        """What `fzf --version` prints (without this, 0.70.0: too old to track a reload)."""
+        (self.root / "fzf_version.txt").write_text(text, encoding="utf-8")
+
     def remove(self, name: str) -> None:
         (self.bin_dir / name).unlink()
 

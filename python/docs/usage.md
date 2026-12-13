@@ -144,8 +144,8 @@ pane (press it again for the session); the header keeps only `enter attach · ^X
 | alt-e         | rename (the new name is asked for)                                                          | the list, reloaded |
 | alt-k         | keepalive on or off, for a keepalive session                                                | the list, reloaded |
 | alt-p         | peek: the whole screen in `less`                                                            | back in the picker |
-| alt-y         | copy the phone link (else the id) with pbcopy, wl-copy or xclip                             | back in the picker |
-| ctrl-o        | open the folder (`open`, or `xdg-open`)                                                     | back in the picker |
+| alt-y         | copy the phone link (else the id) with pbcopy, wl-copy or xclip, and say what was copied    | back in the picker |
+| ctrl-o        | open the folder (`open`, or `xdg-open`), and say which                                      | back in the picker |
 | ctrl-alt-f    | fork: a copy (`resume --fork`)                                                              | attached to it     |
 | ctrl-alt-a    | adopt a session running outside cc, after a y/N                                             | attached to it     |
 | alt-n         | a new session in the same folder                                                            | attached to it     |
@@ -154,6 +154,9 @@ pane (press it again for the session); the header keeps only `enter attach · ^X
 | f5            | reload (the list goes stale in a picker left open)                                          | the list, reloaded |
 | ctrl-/        | hide or show the preview                                                                    |                    |
 | ?             | these keys, in the preview                                                                  |                    |
+
+After a reload the cursor stays on the session it was on, even when rows above it came or went
+(fzf 0.71+, which can track a row by its session; an older fzf keeps the row number instead).
 
 The issue that asked for these suggested ctrl-h, ctrl-p, ctrl-e, ctrl-f, ctrl-a, ctrl-n, ctrl-y
 and ctrl-k; those are fzf's own (backspace, moving, editing the query), so the nearest free keys

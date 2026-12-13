@@ -6,6 +6,23 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.8.1] - 2026-12-13
+
+### Fixed
+
+- The picker's cursor stays on the same session across a reload (#37). Every key that reloads the
+  list (stop, restart, heal, send, rename, keep, f5, alt-a, alt-0…alt-9) first tracks the session
+  under the cursor (`track-current`), and fzf runs with `--id-nth=2`, so it finds that session by
+  its ref in the new list. Verified by hand against fzf 0.74.2: a plain reload keeps the cursor's
+  row number, so a row coming or going above it (a stopped session hidden, a reordering) moved the
+  cursor to another session. Needs fzf 0.71+ (`fzf --version` is checked once per picker); an
+  older fzf keeps today's behaviour. The tracking is one-off, so typing a query still filters as
+  before. A session that leaves the list (stopped, with stopped sessions hidden) puts the cursor on
+  the row that took its place.
+- Copy (alt-y) and open (ctrl-o) say what they did: `copied the phone link: …` (or `copied the
+id: …`) and `opened <folder>`, shown for a second before the list comes back, without waiting for
+  enter.
+
 ## [0.8.0] - 2026-12-13
 
 ### Added
