@@ -165,10 +165,17 @@ def wait_gone(
     return True
 
 
-def attach_clients(lines: dict[int, str]) -> dict[str, list[int]]:
-    """The pids of each `claude attach <id|name>` client in `lines` (pid → args), by target."""
+def attach_clients(
+    lines: dict[int, str], helpers: frozenset[int] = frozenset()
+) -> dict[str, list[int]]:
+    """The pids of each `claude attach <id|name>` client in `lines` (pid → args), by target.
+
+    `helpers` are clients ccs itself runs to type into a session: they are left out.
+    """
     found: dict[str, list[int]] = {}
     for pid, args in lines.items():
+        if pid in helpers:
+            continue
         words = args.split()
         if "attach" in words and words[0].endswith("claude"):
             target = " ".join(words[words.index("attach") + 1 :]).strip("'\"")

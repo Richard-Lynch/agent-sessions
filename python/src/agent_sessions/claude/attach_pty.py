@@ -11,10 +11,12 @@ import os
 import select
 import struct
 import subprocess
+import tempfile
 import termios
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from agent_sessions.claude.process import clean_env
 from agent_sessions.claude.screen import DEFAULT_COLUMNS, DEFAULT_LINES, Screen
@@ -29,6 +31,27 @@ WRITE_CHUNK = 1024
 WRITE_WAIT = 10.0
 DETACH_WAIT = 5.0
 SETTLE = 0.2  # seconds of silence that end a frame
+
+
+def helpers_dir() -> Path:
+    """Where every ccs process notes the pids of its own `claude attach` clients (one file each).
+
+    Another ccs reads it so a client ccs runs to type into a session (send, heal) is never taken
+    for a terminal looking at that session (issue #58).
+    """
+    return Path(tempfile.gettempdir()) / f"ccs-attach-{os.getuid()}"
+
+
+def helper_pids() -> frozenset[int]:
+    """The pids of the `claude attach` clients ccs itself runs right now.
+
+    A file left by a ccs that died is harmless: its pid matches no running client.
+    """
+    try:
+        names = [entry.name for entry in helpers_dir().iterdir()]
+    except OSError:
+        return frozenset()
+    return frozenset(int(name) for name in names if name.isdigit())
 
 
 @dataclass
@@ -67,6 +90,9 @@ class Attachment:
             )
         finally:
             os.close(slave)
+        with contextlib.suppress(OSError):  # unrecorded, it shows as attached: never a failure
+            helpers_dir().mkdir(mode=0o700, exist_ok=True)
+            (helpers_dir() / str(process.pid)).touch()
         return cls(process=process, fd=master, screen=Screen(columns=columns, lines=lines))
 
     @property
@@ -164,4 +190,6 @@ class Attachment:
                 self.process.kill()
                 self.process.wait(timeout=timeout)
         os.close(self.fd)
+        with contextlib.suppress(OSError):
+            (helpers_dir() / str(self.process.pid)).unlink(missing_ok=True)
         return self.process.returncode

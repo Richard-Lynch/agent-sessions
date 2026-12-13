@@ -20,7 +20,7 @@ import pytest
 from hypothesis import settings
 
 from agent_sessions import core
-from agent_sessions.claude import trust
+from agent_sessions.claude import attach_pty, trust
 
 # Profiles: `standard` by default. Pick another on the command line: `make test
 # ARGS="--hypothesis-profile=thorough"` (more examples, before a release, say) or `quick` (a fast
@@ -58,6 +58,8 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path.mkdir()
     monkeypatch.setenv("HOME", str(path))
     monkeypatch.setattr(trust, "GRANT_SETTLE", 0.0)
+    # ccs's own attach clients are noted per test, never in the machine-wide temp folder.
+    monkeypatch.setattr(attach_pty, "helpers_dir", lambda: tmp_path / "ccs-attach")
     return path
 
 

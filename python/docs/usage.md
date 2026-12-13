@@ -240,7 +240,7 @@ SESSION is left out of a command, its picker binds only alt-p, alt-y, f5, ctrl-/
 does that command.
 
 The rows are abbreviated (`● idle`, `◐ busy`,
-`○ stop`; WHERE `bg`, `vscode`; `rc✗` when Remote Control is down; ATTACHED cut to 16
+`○ stop`; WHERE `bg`, `vscode`; `rc✗` when Remote Control is down; ATTACHED cut to 12
 characters, a dim `-` for nobody). The preview shows a live
 background session's screen (as `ccs peek` renders it) and, for any other session, what it is and
 what enter would do. fzf runs with cc's own options and `[picker]` only: `FZF_DEFAULT_OPTS` and
@@ -476,6 +476,17 @@ NAME on` hands it back to the supervisor.
 until it restarts: restart the LaunchAgent (`launchctl kickstart -k gui/$(id -u)/<label>`) and any
 keepalive session whose MCP server you want on the new version (`ccs restart SESSION`).
 
+## Crew
+
+Crew describes sessions that work together. A child has a parent, and a team is a session
+and its descendants. Lineage also includes ancestors and siblings. An independent child is
+exempt from a future cascade stop. A caller is the session invoking MCP, identified from the
+Claude parent process or its environment; a client outside Claude is the owner.
+
+`ccs crew tree [SESSION]` shows teams; add `--json` for nested objects. The picker groups
+children under parents. `ccs list --json` includes crew details on crew records, and
+`ccs doctor` reports cycles and missing parents.
+
 ## The MCP server
 
 ```bash
@@ -498,6 +509,7 @@ copies of `session.*`.
 
 | Tool                     | Does                                                                                                                 | Guard                                                                                                                        |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `crew_tree`              | Show a session team, or the caller’s root team (all teams for the owner). | Read-only. |
 | `list_sessions`          | Every session, with cc's normalised `state` and `rc` (`include_all` adds stopped ones).                              | Read-only. Claude's raw status words are left out: an idle session reads `blocked` in them.                                  |
 | `new_session`            | Start a background session (directory, prompt, name, permission, model, agent, effort, worktree, create_dir, trust). | Never attaches. `trust` only when the user asked for a session there. In a repo, its own worktree unless `worktree="never"`. |
 | `resume_session`         | Bring a stopped session back (`trust` optional).                                                                     | Bare and detached: same id, saved options, never a fork.                                                                     |

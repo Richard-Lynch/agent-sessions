@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 
 from agent_sessions import sessions as records_
-from agent_sessions.claude import legacy_tmux, process_tree, transcripts
+from agent_sessions.claude import attach_pty, legacy_tmux, process_tree, transcripts
 from agent_sessions.claude import tmux as tmux_
 from agent_sessions.claude.process import Claude
 from agent_sessions.claude.state import RECORD_KIND, TRANSCRIPT_KIND, Session, parse_agents
@@ -133,7 +133,7 @@ def _clients(
         sources[CLIENTS_SOURCE] = str(error)
         return None
     sources[CLIENTS_SOURCE] = "ok"
-    return process_tree.attach_clients(lines)
+    return process_tree.attach_clients(lines, attach_pty.helper_pids())
 
 
 def clients_of(session: Session, clients: dict[str, list[int]]) -> list[int]:

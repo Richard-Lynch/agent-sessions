@@ -7,7 +7,7 @@ import time
 import pytest
 
 from agent_sessions import core, picker, registry
-from agent_sessions.claude import process_tree
+from agent_sessions.claude import attach_pty, process_tree
 from agent_sessions.cli import app
 from agent_sessions.errors import SourceUnreadableError
 from tests.conftest import FIXTURES, FakeClaude, fixture_json
@@ -160,7 +160,7 @@ def test_the_picker_shows_attached_after_where(ctx: core.Context, fake_claude: F
         attached=(registry.Client(1, "tmux:a-very-long-server-name"),),
     )
     _, drawn = picker.lines(core.Listing(rows=(long,)))
-    assert "  tmux:a-very-lon…  " in ANSI.sub("", drawn.split("\t")[0])  # cut to 16
+    assert "  tmux:a-very…  " in ANSI.sub("", drawn.split("\t")[0])  # cut to 12
 
 
 def test_list_json_and_mcp_carry_the_same_attached(fake_claude: FakeClaude) -> None:
@@ -187,3 +187,20 @@ def test_the_attached_gate_names_places(
 
     monkeypatch.setattr(process_tree, "read_process_table", fail)
     assert core.describe_clients(ctx, [3001, 3002]) == "pid 3001, 3002"
+
+
+def test_ccs_own_clients_are_not_attached_terminals(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A concurrent send's own `claude attach` is neither listed nor a reason to refuse."""
+    with_clients(
+        fake_claude,
+        " 3001 /opt/homebrew/bin/claude attach 0a0a0a0a\n"
+        " 3002 /opt/homebrew/bin/claude attach 0a0a0a0a\n",
+    )
+    monkeypatch.setattr(attach_pty, "helper_pids", lambda: frozenset({3001}))
+    demo = rows(ctx)["0a0a0a0a"]
+    assert demo.as_dict()["attached"] == [{"pid": 3002, "where": "tmux:default"}]
+    assert core.attached_clients(demo.session) == [3002]
+    monkeypatch.setattr(attach_pty, "helper_pids", lambda: frozenset({3001, 3002}))
+    assert core.attached_clients(demo.session) == []

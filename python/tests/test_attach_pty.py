@@ -2,6 +2,7 @@
 
 import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -126,3 +127,17 @@ def test_write_after_exit_is_an_error(fake_claude: FakeClaude) -> None:
     os.close(att.fd)
     with pytest.raises(CcError, match="went away"):
         att.write(b"x")
+
+
+def test_a_client_ccs_runs_is_noted_while_it_runs(
+    fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Another ccs must not take a send's own `claude attach` for a terminal (issue #58)."""
+    monkeypatch.setattr(attach_pty, "helpers_dir", lambda: tmp_path / "helpers")
+    fake_claude.screen(ID, "real_idle")
+    att = open_attach(fake_claude)
+    try:
+        assert att.process.pid in attach_pty.helper_pids()
+    finally:
+        att.detach()
+    assert attach_pty.helper_pids() == frozenset()

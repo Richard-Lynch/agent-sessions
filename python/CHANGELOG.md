@@ -6,7 +6,7 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
-## [0.14.0] - 2026-12-13
+## [0.15.0] - 2026-12-13
 
 An ATTACHED column (#58): where each terminal attached to a background session runs.
 
@@ -15,7 +15,7 @@ An ATTACHED column (#58): where each terminal attached to a background session r
 - ATTACHED, right after WHERE in `ccs list` and the picker: where each `claude attach` client of
   a live background session runs, placed by process ancestry like an interactive session
   (`iterm`, `vscode`, `tmux:<server>`, `?` when no rule matches), each place once and joined
-  with `+`; `-` for nobody. The picker cuts it to 16 characters and dims `-`; the card says
+  with `+`; `-` for nobody. The picker cuts it to 12 characters and dims `-`; the card says
   `attached iTerm (pid 64658), tmux:cc (pid 1234)` or `attached nobody`, and the preview title
   shows it.
 - `attached: [{"pid", "where"}]` on every session row, in the shared model only: `ccs list
@@ -30,8 +30,11 @@ An ATTACHED column (#58): where each terminal attached to a background session r
   client runs (`another terminal is attached to demo (iTerm, pid 64658)`); the gate still reads
   the clients afresh at action time, with the same matcher as the listing
   (`process_tree.attach_clients`).
+- The clients ccs itself runs to type into a session (`send`, `heal`) are never counted as
+  attached: each is noted in a per-user temp folder while it runs, so a concurrent `send` is not
+  refused because of another one.
 
-## [0.13.0] - 2026-12-13
+## [0.14.0] - 2026-12-13
 
 MCP parity by construction (#59): one row model and one serializer feed the `ccs list` table, the
 picker, `ccs list --json`, MCP `list_sessions` and every per-session MCP result.
@@ -49,7 +52,7 @@ picker, `ccs list --json`, MCP `list_sessions` and every per-session MCP result.
 ### Changed
 
 - `core.COLUMNS` is the one column spec: the table's and the picker's headers and cells come from
-  it, reading `Row` fields only. The table and the picker look the same as in 0.12.
+  it, reading `Row` fields only. The table and the picker look the same as in 0.13.
 
 ### Fixed
 
@@ -62,6 +65,15 @@ picker, `ccs list --json`, MCP `list_sessions` and every per-session MCP result.
 - The top-level `id`, `session_id`, `name`, `cwd`, `account` (with `[accounts]`) and `backend`
   of the per-session MCP results (and `peek`'s `state`) are now copies of `session.*`, kept for
   one release; read `session.*`. The top-level `backend` is now the listed one too.
+- `core.Peek.as_dict()` (0.10's peek shape, without the session row) is kept one release for
+  API compatibility; use `Peek.result(row, sources)`.
+
+## [0.13.0] - 2026-12-13
+
+### Added
+
+- Crew lineage in managed session records, listings, the picker, `ccs crew tree`, and MCP `crew_tree`.
+- Caller identity detection and doctor checks for lineage cycles and orphan parents.
 
 ## [0.12.0] - 2026-12-13
 
