@@ -440,6 +440,7 @@ def test_a_line_cut_by_the_earlier_read_is_read_whole_later(tmp_path: Path) -> N
         out.write(prompt[: len(prompt) // 2])  # cut inside the prompt's line
     first = transcripts.lookup(projects, cache, {SID: "/p"})[SID]
     assert first.last_user_at == stamp(1)
+    assert first.covered is not None
     assert first.covered < first.size  # the cut line is not covered
     with path.open("a") as out:
         out.write(prompt[len(prompt) // 2 :] + "\n")
@@ -448,6 +449,37 @@ def test_a_line_cut_by_the_earlier_read_is_read_whole_later(tmp_path: Path) -> N
     later = transcripts.lookup(projects, cache, {SID: "/p"})[SID]
     assert (later.last_agent_at, later.last_user_at) == (stamp(2), stamp(7))
     assert later.covered == later.size
+
+
+def test_a_line_longer_than_the_tail_keeps_what_was_found(tmp_path: Path) -> None:
+    """Claude is writing a line longer than the 64 KiB tail: the newest whole line still counts."""
+    projects = tmp_path / "projects"
+    cache = tmp_path / "transcripts.json"
+    folder = projects / "-p"
+    folder.mkdir(parents=True)
+    path = folder / f"{SID}.jsonl"
+    _grow(path, [user(1, promptSource="typed"), agent(2, "text")])
+    whole = path.stat().st_size
+    long = agent(3, "text").replace('"x"', '"' + "y" * (200 * 1024) + '"')
+    with path.open("a") as out:
+        out.write(long[: len(long) * 8 // 10])  # 80% of a 200 KiB line, no newline yet
+    first = transcripts.lookup(projects, cache, {SID: "/p"})[SID]
+    assert (first.last_user_at, first.covered) == (stamp(1), whole)  # the newline before it
+    with path.open("a") as out:
+        out.write(long[len(long) * 8 // 10 : len(long) * 9 // 10])  # 90%: still no newline
+    second = transcripts.lookup(projects, cache, {SID: "/p"})[SID]
+    assert (second.last_user_at, second.covered) == (stamp(1), whole)  # carried forward
+    with path.open("a") as out:
+        out.write(long[len(long) * 9 // 10 :] + "\n")
+    done = transcripts.lookup(projects, cache, {SID: "/p"})[SID]
+    assert (done.last_agent_at, done.last_user_at) == (stamp(3), stamp(1))
+    assert done.covered == done.size
+
+
+def test_no_newline_at_all_is_an_unknown_cover(tmp_path: Path) -> None:
+    path = tmp_path / f"{SID}.jsonl"
+    path.write_text(agent(1, "text"))  # one record, its newline not written yet
+    assert transcripts.read_transcript(path).covered is None
 
 
 def test_a_file_replaced_under_the_same_path_is_read_afresh(tmp_path: Path) -> None:

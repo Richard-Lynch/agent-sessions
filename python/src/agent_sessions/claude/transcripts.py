@@ -26,7 +26,7 @@ HEAD_BYTES = 64 * 1024
 TAIL_BYTES = 64 * 1024
 # How far back from the end a first read looks for the agent's and the user's last messages.
 BACK_BYTES = 1024 * 1024
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 # A person's prompt: typed at the prompt, or queued while the agent worked. Text `ccs send` types
 # into a session is one of these too.
 USER_PROMPT_SOURCES = frozenset({"typed", "queued"})
@@ -57,8 +57,9 @@ class Transcript:
     last_user_at: str = ""  # ISO timestamp of the user's last prompt, or ""
     inode: int = 0  # the file's inode: a file replaced under the same path is read afresh
     # Just past the last newline the read saw: a later read of the grown file starts here, so a
-    # line Claude was half-way through writing is read whole next time. 0: start afresh.
-    covered: int = 0
+    # line Claude was half-way through writing is read whole next time. None: not known (no
+    # newline was seen), so a later read starts afresh.
+    covered: int | None = None
 
 
 @dataclass(frozen=True)
@@ -153,15 +154,26 @@ def _split_first_line(data: bytes) -> tuple[bytes, bytes]:
     return first, rest
 
 
-def _times_back(handle: BinaryIO, tail: bytes, tail_start: int, floor: int) -> tuple[str, str]:
+def _after_newline(data: bytes, start: int) -> int | None:
+    """The file offset just past the last newline in `data` (read from `start`), else None."""
+    last = data.rfind(b"\n")
+    return None if last < 0 else start + last + 1
+
+
+def _times_back(
+    handle: BinaryIO, tail: bytes, tail_start: int, floor: int
+) -> tuple[str, str, int | None]:
     """`message_times` of the tail, then of earlier chunks, back to `floor`, while one is missing.
 
-    Reads backwards `TAIL_BYTES` at a time; the line a chunk's start cuts is carried into the
-    chunk before it, so every record is read whole. A chunk starting where a line starts (the
-    file's start, or the end of the bytes an earlier read covered) has no cut line.
+    Also returns the offset just past the newest newline read (None if none was), which is where
+    a later read of the grown file starts. Reads backwards `TAIL_BYTES` at a time; the line a
+    chunk's start cuts is carried into the chunk before it, so every record is read whole. A
+    chunk starting where a line starts (the file's start, or the end of the bytes an earlier read
+    covered) has no cut line.
     """
     handle.seek(max(0, tail_start - 1))
     whole = handle.read(1) == b"\n" if tail_start else True
+    newest = _after_newline(tail, tail_start)
     carry, rest = (b"", tail) if whole else _split_first_line(tail)
     agent, user = message_times(rest)
     pos = tail_start
@@ -171,10 +183,12 @@ def _times_back(handle: BinaryIO, tail: bytes, tail_start: int, floor: int) -> t
         before = handle.read(1) if start else b"\n"
         data = handle.read(pos - start) + carry
         pos = start
+        if newest is None:  # the carry holds no newline: one in `data` is the chunk's own
+            newest = _after_newline(data, start)
         carry, rest = (b"", data) if before == b"\n" else _split_first_line(data)
         earlier_agent, earlier_user = message_times(rest)
         agent, user = agent or earlier_agent, user or earlier_user
-    return agent, user
+    return agent, user, newest
 
 
 def parse_transcript(
@@ -231,18 +245,20 @@ def read_transcript(path: Path, before: Transcript | None = None) -> Transcript:
             tail = head + handle.read()
         inode = os.fstat(handle.fileno()).st_ino
         grown = _grown_from(before, inode, size)
-        floor = grown.covered if grown else max(0, size - BACK_BYTES)
-        agent, user = _times_back(handle, tail, tail_start, min(floor, size))
+        floor = max(0, size - BACK_BYTES)
+        if grown is not None and grown.covered is not None:
+            floor = grown.covered
+        agent, user, covered = _times_back(handle, tail, tail_start, min(floor, size))
     if grown:
         agent, user = agent or grown.last_agent_at, user or grown.last_user_at
-    last_newline = tail.rfind(b"\n")
-    covered = tail_start + last_newline + 1 if last_newline >= 0 else floor
+        if covered is None:  # one line, still being written, since the earlier read
+            covered = grown.covered
     return replace(parse_transcript(path, head, tail, (agent, user)), covered=covered)
 
 
 def _grown_from(before: Transcript | None, inode: int, size: int) -> Transcript | None:
     """`before`, when the file now is the same one, grown (or as it was); else None."""
-    if before is None or not before.covered or before.inode != inode or before.size > size:
+    if before is None or before.covered is None or before.inode != inode or before.size > size:
         return None
     return before
 
