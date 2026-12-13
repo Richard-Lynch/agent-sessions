@@ -13,7 +13,7 @@ from typer.core import TyperGroup
 from typer.testing import CliRunner
 
 import agent_sessions
-from agent_sessions import aliases, cli, shell_init
+from agent_sessions import aliases, cli, core, shell_init
 from agent_sessions.config import parse_config
 from agent_sessions.mcp_server import server
 
@@ -241,7 +241,6 @@ def test_entry_writes_under_xdg_cache_home(
 @pytest.mark.parametrize(
     ("argv_tail", "env"),
     [
-        (["mcp"], {}),
         (["account", "aliases"], {}),
         (["new"], {"_CCS_COMPLETE": "complete_zsh"}),
     ],
@@ -269,6 +268,21 @@ def test_entry_leaves_it_alone_off_path_and_under_python_m(
     assert not init_file(home).exists()
 
 
+def test_entry_names_the_path_ccs_never_a_uv_path(
+    home: Path, ccs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = tmp_path / "uv" / "tools" / "agent-sessions" / "bin"
+    venv.mkdir(parents=True)
+    ccs.rename(venv / "ccs")
+    ccs.symlink_to(venv / "ccs")  # ~/.local/bin/ccs -> the uv tool venv, as uv leaves it
+    for argv0 in (ccs, venv / "ccs"):  # via PATH, and as a pre-0.18.0 MCP registration ran it
+        run_entry(monkeypatch, [str(argv0), "mcp"])
+        text = init_file(home).read_text(encoding="utf-8")
+        assert text == rendered(str(ccs), ()).replace("9.9.9", agent_sessions.__version__)
+        assert str(venv) not in text
+        assert core.ccs_executable() == ccs  # the same path the MCP registration uses
+
+
 def test_entry_reports_a_cache_it_cannot_write(
     home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -290,6 +304,15 @@ def test_this_run_carries_the_config(home: Path, ccs: Path) -> None:
 # --- ccs shell-init ------------------------------------------------------------------------------
 
 
+def test_shell_init_under_python_m_names_the_path_ccs(
+    ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["/x/agent_sessions/__main__.py"])
+    result = runner.invoke(cli.app, ["shell-init"])
+    assert result.exit_code == 0, result.output
+    assert f"_CCS_COMPLETE=complete_zsh '{ccs}' 2>/dev/null" in result.stdout
+
+
 def test_shell_init_prints_what_the_cache_holds(
     home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -305,6 +328,7 @@ def test_shell_init_prints_what_the_cache_holds(
 @pytest.mark.usefixtures("home")
 def test_shell_init_under_python_m_asks_ccs_on_path(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "argv", ["/x/agent_sessions/__main__.py"])
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")  # no ccs on PATH: the bare name, PATH at TAB time
     result = runner.invoke(cli.app, ["shell-init"])
     assert result.exit_code == 0, result.output
     assert "_CCS_COMPLETE=complete_zsh 'ccs' 2>/dev/null" in result.stdout

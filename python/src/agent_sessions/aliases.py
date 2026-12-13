@@ -234,13 +234,19 @@ def this_run(home: Path | None = None, argv0: str | None = None) -> Run | None:
     """This run, when it should bring ccs's own files up to date; else `None`.
 
     Nothing happens without a command path to point at (see `running_executable`), nor while the
-    shell asks for completions, nor when the files would point at a ccs that PATH does not reach
-    (the uv tool's own venv, which `ccs mcp` runs from): set `shim_dir` for that. A config that
-    does not load is left for the command itself to report.
+    shell asks for completions, nor when the files would point at a ccs that PATH does not reach:
+    set `shim_dir` for that. A run through the uv tool venv's own path (an MCP registration made
+    before 0.18.0 starts `ccs mcp` that way) counts as the PATH `ccs` it is the same file as, so
+    the files keep naming `path_ccs()`. A config that does not load is left for the command itself
+    to report.
     """
     executable = running_executable(argv0)
     if executable is None or completing():
         return None
+    if not _on_path(executable.parent):
+        named = path_ccs()
+        if named is not None and named.resolve() == executable.resolve():
+            executable = named
     home = home or Path.home()
     try:
         config = load_config(home)
@@ -260,7 +266,12 @@ def sync_run(run: Run) -> list[str]:
 
 
 def autosync(home: Path | None = None, argv0: str | None = None) -> list[str]:
-    """What every ccs run does first: reconcile the shims (when `this_run` says so)."""
+    """What every ccs run does first: reconcile the shims (when `this_run` says so).
+
+    `ccs mcp` included: it runs as the PATH `ccs` it is registered with, so it needs no exception;
+    a run whose PATH does not reach ccs (a minimal launchd PATH) is skipped by `this_run` as any
+    other.
+    """
     run = this_run(home, argv0)
     return [] if run is None else sync_run(run)
 
@@ -285,6 +296,16 @@ def _which(command: str) -> Path | None:
     """The file PATH runs for `command`: `shutil.which`, over `~`-expanded entries."""
     found = shutil.which(command, path=os.pathsep.join(str(d) for d in _path_dirs()))
     return None if found is None else Path(found)
+
+
+def path_ccs() -> Path | None:
+    """`ccs` as PATH names it: absolute, `~` expanded, symlinks kept (`~/.local/bin/ccs`).
+
+    The one path ccs points anything long-lived at (the MCP registration, the shims, the zsh init
+    file): uv repoints the PATH entry on a reinstall, where the tool venv's own path can move.
+    """
+    found = _which("ccs")
+    return None if found is None else found.absolute()
 
 
 def format_shims(shims: list[Shim]) -> str:

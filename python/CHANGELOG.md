@@ -6,6 +6,33 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.18.0] - 2026-12-13
+
+The MCP server is registered as the PATH `ccs`, and `ccs mcp install` is idempotent (#44).
+
+### Changed
+
+- `ccs mcp install` registers `cc` as `<absolute, unresolved PATH ccs> mcp` (for example
+  `~/.local/bin/ccs mcp`) instead of the resolved uv tool venv path. `core.ccs_executable()`
+  returns `aliases.path_ccs()`: PATH's `ccs` with `~` entries expanded and the symlink kept.
+- `ccs mcp install` (and `--account`, `--all`) is idempotent: per account it reads the user-scope
+  `mcpServers.cc` from the account's global config file; the same command and args run nothing,
+  another command is replaced (`claude mcp remove cc -s user`, then `claude mcp add`), a missing
+  one is added. It prints one line per account: `unchanged`, `updated` (with the old command) or
+  `added`. Running sessions keep the old registration until restarted.
+- `ccs mcp` no longer skips the shim and zsh init sync in `entry()`: it runs as the PATH `ccs`
+  now. A run through the venv's own path (an old registration) counts as the PATH `ccs` it is the
+  same file as, so shims and the init file keep naming the PATH path; with a minimal PATH the sync
+  is skipped as for any command. The completion guard (`_*_COMPLETE`) stays.
+- The zsh init file (`~/.cache/ccs/init.zsh`) and `ccs shell-init` name `aliases.path_ccs()`,
+  never a uv venv or cache path; with no `ccs` on PATH the cached file is not written.
+
+### Added
+
+- `ccs doctor` reports the `cc` MCP registration in single-account mode too, and flags one (per
+  account) whose command is not the PATH `ccs mcp`.
+- `Claude.mcp_remove`, `core.registered_command`, `aliases.path_ccs`.
+
 ## [0.17.0] - 2026-12-13
 
 ### Added

@@ -483,9 +483,18 @@ children under parents. `ccs list --json` includes crew details on crew records,
 ## The MCP server
 
 ```bash
-ccs mcp install    # claude mcp add -s user cc -- <abs path>/ccs mcp
+ccs mcp install    # register `cc` as <PATH ccs> mcp, user scope; safe to re-run
 ccs mcp            # serve over stdio (what Claude Code runs)
 ```
+
+`ccs mcp install` registers the `ccs` that PATH finds, as an absolute path with the symlink kept
+(`/Users/you/.local/bin/ccs`, not the uv tool venv it points into), so a reinstall that moves the
+venv does not break it and Claude Code finds it even with a minimal PATH. It is idempotent: for
+each account it reads the current `cc` registration from the global config file and prints one
+line, `unchanged` (already that command: nothing runs), `updated` (another command, such as the
+venv path registered before 0.18.0: `claude mcp remove cc -s user`, then add) or `added`. A
+running session keeps the registration it started with until it is restarted. `ccs doctor` flags a
+registration that runs anything other than the PATH `ccs`.
 
 Registered as `cc`, so the tools appear in Claude Code as `mcp__cc__<tool>`. A session running
 with permission mode `settings` or in auto mode needs allow rules for them, for example `mcp__cc`
@@ -502,8 +511,8 @@ copies of `session.*`.
 
 | Tool                     | Does                                                                                                                 | Guard                                                                                                                        |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `crew_spawn`             | Start a detached worker with a brief and lineage. | Parent account, permission ceiling and crew limits apply. |
-| `crew_tree`              | Show a session team, or the caller’s root team (all teams for the owner). | Read-only. |
+| `crew_spawn`             | Start a detached worker with a brief and lineage.                                                                    | Parent account, permission ceiling and crew limits apply.                                                                    |
+| `crew_tree`              | Show a session team, or the caller’s root team (all teams for the owner).                                            | Read-only.                                                                                                                   |
 | `list_sessions`          | Every session, with cc's normalised `state` and `rc` (`include_all` adds stopped ones).                              | Read-only. Claude's raw status words are left out: an idle session reads `blocked` in them.                                  |
 | `new_session`            | Start a background session (directory, prompt, name, permission, model, agent, effort, worktree, create_dir, trust). | Never attaches. `trust` only when the user asked for a session there. In a repo, its own worktree unless `worktree="never"`. |
 | `resume_session`         | Bring a stopped session back (`trust` optional).                                                                     | Bare and detached: same id, saved options, never a fork.                                                                     |
@@ -732,18 +741,18 @@ sessions between accounts.
 
 ## Files
 
-| Path                                           | What                                                                                             |
-| ---------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `~/.config/cc/config.toml`                     | Preferences.                                                                                     |
-| `~/.config/cc/trusted-dirs`                    | Folders approved for background sessions.                                                        |
-| `[logs] dir`, default `~/.local/state/cc/logs` | `<uuid>.debug.log` per conversation (Remote Control evidence; sessions started before 0.10 keep `<id>.debug.log`), `supervise.log`, `supervise-state.json`. |
-| `~/.local/state/cc/keepalive.json`             | Keepalive bindings (key to session id).                                                          |
+| Path                                           | What                                                                                                                                                                                                                    |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `~/.config/cc/config.toml`                     | Preferences.                                                                                                                                                                                                            |
+| `~/.config/cc/trusted-dirs`                    | Folders approved for background sessions.                                                                                                                                                                               |
+| `[logs] dir`, default `~/.local/state/cc/logs` | `<uuid>.debug.log` per conversation (Remote Control evidence; sessions started before 0.10 keep `<id>.debug.log`), `supervise.log`, `supervise-state.json`.                                                             |
+| `~/.local/state/cc/keepalive.json`             | Keepalive bindings (key to session id).                                                                                                                                                                                 |
 | `~/.local/state/cc/sessions.json`              | One record per conversation cc manages: where `resume` starts it, its folder, name, launch options and account. Never anything about a process. 0.8's `started.json` is folded into it on first use and then only read. |
-| `~/.local/state/cc/paused/<key>`               | A keepalive entry's pause flag.                                                                  |
-| `~/.local/state/cc/locks/`                     | One lifecycle lock per conversation (`<uuid>.lock`), so a stop, restart or resume never races another. |
-| `~/.config/cc/overrides.toml`                  | The default override (`ccs account use`); written only by cc, mode 0600.                         |
-| `~/.local/state/cc/accounts.json`              | Each account's pinned login fingerprint (a hash), mode 0600.                                     |
-| `~/.cache/ccs/init.zsh`                        | zsh completion for `ccs`, `cc` and each `cli_alias`, kept by every run (`$XDG_CACHE_HOME` when set). |
+| `~/.local/state/cc/paused/<key>`               | A keepalive entry's pause flag.                                                                                                                                                                                         |
+| `~/.local/state/cc/locks/`                     | One lifecycle lock per conversation (`<uuid>.lock`), so a stop, restart or resume never races another.                                                                                                                  |
+| `~/.config/cc/overrides.toml`                  | The default override (`ccs account use`); written only by cc, mode 0600.                                                                                                                                                |
+| `~/.local/state/cc/accounts.json`              | Each account's pinned login fingerprint (a hash), mode 0600.                                                                                                                                                            |
+| `~/.cache/ccs/init.zsh`                        | zsh completion for `ccs`, `cc` and each `cli_alias`, kept by every run (`$XDG_CACHE_HOME` when set).                                                                                                                    |
 
 ## Troubleshooting: `ccs doctor`
 

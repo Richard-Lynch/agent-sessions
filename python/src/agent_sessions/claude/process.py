@@ -154,6 +154,10 @@ class Claude:
         """`claude mcp add -s user <name> -- <command…>`: an MCP server for every project."""
         return self.checked("mcp", "add", "-s", "user", name, "--", *command, timeout=STOP_TIMEOUT)
 
+    def mcp_remove(self, name: str) -> Output:
+        """`claude mcp remove <name> -s user`: drop the user-scope server of that name."""
+        return self.checked("mcp", "remove", name, "-s", "user", timeout=STOP_TIMEOUT)
+
     def start_background(self, args: tuple[str, ...], cwd: Path) -> Output:
         """`claude --bg <args>` in `cwd`; claude prints the new session's id."""
         return self.checked("--bg", *args, timeout=START_TIMEOUT, cwd=cwd)

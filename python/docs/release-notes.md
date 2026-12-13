@@ -3,6 +3,17 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.18.0 (2026-12-13)
+
+**The MCP server is registered as the `ccs` you run.** `ccs mcp install` now registers
+`~/.local/bin/ccs mcp` (the PATH entry, absolute, symlink kept) instead of the path inside uv's
+tool venv, so a reinstall or a renamed venv no longer breaks it. Re-running it is safe: each
+account reports `unchanged`, `updated` (an old registration replaced) or `added`, and
+`ccs mcp install --all` does every account. `ccs doctor` flags a registration that still runs
+the old path. Running sessions keep the old registration until they are restarted
+(`ccs restart SESSION`); new sessions get the new one. `ccs mcp` now keeps the `cli_alias` shims
+and the zsh init file up to date like every other command.
+
 ## 0.17.0 (2026-12-13)
 
 **Delegate work to crew sessions.** Use `ccs crew spawn` or MCP `crew_spawn` to start a detached worker with a brief and lineage.

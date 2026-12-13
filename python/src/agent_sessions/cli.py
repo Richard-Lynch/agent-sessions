@@ -1210,10 +1210,14 @@ def mcp_install(
     ] = "",
     all_accounts: Annotated[bool, typer.Option("--all", help="Register on every account.")] = False,
 ) -> None:
-    """Register this server with claude: `claude mcp add -s user cc -- <abs path>/ccs mcp`."""
+    """Register this server with claude as `<PATH ccs> mcp` (user scope); safe to re-run.
+
+    Each account's `cc` registration is left alone when it already runs the PATH ccs
+    (`~/.local/bin/ccs`, symlink kept), replaced when it runs anything else, added when missing.
+    """
     with _reporting():
-        command = core.mcp_install(core.Context.load(), account=account, all_accounts=all_accounts)
-    typer.echo(" ".join(command))
+        lines = core.mcp_install(core.Context.load(), account=account, all_accounts=all_accounts)
+    typer.echo("\n".join(lines))
 
 
 account_app = typer.Typer(
@@ -1357,7 +1361,7 @@ def shell_init_command() -> None:
 
     ccs keeps the same text in ~/.cache/ccs/init.zsh, so `.zshrc` can source that instead.
     """
-    executable = aliases.running_executable()
+    executable = aliases.path_ccs()
     with _reporting():
         config = load_config(Path.home())
     text = shell_init.render(
@@ -1416,10 +1420,17 @@ def _command_tree() -> TyperGroup:
 
 
 def _refresh_init(run: aliases.Run) -> list[str]:
-    """Rewrite the cached zsh init file when its text would change; problems back as lines."""
+    """Rewrite the cached zsh init file when its text would change; problems back as lines.
+
+    It names `aliases.path_ccs()`, the ccs a TAB reaches by PATH (as the MCP registration does),
+    never a uv tool venv's own path: with no ccs on PATH there is nothing to complete, so no file.
+    """
+    executable = aliases.path_ccs()
+    if executable is None:
+        return []
     path = shell_init.cache_path(run.home)
     text = shell_init.render(
-        _command_tree(), str(run.executable), aliases.alias_names(run.config), __version__
+        _command_tree(), str(executable), aliases.alias_names(run.config), __version__
     )
     try:
         shell_init.write(path, text)
@@ -1431,9 +1442,9 @@ def _refresh_init(run: aliases.Run) -> list[str]:
 def entry() -> None:
     """The `ccs` console script: `app`, after the `ccs DIR` rewrite, the shims and the zsh init."""
     argv = rewrite_argv(sys.argv[1:], COMMANDS)
-    # `account aliases` shows its own sync; `mcp` runs from the uv tool's venv, off PATH. The
-    # cached zsh init file is kept in the same step, by the same rules.
-    if argv[:2] != ["account", "aliases"] and argv[:1] != ["mcp"]:
+    # `account aliases` shows its own sync. The cached zsh init file is kept in the same step, by
+    # the same rules (`aliases.this_run`, which also skips a completion request).
+    if argv[:2] != ["account", "aliases"]:
         run = aliases.this_run()
         if run is not None:
             for line in aliases.sync_run(run):
