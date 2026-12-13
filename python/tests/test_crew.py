@@ -244,6 +244,9 @@ def test_cli_and_mcp_tree(
         "children": 0,
     }
     assert "crew" not in parent_mcp
+    action_row = core.session_result(*core.session_row(ctx, child))["session"]
+    assert isinstance(action_row, dict)
+    assert action_row["crew"] == child_mcp["crew"]
     cli_list = runner.invoke(cli.app, ["list", "--json"])
     assert cli_list.exit_code == 0
     assert (

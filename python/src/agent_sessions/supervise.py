@@ -33,6 +33,7 @@ from agent_sessions.claude.debug_log import (
 )
 from agent_sessions.claude.state import Session, State
 from agent_sessions.config import Keepalive, expand
+from agent_sessions.crew import mailbox
 from agent_sessions.errors import CcError
 
 TICK = 15.0
@@ -422,6 +423,10 @@ class Supervisor:
                 decisions[entry.key] = self._record(entry.key, WAIT, foreign)
                 continue
             decisions[entry.key] = self._tick_entry(entry, sessions, now)
+        try:
+            mailbox.retry(self.ctx, now)
+        except CcError as error:
+            self.log(f"crew mail: {error}")
         self.write_state(now, decisions)
         return decisions
 

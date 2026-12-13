@@ -1419,6 +1419,30 @@ def _crew_parent(
     return records, record, parent, depth
 
 
+def _crew_ceiling(ctx: Context, parent: Session, requested: str | None) -> tuple[str, str]:
+    settings = (
+        accounts.claude_paths(ctx.config, ctx.account(parent.account), ctx.paths.home).dir
+        / "settings.json"
+    )
+    saved = saved_options(ctx, parent)
+    if saved.settings_override:
+        msg = "parent uses alternate settings; cannot establish permission ceiling; remove override"
+        raise CcError(msg)
+    if saved.permission in {"", "settings"} and parent.cwd:
+        directory = Path(parent.cwd).expanduser()
+        if any(
+            (folder / ".claude" / filename).exists()
+            for folder in (directory, *directory.parents)
+            for filename in ("settings.json", "settings.local.json")
+        ):
+            msg = (
+                "parent uses project settings; cannot establish permission ceiling; "
+                "set an explicit permission mode"
+            )
+            raise CcError(msg)
+    return permissions.ceiling(saved.permission, requested, settings)
+
+
 def _crew_spawn(
     ctx: Context, caller: "Caller", request: CrewSpawnRequest, event: dict[str, object]
 ) -> CrewSpawnResult:
@@ -1428,13 +1452,7 @@ def _crew_spawn(
     mode = request.permission if request.permission is not None else ctx.config.new.permission
     notes: list[str] = []
     if parent:
-        settings = (
-            accounts.claude_paths(ctx.config, ctx.account(account), ctx.paths.home).dir
-            / "settings.json"
-        )
-        mode, note = permissions.ceiling(
-            saved_options(ctx, parent).permission, request.permission, settings
-        )
+        mode, note = _crew_ceiling(ctx, parent, request.permission)
         if note:
             notes.append(note)
     event["permission"] = mode
@@ -2985,7 +3003,10 @@ def _supervisor_line(ctx: Context) -> tuple[str, bool]:
     try:
         data = json.loads(state.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return "supervisor: never ran (no state file)", bool(ctx.config.keepalive)
+        return (
+            "supervisor: never ran (no state file); pending crew mail will not be delivered",
+            bool(ctx.config.keepalive),
+        )
     except ValueError:
         return f"supervisor: {state} is not JSON", True
     at = data.get("at") if isinstance(data, dict) else None
@@ -2997,7 +3018,11 @@ def _supervisor_line(ctx: Context) -> tuple[str, bool]:
     )
     if age is None:
         return "supervisor: state file has no timestamp", True
-    return f"supervisor: last tick {age:.0f}s ago ({summary})", age > 4 * 15
+    return (
+        f"supervisor: last tick {age:.0f}s ago ({summary})"
+        + ("; pending crew mail will not be delivered while stopped" if age > 4 * 15 else ""),
+        age > 4 * 15,
+    )
 
 
 def _unknown_label(s: Session) -> str:
@@ -3441,10 +3466,7 @@ def is_keepalive(ctx: Context, session: Session) -> bool:
 
 def attached_clients(session: Session) -> list[int]:
     """The pids of `claude attach <id|name>` clients for this session (spec S4: argv, via ps)."""
-    try:
-        lines = process_tree.command_lines()
-    except SourceUnreadableError:
-        return []
+    lines = process_tree.command_lines()
     try:  # ccs's own clients (a concurrent send's) are not terminals; checked against ps
         table: process_tree.ProcessTable | None = process_tree.read_process_table()
     except SourceUnreadableError:
@@ -3612,6 +3634,7 @@ def send_message_held(
     """
     if session.session_id:
         _record_of(ctx, session.session_id, session.name or session.id)
+    session_account(ctx, session)
     _gate_state(session)
     if not session.background:
         return _send_pane(ctx, session, request, pacing, expect)
@@ -4081,6 +4104,7 @@ class SavedOptions:
     model: str | None = None
     agent: str | None = None
     effort: str | None = None
+    settings_override: bool = False
 
 
 def saved_options(ctx: Context, session: Session) -> SavedOptions:
@@ -4114,7 +4138,14 @@ def saved_options(ctx: Context, session: Session) -> SavedOptions:
                 values[key] = arg[len(flag) + 1 :] or None
     if "--dangerously-skip-permissions" in flags:
         values["permission"] = "danger"
-    return SavedOptions(**values)
+    return SavedOptions(
+        **values,
+        settings_override=any(
+            arg == flag or arg.startswith(flag + "=")
+            for arg in flags
+            for flag in accounts.SETTINGS_FLAGS
+        ),
+    )
 
 
 @dataclass(frozen=True)

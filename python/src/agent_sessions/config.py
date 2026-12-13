@@ -150,8 +150,9 @@ class SuperviseConfig:
 
 @dataclass(frozen=True)
 class CrewConfig:
-    """Limits and default base for delegated worker sessions."""
+    """Limits for crew mail and delegated worker sessions."""
 
+    max_sends_per_minute: int = 30
     max_depth: int = 5
     max_children: int = 50
     base_ref: str = "upstream-default"
@@ -569,11 +570,11 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         "tmux",
         "logs",
         "supervise",
+        "crew",
         "keepalive",
         "accounts",
         "pools",
         "repos",
-        "crew",
     }
     unknown = sorted(set(data) - sections)
     if unknown:
@@ -598,12 +599,15 @@ def parse_config(text: str, path: Path | None = None) -> Config:
     picker_table = dict(_table(data.get("picker", {}), "picker"))
     keys = _picker_keys(picker_table.pop("keys", {}))
     picker = replace(_fill(PickerConfig, picker_table, "picker"), keys=keys)
+    crew = _fill(CrewConfig, _table(data.get("crew", {}), "crew"), "crew")
+    if crew.max_sends_per_minute < 1:
+        msg = "config: crew.max_sends_per_minute must be positive"
+        raise ConfigError(msg)
     try:
         shlex.split(picker.options)
     except ValueError as error:
         msg = f"config: picker.options must be shell-quoted fzf options: {error}"
         raise ConfigError(msg) from error
-    crew = _fill(CrewConfig, _table(data.get("crew", {}), "crew"), "crew")
     if crew.max_depth < 1 or crew.max_children < 1:
         msg = "config: crew limits must be positive"
         raise ConfigError(msg)

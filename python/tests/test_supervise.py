@@ -3,15 +3,17 @@
 import json
 import threading
 import unittest.mock
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from agent_sessions import core, keepalive, supervise
+from agent_sessions import core, keepalive, sessions, supervise
 from agent_sessions.claude.debug_log import HEARTBEAT_STALE, TORN_DOWN, Bridge
 from agent_sessions.config import config_path
-from tests.conftest import FakeClaude
+from agent_sessions.crew import identity, mailbox
+from tests.conftest import FakeClaude, fixture_json
 from tests.test_core_new import CONNECTED, FAST, ID, SID
 from tests.test_core_new import record as bg_record
 
@@ -181,6 +183,26 @@ LIVE_TWO = [
 
 def supervisor(ctx: core.Context) -> supervise.Supervisor:
     return supervise.Supervisor(ctx, online=lambda: True, pacing=FAST)
+
+
+def test_crew_lock_permission_does_not_stop_tick(
+    home: Path, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = configured(home, fake_claude)
+    fake_claude.agents([], include_all=True)
+    sessions.update(
+        ctx.paths, SID, lambda _: sessions.Record(backend="bg", dir="/work", name="demo")
+    )
+    original = Path.chmod
+
+    def chmod(path: Path, mode: int, **kwargs: bool) -> None:
+        if path == ctx.paths.state_dir / "crew":
+            msg = "permission denied"
+            raise PermissionError(msg)
+        original(path, mode, **kwargs)
+
+    monkeypatch.setattr(Path, "chmod", chmod)
+    assert supervisor(ctx).tick() == {}
 
 
 def test_two_entries_with_opposite_health_only_the_bad_one_acts(
@@ -612,3 +634,30 @@ def test_unnamed_sessions_are_never_stopped_as_copies(home: Path, fake_claude: F
     debug_log(ctx, ID, heartbeat_age=10)
     supervisor(ctx).tick()
     assert not [a for a in fake_claude.argvs() if a[0] == "stop"]
+
+
+def test_crew_pass_delivers_pending(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"), include_all=True)
+    rows = core.read_sessions(ctx, include_all=True)
+    target = rows[0]
+    sessions.update(
+        ctx.paths,
+        target.session_id,
+        lambda _: sessions.Record(backend="bg", dir="/work", name="name"),
+    )
+    stopped = replace(target, kind="transcript", pid=None)
+    monkeypatch.setattr(core, "read_sessions", lambda *args, **kwargs: [stopped])
+    mailbox.send(ctx, identity.Caller(None, "cli", "env"), target.session_id, "queued", "queue")
+    monkeypatch.setattr(
+        core,
+        "read_sessions",
+        lambda *args, **kwargs: [replace(target, kind="interactive", status="idle")],
+    )
+    sent: list[str] = []
+    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: sent.append(request.text))
+    supervisor(ctx).tick()
+    assert sent
+    assert "queued" in sent[0]
+    assert mailbox._read(ctx, target.session_id)[-1]["status"] == "delivered"
