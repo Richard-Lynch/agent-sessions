@@ -20,8 +20,47 @@ screen. `ccs` drives exactly those commands, and adds:
 - **keepalive** sessions that a supervisor keeps running and reachable from your phone;
 - an MCP server so a Claude session can do the same through typed tools.
 
-Nothing runs inside tmux. Sessions left in old tmux panes are listed as `tmux:<server> (legacy)`
-and can be moved into background sessions with `ccs adopt`.
+A session runs on one of two **backends**. **bg** (the default for now) is Claude Code's own
+background daemon, as above. **tmux** is cc's own tmux server (`tmux -L agents`), with one tmux
+session per conversation (`agents-<first 12 hex of its id>`) whose pane runs claude itself; you get
+your own tmux.conf, scrollback and splits there. Both have Remote Control on, both are listed,
+attached, peeked, messaged, stopped and resumed the same way. See [Backends](#backends-bg-and-tmux).
+
+Sessions left in other tmux servers' panes are listed as `tmux:<server> (legacy)` and can be moved
+into background sessions with `ccs adopt`.
+
+## Backends: bg and tmux
+
+```bash
+ccs new --tmux ~/code/my-repo   # in cc's tmux server, then `tmux attach` to it
+ccs new --bg ~/code/my-repo     # in Claude Code's background daemon, then `claude attach`
+```
+
+`[new] backend` (`"bg"` or `"tmux"`) picks the default; `--tmux`/`--bg` pick for one session.
+Without tmux on PATH a configured `tmux` falls back to bg with a note (an explicit `--tmux` is
+refused). MCP `new_session` always defaults to bg (a session started from the phone is driven from
+the phone); its `backend` argument takes `"tmux"`. Keepalive sessions always run on bg.
+
+What differs on tmux:
+
+- **Attach** runs `tmux attach` to the session (`tmux switch-client` when you are already inside
+  cc's tmux server). Inside another tmux server it refuses rather than nest; `ccs attach --nest`
+  nests anyway. **prefix+d detaches** and lands on the agents view, as Ctrl+Z does for bg. In a
+  cc pane **Ctrl+Z detaches too** (cc binds it on its own server, for cc's panes only), because
+  in a pane Ctrl+Z would otherwise freeze claude until it got SIGCONT.
+- **The pane is claude.** cc runs `ccs _exec`, which rebuilds the environment (the account's,
+  never the tmux server's) and becomes claude. If claude exits with an error the pane stays, showing
+  its last screen (`remain-on-exit failed`); `ccs peek` shows it, and `ccs stop` or a resume clears
+  it. A clean `/exit` closes the pane. Panes and windows you add are yours: cc never touches them.
+- **peek** reads the pane's screen (`tmux capture-pane`); **send** pastes into it (bracketed, so a
+  newline never submits early) and refuses while a client is attached unless `--force`.
+- **heal** is bg-only: `ccs restart SESSION` restarts a tmux session (a stop, then a resume in a
+  new pane), and Remote Control reconnects.
+- `ccs list` shows BACKEND `tmux` and WHERE `tmux`. A stopped tmux session stays listed (from
+  `~/.local/state/cc/sessions.json`), resumable; its WHERE in the picker is `→tmux`.
+
+`[tmux] socket` (default `"agents"`) names the server; one server holds every account's sessions,
+each claude running as its own account.
 
 ## Start sessions
 
@@ -50,6 +89,7 @@ ccs new ~/code/my-repo -- --add-dir ~/code/other   # raw claude arguments after 
 | `--account NAME`, `--pool NAME`        | With `[accounts]`: the account (or pool) it runs on. See [Accounts](#accounts).                                                    |
 | `--explain`                            | Print which rule picks the account (with `[accounts]`) and whether a worktree is used, and its name; start nothing.                |
 | `--force-settings`                     | With `[accounts]`: allow `--settings`/`--setting-sources` in the raw arguments.                                                    |
+| `--tmux`, `--bg`                       | Run it in cc's tmux server, or in Claude Code's background daemon (default: `[new] backend`).                                      |
 
 The flags cc sets itself (`--bg`, `--resume`, `--continue`, `--session-id`, `--print`,
 `--remote-control`, `--name`, `--debug-file`, `--permission-mode`,
@@ -194,7 +234,8 @@ child to make this work. With `[attach] view = false`, or without fzf, ccs hands
 session) is unchanged.
 
 `peek` options: `-n`, `--lines` (rows from the bottom, default 40), `--raw` (the bytes
-`claude logs` printed), `--json`.
+`claude logs` printed, or the pane's captured screen on tmux), `--json`. `attach` takes `--nest`
+for a tmux session from inside another tmux server.
 
 `send` attaches privately, waits for a prompt it recognises, requires the input box to be
 **empty** (it never clears what someone else typed), types the text as a bracketed paste, presses
@@ -291,6 +332,10 @@ detached_default_dir = "~"    # where `ccs -d` with no DIR starts a session
 code_dir = "~/code"           # where a bare name or owner/repo resolves (default "~")
 rc_wait = 30.0                # seconds `new` waits for Remote Control to connect
 worktree = "auto"             # "auto": each session in a repo gets its own git worktree; "never"
+backend = "bg"                # where `new` starts a session: "bg" or "tmux" (MCP and keepalive: bg)
+
+[tmux]
+socket = "agents"             # cc's tmux server (`tmux -L agents`), shared by every account
 
 [list]
 show_stopped_days = 14        # hide stopped sessions started more than this many days ago

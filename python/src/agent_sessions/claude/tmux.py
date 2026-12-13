@@ -55,6 +55,10 @@ CTRL_Z_BINDING = (
 NO_SERVER = ("no server running", "No such file or directory", "error connecting")
 
 
+class TmuxFailedError(SourceUnreadableError):
+    """tmux ran and exited non-zero: its own words are in the message (never a timeout)."""
+
+
 def window_of(name: str) -> str:
     """The exact target for a command that takes a window or pane (`set-option`, `new-window`).
 
@@ -181,7 +185,7 @@ class Server:
         if done.returncode != 0:
             detail = (done.stderr.strip() or done.stdout.strip())[-500:]
             msg = f"tmux {args[0]} on {self.name} exited {done.returncode}: {detail or 'no output'}"
-            raise SourceUnreadableError(msg)
+            raise TmuxFailedError(msg)
         return done.stdout
 
     def panes(self) -> tuple[Pane, ...] | None:
@@ -190,7 +194,7 @@ class Server:
             return None
         try:
             return parse_panes(self.run("list-panes", "-a", "-F", PANE_FORMAT))
-        except SourceUnreadableError as error:
+        except TmuxFailedError as error:  # tmux's own answer: a socket with no server behind it
             if any(words in str(error) for words in NO_SERVER):
                 return None
             raise

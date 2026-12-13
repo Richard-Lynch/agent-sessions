@@ -3,6 +3,14 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.11.0 (2026-12-13)
+
+**Sessions in tmux, if you want them.** `ccs new --tmux` starts a session in ccs's own tmux
+server instead of Claude Code's background daemon: your tmux.conf, scrollback and splits, with
+Remote Control on as always. prefix+d (or Ctrl+Z) takes you back to the agents view; `ccs list`,
+peek, send, stop and resume work the same on both. Set `[new] backend = "tmux"` to make it your
+default. Sessions started from your phone and the launcher stay in the background.
+
 ## 0.10.0 (2026-12-13)
 
 **One process per conversation, checked every time.** `ccs stop` now waits until the session has

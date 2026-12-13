@@ -980,7 +980,9 @@ def peek_command(
     session: LiveSession = None,
     *,
     lines: Annotated[int, typer.Option("-n", "--lines", help="Rows from the bottom.")] = 40,
-    raw: Annotated[bool, typer.Option("--raw", help="The bytes `claude logs` printed.")] = False,
+    raw: Annotated[
+        bool, typer.Option("--raw", help="What was read: `claude logs`, or the tmux pane.")
+    ] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Rows plus the parsed view.")] = False,
 ) -> None:
     """The session's screen without attaching: `claude logs`, rendered."""
