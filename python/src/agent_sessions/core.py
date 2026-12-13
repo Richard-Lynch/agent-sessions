@@ -45,7 +45,7 @@ from agent_sessions.claude.state import (
     parse_agents,
     sort_key,
 )
-from agent_sessions.claude.trust import ensure_trusted
+from agent_sessions.claude.trust import ensure_trusted, grant, is_repo, is_trusted, trust_key
 from agent_sessions.config import Account, Config, Keepalive, Paths, expand, load_config
 from agent_sessions.dirs import resolve_dir
 from agent_sessions.errors import (
@@ -1556,6 +1556,7 @@ def _launch_tmux(
     server = agents_server(ctx)
     server.panes()  # the server answers (or does not exist yet) before anything starts
     account = launch.account
+    _pin_trust(ctx, launch.work_dir, account)
     debug_log = _tmux_debug_file(ctx, uuid, seen.job if seen else None, account)
     options = launch.options
     if resuming and not options and seen is not None and seen.job is not None:
@@ -1683,6 +1684,18 @@ def read_launch_env(path: Path, pane: dict[str, str] | None = None) -> dict[str,
     env = {str(k): str(v) for k, v in data.items() if k not in PANE_VARIABLES}
     env.update({k: v for k, v in (pane or {}).items() if k in PANE_VARIABLES})
     return env
+
+
+def _pin_trust(ctx: Context, work_dir: Path, account: Account | None) -> None:
+    """Write the folder's trust explicitly before an interactive claude starts in it.
+
+    On first start an interactive claude records its own entry for the folder (false, trusting
+    the parent), which would read as untrusted on the next resume (found validating 0.11.0). The
+    caller already established that the folder is trusted.
+    """
+    folder = trust_key(work_dir)
+    if is_trusted(folder, ctx.paths_for(account), in_repo=is_repo(work_dir)):
+        grant(folder, ctx.paths_for(account))
 
 
 def mint_uuid() -> str:
@@ -3515,7 +3528,7 @@ def _without_entry_flags(options: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(kept)
 
 
-# --- move (issue #13 §4) ---------------------------------------------------------------------------
+# --- move (issue #13 §4) --------------------------------------------------------------------------
 
 
 def move_session(

@@ -484,16 +484,22 @@ def _report_started(result: core.NewResult) -> None:
         )
 
 
+def _shown_id(session: core.Session) -> str:
+    """A bg session's short id; a tmux session's conversation id (it has no short id)."""
+    return session.id or session.session_id
+
+
 def _print_started(result: core.NewResult) -> None:
     """What `new`, `resume` and `adopt` print about the session they started."""
     for note in result.notes:
         typer.echo(note)
     on = f" on {result.account}" if result.account else ""
     typer.echo(
-        f"{result.outcome}: {result.session.name} ({result.session.id}){on} in {result.work_dir}"
+        f"{result.outcome}: {result.session.name} ({_shown_id(result.session)}){on} "
+        f"in {result.work_dir}"
     )
     typer.echo(f"  phone:  {result.link or 'not seen yet; `ccs list` shows RC once it connects'}")
-    typer.echo(f"  attach: ccs attach {result.session.name or result.session.id}")
+    typer.echo(f"  attach: ccs attach {result.session.name or _shown_id(result.session)}")
     typer.echo(f"  debug:  {result.debug_log}")
 
 
@@ -526,7 +532,9 @@ def _resume(  # ruff: ignore[too-many-arguments] one keyword per flag
     tmux: Annotated[
         bool, typer.Option("--tmux", help="Resume it in cc's tmux, and from now on.")
     ] = False,
-    bg: Annotated[bool, typer.Option("--bg", help="Resume it in the background, from now on.")] = False,
+    bg: Annotated[
+        bool, typer.Option("--bg", help="Resume it in the background, from now on.")
+    ] = False,
 ) -> None:
     """Bring a stopped session back under the same id, then attach.
 
@@ -720,7 +728,7 @@ def stop(
     session = _pick_session(session, "stop it")
     with _reporting():
         stopped = core.stop_session(core.Context.load(), session, force=force)
-    typer.echo(f"stopped {stopped.name} ({stopped.id})")
+    typer.echo(f"stopped {stopped.name} ({_shown_id(stopped)})")
 
 
 @app.command()
@@ -1087,7 +1095,8 @@ def send(
     )
     with _reporting():
         result = core.send_message(core.Context.load(), session, request)
-    typer.echo(f"delivered to {result.session.name} ({result.session.id}): {result.confirmed_by}")
+    shown = _shown_id(result.session)
+    typer.echo(f"delivered to {result.session.name} ({shown}): {result.confirmed_by}")
 
 
 @app.command()
