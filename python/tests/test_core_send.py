@@ -6,16 +6,17 @@ from pathlib import Path
 import pytest
 
 from agent_sessions import core, keepalive
-from agent_sessions.claude import view
+from agent_sessions.claude import process_tree, view
 from agent_sessions.config import config_path
 from agent_sessions.errors import (
+    AttachUnknownError,
     CcError,
     ClaudeFailedError,
     NotConfirmedError,
     SourceUnreadableError,
 )
 from tests.conftest import FakeClaude, fixture_json, screen_fixture
-from tests.test_core_new import ID, record
+from tests.test_core_new import ID, SID, record
 
 LIVE = fixture_json("agents_live.json")
 FAST = core.Pacing(poll=0.01, sleep=lambda _: None, attach_wait=5.0, confirm_wait=3.0)
@@ -229,12 +230,53 @@ def test_another_attached_terminal_is_refused_unless_forced(
     assert result.confirmed_by == "input empty + busy"
 
 
+def test_a_terminal_attached_by_uuid_is_refused(ctx: core.Context, fake_claude: FakeClaude) -> None:
+    """Issue #78: `claude attach <session uuid>` is a terminal watching the session too."""
+    fake_claude.tools.ps_args(f"  1 /sbin/launchd\n 9001 claude attach {SID}\n")
+    idle_then_busy(fake_claude)
+    fake_claude.screen(ID, "real_idle", after="real_midturn_bash")
+    session = core.resolve("demo", core.read_sessions(ctx, include_all=False))
+    assert core.attached_clients(session) == [9001]
+    with pytest.raises(
+        CcError, match=r"another terminal is attached to demo \(Unknown, pid 9001\)"
+    ):
+        core.send_message(ctx, "demo", core.SendRequest(text="x"), FAST)
+    assert fake_claude.typed() == b""
+
+
 def test_attached_clients_with_no_ps(ctx: core.Context, fake_claude: FakeClaude) -> None:
     fake_claude.agents(LIVE)
     session = core.resolve("demo", core.read_sessions(ctx, include_all=False))
     fake_claude.tools.remove("ps")
-    with pytest.raises(SourceUnreadableError):
+    with pytest.raises(AttachUnknownError, match="cannot tell whether a terminal is attached"):
         core.attached_clients(session)
+
+
+def ps_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail() -> dict[int, str]:
+        msg = "cannot read: ps hung"
+        raise SourceUnreadableError(msg)
+
+    monkeypatch.setattr(process_tree, "command_lines", fail)
+
+
+def test_send_refuses_when_ps_cannot_tell_unless_forced(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #78: "cannot tell" is never "nobody attached"."""
+    idle_then_busy(fake_claude)
+    fake_claude.screen(ID, "real_idle", after="real_midturn_bash")
+    ps_fails(monkeypatch)
+    with pytest.raises(
+        AttachUnknownError,
+        match=r"cannot tell whether a terminal is attached \(cannot read: ps hung\); "
+        r"--force overrides",
+    ):
+        core.send_message(ctx, "demo", core.SendRequest(text="x"), FAST)
+    assert fake_claude.typed() == b""
+    fake_claude.agents([record("demo")], call=2)  # the resolve inside --force runs again
+    result = core.send_message(ctx, "demo", core.SendRequest(text="x", force=True), FAST)
+    assert result.confirmed_by == "input empty + busy"
 
 
 @pytest.mark.parametrize(

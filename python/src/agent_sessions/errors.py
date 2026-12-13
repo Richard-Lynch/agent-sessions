@@ -13,6 +13,10 @@ class SourceUnreadableError(CcError):
     """A source cc reads (claude's CLI, a file) did not answer: reported, never an empty set."""
 
 
+class AttachUnknownError(SourceUnreadableError):
+    """`ps` could not be read, so whether a terminal is attached is unknown: never "nobody"."""
+
+
 class UntrustedError(CcError):
     """A folder is not approved in trusted-dirs: refused before anything is stopped or started."""
 

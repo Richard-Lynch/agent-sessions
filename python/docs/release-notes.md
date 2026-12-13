@@ -3,6 +3,15 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.26.0 (2026-12-13)
+
+**Every attached terminal counts.** A terminal attached by the session's full id
+(`claude attach <uuid>`), or running Claude Code through node, was invisible: ATTACHED showed
+`-` and `ccs send` would type into a session someone was watching. Both are found now. And when
+ccs cannot read the process list, `send`, `restart`, `heal` and `move` stop and say so instead of
+assuming nobody is looking; `--force` goes ahead. The supervisor plays it safe and types
+`/remote-control` rather than respawn.
+
 ## 0.24.0 (2026-12-13)
 
 **Which account am I on?** With `[accounts]`, every claude cc starts now has `CCS_ACCOUNT` set to its account's name (the home account too), so hooks, scripts and statuslines can tell. Without `[accounts]` it is never set.

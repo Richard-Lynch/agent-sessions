@@ -144,8 +144,8 @@ def _clients(
 
 
 def clients_of(session: Session, clients: dict[str, list[int]]) -> list[int]:
-    """This session's pids in `clients` (attach target → pids): attached by id or by name."""
-    targets = {session.id, session.name} - {""}
+    """This session's pids in `clients` (attach target → pids): by short id, uuid or name."""
+    targets = {session.id, session.session_id, session.name} - {""}
     return sorted({pid for target in targets for pid in clients.get(target, [])})
 
 

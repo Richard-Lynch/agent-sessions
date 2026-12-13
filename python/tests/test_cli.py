@@ -833,8 +833,8 @@ def test_heal_exit_codes(
     monkeypatch.setattr(
         core,
         "heal_session",
-        lambda ctx, ref, *, wait=0.2, pacing=None: original(
-            ctx, ref, wait=0.2, pacing=core.Pacing(poll=0.01, sleep=lambda _: None)
+        lambda ctx, ref, *, force=False, wait=0.2, pacing=None: original(
+            ctx, ref, force=force, wait=0.2, pacing=core.Pacing(poll=0.01, sleep=lambda _: None)
         ),
     )
     unverified = runner.invoke(app, ["heal", "demo"])
