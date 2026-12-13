@@ -579,7 +579,8 @@ def dir_candidates(incomplete: str, home: Path | None = None) -> list[Candidate]
     """The folders under `[new] code_dir` a bare `new DIR` name can resolve to, sorted.
 
     Empty for a word that is a path (`/`, `~` or `.`) or matches nothing there: the shell then
-    completes ordinary paths. One directory listing, no git; hidden folders are left out.
+    completes ordinary paths. One directory listing, no git; hidden folders are left out, and so is
+    a name that exists here, since `resolve_dir` would use that one instead.
     """
     if "/" in incomplete or incomplete.startswith(("~", ".")):
         return []
@@ -595,7 +596,10 @@ def dir_candidates(incomplete: str, home: Path | None = None) -> list[Candidate]
     return [
         (e.name, f"{shown}/{e.name}")
         for e in entries
-        if e.name.startswith(incomplete) and not e.name.startswith(".") and e.is_dir()
+        if e.name.startswith(incomplete)
+        and not e.name.startswith(".")
+        and e.is_dir()
+        and not Path(e.name).exists()
     ]
 
 

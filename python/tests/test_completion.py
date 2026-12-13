@@ -194,6 +194,16 @@ def test_dir_candidates_leave_paths_and_misses_to_the_shell(code_dir: Path) -> N
     assert core.dir_candidates("a") == []
 
 
+def test_dir_candidates_skip_a_name_that_exists_here(
+    code_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    here = tmp_path / "here"
+    (here / "alpha").mkdir(parents=True)
+    monkeypatch.chdir(here)
+    assert core.dir_candidates("") == [("beta", "~/code/beta")]  # `new alpha` means ./alpha
+    assert code_dir.exists()
+
+
 def test_dir_candidates_without_code_dir(home: Path) -> None:
     config = home / ".config" / "cc" / "config.toml"
     config.parent.mkdir(parents=True)

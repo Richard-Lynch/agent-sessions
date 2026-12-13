@@ -12,7 +12,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [Sem
 - `ccs new DIR` completes the folders directly under `[new] code_dir` whose names start with the
   word typed, the names a bare DIR resolves to (#12). A word with `/`, or starting with `~` or
   `.`, or matching nothing there, gets the shell's ordinary path completion. `code_dir` comes from
-  the same config `new` reads; completion lists that one directory and runs no git.
+  the same config `new` reads; completion lists that one directory and runs no git. A name
+  that also exists in the current directory is left out, since `new` would use the local one.
 
 ## [0.4.0] - 2026-12-12
 
