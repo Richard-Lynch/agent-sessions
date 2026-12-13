@@ -57,6 +57,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = tmp_path / "home"
     path.mkdir()
     monkeypatch.setenv("HOME", str(path))
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)  # the zsh init file goes under HOME too
     monkeypatch.setattr(trust, "GRANT_SETTLE", 0.0)
     # ccs's own attach clients are noted per test, never in the machine-wide temp folder.
     monkeypatch.setattr(attach_pty, "helpers_dir", lambda: tmp_path / "ccs-attach")

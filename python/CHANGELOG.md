@@ -6,7 +6,7 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
-## [0.15.0] - 2026-12-13
+## [0.16.0] - 2026-12-13
 
 An ATTACHED column (#58): where each terminal attached to a background session runs.
 
@@ -34,7 +34,7 @@ An ATTACHED column (#58): where each terminal attached to a background session r
   attached: each is noted in a per-user temp folder while it runs, so a concurrent `send` is not
   refused because of another one.
 
-## [0.14.0] - 2026-12-13
+## [0.15.0] - 2026-12-13
 
 MCP parity by construction (#59): one row model and one serializer feed the `ccs list` table, the
 picker, `ccs list --json`, MCP `list_sessions` and every per-session MCP result.
@@ -52,7 +52,7 @@ picker, `ccs list --json`, MCP `list_sessions` and every per-session MCP result.
 ### Changed
 
 - `core.COLUMNS` is the one column spec: the table's and the picker's headers and cells come from
-  it, reading `Row` fields only. The table and the picker look the same as in 0.13.
+  it, reading `Row` fields only. The table and the picker look the same as in 0.14.
 
 ### Fixed
 
@@ -67,6 +67,26 @@ picker, `ccs list --json`, MCP `list_sessions` and every per-session MCP result.
   one release; read `session.*`. The top-level `backend` is now the listed one too.
 - `core.Peek.as_dict()` (0.10's peek shape, without the session row) is kept one release for
   API compatibility; use `Peek.result(row, sources)`.
+
+## [0.14.0] - 2026-12-13
+
+Faster startup and completion without Python on every TAB (#45).
+
+### Added
+
+- `~/.cache/ccs/init.zsh` (`$XDG_CACHE_HOME/ccs/init.zsh` when set): static zsh completion for
+  `ccs`, `cc` and each `cli_alias`, generated from the Typer command tree. Commands, options and
+  paths complete in zsh alone; only session, account, pool, keepalive and `code_dir` values call
+  ccs (Typer's protocol). A `cli_alias` completes as `claude`. Every run that syncs the
+  `cli_alias` shims writes it, by the same rules, atomically and only when its text changes; its
+  first line is `# ccs <version>`. `.zshrc` sources it: see the usage page.
+- `ccs shell-init` prints the same text to stdout.
+
+### Changed
+
+- `import agent_sessions.cli` no longer imports the MCP server (fastmcp, mcp): `ccs mcp` imports
+  it when it runs, so every other command starts several times faster (`ccs --version`: about
+  1.4 s to 0.2 s measured on the Mac). A test keeps `mcp`/`fastmcp` out of the CLI's imports.
 
 ## [0.13.0] - 2026-12-13
 
