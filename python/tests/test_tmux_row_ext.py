@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from agent_sessions import core, registry
-from agent_sessions.claude import tmux
+from agent_sessions.claude import process_tree, tmux
 from agent_sessions.claude.state import Session, parse_agents
 from tests.conftest import FIXTURES, FakeClaude
 from tests.test_tmux_backend import PACE, UUID, agents, start, state
@@ -129,3 +129,44 @@ def test_send_wait_idle_by_name_keeps_the_name(
     pacing = dataclasses.replace(PACE, sleep=turn_ends)
     sent = core.send_message(ctx, "t1", core.SendRequest(text="hi", wait_idle=5), pacing)
     assert sent.text == "hi"
+
+
+def test_a_tmux_record_resumed_by_hand_in_iterm_says_iterm_not_pane_gone() -> None:
+    """Stopped, then `claude --resume` in iTerm: its pane is gone, but it runs in iTerm."""
+    sessions, _ = recorded()
+    session = dataclasses.replace(sessions[AIS5], pid=300)
+
+    def table(terminal: str) -> process_tree.ProcessTable:
+        return process_tree.ProcessTable(
+            {
+                1: process_tree.Process(1, 0, terminal),
+                300: process_tree.Process(300, 1, "claude"),
+            }
+        )
+
+    assert registry._place(session, table("iTerm2"), {}, {}, ours=True) == "iTerm (external)"
+    assert registry._place(session, table("zsh"), {}, {}, ours=True) == registry.PANE_GONE
+    assert registry._place(session, None, {}, {}, ours=True) == registry.PANE_GONE
+
+
+def test_a_live_untagged_pane_beats_an_old_tagged_dead_one(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    (live,) = panes_of(fake_claude)
+    old = {**live, "id": "%99", "dead": True, "status": 1, "options": {"@agents_uuid": UUID}}
+    write_panes(fake_claude, [old, {**live, "options": {}}])
+    seen = core.observe(ctx, UUID)
+    assert seen.pane is not None
+    assert seen.pane.id == live["id"]
+
+
+def test_doctor_counts_untagged_and_mistagged_cc_panes_as_managed(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    (live,) = panes_of(fake_claude)
+    for options in ({}, {"@agents_uuid": CALLER}):
+        write_panes(fake_claude, [{**live, "options": options}])
+        text = "\n".join(core.doctor(ctx).lines)
+        assert "1 managed session(s), 0 external claude pane(s)" in text

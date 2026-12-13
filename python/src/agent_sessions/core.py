@@ -2035,7 +2035,7 @@ def observe(ctx: Context, uuid: str, account: Account | None = None) -> Observed
     mine = [p for p in panes if p.session == tmux.session_name(uuid)]
     # Its pane is in the tmux session named for it. The `@agents_uuid` tag only breaks a tie: a
     # `ccs new` run from inside a pane of the server once left the new pane untagged (issue #117).
-    pane = min(mine, key=lambda p: (p.uuid != uuid, p.dead), default=None)
+    pane = min(mine, key=lambda p: (p.dead, p.uuid != uuid), default=None)
     problems: list[str] = []
     if elsewhere:
         problems.append(f"it is also seen on {', '.join(elsewhere)}")
@@ -3493,18 +3493,21 @@ def _tmux_lines(ctx: Context, reg: registry.Registry) -> list[tuple[str, bool]]:
     records = _records_or_none(ctx.paths)
     home = _home_name(ctx)
     claude_pids = {s.pid: s for s in reg.sessions if s.pid is not None and not s.background}
-    ours = [p for p in panes if p.uuid and p.uuid in records]
-    accounts_ = Counter(records[p.uuid].owner(home) for p in ours if not p.dead)
+    # A pane is cc's by the tmux session it sits in (named for a recorded conversation), not by
+    # its tag: `ccs new` run from inside a pane once tagged the wrong pane (issue #117).
+    by_name = {tmux.session_name(uuid): uuid for uuid in records}
+    ours = [(p, records[by_name[p.session]]) for p in panes if p.session in by_name]
+    accounts_ = Counter(r.owner(home) for p, r in ours if not p.dead)
     counts = ", ".join(f"{name or 'home'}: {n}" for name, n in sorted(accounts_.items()))
     per = f" ({counts})" if ctx.multi and accounts_ else ""
-    external = [p for p in panes if p.pid in claude_pids and not (p.uuid and p.uuid in records)]
+    external = [p for p in panes if p.pid in claude_pids and p.session not in by_name]
     summary = (
         f"{head}: {server.socket}, answers; {sum(accounts_.values())} managed session(s)"
         f"{per}, {len(external)} external claude pane(s)"
     )
     out: list[tuple[str, bool]] = [(summary, False)]
-    for pane in ours:
-        out.extend(_pane_findings(ctx, server, pane, records[pane.uuid], claude_pids))
+    for pane, record in ours:
+        out.extend(_pane_findings(ctx, server, pane, record, claude_pids))
     return out
 
 

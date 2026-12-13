@@ -377,7 +377,12 @@ def _place(
         return TMUX_PLACEMENT
     if session.live and ours:
         # cc's own tmux session is never `Unknown (external)` (issue #117): its pane is gone, or
-        # the agents server did not answer (`sources` says why).
+        # the agents server did not answer (`sources` says why). Unless the process really runs
+        # elsewhere (stopped, then resumed by hand in iTerm or VS Code): then say where.
+        if session.pid is not None and table is not None:
+            elsewhere = table.place(session.pid, panes)
+            if elsewhere != process_tree.UNKNOWN_EXTERNAL:
+                return elsewhere
         return PANE_GONE if agents_pids is not None else PANE_UNREAD
     if session.pid is None or table is None:
         return UNPLACED
