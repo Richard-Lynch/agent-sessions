@@ -402,8 +402,72 @@ def test_crew_spawn_schema() -> None:
     assert props["workspace"]["enum"] == ["parent", "worktree", "dir"]
 
 
-def test_crew_spawn_guarded_refusal(fake_claude: FakeClaude) -> None:
-    assert "requires" in refused("crew_spawn", task="work", workspace="dir")
+@pytest.mark.parametrize("permission", [None, "danger"])
+def test_crew_spawn_unidentified_caller_is_refused(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    permission: str | None,
+) -> None:
+    """No parent session means no permission ceiling, so MCP refuses rather than spawn uncapped."""
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(identity.os, "getppid", lambda: -1)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    started: list[core.NewRequest] = []
+    monkeypatch.setattr(core, "new_session_held", lambda _ctx, request: started.append(request))
+    arguments: dict[str, object] = {"task": "work"}
+    if permission is not None:
+        arguments["permission"] = permission
+    assert refused("crew_spawn", **arguments) == core.UNIDENTIFIED_SPAWNER
+    assert started == []
+    assert not any(args and args[0] == "--bg" for args in fake_claude.argvs())
+    assert not ctx.paths.sessions_file.exists()
+    event = json.loads((ctx.paths.state_dir / "crew/events.jsonl").read_text())
+    assert event["ok"] is False
+    assert event["parent"] is None
+    assert event["error"] == core.UNIDENTIFIED_SPAWNER
+
+
+def test_mcp_identity_never_yields_the_cli_origin(
+    ctx: core.Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(identity.os, "getppid", lambda: -1)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    assert identity.caller(ctx) == identity.Caller(None, "unknown", "env")
+    with pytest.raises(CcError, match="cannot identify the calling session"):
+        core.crew_spawn(ctx, identity.caller(ctx), core.CrewSpawnRequest("work"))
+
+
+def test_crew_spawn_known_parent_is_capped_at_its_mode(
+    ctx: core.Context, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(identity.os, "getppid", lambda: 123)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    parent = core.parse_agents(json.dumps([record("parent", pid=123, cwd=str(tmp_path))]))[0]
+    monkeypatch.setattr(core, "read_sessions", lambda *args, **kwargs: [parent])
+    monkeypatch.setattr(core, "saved_options", lambda *_args: core.SavedOptions(permission="plan"))
+    started: list[core.NewRequest] = []
+
+    def start(_ctx: core.Context, request: core.NewRequest) -> core.NewResult:
+        started.append(request)
+        child = replace(parent, session_id=SID.replace("a", "b"), name=request.name, pid=456)
+        return core.NewResult(child, tmp_path, tmp_path, "started", None, (), None)
+
+    monkeypatch.setattr(core, "new_session_held", start)
+    assert "exceeds parent mode plan" in refused("crew_spawn", task="work", permission="danger")
+    assert started == []
+    call("crew_spawn", task="work", name="worker")
+    assert [request.permission for request in started] == ["plan"]
+    assert started[0].crew is not None
+    assert started[0].crew.parent == SID
+    assert started[0].crew.origin == "session"
+
+
+def test_crew_spawn_guarded_refusal(ctx: core.Context, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(identity.os, "getppid", lambda: -1)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    assert refused("crew_spawn", task="work", workspace="dir") == core.UNIDENTIFIED_SPAWNER
 
 
 @pytest.mark.parametrize("failure", ["invalid", "ambiguous", "listing"])

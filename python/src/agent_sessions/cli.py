@@ -1171,7 +1171,12 @@ def crew_spawn_command(
     )
     with _reporting():
         ctx = core.Context.load()
-        result = core.crew_spawn(ctx, lambda: identity.caller(ctx), request)
+
+        def spawning_caller() -> identity.Caller:
+            who = identity.caller(ctx)
+            return identity.Caller(None, "cli", "env") if who.origin == "unknown" else who
+
+        result = core.crew_spawn(ctx, spawning_caller, request)
         if json_output:
             data = _started(result.started)
             data["crew"] = result.crew

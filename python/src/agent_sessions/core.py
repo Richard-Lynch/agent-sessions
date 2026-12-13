@@ -1284,6 +1284,9 @@ class CrewSpawnRequest:
     independent: bool = False
 
 
+UNIDENTIFIED_SPAWNER = "cannot identify the calling session; refusing to spawn"
+
+
 @dataclass(frozen=True)
 class CrewSpawnResult:
     started: NewResult
@@ -1344,6 +1347,10 @@ def _crew_parent(
         )
         raise CcError(msg)
     if not caller.uuid:
+        if caller.origin != "cli":
+            # Fail closed: with no parent there is no permission ceiling, so only the CLI
+            # command (the owner at a terminal) may spawn without one.
+            raise CcError(UNIDENTIFIED_SPAWNER)
         return records, record, None, depth
     listed = read_sessions(ctx, include_all=True)
     children = {
@@ -1454,7 +1461,12 @@ def _crew_spawn(
         context=request.context,
     ).render()
     crew = sessions.Crew(
-        caller.uuid, caller.origin, depth, request.independent, sessions.now_iso(), request.task
+        caller.uuid,
+        "session" if parent else "cli",
+        depth,
+        request.independent,
+        sessions.now_iso(),
+        request.task,
     )
     events.validate(ctx.paths)
     brief.validate(ctx.paths)
@@ -3425,10 +3437,7 @@ def is_keepalive(ctx: Context, session: Session) -> bool:
 
 def attached_clients(session: Session) -> list[int]:
     """The pids of `claude attach <id|name>` clients for this session (spec S4: argv, via ps)."""
-    try:
-        lines = process_tree.command_lines()
-    except SourceUnreadableError:
-        return []
+    lines = process_tree.command_lines()
     try:  # ccs's own clients (a concurrent send's) are not terminals; checked against ps
         table: process_tree.ProcessTable | None = process_tree.read_process_table()
     except SourceUnreadableError:
@@ -3596,6 +3605,7 @@ def send_message_held(
     """
     if session.session_id:
         _record_of(ctx, session.session_id, session.name or session.id)
+    session_account(ctx, session)
     _gate_state(session)
     if not session.background:
         return _send_pane(ctx, session, request, pacing, expect)

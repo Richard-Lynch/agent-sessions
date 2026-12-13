@@ -315,6 +315,15 @@ def _store(
         try:
             _status(ctx, uuid, key, "stored")
         except (CcError, OSError) as error:
+            if not any(
+                record.get("id") == key and record.get("status") == "stored"
+                for record in _read(ctx, uuid)
+            ):
+                msg = (
+                    f"message {key} stored status could not be written: {error}; "
+                    "inspect mailbox before retrying"
+                )
+                raise CcError(msg) from error
             return f"stored status persistence failed: {error}; inspect before retrying"
     return ""
 

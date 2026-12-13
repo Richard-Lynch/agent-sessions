@@ -64,6 +64,47 @@ def test_copied_conversation_cannot_send_or_read(ctx, fake_claude, monkeypatch, 
     assert "copied by hand" in refused("crew_inbox")
 
 
+@pytest.mark.parametrize("retry", [False, True])
+def test_copied_recipient_is_never_delivered(ctx, fake_claude, monkeypatch, retry):
+    real_send = core.send_message
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    home = Account("home", "")
+    other = Account("other", "/other")
+    ctx = replace(ctx, config=replace(ctx.config, accounts=Accounts((home, other), "home")))
+    live[0] = replace(live[0], account="other")
+    monkeypatch.setattr(core, "send_message", real_send)
+    if retry:
+        live[0] = replace(live[0], kind="transcript", pid=None)
+    result = mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "hello", "queue")
+    if retry:
+        live[0] = replace(live[0], kind="interactive", pid=1, status="idle")
+        mailbox.retry(ctx, time.time())
+    message = mailbox._messages(ctx, ids[0])[0]
+    assert message["delivery_status"] == "pending"
+    assert "copied by hand" in str(message["detail"])
+    assert result["status"] == "pending"
+    assert fake_claude.typed() == b""
+
+
+def test_stored_record_append_failure_reports_message_id(ctx, fake_claude, monkeypatch):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    original = mailbox._append
+
+    def fail(path, record):
+        if record.get("status") == "stored":
+            msg = "disk full"
+            raise OSError(msg)
+        original(path, record)
+
+    monkeypatch.setattr(mailbox, "_append", fail)
+    with pytest.raises(CcError, match="disk full") as error:
+        mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "hello")
+    records = mailbox._read(ctx, ids[0])
+    assert len(records) == 1
+    assert str(records[0]["id"]) in str(error.value)
+    assert "inspect mailbox" in str(error.value)
+
+
 def test_delivery_status_failure_returns_stored_id(ctx, fake_claude, monkeypatch):
     _, ids = setup_mail(ctx, fake_claude, monkeypatch)
     original = mailbox._status
@@ -627,6 +668,22 @@ def test_delivery_passes_through_real_send_gate(ctx: core.Context, fake_claude: 
     result = mailbox.send(ctx, identity.Caller(None, "cli", "env"), target.session_id, "hello")
     assert result["status"] == "pending"
     assert "permission prompt" in str(result["detail"])
+    assert fake_claude.typed() == b""
+
+
+def test_unreadable_attachment_state_leaves_mail_pending(ctx, fake_claude, monkeypatch):
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.agents(fixture_json("agents_live.json"), include_all=True)
+    target = next(
+        s
+        for s in core.read_sessions(ctx, include_all=True)
+        if s.background and s.state is core.State.IDLE
+    )
+    sessions.update(ctx.paths, target.session_id, lambda _: record())
+    fake_claude.tools.remove("ps")
+    result = mailbox.send(ctx, identity.Caller(None, "cli", "env"), target.session_id, "hello")
+    assert result["status"] == "pending"
+    assert "ps" in str(result["detail"])
     assert fake_claude.typed() == b""
 
 

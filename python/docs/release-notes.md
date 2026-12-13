@@ -7,6 +7,13 @@ has every detail and is what each GitHub release is built from.
 
 **Crew mailbox.** Send durable messages with `crew_send` or `ccs crew send`, and read them with `crew_inbox` or `ccs crew inbox`. The supervisor retries queued delivery.
 
+## 0.18.1 (2026-12-13)
+
+**Security fix for crew spawning.** MCP `crew_spawn` now refuses when it cannot tell which session
+is calling, instead of starting a worker with no permission limit. A session that can be
+identified still gets workers capped at its own permission mode, and `ccs crew spawn` from your
+terminal works as before.
+
 ## 0.18.0 (2026-12-13)
 
 **See which terminal is looking at a session.** `ccs list` and the picker gain an ATTACHED column
