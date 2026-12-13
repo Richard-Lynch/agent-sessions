@@ -19,6 +19,8 @@ from agent_sessions.errors import SourceUnreadableError
 PS_TIMEOUT = 5.0
 _PS_COLUMNS = 3  # pid, ppid, comm
 BACKGROUND = "background"
+# A background session with `claude attach` clients: `background, attached: iTerm + tmux:cc`.
+ATTACHED = f"{BACKGROUND}, attached: "
 UNKNOWN_EXTERNAL = "Unknown (external)"
 # Terminal programs, by the base name of their `comm`, in the order the spec names them.
 TERMINALS: tuple[tuple[str, str], ...] = (
@@ -70,6 +72,18 @@ class ProcessTable:
                 if process.comm == comm or process.comm.startswith(f"{comm} "):
                     return label
         return UNKNOWN_EXTERNAL
+
+    def place_clients(self, pids: list[int], pane_pids: dict[int, str]) -> str:
+        """A background session's WHERE: `background`, or where each attached client runs.
+
+        A client's place is labelled without `(external)` or `(legacy)`, which describe a session
+        rather than a terminal looking at one; two clients in one place show it once.
+        """
+        places = [
+            self.place(pid, pane_pids).removesuffix(" (external)").removesuffix(" (legacy)")
+            for pid in sorted(pids)
+        ]
+        return f"{ATTACHED}{' + '.join(dict.fromkeys(places))}" if places else BACKGROUND
 
 
 def parse_ps(text: str) -> ProcessTable:
@@ -157,8 +171,19 @@ def wait_gone(
     return True
 
 
+def attach_clients(lines: dict[int, str]) -> dict[str, list[int]]:
+    """The pids of each `claude attach <id|name>` client in `lines` (pid → args), by target."""
+    found: dict[str, list[int]] = {}
+    for pid, args in lines.items():
+        words = args.split()
+        if "attach" in words and words[0].endswith("claude"):
+            target = " ".join(words[words.index("attach") + 1 :]).strip("'\"")
+            found.setdefault(target, []).append(pid)
+    return found
+
+
 def command_lines() -> dict[int, str]:
-    """Each pid's full command line (`ps -o args=`), for `doctor`'s daemon check."""
+    """Each pid's full command line (`ps -o args=`): `doctor`'s daemon check, attach clients."""
     lines: dict[int, str] = {}
     for line in _ps("-ax", "-o", "pid=,args=").splitlines():
         parts = line.split(None, 1)

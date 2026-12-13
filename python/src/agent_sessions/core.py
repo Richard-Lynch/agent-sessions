@@ -2343,15 +2343,7 @@ def attached_clients(session: Session) -> list[int]:
         lines = process_tree.command_lines()
     except SourceUnreadableError:
         return []
-    targets = {session.id, session.name} - {""}
-    found: list[int] = []
-    for pid, args in lines.items():
-        words = args.split()
-        if "attach" in words and words[0].endswith("claude"):
-            tail = " ".join(words[words.index("attach") + 1 :]).strip("'\"")
-            if tail in targets:
-                found.append(pid)
-    return found
+    return registry.clients_of(session, process_tree.attach_clients(lines))
 
 
 @dataclass(frozen=True)

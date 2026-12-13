@@ -13,7 +13,7 @@ from agent_sessions import cli, core, picker
 from agent_sessions.claude.state import State
 from agent_sessions.config import PickerConfig, config_path, parse_config
 from agent_sessions.errors import ConfigError
-from tests.conftest import FakeClaude, fixture_json, screen_fixture
+from tests.conftest import FIXTURES, FakeClaude, fixture_json, screen_fixture
 
 runner = CliRunner()
 ID = "0a0a0a0a"
@@ -51,6 +51,11 @@ def test_where_and_state_are_abbreviated() -> None:
     assert picker.short_where("VS Code (external)") == "vscode"
     assert picker.short_where("—") == ""
     assert picker.short_where("tmux:cc:1.0") == "tmux:cc:1.0"
+    assert picker.short_where("background, attached: iTerm") == "bg→iterm"
+    assert picker.short_where("background, attached: VS Code + tmux:cc") == "bg→vscode+tmux:cc"
+    assert picker.short_where("background, attached: iTerm + tmux:a-long-server") == (
+        "bg→iterm+tmux:a-lon…"
+    )
     assert ANSI.sub("", picker.short_state(State.STOPPED)) == "○ stop"
     assert ANSI.sub("", picker.short_state(State.WAITING)) == "▲ wait"
 
@@ -72,6 +77,20 @@ def test_long_names_are_cut(ctx: core.Context, fake_claude: FakeClaude) -> None:
     fake_claude.agents([long])
     _, row = picker.lines(core.list_sessions(ctx), now=0)
     assert "n" * (picker.NAME_WIDTH - 1) + "…" in ANSI.sub("", row)
+
+
+def test_an_attached_background_session_shows_its_clients(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json")[:1])
+    table = (FIXTURES / "ps_table.txt").read_text()
+    fake_claude.tools.ps_table(f"{table} 3001   301 /opt/homebrew/bin/claude\n")
+    fake_claude.tools.ps_args(f"{(FIXTURES / 'ps_args.txt').read_text()} 3001 claude attach {ID}\n")
+    listing = core.list_sessions(ctx)
+    assert listing.rows[0].as_dict()["where"] == "background, attached: iTerm"
+    _, row = picker.lines(listing, now=0)
+    assert "\x1b[2mbg→\x1b[0miterm" in row
+    assert "where    background, attached: iTerm" in row
 
 
 def test_card_says_what_enter_does(ctx: core.Context, fake_claude: FakeClaude) -> None:

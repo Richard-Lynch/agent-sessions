@@ -1,9 +1,10 @@
 """The registry (spec §6): every source cc reads, joined on Claude's session id, each with a status.
 
 Sources: `claude agents --json [--all]` (the primary), the process table (placing interactive
-sessions), the legacy tmux servers (pane pids, read-only), and, for `--all`, the transcripts cc
-did not start. A source that does not answer is reported as `cannot read`, and the others are
-still used; nothing is ever shown as an empty set because a read failed.
+sessions and the `claude attach` clients of background ones), the legacy tmux servers (pane
+pids, read-only), and, for `--all`, the transcripts cc did not start. A source that does not
+answer is reported as `cannot read`, and the others are still used; nothing is ever shown as an
+empty set because a read failed.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +20,7 @@ from agent_sessions.errors import ClaudeFailedError, SourceUnreadableError
 
 AGENTS_SOURCE = "claude agents --json"
 PROCESS_SOURCE = "process table"
+CLIENTS_SOURCE = "attach clients"
 TRANSCRIPTS_SOURCE = "transcripts"
 NO_PLACEMENT = "—"  # em dash: a stopped session runs nowhere
 UNPLACED = "? (external)"  # the process table could not be read
@@ -97,6 +99,29 @@ def _table(sources: dict[str, str]) -> process_tree.ProcessTable | None:
         return None
     sources[PROCESS_SOURCE] = "ok"
     return table
+
+
+def _clients(
+    sessions: list[Session],
+    table: process_tree.ProcessTable | None,
+    sources: dict[str, str],
+) -> dict[str, list[int]]:
+    """`claude attach` clients by target, from one `ps -o args=` per listing (not per session)."""
+    if table is None or not any(s.background and s.live for s in sessions):
+        return {}
+    try:
+        lines = process_tree.command_lines()
+    except SourceUnreadableError as error:
+        sources[CLIENTS_SOURCE] = str(error)
+        return {}
+    sources[CLIENTS_SOURCE] = "ok"
+    return process_tree.attach_clients(lines)
+
+
+def clients_of(session: Session, clients: dict[str, list[int]]) -> list[int]:
+    """This session's pids in `clients` (attach target → pids): attached by id or by name."""
+    targets = {session.id, session.name} - {""}
+    return sorted({pid for target in targets for pid in clients.get(target, [])})
 
 
 def _tmux(sources: dict[str, str], directory: Path | None) -> list[legacy_tmux.ServerRead]:
@@ -202,11 +227,18 @@ def read_registry(
     table = _table(sources)
     tmux = _tmux(sources, tmux_dir)
     panes = legacy_tmux.pane_pids(tmux)
+    clients = _clients(sessions, table, sources)
     placements: dict[str, str] = {}
     last: dict[str, str] = {}
     for session in sessions:
-        if session.background:
-            placements[session.ref] = process_tree.BACKGROUND if session.live else NO_PLACEMENT
+        if session.background and not session.live:
+            placements[session.ref] = NO_PLACEMENT
+        elif session.background:
+            placements[session.ref] = (
+                process_tree.BACKGROUND
+                if table is None
+                else table.place_clients(clients_of(session, clients), panes)
+            )
         elif session.pid is None or table is None:
             placements[session.ref] = UNPLACED
         else:

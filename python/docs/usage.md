@@ -127,9 +127,14 @@ normalised state:
 
 **RC** is Remote Control's health from the session's debug file (`ok` means the phone can reach
 it). **BACKEND** is where a live session runs (`bg` for Claude Code's background daemon, `ext` for
-one running outside cc), and where `resume` starts a stopped one cc manages (`bg`). **WHERE** is `background` for a background session, or where an interactive one runs, found
-by process ancestry: `VS Code (external)`, `iTerm (external)`, `tmux:<server> (legacy)` or
-`Unknown (external)`. Stopped sessions started more than `[list] show_stopped_days` days ago are left out.
+one running outside cc), and where `resume` starts a stopped one cc manages (`bg`). **WHERE** is
+where you can see the session, found by process ancestry. An interactive session shows where it
+runs: `VS Code (external)`, `iTerm (external)`, `tmux:<server> (legacy)` or `Unknown (external)`.
+A background session shows `background` while no terminal is attached to it, and
+`background, attached: iTerm + tmux:<server>` while one or more `claude attach` clients are, each
+place once (`Unknown` when a client's terminal is not one ccs recognises). The Claude app on your
+phone is not a local process, so it never shows here: RC says whether the phone can reach the
+session. Stopped sessions started more than `[list] show_stopped_days` days ago are left out.
 
 In the picker, **enter** attaches (or resumes a stopped session), and every other session verb
 has a key, so most session work happens without leaving it. **?** shows them all in the preview
@@ -166,7 +171,9 @@ SESSION is left out of a command, its picker binds only alt-p, alt-y, f5, ctrl-/
 does that command.
 
 The rows are abbreviated (`● idle`, `◐ busy`,
-`○ stop`; WHERE `bg`, `vscode`; `rc✗` when Remote Control is down). The preview shows a live
+`○ stop`; WHERE `bg`, `vscode`, and `bg→iterm+tmux:cc` for a background session with clients
+attached, cut to 20 characters; `rc✗` when Remote Control is down). The dim `bg` or `bg→` marks a
+background session, so an attached one still reads differently from a session running in iTerm. The preview shows a live
 background session's screen (as `ccs peek` renders it) and, for any other session, what it is and
 what enter would do. fzf runs with cc's own options and `[picker]` only: `FZF_DEFAULT_OPTS` and
 the other `FZF_*` defaults in your shell are ignored.

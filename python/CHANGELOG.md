@@ -6,6 +6,18 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.11.0] - 2026-12-13
+
+### Changed
+
+- WHERE for a live background session says where it is attached: `background` with no client,
+  `background, attached: iTerm + tmux:<server>` with `claude attach` clients (each place once,
+  `Unknown` when a client's terminal is not recognised), placed by the same process ancestry as
+  interactive sessions. The picker shows `bg→iterm+tmux:cc` (cut to 20 characters) and keeps a
+  dim `bg` for a detached one. `ccs list --json` and the MCP results carry the same `where`.
+- Listing reads `ps -o args=` once (only when a background session is live) to find the clients;
+  when it cannot be read, WHERE stays `background` and `list` reports the `attach clients` source.
+
 ## [0.10.0] - 2026-12-13
 
 Foundations for a tmux backend (#13, PR 1 of 4). The default and every session stay on bg.

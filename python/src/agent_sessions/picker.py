@@ -24,6 +24,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from agent_sessions import core, worktrees
+from agent_sessions.claude import process_tree
 from agent_sessions.claude.process import clean_env
 from agent_sessions.claude.state import TRANSCRIPT_KIND, State
 from agent_sessions.config import PickerConfig
@@ -45,6 +46,8 @@ FZF_TRACKS = (0, 71)
 TITLE_LABELS = ("state ", "where ", "account ")
 NAME_WIDTH = 28
 REPO_WIDTH = 22
+WHERE_WIDTH = 20
+BG_ATTACHED = "bg→"  # a background session's attached clients follow it: `bg→iterm+tmux:cc`
 
 _RESET = "\x1b[0m"
 _DIM = "\x1b[2m"
@@ -168,9 +171,13 @@ def short_state(state: State) -> str:
 
 
 def short_where(where: str) -> str:
-    """`bg`, `vscode`, `iterm`, `tmux:cc:1.0`…: the WHERE column, abbreviated."""
-    if where == "background":
+    """`bg`, `bg→iterm`, `vscode`, `iterm`, `tmux:cc:1.0`…: the WHERE column, abbreviated."""
+    if where == process_tree.BACKGROUND:
         return "bg"
+    if where.startswith(process_tree.ATTACHED):
+        places = where.removeprefix(process_tree.ATTACHED).split(" + ")
+        short = [p if p.startswith("tmux:") else p.replace(" ", "").lower() for p in places]
+        return _fit(BG_ATTACHED + "+".join(short), WHERE_WIDTH)
     if where == NO_PLACEMENT:
         return ""
     if where.endswith(" (external)"):
@@ -193,7 +200,12 @@ def _cells(row: core.Row, *, account: bool, now: float) -> list[tuple[str, str]]
         cells.append((s.account, s.account))
     repo = _fit(worktrees.repo_label(s.cwd), REPO_WIDTH)
     where = short_where(row.where)
-    shown = f"{_DIM}{where}{_RESET}" if where == "bg" else where
+    if where == "bg":
+        shown = f"{_DIM}{where}{_RESET}"
+    elif where.startswith(BG_ATTACHED):
+        shown = f"{_DIM}{BG_ATTACHED}{_RESET}{where.removeprefix(BG_ATTACHED)}"
+    else:
+        shown = where
     if row.rc == "down":  # Remote Control is down: the phone cannot reach it
         where, shown = f"{where} rc✗".lstrip(), f"{shown} {_RED}rc✗{_RESET}".lstrip()
     cells.append((repo, repo))

@@ -3,6 +3,14 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.11.0 (2026-12-13)
+
+**WHERE says where you are attached.** A background session used to show `bg` everywhere. Now,
+while a terminal is attached to it, WHERE names that terminal: `bg→iterm` in the picker,
+`background, attached: iTerm` in `ccs list`, and several joined with `+` when the session is open
+in more than one place. A session nobody is attached to still shows a dim `bg`. Your phone is not
+detected here; the RC column already says whether it can reach the session.
+
 ## 0.10.0 (2026-12-13)
 
 **One process per conversation, checked every time.** `ccs stop` now waits until the session has

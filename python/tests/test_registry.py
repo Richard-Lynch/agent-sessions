@@ -2,9 +2,13 @@
 
 import json
 
+import pytest
+
 from agent_sessions import core, registry
+from agent_sessions.claude import process_tree
 from agent_sessions.claude.state import State
 from agent_sessions.config import parse_config
+from agent_sessions.errors import SourceUnreadableError
 from tests.conftest import FIXTURES, FakeClaude, fixture_json
 from tests.test_transcripts import SID, write_transcript
 
@@ -26,6 +30,73 @@ def test_placement_and_statuses(ctx: core.Context, fake_claude: FakeClaude) -> N
     assert reg.placements["00000000-0000-4000-8000-000000000103"] == "Unknown (external)"
     assert reg.placements["0a0a0a0a"] == "background"
     assert reg.unreadable == {}
+
+
+# Attach clients of the background sessions: 3001 under iTerm's zsh, 3002 in tmux pane 501, 3003
+# under a program no rule places, 3004 attached to a session that is not listed.
+CLIENTS_TABLE = """\
+ 3001   301 /opt/homebrew/bin/claude
+ 3002   501 /opt/homebrew/bin/claude
+ 3003   600 /opt/homebrew/bin/claude
+ 3004   301 /opt/homebrew/bin/claude
+"""
+
+
+def _with_clients(fake_claude: FakeClaude, args: str) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.tools.tmux_server("default", (FIXTURES / "tmux_default.txt").read_text())
+    fake_claude.tools.ps_table((FIXTURES / "ps_table.txt").read_text() + CLIENTS_TABLE)
+    fake_claude.tools.ps_args((FIXTURES / "ps_args.txt").read_text() + args)
+
+
+def test_a_detached_background_session_is_background(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    _with_clients(fake_claude, " 3004 /opt/homebrew/bin/claude attach 0f0f0f0f\n")
+    reg = ctx.read()
+    assert reg.placements["0a0a0a0a"] == "background"
+    assert reg.sources["attach clients"] == "ok"
+
+
+def test_a_client_in_a_tmux_pane_places_the_background_session(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    _with_clients(fake_claude, " 3002 /opt/homebrew/bin/claude attach 0a0a0a0a\n")
+    reg = ctx.read()
+    assert reg.placements["0a0a0a0a"] == "background, attached: tmux:default"
+    assert reg.placements["0b0b0b0b"] == "background"
+
+
+def test_two_clients_are_both_shown(ctx: core.Context, fake_claude: FakeClaude) -> None:
+    # One by id, one by name; a second client in the same place is shown once.
+    _with_clients(
+        fake_claude,
+        " 3001 /opt/homebrew/bin/claude attach 0a0a0a0a\n"
+        " 3002 claude attach 'demo'\n"
+        " 3004 /opt/homebrew/bin/claude attach 0a0a0a0a\n",
+    )
+    reg = ctx.read()
+    assert reg.placements["0a0a0a0a"] == "background, attached: iTerm + tmux:default"
+
+
+def test_an_unplaceable_client_is_unknown(ctx: core.Context, fake_claude: FakeClaude) -> None:
+    _with_clients(fake_claude, " 3003 /opt/homebrew/bin/claude attach busy-one\n")
+    assert ctx.read().placements["0b0b0b0b"] == "background, attached: Unknown"
+
+
+def test_unreadable_attach_clients_are_reported(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _with_clients(fake_claude, " 3001 /opt/homebrew/bin/claude attach 0a0a0a0a\n")
+
+    def fail() -> dict[int, str]:
+        msg = "cannot read: ps hung"
+        raise SourceUnreadableError(msg)
+
+    monkeypatch.setattr(process_tree, "command_lines", fail)
+    reg = ctx.read()
+    assert reg.placements["0a0a0a0a"] == "background"
+    assert reg.unreadable == {"attach clients": "cannot read: ps hung"}
 
 
 def test_a_hung_tmux_server_is_reported_and_the_rest_still_listed(
