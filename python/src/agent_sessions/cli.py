@@ -1116,6 +1116,25 @@ mcp_app = typer.Typer(
 )
 app.add_typer(mcp_app, name="mcp")
 
+crew_app = typer.Typer(help="Inspect crew lineage.")
+app.add_typer(crew_app, name="crew")
+
+
+@crew_app.command("tree")
+def crew_tree_command(
+    session: Annotated[str | None, typer.Argument()] = None,
+    *,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Show every team, or one session and its descendants."""
+    with _reporting():
+        trees = core.crew_tree(core.Context.load(), session)
+        typer.echo(
+            core.serialize_crew_tree(trees, indent=2)
+            if json_output
+            else core.format_crew_tree(trees)
+        )
+
 
 @mcp_app.callback()
 def mcp(ctx: typer.Context) -> None:
@@ -1289,6 +1308,7 @@ COMMANDS = frozenset(
         "ls",
         "claude",
         "mcp",
+        "crew",
         "resume",
         "r",
         "move",
