@@ -195,7 +195,9 @@ def _agents_view(ctx: core.Context, fzf: str, current: str) -> core.AttachTarget
             continue
         _print_started(result)
         if result.attach:
-            return core.AttachTarget(result.attach, result.attach_env, result.session.ref)
+            return core.AttachTarget(
+                result.attach, result.attach_env, result.session.ref, switch=result.attach_switch
+            )
 
 
 def _attachable(row: core.Row) -> bool:
@@ -477,7 +479,9 @@ def _report_started(result: core.NewResult) -> None:
     """What `new`, `resume` and `adopt` print, then the attach unless detached."""
     _print_started(result)
     if result.attach:
-        _attach_here(result.attach, result.attach_env, result.session.ref)
+        _attach_here(
+            result.attach, result.attach_env, result.session.ref, switch=result.attach_switch
+        )
 
 
 def _print_started(result: core.NewResult) -> None:

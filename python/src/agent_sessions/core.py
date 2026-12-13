@@ -553,21 +553,31 @@ def attach_target(ctx: Context, ref: str, *, nest: bool = False) -> AttachTarget
     if seen.where is not Where.TMUX or seen.pane is None:
         msg = f"{session.name or session.ref} is not running in cc's tmux ({seen.where.value})"
         raise CcError(msg)
+    agents_server(ctx).select(seen.pane.id)
+    target = _pane_attach(ctx, session.session_id, session.ref, nest=nest)
+    if isinstance(target, str):
+        raise CcError(target)
+    return target
+
+
+def _pane_attach(ctx: Context, uuid: str, ref: str, *, nest: bool = False) -> AttachTarget | str:
+    """How to open a tmux session from this terminal (§3 Attach), or why it cannot be.
+
+    Inside the agents server: `switch-client`. Inside another tmux server: a refusal (nesting),
+    unless `nest`. Anywhere else, or with a `$TMUX` whose socket is gone: `tmux attach`.
+    """
     server = agents_server(ctx)
-    name = tmux.session_name(session.session_id)
-    server.select(seen.pane.id)
-    here = clean_env().get("TMUX")
-    inside = tmux.inside(here, server)
+    name = tmux.session_name(uuid)
+    inside = tmux.inside(clean_env().get("TMUX"), server)
     if inside:
-        return AttachTarget(server.switch_argv(name), None, session.ref, switch=True)
+        return AttachTarget(server.switch_argv(name), None, ref, switch=True)
     if inside is False and not nest:
-        msg = (
+        return (
             f"this terminal is inside another tmux server; run `tmux -L {server.name} attach -t "
-            f"={name}` in a plain tab, or `ccs attach --nest {session.name or name}`"
+            f"={name}` in a plain tab, or `ccs attach --nest {ref}`"
         )
-        raise CcError(msg)
     env = {k: v for k, v in clean_env().items() if k != "TMUX"} if inside is False else None
-    return AttachTarget(server.attach_argv(name), env, session.ref)
+    return AttachTarget(server.attach_argv(name), env, ref)
 
 
 def attach_argv(ctx: Context, ref: str) -> list[str]:
@@ -829,6 +839,7 @@ class NewResult:
     attach: list[str] | None  # argv to exec next, unless detached
     account: str = ""  # the account it runs on ("" with no [accounts])
     attach_env: dict[str, str] | None = None  # the exec's environment (None: inherit)
+    attach_switch: bool = False  # `attach` is a tmux switch-client: run it, there is no child
 
 
 def default_name(work_dir: Path, now: datetime | None = None) -> str:
@@ -1009,6 +1020,15 @@ def _wait_for_rc(
     elif link:
         notes.append("link printed, no `state=connected` in the debug log yet")
     return "RC pending", link, notes
+
+
+def _with_pane_attach(ctx: Context, result: NewResult) -> NewResult:
+    """`result` with how to attach to its tmux session from here; a refusal becomes a note."""
+    session = result.session
+    target = _pane_attach(ctx, session.session_id, session.name or session.ref)
+    if isinstance(target, str):
+        return replace(result, notes=(*result.notes, f"not attaching: {target}"))
+    return replace(result, attach=target.argv, attach_env=target.env, attach_switch=target.switch)
 
 
 def _wait_for_rc_pane(
@@ -1661,18 +1681,17 @@ def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
     claude = ctx.claude_for(launch.account)
     if launch.backend == sessions.TMUX:
         outcome, link, rc_notes = _wait_for_rc_pane(ctx, started, pacing)
-        name = tmux.session_name(session.session_id)
-        return NewResult(
+        result = NewResult(
             session=session,
             work_dir=launch.work_dir,
             debug_log=started.debug_log,
             outcome=outcome,
             link=link,
             notes=(*started.notes, *rc_notes),
-            attach=None if launch.detach else agents_server(ctx).attach_argv(name),
+            attach=None,
             account=launch.account.name if launch.account else "",
-            attach_env=None,
         )
+        return result if launch.detach else _with_pane_attach(ctx, result)
     outcome, link, rc_notes = _wait_for_rc(
         ctx, session, started.debug_log, started.since, pacing, claude
     )
@@ -1793,7 +1812,10 @@ def resolve_resumable(ref: str, reg: registry.Registry) -> Session:
     candidates = [
         s
         for s in reg.sessions
-        if s.background or s.kind in {TRANSCRIPT_KIND, RECORD_KIND} or s.ref in reg.bg_ids
+        if s.background
+        or s.kind in {TRANSCRIPT_KIND, RECORD_KIND}
+        or s.ref in reg.bg_ids
+        or s.session_id in reg.managed  # a live tmux session: resume attaches to it
     ]
     ref = reg.aliases.get(ref, ref)
     exact = [s for s in candidates if ref in {s.id, s.session_id} and ref]
@@ -1939,18 +1961,17 @@ def _already_running(
     who = target.name or target.ref
     live = seen.live
     if live is not None and seen.where is Where.TMUX:
-        return NewResult(
+        result = NewResult(
             session=live,
             work_dir=Path(live.cwd),
             debug_log=ctx.paths.debug_log(live.session_id),
             outcome="already running",
             link=None,
             notes=(f"{who} is running in tmux; attaching instead",),
-            attach=None
-            if detach
-            else agents_server(ctx).attach_argv(tmux.session_name(live.session_id)),
+            attach=None,
             account=owner.name if owner else "",
         )
+        return result if detach else _with_pane_attach(ctx, result)
     if live is None or seen.where is not Where.BG:
         msg = f"{who} is running outside cc (pid {live.pid if live else '?'}); attach where it runs"
         raise CcError(msg)

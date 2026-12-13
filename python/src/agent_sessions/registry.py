@@ -41,6 +41,7 @@ class Registry:
     # one's, so a stopped job's short id still names the conversation (issue #13 §5 REF).
     aliases: dict[str, str] = field(default_factory=dict)
     bg_ids: dict[str, str] = field(default_factory=dict)  # kept ref → its conversation's job id
+    managed: frozenset[str] = frozenset()  # the uuids sessions.json records (issue #13 §1)
 
     @property
     def unreadable(self) -> dict[str, str]:
@@ -286,4 +287,5 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
         sources=sources,
         aliases=aliases,
         bg_ids=bg_ids,
+        managed=frozenset(records or ()),
     )

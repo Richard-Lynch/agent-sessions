@@ -157,3 +157,22 @@ def test_the_picker_keys_reach_a_tmux_session(
     picker_keys.run("copy", UUID, Term(), lambda: ctx)  # pyrefly: ignore[bad-argument-type] a stand-in
     assert copied.read_text() == "https://claude.ai/code/session_0000000000000000"
     del fake_claude
+
+
+def test_new_inside_tmux_switches_or_says_why_it_does_not_attach(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = core.agents_server(ctx)
+    other = fake_claude.tools.tmux_server("work")
+    monkeypatch.setenv("TMUX", f"{other},1,0")
+    nested = start(ctx, agents, detach=False)
+    assert nested.attach is None
+    assert any(
+        note.startswith("not attaching: this terminal is inside another") for note in nested.notes
+    )
+    monkeypatch.setenv("TMUX", f"{server.socket},1,0")
+    again = core.resume_session(ctx, "t1", detach=False, pacing=PACE)
+    assert again.outcome == "already running"
+    assert again.attach_switch
+    assert again.attach is not None
+    assert again.attach[-3:] == ["switch-client", "-t", f"={NAME}"]
