@@ -161,8 +161,6 @@ def _attach_here(
         return
     while True:
         status = _run_attached(argv, env)
-        if foreground.left_by_ctrl_c(status):
-            foreground.discard_typed_input()  # a trailing Ctrl+C must not close the view
         if not _left_on_purpose(status):
             typer.echo(f"`{Path(argv[0]).name} attach` exited {status}", err=True)
         chosen = _agents_view(context, fzf, current)

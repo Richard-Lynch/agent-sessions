@@ -579,7 +579,7 @@ def test_mail_events_include_statuses_in_scope(
     statuses = [
         event.get("status") for event in page["events"] if event.get("record_kind") == "status"
     ]
-    assert statuses == ["stored", "delivered", "read", "failed"]
+    assert statuses == ["stored", "pending", "delivered", "read", "failed"]
     assert all(
         event.get("session") == ids[0]
         for event in page["events"]

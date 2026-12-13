@@ -3945,6 +3945,18 @@ def _is_busy(ctx: Context, session: Session) -> bool:
     )
 
 
+@contextlib.contextmanager
+def _typing_may_have_started() -> Generator[None]:
+    """Distinguish a safe gate refusal from an error during or after typing."""
+    try:
+        yield
+    except NotConfirmedError:
+        raise
+    except CcError as error:
+        msg = f"typing may have started but delivery could not be confirmed: {error}"
+        raise NotConfirmedError(msg) from error
+
+
 def send_message(
     ctx: Context,
     ref: str,
@@ -4005,6 +4017,7 @@ def send_message_held(
         if ctx.multi
         else attach_pty.Attachment.open(argv)
     )
+    typing_started = False
     try:
         if not attachment.wait_for(lambda _: _view_of(attachment).recognised, pacing.attach_wait):
             msg = (
@@ -4019,25 +4032,31 @@ def send_message_held(
         if not before.input_empty:
             msg = f"not sending: the input box holds text ({before.input_text!r}); never cleared"
             raise CcError(msg)
-        attachment.paste(text)
-        if not request.enter:
-            wanted = " ".join(text.split())
-            attachment.wait_for(
-                lambda _: " ".join(_view_of(attachment).input_text.split()) == wanted,
-                pacing.confirm_wait,
+        typing_started = True
+        with _typing_may_have_started():
+            attachment.paste(text)
+            if not request.enter:
+                wanted = " ".join(text.split())
+                attachment.wait_for(
+                    lambda _: " ".join(_view_of(attachment).input_text.split()) == wanted,
+                    pacing.confirm_wait,
+                )
+                after = _view_of(attachment)
+                if " ".join(after.input_text.split()) != wanted:
+                    msg = "typed without Enter, but the input box does not show the text"
+                    raise NotConfirmedError(msg)
+                return SendResult(session, text, before, after, "typed, not submitted")
+            attachment.enter()
+            after, how = _confirmed(
+                ctx, session, text, attachment, before=before, pacing=pacing, expect=expect
             )
-            after = _view_of(attachment)
-            if " ".join(after.input_text.split()) != wanted:
-                msg = "typed without Enter, but the input box does not show the text"
-                raise NotConfirmedError(msg)
-            return SendResult(session, text, before, after, "typed, not submitted")
-        attachment.enter()
-        after, how = _confirmed(
-            ctx, session, text, attachment, before=before, pacing=pacing, expect=expect
-        )
-        return SendResult(session, text, before, after, how)
+            return SendResult(session, text, before, after, how)
     finally:
-        attachment.detach()
+        if typing_started:
+            with _typing_may_have_started():
+                attachment.detach()
+        else:
+            attachment.detach()
 
 
 def _send_pane(
@@ -4069,22 +4088,23 @@ def _send_pane(
         return view.parse_view(rendered.rows(), rendered.faint())
 
     before = _ready_view(look(), who)
-    agents_server(ctx).paste(pane.id, text, enter=request.enter)
-    if not request.enter:
-        return SendResult(session, text, before, look(), "typed, not submitted")
-    deadline = time.monotonic() + pacing.confirm_wait
-    while True:
-        after = look()
-        how = _accepted(ctx, _Sent(session, text, before), after, expect)
-        if how:
-            return SendResult(session, text, before, after, how)
-        if time.monotonic() >= deadline:
-            msg = (
-                f"pasted into {who} but could not confirm it was accepted "
-                f"(view: {after.kind}, input empty: {after.input_empty})"
-            )
-            raise NotConfirmedError(msg)
-        pacing.sleep(pacing.poll)
+    with _typing_may_have_started():
+        agents_server(ctx).paste(pane.id, text, enter=request.enter)
+        if not request.enter:
+            return SendResult(session, text, before, look(), "typed, not submitted")
+        deadline = time.monotonic() + pacing.confirm_wait
+        while True:
+            after = look()
+            how = _accepted(ctx, _Sent(session, text, before), after, expect)
+            if how:
+                return SendResult(session, text, before, after, how)
+            if time.monotonic() >= deadline:
+                msg = (
+                    f"pasted into {who} but could not confirm it was accepted "
+                    f"(view: {after.kind}, input empty: {after.input_empty})"
+                )
+                raise NotConfirmedError(msg)
+            pacing.sleep(pacing.poll)
 
 
 def _ready_view(before: view.View, who: str) -> view.View:

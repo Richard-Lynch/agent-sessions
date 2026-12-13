@@ -145,12 +145,12 @@ def test_a_failing_attach_is_said_and_still_shows_the_view(
 
 
 @pytest.mark.parametrize(
-    ("status", "flushed"),
+    "status",
     [
-        (0, False),  # Claude's detach
-        (-signal.SIGINT, True),  # a Ctrl+C that landed while the client was leaving
-        (128 + signal.SIGINT, True),
-        (foreground.SUSPENDED, False),  # Ctrl+Z in Claude's own agents view
+        0,  # Claude's detach
+        -signal.SIGINT,  # a Ctrl+C that landed while the client was leaving
+        128 + signal.SIGINT,
+        foreground.SUSPENDED,  # Ctrl+Z in Claude's own agents view
     ],
 )
 def test_every_way_out_lands_on_the_view_quietly(
@@ -158,18 +158,14 @@ def test_every_way_out_lands_on_the_view_quietly(
     tty: None,
     monkeypatch: pytest.MonkeyPatch,
     status: int,
-    flushed: bool,
 ) -> None:
     del tty
-    flushes: list[None] = []
     monkeypatch.setattr(cli, "_run_attached", lambda _argv, _env: status)
-    monkeypatch.setattr(foreground, "discard_typed_input", lambda: flushes.append(None))
     fake_claude.agents(fixture_json("agents_live.json"))
     result = runner.invoke(cli.app, ["attach", "demo"])
     assert result.exit_code == 0, result.output
     assert "exited" not in result.output
     assert (fake_claude.tools.root / "fzf_argv.txt").exists()
-    assert flushes == ([None] if flushed else [])
 
 
 def test_view_off_or_no_fzf_means_exec_as_before(

@@ -16,7 +16,7 @@ from uuid import UUID, uuid4
 from agent_sessions import core, keepalive, registry, sessions
 from agent_sessions.claude.state import State
 from agent_sessions.crew import identity, lineage, rooms
-from agent_sessions.errors import CcError, SourceUnreadableError
+from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 
 NOTICE_LIMIT = 700
 EXPIRY_SECONDS = 86400
@@ -172,9 +172,21 @@ def _messages(ctx: core.Context, uuid: str, *, snapshot: bool = False) -> list[d
         elif key in messages:
             messages[key]["status"] = record.get("status")
             messages[key]["detail"] = record.get("detail")
+            detail = str(record.get("detail") or "")
+            if detail == "delivery attempt started":
+                messages[key]["attempt_at"] = record["at"]
+            elif detail.startswith("gate refused: "):
+                messages[key].pop("attempt_at", None)
+            elif (
+                record.get("status") == "pending"
+                and detail not in ("recipient stopped", "queued system notice")
+                and not detail.startswith("resume refused: ")
+                and not (detail == "" and messages[key].get("from") == "cc")
+            ):
+                messages[key].setdefault("attempt_at", messages[key]["at"])
             if record.get("status") == "read":
                 messages[key]["read"] = True
-            else:
+            elif messages[key].get("delivery_status") != "delivered":
                 messages[key]["delivery_status"] = record.get("status")
     return list(messages.values())
 
@@ -249,11 +261,65 @@ def _notice(message: dict[str, object]) -> str:
 
 
 def _deliver(ctx: core.Context, uuid: str, message: dict[str, object]) -> tuple[str, str]:
+    # Record intent before the gate: a crash after typing must never cause another paste.
+    with keepalive.crew_events_lock(ctx.paths):
+        _status(ctx, uuid, str(message["id"]), "pending", "delivery attempt started")
     try:
         core.send_message(ctx, uuid, core.SendRequest(text=_notice(message)))
+    except NotConfirmedError as error:
+        return "pending", f"{error}; available in crew_inbox; do not resend"
     except CcError as error:
-        return "pending", str(error)
+        return "pending", f"gate refused: {error}"
     return "delivered", ""
+
+
+def _observed(ctx: core.Context, uuid: str, message: dict[str, object]) -> bool:
+    records = sessions.read(ctx.paths)
+    record = records.get(uuid)
+    if record is None or record.conflict:
+        msg = "recipient is not managed or has conflicting accounts"
+        raise CcError(msg)
+    path = identity.transcript(ctx, record, uuid)
+    if path is None:
+        return False
+    try:
+        attempt = datetime.fromisoformat(str(message["attempt_at"]))
+    except ValueError as error:
+        msg = "cannot read crew mailbox attempt timestamp"
+        raise SourceUnreadableError(msg) from error
+    try:
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                    if not isinstance(row, dict) or row.get("type") != "user":
+                        continue
+                    timestamp = datetime.fromisoformat(str(row.get("timestamp")))
+                    entry = row.get("message")
+                    content = entry.get("content") if isinstance(entry, dict) else None
+                    texts = (
+                        [content]
+                        if isinstance(content, str)
+                        else (
+                            [
+                                block.get("text")
+                                for block in content
+                                if isinstance(block, dict) and block.get("type") == "text"
+                            ]
+                            if isinstance(content, list)
+                            else []
+                        )
+                    )
+                    if timestamp >= attempt and any(
+                        isinstance(text, str) and _notice(message) in text for text in texts
+                    ):
+                        return True
+                except (ValueError, TypeError):
+                    continue
+    except (OSError, UnicodeError) as error:
+        msg = f"cannot read recipient transcript: {error}"
+        raise CcError(msg) from error
+    return False
 
 
 def _targets(
@@ -528,7 +594,7 @@ def _finish_delivery(
         try:
             _resume(ctx, uuid)
         except CcError as error:
-            status, detail = "pending", str(error)
+            status, detail = "pending", f"resume refused: {error}"
         else:
             status, detail = _deliver(ctx, uuid, message)
     else:
@@ -762,7 +828,7 @@ def _send_room(
             message = next(m for m in _messages(ctx, target) if m.get("room_msg_id") == room_id)
             status = str(message.get("delivery_status") or "stored")
             detail = str(message.get("detail") or "")
-            if status == "stored":
+            if status == "stored" and not message.get("read") and not message.get("attempt_at"):
                 status, detail = _safe_finish_delivery(
                     ctx, target, message, "queue", stopped=stopped
                 )
@@ -780,7 +846,7 @@ def inbox(
     mark_read: bool = True,
     **filters: str,
 ) -> dict[str, object]:
-    with keepalive.crew_events_lock(ctx.paths):
+    with keepalive.crew_delivery_lock(ctx.paths, uuid), keepalive.crew_events_lock(ctx.paths):
         _reconcile(ctx, uuid)
         messages = _messages(ctx, uuid)
         selected = [
@@ -815,13 +881,25 @@ def retry(ctx: core.Context, now: float) -> None:
                     pending = [
                         m
                         for m in _messages(ctx, uuid)
-                        if m.get("delivery_status") in (None, "stored", "pending")
+                        if not m.get("read")
+                        and m.get("delivery_status") in (None, "stored", "pending")
                     ]
                 _retry_recipient(ctx, uuid, pending, current, now)
         except CcError as error:
             errors.append(f"{uuid}: {error}")
     if errors:
         raise SourceUnreadableError("; ".join(errors))
+
+
+def _retry_needed(ctx: core.Context, uuid: str, message: dict[str, object]) -> bool:
+    if message.get("read") or message.get("delivery_status") in ("delivered", "failed"):
+        return False
+    if not message.get("attempt_at"):
+        return True
+    if _observed(ctx, uuid, message):
+        with keepalive.crew_events_lock(ctx.paths):
+            _status(ctx, uuid, str(message["id"]), "delivered", "observed in transcript")
+    return False
 
 
 def _retry_recipient(
@@ -833,6 +911,17 @@ def _retry_recipient(
 ) -> None:
     count = 0
     for message in pending:
+        try:
+            expired = now - datetime.fromisoformat(str(message["at"])).timestamp() >= EXPIRY_SECONDS
+        except ValueError as error:
+            msg = "cannot read crew mailbox timestamp"
+            raise SourceUnreadableError(msg) from error
+        if expired:
+            with keepalive.crew_events_lock(ctx.paths):
+                _status(ctx, uuid, str(message["id"]), "failed", "expired")
+            continue
+        if not _retry_needed(ctx, uuid, message):
+            continue
         if message.get("rejection"):
             with keepalive.crew_events_lock(ctx.paths):
                 _status(ctx, uuid, str(message["id"]), "failed", str(message["rejection"]))
@@ -840,20 +929,17 @@ def _retry_recipient(
         if message.get("delivery_status") is None:
             with keepalive.crew_events_lock(ctx.paths):
                 _status(ctx, uuid, str(message["id"]), "stored")
-        try:
-            expired = now - datetime.fromisoformat(str(message["at"])).timestamp() >= EXPIRY_SECONDS
-        except ValueError as error:
-            msg = "cannot read crew mailbox timestamp"
-            raise SourceUnreadableError(msg) from error
         target = current.get(uuid)
-        if expired:
-            status, detail = "failed", "expired"
-        elif target and target.state in (State.IDLE, State.BUSY) and count < RETRY_LIMIT:
+        if target and target.state in (State.IDLE, State.BUSY) and count < RETRY_LIMIT:
             status, detail = _deliver(ctx, uuid, message)
             count += 1
-        elif (
-            target is None or target.state in (State.STOPPED, State.DEAD, State.FAILED)
-        ) and message.get("delivery_status") in (None, "stored"):
+        elif (target is None or target.state in (State.STOPPED, State.DEAD, State.FAILED)) and (
+            message.get("delivery_status") in (None, "stored")
+            or (
+                message.get("delivery_status") == "pending"
+                and message.get("on_stopped") == "resume"
+            )
+        ):
             policy = str(message.get("on_stopped", "refuse"))
             _finish_delivery(ctx, uuid, message, policy, stopped=True)
             continue
@@ -874,4 +960,4 @@ def queue_system_message(ctx: core.Context, uuid: str, message: dict[str, object
     if existing is None:
         _write(ctx, uuid, message)
     if existing is None or not existing.get("delivery_status"):
-        _status(ctx, uuid, str(message["id"]), "pending")
+        _status(ctx, uuid, str(message["id"]), "pending", "queued system notice")
