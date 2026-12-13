@@ -6,7 +6,7 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
-## [0.26.0] - 2026-12-13
+## [0.27.0] - 2026-12-13
 
 Attached terminals are found however they attached, and "cannot tell" never reads as "nobody"
 (#78).
@@ -32,6 +32,13 @@ Attached terminals are found however they attached, and "cannot tell" never read
 - `process_tree.attach_target(args)`: the target of one `claude attach` command line, or None.
 - `errors.AttachUnknownError` (a `SourceUnreadableError`), raised by `core.attached_clients`
   when the command lines cannot be read.
+
+## [0.26.0] - 2026-12-13
+
+### Changed
+
+- Crew listing parent names follow observed session names, with the saved name as a fallback.
+- Doctor checks crew lineage cycles in linear time.
 
 ## [0.25.0] - 2026-12-13
 

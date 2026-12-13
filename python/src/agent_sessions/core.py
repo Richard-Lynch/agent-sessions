@@ -545,9 +545,24 @@ def _row(
     crew: dict[str, object] | None = None
     if record and record.crew and records is not None:
         parent = record.crew.parent
+        observed = [
+            s
+            for s in reg.sessions
+            if s.session_id == parent
+            and sessions.managed(records, s.session_id, s.account, _home_name(ctx))
+        ]
+        parent_row = min(
+            observed, key=lambda s: (not s.live, -(s.started_at_ms or 0)), default=None
+        )
         crew = {
             "parent": parent,
-            "parent_name": records[parent].name if parent in records else None,
+            "parent_name": (
+                parent_row.name
+                if parent_row
+                else records[parent].name
+                if parent in records
+                else None
+            ),
             "depth": record.crew.depth,
             "independent": record.crew.independent,
             "children": len(lineage.children_of(records, session.session_id)),
