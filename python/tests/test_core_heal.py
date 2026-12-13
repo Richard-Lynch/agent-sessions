@@ -121,7 +121,8 @@ def test_restart_respawns_unless_busy_or_attached(
     fake_claude.agents([bg_record("demo")])
     fake_claude.tools.ps_args(f"  1 /sbin/launchd\n 9001 claude attach {ID}\n")
     with pytest.raises(
-        CcError, match=r"a terminal is attached to demo \(pid 9001\); a respawn disconnects it"
+        CcError,
+        match=r"a terminal is attached to demo \(Unknown, pid 9001\); a respawn disconnects it",
     ):
         core.restart_session(ctx, "demo", pacing=FAST)
     core.restart_session(ctx, "demo", force=True, pacing=FAST)

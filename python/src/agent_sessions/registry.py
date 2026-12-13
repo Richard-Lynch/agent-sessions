@@ -1,9 +1,10 @@
 """The registry (spec §6): every source cc reads, joined on Claude's session id, each with a status.
 
 Sources: `claude agents --json [--all]` (the primary), the process table (placing interactive
-sessions), the legacy tmux servers (pane pids, read-only), and, for `--all`, the transcripts cc
-did not start. A source that does not answer is reported as `cannot read`, and the others are
-still used; nothing is ever shown as an empty set because a read failed.
+sessions and the `claude attach` clients of background ones), the command lines of those clients,
+the legacy tmux servers (pane pids, read-only), and, for `--all`, the transcripts cc did not
+start. A source that does not answer is reported as `cannot read`, and the others are still used;
+nothing is ever shown as an empty set because a read failed.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -19,9 +20,18 @@ from agent_sessions.errors import ClaudeFailedError, SourceUnreadableError
 
 AGENTS_SOURCE = "claude agents --json"
 PROCESS_SOURCE = "process table"
+CLIENTS_SOURCE = "attach clients"
 TRANSCRIPTS_SOURCE = "transcripts"
 NO_PLACEMENT = "—"  # em dash: a stopped session runs nowhere
 UNPLACED = "? (external)"  # the process table could not be read
+
+
+@dataclass(frozen=True)
+class Client:
+    """A `claude attach` client of a background session: its pid, and where it runs."""
+
+    pid: int
+    where: str  # `iTerm`, `VS Code`, `tmux:cc`, `Unknown` (process_tree.client_where)
 
 
 @dataclass(frozen=True)
@@ -38,6 +48,9 @@ class Registry:
     # one's, so a stopped job's short id still names the conversation (issue #13 §5 REF).
     aliases: dict[str, str] = field(default_factory=dict)
     bg_ids: dict[str, str] = field(default_factory=dict)  # kept ref → its conversation's job id
+    # A live background session's ref → its attach clients (none: absent); None when they could
+    # not be read, which must never look like "nobody attached".
+    attached: dict[str, tuple[Client, ...]] | None = field(default_factory=dict)
 
     @property
     def unreadable(self) -> dict[str, str]:
@@ -97,6 +110,52 @@ def _table(sources: dict[str, str]) -> process_tree.ProcessTable | None:
         return None
     sources[PROCESS_SOURCE] = "ok"
     return table
+
+
+def _clients(
+    sessions: list[Session], table: process_tree.ProcessTable | None, sources: dict[str, str]
+) -> dict[str, list[int]] | None:
+    """`claude attach` clients by target, from one `ps -o args=` per listing (never per session).
+
+    None when they cannot be read or placed; nothing is read when no background session is live.
+    """
+    if not any(s.background and s.live for s in sessions):
+        return {}
+    if table is None:  # the process table's own failure is already in `sources`
+        return None
+    try:
+        lines = process_tree.command_lines()
+    except SourceUnreadableError as error:
+        sources[CLIENTS_SOURCE] = str(error)
+        return None
+    sources[CLIENTS_SOURCE] = "ok"
+    return process_tree.attach_clients(lines)
+
+
+def clients_of(session: Session, clients: dict[str, list[int]]) -> list[int]:
+    """This session's pids in `clients` (attach target → pids): attached by id or by name."""
+    targets = {session.id, session.name} - {""}
+    return sorted({pid for target in targets for pid in clients.get(target, [])})
+
+
+def _attached(
+    sessions: list[Session],
+    clients: dict[str, list[int]] | None,
+    table: process_tree.ProcessTable | None,
+    panes: dict[int, str],
+) -> dict[str, tuple[Client, ...]] | None:
+    """Each live background session's clients, placed like interactive sessions are."""
+    if clients is None or table is None:
+        return None if clients is None else {}
+    found: dict[str, tuple[Client, ...]] = {}
+    for session in sessions:
+        pids = clients_of(session, clients) if session.background and session.live else []
+        if pids:
+            places = (process_tree.client_where(table.place(pid, panes)) for pid in pids)
+            found[session.ref] = tuple(
+                Client(pid, where) for pid, where in zip(pids, places, strict=True)
+            )
+    return found
 
 
 def _tmux(sources: dict[str, str], directory: Path | None) -> list[legacy_tmux.ServerRead]:
@@ -202,6 +261,7 @@ def read_registry(
     table = _table(sources)
     tmux = _tmux(sources, tmux_dir)
     panes = legacy_tmux.pane_pids(tmux)
+    attached = _attached(sessions, _clients(sessions, table, sources), table, panes)
     placements: dict[str, str] = {}
     last: dict[str, str] = {}
     for session in sessions:
@@ -230,4 +290,5 @@ def read_registry(
         sources=sources,
         aliases=aliases,
         bg_ids=bg_ids,
+        attached=attached,
     )

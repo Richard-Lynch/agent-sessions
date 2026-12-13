@@ -402,12 +402,13 @@ def test_list_shows_the_account(multi: core.Context, fake_claude: FakeClaude, ho
         "t1": "sub2",
     }
     text = core.format_plain(listing)
-    assert text.splitlines()[0].split()[:6] == [
+    assert text.splitlines()[0].split()[:7] == [
         "NAME",
         "STATE",
         "RC",
         "BACKEND",
         "WHERE",
+        "ATTACHED",
         "ACCOUNT",
     ]
     assert "default override: sub2 until cleared" in text
