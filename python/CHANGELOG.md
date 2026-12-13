@@ -6,6 +6,35 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.18.0] - 2026-12-13
+
+An ATTACHED column (#58): where each terminal attached to a background session runs.
+
+### Added
+
+- ATTACHED, right after WHERE in `ccs list` and the picker: where each `claude attach` client of
+  a live background session runs, placed by process ancestry like an interactive session
+  (`iterm`, `vscode`, `tmux:<server>`, `?` when no rule matches), each place once and joined
+  with `+`; `-` for nobody. The picker cuts it to 12 characters and dims `-`; the card says
+  `attached iTerm (pid 64658), tmux:cc (pid 1234)` or `attached nobody`, and the preview title
+  shows it.
+- `attached: [{"pid", "where"}]` on every session row, in the shared model only: `ccs list
+  --json`, MCP `list_sessions` and every per-session MCP result's `session` carry the same
+  content. `[]` for nobody, `null` when the clients cannot be read.
+- One `ps -o args=` per listing finds the clients (none when no background session is live). An
+  unreadable read gives `?`/`null`, reports the `attach clients` source and makes `list` exit 2.
+
+### Changed
+
+- WHERE is unchanged. `send`'s and `restart`'s "attached elsewhere" refusals name where each
+  client runs (`another terminal is attached to demo (iTerm, pid 64658)`); the gate still reads
+  the clients afresh at action time, with the same matcher as the listing
+  (`process_tree.attach_clients`).
+- The clients ccs itself runs to type into a session (`send`, `heal`) are never counted as
+  attached: each is noted in `~/.local/state/cc/attach/` (client pid → the ccs pid running it)
+  while it runs, so a concurrent `send` is not refused because of another one. An entry counts
+  only while that ccs is alive and is the client's parent in `ps`; a dead one's entry is deleted.
+
 ## [0.17.0] - 2026-12-13
 
 ### Added

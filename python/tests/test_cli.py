@@ -257,6 +257,7 @@ def test_list_plain_and_json(fake_claude: FakeClaude, home: Path) -> None:
         "RC",
         "BACKEND",
         "WHERE",
+        "ATTACHED",
         "REPO",
         "AGE",
         "ID",
