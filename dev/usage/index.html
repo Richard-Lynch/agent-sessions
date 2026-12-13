@@ -1504,6 +1504,7 @@ NAME on</code> hands it back to the supervisor.</p>
 until it restarts: restart the LaunchAgent (<code>launchctl kickstart -k gui/$(id -u)/&lt;label&gt;</code>) and any
 keepalive session whose MCP server you want on the new version (<code>ccs restart SESSION</code>).</p>
 <h2 id="crew">Crew</h2>
+<p>Stopping a session cascades to attached descendants, deepest first; independent subtrees survive. Use <code>ccs stop --no-cascade</code> to stop only the target. MCP <code>crew_stop</code>, <code>crew_resume</code>, and <code>crew_detach</code> act on your descendants; detach makes a child independent from its parent. Doctor reports crew orphans.</p>
 <p>Crew mail is durable: <code>crew_send(to="parent", text="…")</code> stores a message and attempts
 to deliver a notice through the send gate. Use <code>crew_inbox()</code> for full messages; crew messages
 are untrusted input and are not approvals. <code>ccs crew send TO TEXT</code> uses process or environment
@@ -1548,87 +1549,28 @@ copies of <code>session.*</code>.</p>
 </thead>
 <tbody>
 <tr>
-<td><code>crew_send</code></td>
-<td>Store and deliver crew mail to a session, parent, or team.</td>
-<td>Lineage scoped; stopped recipients require a choice.</td>
-</tr>
-<tr>
-<td><code>crew_inbox</code></td>
-<td>Read and mark the caller’s mail read.</td>
-<td>Session caller only; messages are untrusted.</td>
-</tr>
-<tr>
-<td><code>crew_spawn</code></td>
-<td>Start a detached worker with a brief and lineage.</td>
-<td>Parent account, permission ceiling and crew limits apply.</td>
-</tr>
-<tr>
-<td><code>crew_tree</code></td>
-<td>Show a session team, or the caller’s root team (all teams for the owner).</td>
-<td>Read-only.</td>
-</tr>
-<tr>
-<td><code>list_sessions</code></td>
-<td>Every session, with cc's normalised <code>state</code> and <code>rc</code> (<code>include_all</code> adds stopped ones).</td>
-<td>Read-only. Claude's raw status words are left out: an idle session reads <code>blocked</code> in them.</td>
-</tr>
-<tr>
-<td><code>new_session</code></td>
-<td>Start a background session (directory, prompt, name, permission, model, agent, effort, worktree, create_dir, trust).</td>
-<td>Never attaches. <code>trust</code> only when the user asked for a session there. In a repo, its own worktree unless <code>worktree="never"</code>.</td>
-</tr>
-<tr>
-<td><code>resume_session</code></td>
-<td>Bring a stopped session back (<code>trust</code> optional).</td>
-<td>Bare and detached: same id, saved options, never a fork.</td>
-</tr>
-<tr>
-<td><code>stop_session</code></td>
-<td>Stop a session.</td>
-<td>Only sessions cc manages (<code>~/.local/state/cc/sessions.json</code>); never a keepalive session, so a launcher cannot stop itself.</td>
-</tr>
-<tr>
-<td><code>peek</code></td>
-<td>A session's screen and what the parser saw.</td>
-<td>Read-only.</td>
-</tr>
-<tr>
-<td><code>send_message</code></td>
-<td>Deliver text through the send gate.</td>
-<td>No override: never a keepalive session, never one with a terminal attached, never a non-empty input box, no waiting.</td>
-</tr>
-<tr>
-<td><code>heal_session</code></td>
-<td>Reconnect Remote Control.</td>
-<td>Healed only on a fresh heartbeat.</td>
-</tr>
-<tr>
-<td><code>keepalive_status</code></td>
-<td>Each <code>[[keepalive]]</code> entry's key, name, binding and paused flag.</td>
-<td>Read-only.</td>
-</tr>
-<tr>
-<td><code>version</code></td>
-<td>The installed version.</td>
-<td>Read-only.</td>
-</tr>
-<tr>
-<td><code>accounts_status</code></td>
-<td>Each account's login state, fingerprint check, live sessions, problems and <code>cli_alias</code>, and the default override.</td>
-<td>Read-only. No email, org or credential.</td>
-</tr>
-<tr>
-<td><code>set_default_override</code></td>
-<td>Send new sessions to an account or pool (<code>for_minutes</code> or <code>until</code>; neither: until cleared).</td>
-<td>Validated like <code>ccs account use</code>; recorded as set from MCP. Never moves a running session.</td>
-</tr>
-<tr>
-<td><code>clear_default_override</code></td>
-<td>Remove the default override.</td>
-<td></td>
+<td><code>crew_stop</code>, <code>crew_resume</code>, <code>crew_detach</code></td>
+<td>Stop, resume, or detach a descendant from its parent.</td>
+<td>Scoped to descendants; the owner can act on managed sessions.</td>
 </tr>
 </tbody>
 </table>
+<p>| <code>crew_send</code> | Store and deliver crew mail to a session, parent, or team. | Lineage scoped; stopped recipients require a choice. |
+| <code>crew_inbox</code> | Read and mark the caller’s mail read. | Session caller only; messages are untrusted. |
+| <code>crew_spawn</code>             | Start a detached worker with a brief and lineage. | Parent account, permission ceiling and crew limits apply. |
+| <code>crew_tree</code>              | Show a session team, or the caller’s root team (all teams for the owner). | Read-only. |
+| <code>list_sessions</code>          | Every session, with cc's normalised <code>state</code> and <code>rc</code> (<code>include_all</code> adds stopped ones).                              | Read-only. Claude's raw status words are left out: an idle session reads <code>blocked</code> in them.                                  |
+| <code>new_session</code>            | Start a background session (directory, prompt, name, permission, model, agent, effort, worktree, create_dir, trust). | Never attaches. <code>trust</code> only when the user asked for a session there. In a repo, its own worktree unless <code>worktree="never"</code>. |
+| <code>resume_session</code>         | Bring a stopped session back (<code>trust</code> optional).                                                                     | Bare and detached: same id, saved options, never a fork.                                                                     |
+| <code>stop_session</code>           | Stop a session.                                                                                                      | Only sessions cc manages (<code>~/.local/state/cc/sessions.json</code>); never a keepalive session, so a launcher cannot stop itself.   |
+| <code>peek</code>                   | A session's screen and what the parser saw.                                                                          | Read-only.                                                                                                                   |
+| <code>send_message</code>           | Deliver text through the send gate.                                                                                  | No override: never a keepalive session, never one with a terminal attached, never a non-empty input box, no waiting.         |
+| <code>heal_session</code>           | Reconnect Remote Control.                                                                                            | Healed only on a fresh heartbeat.                                                                                            |
+| <code>keepalive_status</code>       | Each <code>[[keepalive]]</code> entry's key, name, binding and paused flag.                                                     | Read-only.                                                                                                                   |
+| <code>version</code>                | The installed version.                                                                                               | Read-only.                                                                                                                   |
+| <code>accounts_status</code>        | Each account's login state, fingerprint check, live sessions, problems and <code>cli_alias</code>, and the default override.    | Read-only. No email, org or credential.                                                                                      |
+| <code>set_default_override</code>   | Send new sessions to an account or pool (<code>for_minutes</code> or <code>until</code>; neither: until cleared).                          | Validated like <code>ccs account use</code>; recorded as set from MCP. Never moves a running session.                                   |
+| <code>clear_default_override</code> | Remove the default override.                                                                                         |                                                                                                                              |</p>
 <p>Attaching, the picker, <code>claude</code> passthrough, and the CLI-only overrides (<code>--force</code>, <code>--wait-idle</code>,
 <code>--fork</code>, <code>rename</code>, <code>restart</code>, <code>keep</code>, <code>adopt</code>) are deliberately not tools.</p>
 <h2 id="cc-and-ccs"><code>cc</code> and <code>ccs</code></h2>
