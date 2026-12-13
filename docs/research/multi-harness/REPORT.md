@@ -2,7 +2,7 @@
 
 Date: 2026-12-13. Status: **reviewed by Codex; recommendation provisional** (section 14 records the review and what changed). Scope: research and design only. No code was changed, nothing was installed, no session of any harness was started. Evidence is in `findings/` (index in section 15); every claim there carries a source mark.
 
-**Update after the first gates: G1 (Codex daemon), G2 (pi) and G4 (Claude headless) have run; G3, G5 and G6 have not.** Results are in `gates/` (index: `gates/README.md`). Nothing in them blocks option B. The choice between B and D is still not made. Sections 8 and 9 record the results; `gates/README.md` lists what they change in section 10. The rest of this report is as written before any gate ran, so where sections 1 to 7 and 10 say "not run" or "by source reading" about Codex, pi or Claude headless, read the gate files for what was since observed.
+**Update after the first gates: G1 (Codex daemon), G2 (pi) and G4 (Claude headless) have run; G3, G5 and G6 have not.** Results are in `gates/` (index: `gates/README.md`). No blocker for option B was found in what was tested; a Codex TUI joining a turn already running is unresolved. The choice between B and D is still not made. Sections 8 and 9 record the results; `gates/README.md` lists what they change in section 10. The rest of this report is as written before any gate ran, so where sections 1 to 7 and 10 say "not run" or "by source reading" about Codex, pi or Claude headless, read the gate files for what was since observed.
 
 ## 1. Bottom line
 
@@ -197,7 +197,7 @@ Read plainly: D wins on time and on what already exists (rows 8, 9, 12). B wins 
 **Where this stands after G1, G2 and G4** (details in section 9 and `gates/README.md`):
 
 1. The Codex and pi live checks ran and passed on the points this recommendation depends on. A script and a Codex TUI shared one live thread, with steer, interrupt and approvals from the script (`gates/G1.md`). A ccs extension drove a pi TUI in tmux with no typing, and answered approvals remotely (`gates/G2.md`).
-2. **Nothing in the three results blocks option B.** They add work ccs must do itself: a launch rule and a verified stop sequence for Codex, a lock and a gate extension for pi. They do not remove B's depth advantage.
+2. **No blocker for option B was found in what was tested.** The results add work ccs must do itself: a launch rule and a verified stop sequence for Codex, a lock and a gate extension for pi. They do not remove B's depth advantage. One thing is unresolved: on Codex, a TUI that joins a turn a script already started shows a frozen view, and recovery was not tested (`gates/G1.md` row 8).
 3. **Proposal, not yet confirmed by the owner: build B unless the Codex or pi gate fails.** Neither failed. Under that rule the next step would be the real spec (section 12.2, step 1).
 4. **B is not decided.** G3 has not run, so there is no like-for-like evidence on D. The preference between owning the engine and a working setup in weeks is the owner's (section 13, question 2). B's cost is still unpriced.
 
@@ -249,7 +249,7 @@ How the gates decide:
 
 How the rules above read now:
 
-1. **Rule 2 does not apply.** Neither G1 nor G2 failed in the way it names. Co-attach and steer on Codex were observed (G1 rows 3, 4, 5). A workable pi extension was built and exercised (G2 rows 3, 4, 6, 8).
+1. **Rule 2 does not apply, in the direction tested.** Neither G1 nor G2 failed in the way it names. Co-attach and steer on Codex were observed where the TUI owns the thread and a controller joins it (G1 rows 3, 4, 5). A workable pi extension was built and exercised (G2 rows 3, 4, 6, 8). The other Codex direction is unresolved: a TUI that joins a turn a script already started shows a frozen view, and whether it recovers on the next turn or on a newer version was not tested (G1 row 8).
 2. **Rule 1 is half met.** G1 and G2 passed. G3 has not run, so "the expected thinness" of AoE on Codex and pi is still a source reading.
 3. **Rule 3 is open.** It is the owner's preference, and it needs G3.
 4. **Limits of the evidence.** G1 used a private, unmanaged app-server on the installed CLI and throwaway logged-out daemons, not the real managed daemon. Most of G2 used a scripted model. Both are stated in the gate files. They are reasons to pin versions and repeat the checks as integration tests, not reasons against B.

@@ -6,7 +6,9 @@ Empires). This page is the index of what has run, and the list of changes the re
 design outline in `REPORT.md` section 10.
 
 **Status: G1, G2 and G4 have run. G3, G5 and G6 have not.** Nothing in the three results blocks
-option B. The choice between B and D is still open: it is the owner's, and G3 has not run.
+option B, in the co-attach direction that was tested. One direction is unresolved: a Codex TUI
+that joins a turn already running shows a frozen view (section 2). The choice between B and D is
+still open: it is the owner's, and G3 has not run.
 
 These are public copies. Account names, home paths, pids, thread, session and request ids, and
 personal usage readings are replaced with placeholders. No token or auth file was read or included.
@@ -24,12 +26,13 @@ personal usage readings are replaced with placeholders. No token or auth file wa
 
 ## 2. Does anything block option B?
 
-**No.** `REPORT.md` section 9 says B falls only if G1 or G2 fails in a way that removes its depth
+**No blocker was found, in what was tested.** `REPORT.md` section 9 says B falls only if G1 or G2 fails in a way that removes its depth
 advantage: no reliable co-attach or steer on Codex, or no workable pi extension. Neither happened.
 
 1. **Codex co-attach and steer work.** A script and a TUI shared one live thread; both saw every
    delta; steer, interrupt and approval answers from the script took effect and showed in the TUI
-   (G1 rows 3, 4, 5).
+   (G1 rows 3, 4, 5). This is the direction tested: the TUI owns the thread and the controller
+   joins it.
 2. **The pi extension works.** One TypeScript file gave observe, send, steer, follow-up, interrupt,
    stop and remote approvals on a hand-usable TUI in tmux, and reconnected in under a second after
    its listener was killed (G2 rows 3, 4, 6, 8).
@@ -37,14 +40,19 @@ advantage: no reliable co-attach or steer on Codex, or no workable pi extension.
    ccs has to do itself (launch flags, a stop sequence, a lock, a gate extension). Section 3 lists
    them.
 
-Three limits on that answer:
+Four limits on that answer:
 
 1. G1 ran against a private, unmanaged app-server on the installed CLI, plus throwaway logged-out
    managed daemons. The real managed daemon in the owner's logged-in home was not started, and the
    daemon package there is newer than the CLI.
 2. Most of G2 ran on a scripted model. The rows that decide the driver's shape (extension, session
    replacement, two writers, gate, MCP identity) were not repeated with a real model.
-3. G3 has not run, so the gates say B is workable. They do not say B is better than D.
+3. **Late TUI attach on Codex is unresolved.** When a script starts the thread and a person joins
+   mid-turn, the join works and typed text is accepted, but the TUI never shows the output or the
+   end of the turn (G1 row 8, run twice). Whether the view recovers on the next turn, and whether
+   newer TUIs behave better, was not tested. "Start headless, attach later" is part of what B
+   promises for Codex, so this needs a result before that promise is made.
+4. G3 has not run, so the gates say B is workable. They do not say B is better than D.
 
 ## 3. What this changes in the design
 
@@ -94,12 +102,20 @@ rewritten here; the full spec is written only if B is chosen. The source row is 
    and the updater's target. The driver reads `codex app-server daemon version` and probes methods.
    Starting the daemon also starts its updater unless a settings file turns it off; whether ccs may
    write that file is the owner's call. [G1 "Versions"]
-5. **A Codex daemon restart is silent and leaves orphans.** `daemon restart` waits up to a 60 s
-   grace, then kills. Clients get a dropped socket with no notification. A managed daemon reloads
-   its threads; an unmanaged server reloads nothing. The killed turn reads `interrupted` with no
-   items, and its command keeps running unsupervised. The driver must reconnect, re-subscribe, treat
-   an `interrupted` turn it did not interrupt as "daemon restarted", and look for orphaned
-   children. The self-update itself was not observed. [G1 row 9]
+5. **A Codex daemon restart was only partly observed.** Two different things were seen.
+   1. On a throwaway, logged-out managed daemon, with a thread busy on a shell command (no model
+      turn): `daemon restart` waited for a short command to finish; for a long one it forced a
+      shutdown after a 60 s grace. Clients got a dropped socket with no notification. The daemon
+      reloaded its threads, the killed turn read `interrupted` with no items, and its command kept
+      running unsupervised.
+   2. On the private, unmanaged server, with a real model turn: a `SIGTERM` mid-turn let the turn
+      finish (the subscriber got every remaining event), then the server exited. After a restart
+      it had reloaded nothing.
+   3. Not tested: `daemon restart` against a real model turn, and the updater-triggered restart.
+   4. So the driver should be built to reconnect on a silently dropped socket, re-subscribe, treat
+      an `interrupted` turn it did not interrupt as "daemon restarted", and look for orphaned
+      children. How a managed daemon treats a real model turn on restart is still to be run.
+      [G1 row 9]
 6. **Durable operation ids have a hook on Codex.** `turn/start` and the queue take a
    `clientUserMessageId` that comes back on the user message. Whether the server de-duplicates on
    it was not tested. [G1 row 14]
@@ -119,9 +135,11 @@ rewritten here; the full spec is written only if B is chosen. The source row is 
 
 ### 3.3 State and observations (10.4)
 
-1. **Claude hooks give a push signal ahead of polling.** In a `--bg` session `PermissionRequest`,
-   `Stop`, `StopFailure` and `SessionStart` arrived 0.7 to 2.6 s before a poll of
-   `claude agents --json` saw the change. Claude observations can be `event`, not only `poll`.
+1. **Claude hooks give a push signal ahead of polling.** In a `--bg` session three hooks arrived
+   before a back-to-back poll of `claude agents --json` saw the change: `SessionStart` by 0.2 s,
+   `PermissionRequest` by 1.0 s, `Stop` by 0.7 s and 2.6 s in two runs. `SessionEnd` arrived 1.5 s
+   after the poll. `StopFailure` fires, but no lead over polling was recorded for it. One poll took
+   0.8 to 4.0 s. Claude observations can be `event`, not only `poll`.
    Polling stays as the source of the state word and as a slow reconciliation, because hooks say
    nothing when a process is killed. `Notification` lags by 6 s and should not be the trigger. The
    owner must decide where the hook is installed (user settings or a plugin). [G4 rows 5, 7]
@@ -132,8 +150,9 @@ rewritten here; the full spec is written only if B is chosen. The source row is 
    like a normal settle. The extension needs a heartbeat. [G2 rows 3, 12, real-model pass]
 3. **Codex status is broadcast; items are not.** `thread/status/changed`, including
    `waitingOnApproval`, reaches every connection. Per-item events and approval requests reach only
-   subscribers. ccs can show "blocked" without subscribing and must subscribe to see or answer the
-   request. [G1 rows 1, 5]
+   subscribers. ccs can show "blocked" without subscribing. A subscription is needed to receive
+   the request; it is not needed to answer one (item 3.4.1). ccs's own policy is to require the
+   full request payload before answering. [G1 rows 1, 5]
 4. **Codex resynchronisation is narrower than read from source.** On the tested version a late
    subscriber gets no replayed `item/started`. The in-flight item is in the `thread/resume`
    response, and only without `excludeTurns`. `thread/items/list` does not show a running command,
