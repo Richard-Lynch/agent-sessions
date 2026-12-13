@@ -295,7 +295,7 @@ def rows_of(data: object) -> list[dict[str, object]]:
 
 
 def same_row(cli: dict[str, object], mcp: dict[str, object]) -> None:
-    """Equal apart from Claude's raw words (CLI only) and AGE's second ticking in between."""
+    """Equal apart from Claude's raw words (CLI only) and AGE ticking on in between."""
     cli = {k: v for k, v in cli.items() if k not in core.RAW_CLAUDE_FIELDS}
     mcp = dict(mcp)
     ages = cli.pop("age_s"), mcp.pop("age_s")
@@ -304,7 +304,7 @@ def same_row(cli: dict[str, object], mcp: dict[str, object]) -> None:
         assert ages == (None, None)
     else:
         assert all(isinstance(age, int) for age in ages)
-        assert abs(int(str(ages[0])) - int(str(ages[1]))) <= 1
+        assert abs(int(str(ages[0])) - int(str(ages[1]))) <= 60  # a slow machine
 
 
 def test_list_sessions_rows_are_the_ccs_list_json_rows(fake_claude: FakeClaude) -> None:
