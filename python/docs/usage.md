@@ -298,6 +298,26 @@ child to make this work. With `[attach] view = false`, or without fzf, ccs hands
 `claude attach` and Ctrl+Z returns to the shell, as before. Claude's own agents view (`←` in a
 session) is unchanged.
 
+**Ways out of an attached bg session.** None of them stops the session; each lands on ccs's agents
+view (measured on Claude Code 2.1.332, issue #62):
+
+| Keys                                         | What happens                                                                            |
+| -------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Ctrl+Z on the session screen                 | Claude detaches; the agents view.                                                       |
+| Ctrl+C twice, or `/exit`                     | Claude's **own** agents view opens (the client stays attached). Then use one of the two below. |
+| Ctrl+C twice in Claude's own agents view     | Claude detaches; the agents view.                                                       |
+| Ctrl+Z in Claude's own agents view           | Claude suspends itself there; ccs ends that client (only the client) and shows the view. |
+| Ctrl+C held, or tapped fast                  | The client dies of the SIGINT; ccs swallows the rest of the burst and shows the view.  |
+| Ctrl+C just after any of the above           | Swallowed: it never reaches ccs or the view.                                            |
+
+ccs runs the client as a foreground job of its own, as a shell does, so Ctrl+C and Ctrl+Z reach
+only the client: ccs is never killed or suspended with it. However the client ends, ccs then
+reads and drops what is typed (Ctrl+C included, as a plain key) until the keyboard has been quiet
+for 0.3 s, 3 s at most, so a held Ctrl+C or a late tap never kills ccs or closes the view; a key
+held longer than that reaches the view. When ccs hands the terminal over
+(`[attach] view = false`, no fzf), the shell gets these instead: a Ctrl+Z in Claude's agents view
+there leaves a suspended `claude` job (`fg` resumes it), as with plain claude.
+
 `peek` options: `-n`, `--lines` (rows from the bottom, default 40), `--raw` (the bytes
 `claude logs` printed, or the pane's captured screen on tmux), `--json`. `attach` takes `--nest`
 for a tmux session from inside another tmux server.
