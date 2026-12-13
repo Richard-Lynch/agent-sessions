@@ -490,6 +490,27 @@ fi
 Bash tool) should call `ccs` by absolute path. Hidden short forms exist for typing: `ccs a`
 (attach), `ccs r` (resume) and `ccs ls` (list).
 
+## Shell completion: the cached zsh init file
+
+Every ccs run that keeps the `cli_alias` commands in sync (see below) also keeps
+`~/.cache/ccs/init.zsh` (under `$XDG_CACHE_HOME` when that is set) up to date: zsh completion for
+`ccs`, `cc` and each `cli_alias`, written from ccs's own command tree. It is rewritten only when
+its text would change, and its first line names the ccs version that wrote it (`# ccs 0.14.0`).
+Source it from `~/.zshrc`, after `compinit`:
+
+```zsh
+# ~/.zshrc
+[[ -r ~/.cache/ccs/init.zsh ]] && source ~/.cache/ccs/init.zsh
+```
+
+Commands, options and paths complete without starting Python. Only a value ccs has to look up (a
+session, an account or pool, a keepalive entry, a folder under `[new] code_dir`) runs ccs, the
+same way Typer's completion always has. A `cli_alias` such as `cc2` completes like `claude`
+itself, since that is what it runs. `ccs shell-init` prints the same text, for
+`eval "$(ccs shell-init)"` or a file of your own. The file is not written under `python -m`, while
+completing, or for a ccs that PATH does not reach (set `[accounts] shim_dir`), the same rules the
+`cli_alias` commands follow; run any `ccs` command (`ccs --version` will do) to write it.
+
 ## Accounts
 
 An account is a Claude Code config directory someone logged in to. Accounts are fully isolated:
@@ -675,6 +696,7 @@ sessions between accounts.
 | `~/.local/state/cc/locks/`                     | One lifecycle lock per conversation (`<uuid>.lock`), so a stop, restart or resume never races another. |
 | `~/.config/cc/overrides.toml`                  | The default override (`ccs account use`); written only by cc, mode 0600.                         |
 | `~/.local/state/cc/accounts.json`              | Each account's pinned login fingerprint (a hash), mode 0600.                                     |
+| `~/.cache/ccs/init.zsh`                        | zsh completion for `ccs`, `cc` and each `cli_alias`, kept by every run (`$XDG_CACHE_HOME` when set). |
 
 ## Troubleshooting: `ccs doctor`
 

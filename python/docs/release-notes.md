@@ -3,6 +3,18 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.14.0 (2026-12-13)
+
+**ccs starts much faster.** Every command used to load the MCP server first, even though only
+`ccs mcp` needs it; now it loads only there, and `ccs --version`, `ccs list` and the rest start
+several times faster.
+
+**Tab completion without the wait.** ccs now keeps a zsh completion file at
+`~/.cache/ccs/init.zsh` for `ccs`, `cc` and your `cli_alias` commands. Add
+`[[ -r ~/.cache/ccs/init.zsh ]] && source ~/.cache/ccs/init.zsh` to `~/.zshrc` (after
+`compinit`) and commands and options complete instantly; only session and account names still ask
+ccs. `ccs shell-init` prints the same file if you would rather `eval` it.
+
 ## 0.11.0 (2026-12-13)
 
 **Sessions in tmux, if you want them.** `ccs new --tmux` starts a session in ccs's own tmux

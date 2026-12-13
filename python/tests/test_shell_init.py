@@ -1,0 +1,274 @@
+"""Startup time and the cached zsh init file (#45): lazy imports, static completion, the cache."""
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+import agent_sessions
+from agent_sessions import aliases, cli, shell_init
+from agent_sessions.config import parse_config
+from agent_sessions.mcp_server import server
+
+runner = CliRunner()
+
+ALIASED = """
+[accounts]
+[accounts.sub1]
+config_dir = ""
+cli_alias = "cc1"
+[accounts.sub2]
+config_dir = "~/.claude-sub2"
+cli_alias = "cc2"
+"""
+
+
+@pytest.fixture
+def ccs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A stand-in for the installed ccs, on PATH."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    exe = bin_dir / "ccs"
+    exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    exe.chmod(0o755)
+    return exe
+
+
+def write_config(home: Path, text: str = ALIASED) -> None:
+    path = home / ".config" / "cc" / "config.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    (home / ".claude-sub2").mkdir(exist_ok=True)
+
+
+def rendered(executable: str = "/opt/bin/ccs", names: tuple[str, ...] = ("cc2", "cc1")) -> str:
+    return shell_init.render(cli._command_tree(), executable, names, "9.9.9")
+
+
+def init_file(home: Path) -> Path:
+    return home / ".cache" / "ccs" / "init.zsh"
+
+
+# --- A: startup time -----------------------------------------------------------------------------
+
+
+def test_importing_the_cli_does_not_load_the_mcp_server() -> None:
+    """A fresh interpreter: `import agent_sessions.cli` must not pull in fastmcp or mcp."""
+    code = (
+        "import sys, agent_sessions.cli\n"
+        "heavy = ('mcp', 'fastmcp', 'agent_sessions.mcp_server')\n"
+        "print(' '.join(sorted(m for m in heavy if m in sys.modules)))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True, timeout=60
+    )
+    assert done.stdout.strip() == ""
+
+
+def test_the_mcp_command_still_imports_the_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(server, "run", lambda: calls.append("run"))
+    result = runner.invoke(cli.app, ["mcp"])
+    assert result.exit_code == 0, result.output
+    assert calls == ["run"]
+
+
+# --- B: the text ---------------------------------------------------------------------------------
+
+
+def test_the_file_is_stamped_with_the_version() -> None:
+    text = rendered()
+    assert text.splitlines()[0] == "# ccs 9.9.9"
+    assert shell_init.stamp("9.9.9") == "# ccs 9.9.9"
+
+
+def test_every_visible_command_is_offered_statically() -> None:
+    text = rendered()
+    for name in ("new", "list", "attach", "stop", "resume", "account", "mcp", "shell-init"):
+        assert f"'{name}:" in text, name
+    assert "'ls:" in text  # `account ls` (the root's `ls` is hidden, its `list` is not)
+    assert "'r:" not in text  # a hidden alias is completed after, not offered
+    assert "(r) _ccs_cmd__r " in text
+    assert "_ccs_cmd__account__use()" in text
+    assert "--no-worktree[Run in DIR itself" in text
+    assert "'(--trust --no-trust)--no-trust[" in text
+
+
+def test_only_dynamic_values_ask_ccs() -> None:
+    """The command path appears once: in the fallback for session and account names."""
+    text = rendered("/opt/bin/ccs")
+    lines = [line for line in text.splitlines() if "/opt/bin/ccs" in line]
+    assert len(lines) == 1
+    assert "_TYPER_COMPLETE_ARGS=" in lines[0]
+    assert "_CCS_COMPLETE=complete_zsh" in lines[0]
+    assert "'1::SESSION:->dynamic'" in text  # attach, stop...: ask ccs
+    assert ":ACCOUNT:->dynamic'" in text  # --account: ask ccs
+    assert ":MANIFEST:_files'" in text  # a path: zsh itself
+    assert ":NAME: '" in text  # a free word: nothing to offer
+
+
+def test_ccs_cc_and_each_alias_are_registered() -> None:
+    lines = rendered().splitlines()
+    assert "  compdef _ccs 'ccs' 'cc'" in lines
+    assert "  compdef _ccs_alias 'cc1' 'cc2'" in lines
+    assert not any("_ccs_alias" in line for line in rendered(names=()).splitlines()[-4:])
+
+
+def test_help_text_is_quoted_for_zsh() -> None:
+    text = rendered()
+    assert "'(--perm)--perm=[With --fork: permission mode.]:PERM: '" in text
+    assert "session'\\''s" in text  # a quote inside single quotes
+    assert "(\\[accounts\\])" in text  # brackets inside an option's description
+
+
+ZSH = shutil.which("zsh")
+
+
+@pytest.mark.skipif(ZSH is None, reason="needs zsh (the Mac; the devcontainer has none)")
+def test_zsh_reads_it(tmp_path: Path) -> None:
+    assert ZSH is not None
+    path = tmp_path / "init.zsh"
+    path.write_text(rendered(), encoding="utf-8")
+    script = f"autoload -Uz compinit && compinit -u -D && source {path} && whence -w _ccs"
+    done = subprocess.run(
+        [ZSH, "-f", "-c", script], capture_output=True, text=True, check=False, timeout=60
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "_ccs: function"
+
+
+# --- B: the cache --------------------------------------------------------------------------------
+
+
+def test_cache_path_follows_xdg(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert shell_init.cache_path(home) == init_file(home)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(home / "xdg"))
+    assert shell_init.cache_path(home) == home / "xdg" / "ccs" / "init.zsh"
+    monkeypatch.setenv("XDG_CACHE_HOME", "relative/cache")  # not absolute: ignored, as XDG says
+    assert shell_init.cache_path(home) == init_file(home)
+
+
+def test_write_only_when_the_text_changes(tmp_path: Path) -> None:
+    path = tmp_path / "cache" / "ccs" / "init.zsh"
+    assert shell_init.write(path, "one\n") is True
+    assert path.read_text(encoding="utf-8") == "one\n"
+    assert path.stat().st_mode & 0o777 == shell_init.MODE
+    os.utime(path, (1_000_000, 1_000_000))
+    assert shell_init.write(path, "one\n") is False
+    assert path.stat().st_mtime == 1_000_000  # a no-op run leaves it alone
+    assert shell_init.write(path, "two\n") is True
+    assert path.read_text(encoding="utf-8") == "two\n"
+    assert sorted(p.name for p in path.parent.iterdir()) == ["init.zsh"]  # no temp file left
+
+
+def run_entry(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> list[list[str]]:
+    seen: list[list[str]] = []
+    tree = cli._command_tree()
+    monkeypatch.setattr(cli, "_command_tree", lambda: tree)
+    monkeypatch.setattr(cli, "app", seen.append)
+    monkeypatch.setattr(sys, "argv", argv)
+    cli.entry()
+    return seen
+
+
+def test_entry_writes_the_init_file_once(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_config(home)
+    assert run_entry(monkeypatch, [str(ccs), "list"]) == [["list"]]
+    path = init_file(home)
+    text = path.read_text(encoding="utf-8")
+    assert text == rendered(str(ccs), ("cc1", "cc2")).replace("9.9.9", agent_sessions.__version__)
+    os.utime(path, (1_000_000, 1_000_000))
+    run_entry(monkeypatch, [str(ccs), "doctor"])
+    assert path.stat().st_mtime == 1_000_000  # nothing changed: not rewritten
+    write_config(home, ALIASED.replace('cli_alias = "cc2"', 'cli_alias = "cc9"'))
+    run_entry(monkeypatch, [str(ccs), "list"])
+    assert "compdef _ccs_alias 'cc1' 'cc9'" in path.read_text(encoding="utf-8")
+
+
+def test_entry_writes_under_xdg_cache_home(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", str(home / "xdg"))
+    run_entry(monkeypatch, [str(ccs), "list"])
+    assert (home / "xdg" / "ccs" / "init.zsh").exists()
+    assert not init_file(home).exists()
+
+
+@pytest.mark.parametrize(
+    ("argv_tail", "env"),
+    [
+        (["mcp"], {}),
+        (["account", "aliases"], {}),
+        (["new"], {"_CCS_COMPLETE": "complete_zsh"}),
+    ],
+)
+def test_entry_leaves_it_alone_where_the_shims_are_left_alone(
+    home: Path,
+    ccs: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    argv_tail: list[str],
+    env: dict[str, str],
+) -> None:
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    run_entry(monkeypatch, [str(ccs), *argv_tail])
+    assert not init_file(home).exists()
+
+
+def test_entry_leaves_it_alone_off_path_and_under_python_m(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_entry(monkeypatch, ["/x/agent_sessions/__main__.py", "list"])
+    assert not init_file(home).exists()
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    run_entry(monkeypatch, [str(ccs), "list"])
+    assert not init_file(home).exists()
+
+
+def test_entry_reports_a_cache_it_cannot_write(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (home / ".cache").write_text("a file, not a directory\n", encoding="utf-8")
+    assert run_entry(monkeypatch, [str(ccs), "list"]) == [["list"]]  # the command still runs
+    err = capsys.readouterr().err
+    assert err.startswith(f"ccs: zsh init {init_file(home)}: ")
+
+
+def test_this_run_carries_the_config(home: Path, ccs: Path) -> None:
+    write_config(home)
+    run = aliases.this_run(home, str(ccs))
+    assert run is not None
+    assert run.executable == ccs
+    assert aliases.alias_names(run.config) == ["cc1", "cc2"]
+    assert aliases.alias_names(parse_config("")) == []
+
+
+# --- ccs shell-init ------------------------------------------------------------------------------
+
+
+def test_shell_init_prints_what_the_cache_holds(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_config(home)
+    monkeypatch.setattr(sys, "argv", [str(ccs)])
+    result = runner.invoke(cli.app, ["shell-init"])
+    assert result.exit_code == 0, result.output
+    assert result.stdout == rendered(str(ccs), ("cc1", "cc2")).replace(
+        "9.9.9", agent_sessions.__version__
+    )
+
+
+@pytest.mark.usefixtures("home")
+def test_shell_init_under_python_m_asks_ccs_on_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["/x/agent_sessions/__main__.py"])
+    result = runner.invoke(cli.app, ["shell-init"])
+    assert result.exit_code == 0, result.output
+    assert "_CCS_COMPLETE=complete_zsh 'ccs' 2>/dev/null" in result.stdout
+    assert "_ccs_alias" not in result.stdout.splitlines()[-2]  # no config, no aliases
