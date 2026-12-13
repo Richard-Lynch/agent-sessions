@@ -837,9 +837,17 @@ link once Remote Control's bridge reports connected. It waits up to <code>[new] 
 that.</p>
 <p><strong>Workspace trust.</strong> A background session cannot show Claude's "do you trust this folder" prompt,
 so it refuses an untrusted folder. cc keeps one approvals file, <code>~/.config/cc/trusted-dirs</code> (one
-absolute path or glob per line, <code>~</code> expanded, <code>#</code> comments, for example <code>~/code/*</code>). For an approved
-folder cc sets Claude's documented <code>hasTrustDialogAccepted</code> in <code>~/.claude.json</code> before it starts
-anything. <code>new --trust</code> (the default) appends the folder to trusted-dirs.</p>
+absolute path or glob per line, <code>~</code> expanded, <code>#</code> comments, for example <code>~/code/*</code>). <code>*</code> matches
+within one folder name; a whole <code>**</code> segment matches any depth, so <code>~/code/**</code> approves <code>~/code</code>
+and every folder and worktree below it, and <code>/**</code> approves every folder. For an approved folder cc
+sets Claude's documented <code>hasTrustDialogAccepted</code> in <code>~/.claude.json</code> before it starts anything.
+<code>new --trust</code> (the default) appends the folder to trusted-dirs.</p>
+<p><code>[trust] auto = true</code> approves every folder without an entry, for <code>new</code>, <code>resume</code>, <code>adopt</code>,
+keepalive restarts and the MCP tools alike; each grant is noted as <code>(auto)</code>. It is off by default
+for a reason: trusting a folder lets Claude load that repo's hooks, MCP servers, settings and
+<code>CLAUDE.md</code> without asking, so with auto on, <code>ccs new owner/repo</code> on a hostile repo runs its hooks
+straight away. The supervisor reads the config when it starts: restart it after changing <code>auto</code>
+so keepalive restarts follow.</p>
 <h2 id="find-sessions">Find sessions</h2>
 <div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>list<span class="w">            </span><span class="c1"># picker on a terminal with fzf; the table otherwise</span>
 ccs<span class="w"> </span>list<span class="w"> </span>--plain<span class="w">    </span><span class="c1"># the table, never the picker</span>
@@ -1158,6 +1166,10 @@ does not know, or a value of the wrong type, is an error rather than silently ig
 <span class="k">[attach]</span>
 <span class="n">view</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span><span class="w">                   </span><span class="c1"># Ctrl+Z from a session ccs attached lands on the agents view</span>
 <span class="w">                              </span><span class="c1"># (needs fzf); false: back to the shell, as before 0.4</span>
+
+<span class="k">[trust]</span>
+<span class="n">auto</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">false</span><span class="w">                  </span><span class="c1"># true: trust every folder without a trusted-dirs entry (see</span>
+<span class="w">                              </span><span class="c1"># "Workspace trust": a cloned repo's hooks then run unasked)</span>
 
 <span class="k">[logs]</span>
 <span class="n">dir</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"~/.local/state/cc/logs"</span><span class="w">   </span><span class="c1"># per-session debug files and the supervisor's log</span>

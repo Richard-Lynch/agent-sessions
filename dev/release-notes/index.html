@@ -311,6 +311,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#070-2026-12-13" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        0.7.0 (2026-12-13)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#060-2026-12-13" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -462,6 +473,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#070-2026-12-13" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        0.7.0 (2026-12-13)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#060-2026-12-13" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -561,6 +583,13 @@
 <h1 id="release-notes">Release notes</h1>
 <p>The plain-language version. The <a href="https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md">CHANGELOG</a>
 has every detail and is what each GitHub release is built from.</p>
+<h2 id="070-2026-12-13">0.7.0 (2026-12-13)</h2>
+<p><strong>Trust every folder, if you want to.</strong> Set <code>[trust] auto = true</code> in <code>config.toml</code> and ccs no
+longer refuses folders you have not approved: new, resumed and adopted sessions, keepalive
+restarts and sessions started from your phone all just start. It is off by default, because a
+trusted repo's hooks and settings run without asking.</p>
+<p><strong>Trust a whole tree.</strong> A <code>**</code> line in <code>~/.config/cc/trusted-dirs</code>, such as <code>~/code/**</code>, approves
+every folder and worktree below it.</p>
 <h2 id="060-2026-12-13">0.6.0 (2026-12-13)</h2>
 <p><strong>A key for everything in the picker.</strong> Restart, heal, send, rename, peek, fork, adopt, start a
 new session in the same folder, copy the phone link, open the folder, keepalive on/off, show
