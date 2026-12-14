@@ -2339,6 +2339,7 @@ def _launch_tmux(
         argv=options,
         account=account.name if account else "",
         chosen_by=launch.chosen_by,
+        crew=launch.crew,
     )
     sessions.commit(ctx.paths, uuid, seen_record, keep_argv=resuming, preserve_stop=True)
     try:
@@ -2377,6 +2378,7 @@ def _launch_tmux(
         argv=options,
         account=account.name if account else "",
         chosen_by=launch.chosen_by,
+        crew=launch.crew,
     )
     sessions.commit(ctx.paths, uuid, record)
     return Started(launch, session, debug_log, since, tuple(notes), pane=pane)
