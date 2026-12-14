@@ -7,6 +7,12 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.34.1] - 2026-12-14
+
+### Fixed
+
+- A tmux session started with ccs new from inside another ccs tmux pane no longer lists as Unknown (external): ccs now tags the new pane (not the caller's), places a session by its claude process's pane, and never shows a session it manages as external (tmux pane gone or tmux (cannot tell) instead). ccs send and attach reach it again, and send --wait-idle keeps the session name. (#119)
+
 ## [0.34.0] - 2026-12-14
 
 ### Fixed

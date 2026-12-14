@@ -1,1 +1,0 @@
-A tmux session started with ccs new from inside another ccs tmux pane no longer lists as Unknown (external): ccs now tags the new pane (not the caller's), places a session by its claude process's pane, and never shows a session it manages as external (tmux pane gone or tmux (cannot tell) instead). ccs send and attach reach it again, and send --wait-idle keeps the session name.
