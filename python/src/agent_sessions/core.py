@@ -523,7 +523,8 @@ def _backend_of(
     if session.live:
         if session.background:
             return sessions.BG
-        return sessions.TMUX if where == registry.TMUX_PLACEMENT else EXTERNAL
+        # A live session on its cc record's tmux is tmux even when its pane is gone (issue #117).
+        return sessions.TMUX if where in registry.TMUX_PLACEMENTS else EXTERNAL
     if records is None:
         return "?"
     if managed:
@@ -962,7 +963,7 @@ def _stop_session_locked(
         entry = keepalive_entry(ctx, target)
     if entry is not None and not force:
         msg = (
-            f"{target.name or target.id} is the keepalive session {entry.key!r}; "
+            f"{target.name or target.ref} is the keepalive session {entry.key!r}; "
             "`cc stop --force` pauses its supervision and stops it"
         )
         lifecycle_event(ctx, "stop-skipped", root, outcome.by, root, msg)
@@ -1053,7 +1054,7 @@ def _stop_one(ctx: Context, session: Session, *, force: bool, pacing: Pacing | N
     if entry is not None:
         if not force:
             msg = (
-                f"{session.name or session.id} is the keepalive session {entry.key!r}; "
+                f"{session.name or session.ref} is the keepalive session {entry.key!r}; "
                 "`cc stop --force` pauses its supervision and stops it"
             )
             raise CcError(msg)
@@ -2032,7 +2033,9 @@ def observe(ctx: Context, uuid: str, account: Account | None = None) -> Observed
     except SourceUnreadableError as error:
         return Observed(uuid, Where.UNKNOWN, job=job, why=str(error))
     mine = [p for p in panes if p.session == tmux.session_name(uuid)]
-    pane = next((p for p in mine if p.uuid == uuid), None)
+    # Its pane is in the tmux session named for it. The `@agents_uuid` tag only breaks a tie: a
+    # `ccs new` run from inside a pane of the server once left the new pane untagged (issue #117).
+    pane = min(mine, key=lambda p: (p.dead, p.uuid != uuid), default=None)
     problems: list[str] = []
     if elsewhere:
         problems.append(f"it is also seen on {', '.join(elsewhere)}")
@@ -2072,7 +2075,7 @@ def _wait_job_stopped(
     `claude stop` returns before the process has exited; a resume in that window makes claude
     start a copy (issue #35), so nothing is started until both say it is gone.
     """
-    who = job.name or job.id
+    who = job.name or job.ref
     if job.pid is not None and not process_tree.wait_gone(
         job.pid, started, wait=pacing.stop_wait, sleep=pacing.sleep
     ):
@@ -3492,18 +3495,21 @@ def _tmux_lines(ctx: Context, reg: registry.Registry) -> list[tuple[str, bool]]:
     records = _records_or_none(ctx.paths)
     home = _home_name(ctx)
     claude_pids = {s.pid: s for s in reg.sessions if s.pid is not None and not s.background}
-    ours = [p for p in panes if p.uuid and p.uuid in records]
-    accounts_ = Counter(records[p.uuid].owner(home) for p in ours if not p.dead)
+    # A pane is cc's by the tmux session it sits in (named for a recorded conversation), not by
+    # its tag: `ccs new` run from inside a pane once tagged the wrong pane (issue #117).
+    by_name = {tmux.session_name(uuid): uuid for uuid in records}
+    ours = [(p, records[by_name[p.session]]) for p in panes if p.session in by_name]
+    accounts_ = Counter(r.owner(home) for p, r in ours if not p.dead)
     counts = ", ".join(f"{name or 'home'}: {n}" for name, n in sorted(accounts_.items()))
     per = f" ({counts})" if ctx.multi and accounts_ else ""
-    external = [p for p in panes if p.pid in claude_pids and not (p.uuid and p.uuid in records)]
+    external = [p for p in panes if p.pid in claude_pids and p.session not in by_name]
     summary = (
         f"{head}: {server.socket}, answers; {sum(accounts_.values())} managed session(s)"
         f"{per}, {len(external)} external claude pane(s)"
     )
     out: list[tuple[str, bool]] = [(summary, False)]
-    for pane in ours:
-        out.extend(_pane_findings(ctx, server, pane, records[pane.uuid], claude_pids))
+    for pane, record in ours:
+        out.extend(_pane_findings(ctx, server, pane, record, claude_pids))
     return out
 
 
@@ -3896,7 +3902,7 @@ def _gate_state(session: Session) -> None:
         if not session.live
         else f"its state is {state.value}",
     )
-    msg = f"not sending to {session.name or session.id}: {reason}"
+    msg = f"not sending to {session.name or session.ref}: {reason}"
     raise CcError(msg)
 
 
@@ -3905,7 +3911,8 @@ def _wait_idle(ctx: Context, session: Session, seconds: float, pacing: Pacing) -
     current = session
     while current.state is not State.IDLE and time.monotonic() < deadline:
         pacing.sleep(pacing.poll)
-        current = resolve(session.id, read_sessions(ctx, include_all=False))
+        # By its ref (short id, else conversation id), never `id` alone: a tmux row has none.
+        current = resolve_session(ctx, session.ref, read_sessions(ctx, include_all=False))
     return current
 
 
@@ -3947,7 +3954,7 @@ def _confirmed(  # ruff: ignore[too-many-arguments] the evidence a confirmation 
                 return after, "input empty + busy"
         if time.monotonic() >= deadline:
             msg = (
-                f"typed into {session.name or session.id} but could not confirm it was accepted "
+                f"typed into {session.name or session.ref} but could not confirm it was accepted "
                 f"(view: {after.kind}, input empty: {after.input_empty})"
             )
             raise NotConfirmedError(msg)
@@ -3993,7 +4000,7 @@ def send_message(
     session = resolve_session(ctx, ref, read_sessions(ctx, include_all=False))
     entry = keepalive_entry(ctx, session)
     if entry is not None and not request.force:
-        who = session.name or session.id
+        who = session.name or session.ref
         msg = f"{who} is the keepalive session {entry.key!r}; --force sends anyway"
         raise CcError(msg)
     if request.wait_idle:  # before the lock: a stop must not wait on someone's turn
@@ -4016,7 +4023,7 @@ def send_message_held(
     like every other lifecycle action (issue #13 §1).
     """
     if session.session_id:
-        _record_of(ctx, session.session_id, session.name or session.id)
+        _record_of(ctx, session.session_id, session.name or session.ref)
     session_account(ctx, session)
     _gate_state(session)
     if not session.background:
@@ -4024,7 +4031,7 @@ def send_message_held(
     others = [] if request.force else attached_clients(session)
     if others:
         msg = (
-            f"another terminal is attached to {session.name or session.id} "
+            f"another terminal is attached to {session.name or session.ref} "
             f"({describe_clients(ctx, others)}); the text would land in its view. --force overrides"
         )
         raise CcError(msg)
@@ -4171,7 +4178,7 @@ def rename_session(ctx: Context, ref: str, new_name: str, pacing: Pacing = Pacin
     session = resolve_session(ctx, ref, read_sessions(ctx, include_all=False))
     entry = keepalive_entry(ctx, session)
     if entry is not None:
-        msg = f"{session.name or session.id} is the keepalive session {entry.key!r}; not renaming"
+        msg = f"{session.name or session.ref} is the keepalive session {entry.key!r}; not renaming"
         raise CcError(msg)
     if not new_name.strip():
         msg = "the new name must not be empty"
@@ -4271,7 +4278,7 @@ def heal_session(
         if attached or session.state is State.BUSY:
             step = "type_rc"
             if session.state is State.BUSY:
-                msg = f"{session.name or session.id} is mid-turn; a heal waits for the turn to end"
+                msg = f"{session.name or session.ref} is mid-turn; a heal waits for the turn to end"
                 raise CcError(msg)
             # `/remote-control` starts no turn and queues nothing, so the message confirmation
             # proves nothing either way: the heartbeat below is the evidence that counts.
@@ -4316,12 +4323,12 @@ def restart_session(
         return _restart_pane(ctx, session, force=force, fresh=fresh, pacing=pacing)
     if not force:
         if session.state is State.BUSY:
-            msg = f"{session.name or session.id} is mid-turn; --force restarts it anyway"
+            msg = f"{session.name or session.ref} is mid-turn; --force restarts it anyway"
             raise CcError(msg)
         clients = attached_clients(session)
         if clients:
             msg = (
-                f"a terminal is attached to {session.name or session.id} "
+                f"a terminal is attached to {session.name or session.ref} "
                 f"({describe_clients(ctx, clients)}); a respawn disconnects it. --force overrides"
             )
             raise CcError(msg)

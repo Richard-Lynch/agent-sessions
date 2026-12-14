@@ -220,7 +220,7 @@ def stop_session(session: str) -> dict[str, object]:
         target = core.resolve_session(ctx, session, core.read_sessions(ctx, include_all=False))
         entry = core.keepalive_entry(ctx, target)
     if entry is not None:
-        who = target.name or target.id
+        who = target.name or target.ref
         msg = f"{who} is the keepalive session {entry.key!r}; MCP never stops it"
         core.lifecycle_event(
             ctx,
@@ -235,7 +235,7 @@ def stop_session(session: str) -> dict[str, object]:
     with core.audit_lifecycle_failure(ctx, "stop-failed", target.session_id or target.id, by):
         started = core.started_by_cc(ctx.paths, target, home)
     if not started:
-        who = target.name or target.id
+        who = target.name or target.ref
         msg = f"{who} was not started by cc; MCP only stops sessions cc started"
         core.lifecycle_event(
             ctx,

@@ -70,6 +70,8 @@ Commit and push as usual from the host or the container: the git hooks run in th
 
 ## Release
 
-Merge a PR that bumps `[project].version` in `python/pyproject.toml` and adds its section to
-`python/CHANGELOG.md`. CI then publishes to TestPyPI and PyPI (Trusted Publishing), tags the
-version and creates the GitHub release.
+Each PR that changes the package adds a fragment with `make fragment TYPE=<type> TEXT="…"`
+(see [python/changelog.d/README.md](python/changelog.d/README.md)); it never edits the version or
+`python/CHANGELOG.md`. `make release-pr` opens the release PR (`release/next`), which bumps
+`[project].version` and writes the CHANGELOG section from the fragments. Merging it makes CI
+publish to TestPyPI and PyPI (Trusted Publishing), tag the version and create the GitHub release.

@@ -232,6 +232,8 @@ def fake_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, home: Path) -> 
     monkeypatch.setenv("CCS_FAKE_TOOLS_DIR", str(tools_dir))
     # tmux (and cc) resolve the socket directory under TMUX_TMPDIR: the fake servers live there.
     monkeypatch.setenv("TMUX_TMPDIR", str(tmp_path / "tmux-tmp"))
+    # Not inside any pane: a test that runs `ccs` from a pane of the fake server says which one.
+    monkeypatch.delenv("TMUX_PANE", raising=False)
     # Only the fakes: the real ps/tmux/fzf must never answer, whatever the host has.
     monkeypatch.setenv("PATH", str(bin_dir))
     tools = FakeTools(
