@@ -205,7 +205,10 @@ session takes a message straight away (it starts a turn), like any idle one.
 it). **BACKEND** is where a live session runs (`bg` for Claude Code's background daemon, `ext` for
 one running outside cc), and where `resume` starts a stopped one cc manages (`bg`). **WHERE** is `background` for a background session, or where an interactive one runs, found
 by process ancestry: `VS Code (external)`, `iTerm (external)`, `tmux:<server> (legacy)` or
-`Unknown (external)`. **ATTACHED** says where each terminal attached to a background session
+`Unknown (external)`; `tmux` for a session on cc's agents tmux server. A session cc started on
+tmux is never external: its BACKEND is `tmux` from cc's record, and WHERE is `tmux` when its pane
+(found by claude's pid) is live, `tmux pane gone` when no pane of the agents server runs it, or
+`tmux (cannot tell)` when the server did not answer. **ATTACHED** says where each terminal attached to a background session
 (each `claude attach` client, by short id, full session uuid or name, including a claude run by
 node or bun) runs, placed the same way: `iterm`, `vscode`, `terminal`,
 `ghostty`, `wezterm`, `tmux:<server>`, or `?` when no rule places it, joined with `+` and each

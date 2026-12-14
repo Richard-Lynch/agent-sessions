@@ -2,8 +2,9 @@
 
 # Changelog
 
-Releasing is merging a PR that bumps `[project].version` and adds its section here: the release
-workflow publishes to PyPI and uses the section as the GitHub release notes.
+Sections here are written by the release PR (`make release-pr`) from the fragments in
+`changelog.d/`; don't edit them in a feature PR. Merging the release PR publishes to PyPI and uses
+the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
 ## [0.34.0] - 2026-12-14

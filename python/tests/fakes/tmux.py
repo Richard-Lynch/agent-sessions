@@ -189,7 +189,11 @@ def _set_option(socket_path: Path, root: Path, state: State, rest: list[str]) ->
     del socket_path, root
     target = _option(rest, "-t")
     name, value = rest[-2], rest[-1]
-    if target.startswith("="):
+    if target.startswith("=") and "-p" in rest:  # the session's active pane: its newest here
+        session = _session_of(target)
+        mine = [pane for pane in state["panes"] if pane["session"] == session]
+        mine[-1]["options"][name] = value
+    elif target.startswith("="):
         state["sessions"][_session_of(target)]["options"][name] = value
     else:
         _pane(state, target)["options"][name] = value
@@ -264,8 +268,17 @@ COMMANDS = {
 }
 
 
+def _current(state: State) -> str:
+    """tmux's current pane for a command with no `-t`: the caller's own pane when it runs in one
+    of this server's panes (`$TMUX_PANE`, as real tmux does: issue #117), else the newest pane."""
+    caller = ENV.get("TMUX_PANE", "")
+    if any(pane["id"] == caller for pane in state["panes"]):
+        return caller
+    return state["panes"][-1]["id"]
+
+
 def stateful(socket_path: Path, root: Path, args: list[str]) -> None:
-    """One command, or a `;`-separated sequence: a command with no `-t` acts on the new pane."""
+    """One command, or a `;`-separated sequence: a command with no `-t` acts on `_current`."""
     if not socket_path.exists() and args[0] != "new-session":
         sys.stderr.write(f"no server running on {socket_path}\n")
         sys.exit(1)
@@ -280,9 +293,7 @@ def stateful(socket_path: Path, root: Path, args: list[str]) -> None:
         if command not in COMMANDS:
             sys.stderr.write(f"fake tmux: unsupported {command}\n")
             sys.exit(2)
-        here = (
-            ["-t", state["panes"][-1]["id"]] if command == "set-option" and "-t" not in rest else []
-        )
+        here = ["-t", _current(state)] if command == "set-option" and "-t" not in rest else []
         COMMANDS[command](socket_path, root, state, [*here, *rest])
     _save(root, state)
 

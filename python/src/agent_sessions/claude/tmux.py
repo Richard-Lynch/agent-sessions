@@ -268,10 +268,14 @@ class Server:
         self.make_dir()
         # The pane's options go in the same command sequence as the start: a claude that exits at
         # once would otherwise close its pane before they arrive, losing the screen that says why.
+        # They name the new pane's session (its current window's active pane: the one just made)
+        # rather than tmux's "current pane": run from inside a pane of this server (`ccs new` in
+        # a cc session), that is the CALLER's pane, which then took the new uuid (issue #117).
+        target = window_of(name)
         where = (
             *("-c", str(directory), "-P", "-F", "#{pane_id}", "--", *argv),
-            *(";", "set-option", "-p", "remain-on-exit", "failed"),
-            *(";", "set-option", "-p", UUID_OPTION, uuid),
+            *(";", "set-option", "-p", "-t", target, "remain-on-exit", "failed"),
+            *(";", "set-option", "-p", "-t", target, UUID_OPTION, uuid),
         )
         if self.has_session(name):
             pane = self.run("new-window", "-t", window_of(name), *where).strip()

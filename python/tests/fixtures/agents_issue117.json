@@ -1,0 +1,20 @@
+[
+  {
+    "kind": "interactive",
+    "sessionId": "00000000-0000-4000-8000-0000000000a5",
+    "name": "ais5-ansible-mac",
+    "cwd": "/home/user/code/ansible-mac/.claude/worktrees/ais5-ansible-mac",
+    "pid": 5245,
+    "status": "busy",
+    "startedAt": 1797195828872
+  },
+  {
+    "kind": "interactive",
+    "sessionId": "00000000-0000-4000-8000-0000000000a2",
+    "name": "crew-reverify-lead",
+    "cwd": "/private/tmp/crew-verify",
+    "pid": 65310,
+    "status": "idle",
+    "startedAt": 1797202744295
+  }
+]
