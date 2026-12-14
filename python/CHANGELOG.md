@@ -7,6 +7,13 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.36.0] - 2026-12-14
+
+### Added
+
+- Crew permission requests can be listed, approved or denied by the owner, or decided by their parent within its permission ceiling; requests and decisions are audited. (#138)
+- Managed sessions can request owner-approved, expiring access to message and read another team. (#139)
+
 ## [0.35.3] - 2026-12-14
 
 ### Security
