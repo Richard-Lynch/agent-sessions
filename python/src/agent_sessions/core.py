@@ -62,7 +62,15 @@ from agent_sessions.claude.state import (
 )
 from agent_sessions.claude.trust import ensure_trusted, grant, is_repo, is_trusted, trust_key
 from agent_sessions.config import Account, Config, Keepalive, Paths, expand, load_config
-from agent_sessions.crew import brief, escalation, events, lineage, permissions, workspace
+from agent_sessions.crew import (
+    approvals,
+    brief,
+    escalation,
+    events,
+    lineage,
+    permissions,
+    workspace,
+)
 
 if TYPE_CHECKING:
     from agent_sessions.crew.identity import Caller
@@ -1780,7 +1788,8 @@ def _crew_parent(
     return records, record, parent, depth
 
 
-def _crew_ceiling(ctx: Context, parent: Session, requested: str | None) -> tuple[str, str]:
+def crew_ceiling(ctx: Context, parent: Session, requested: str | None) -> tuple[str, str]:
+    """Resolve a session's effective crew permission ceiling."""
     settings = (
         accounts.claude_paths(ctx.config, ctx.account(parent.account), ctx.paths.home).dir
         / "settings.json"
@@ -1813,7 +1822,7 @@ def _crew_spawn(
     mode = request.permission if request.permission is not None else ctx.config.new.permission
     notes: list[str] = []
     if parent:
-        mode, note = _crew_ceiling(ctx, parent, request.permission)
+        mode, note = crew_ceiling(ctx, parent, request.permission)
         if note:
             notes.append(note)
     event["permission"] = mode
@@ -1950,11 +1959,17 @@ def _plan_new(ctx: Context, request: NewRequest, *, unique: bool) -> tuple[Launc
     pending = _pending_debug_file(ctx)
     built = _new_argv(ctx, replace(request, worktree=tree.name), name, pending)
     backend = _backend_for(ctx, request, notes)
+    args, options = built.build(), built.options()
+    if request.crew and ctx.config.crew.approval_hook:
+        child = mint_uuid()
+        settings_path = approvals.settings_file(ctx, child)
+        args = ("--session-id", child, "--settings", settings_path, *args)
+        options = (*options, "--settings", settings_path)
     launch = Launch(
         work_dir=work_dir,
         name=name,
-        args=built.build(),
-        options=built.options(),
+        args=args,
+        options=options,
         pending=pending if backend == sessions.BG else None,
         account=chosen.account,
         chosen_by=chosen.chosen_by,
@@ -4654,7 +4669,8 @@ def saved_options(ctx: Context, session: Session) -> SavedOptions:
             arg == flag or arg.startswith(flag + "=")
             for arg in flags
             for flag in accounts.SETTINGS_FLAGS
-        ),
+        )
+        and not approvals.own_settings(ctx, session.session_id, flags),
     )
 
 

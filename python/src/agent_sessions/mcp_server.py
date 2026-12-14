@@ -34,7 +34,7 @@ from fastmcp.exceptions import ToolError
 
 from agent_sessions import __version__, account_ops, core, keepalive, sessions
 from agent_sessions.claude.state import Session
-from agent_sessions.crew import escalation, identity, lineage, mailbox, results, rooms
+from agent_sessions.crew import approvals, escalation, identity, lineage, mailbox, results, rooms
 from agent_sessions.errors import CcError
 
 server: FastMCP = FastMCP("agent-sessions")
@@ -506,6 +506,39 @@ def crew_pending() -> list[dict[str, object]]:
         msg = "cannot establish caller identity; retry"
         raise CcError(msg)
     return escalation.pending(core.Context.load(), who)
+
+
+@server.tool
+@_guarded
+def crew_approvals() -> list[dict[str, object]]:
+    """List permission requests for the caller's direct children."""
+    who = _caller.get()
+    if who is None:
+        msg = "cannot establish parent identity; retry"
+        raise CcError(msg)
+    return approvals.parent_requests(core.Context.load(), who)
+
+
+@server.tool
+@_guarded
+def crew_approve(request_id: str) -> dict[str, object]:
+    """Approve a direct child's request within the parent's permission ceiling."""
+    who = _caller.get()
+    if who is None:
+        msg = "cannot establish parent identity; retry"
+        raise CcError(msg)
+    return approvals.parent_decide(core.Context.load(), who, request_id, "approved")
+
+
+@server.tool
+@_guarded
+def crew_deny(request_id: str, reason: str = "") -> dict[str, object]:
+    """Deny a direct child's permission request."""
+    who = _caller.get()
+    if who is None:
+        msg = "cannot establish parent identity; retry"
+        raise CcError(msg)
+    return approvals.parent_decide(core.Context.load(), who, request_id, "denied", reason)
 
 
 @server.tool

@@ -158,6 +158,15 @@ class CrewConfig:
     max_children: int = 50
     max_room_members: int = 50
     base_ref: str = "upstream-default"
+    approval_hook: bool = True
+    approval_timeout_s: int = 300
+
+
+def _check_crew_timeout(crew: CrewConfig) -> None:
+    max_timeout = 540
+    if not 1 <= crew.approval_timeout_s <= max_timeout:
+        msg = "config: crew.approval_timeout_s must be between 1 and 540"
+        raise ConfigError(msg)
 
 
 @dataclass(frozen=True)
@@ -602,6 +611,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
     keys = _picker_keys(picker_table.pop("keys", {}))
     picker = replace(_fill(PickerConfig, picker_table, "picker"), keys=keys)
     crew = _fill(CrewConfig, _table(data.get("crew", {}), "crew"), "crew")
+    _check_crew_timeout(crew)
     if crew.max_sends_per_minute < 1:
         msg = "config: crew.max_sends_per_minute must be positive"
         raise ConfigError(msg)

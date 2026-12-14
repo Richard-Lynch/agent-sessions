@@ -86,6 +86,9 @@ def test_tool_list_is_the_agent_facing_set() -> None:
     assert asyncio.run(names()) == [
         "accounts_status",
         "clear_default_override",
+        "crew_approvals",
+        "crew_approve",
+        "crew_deny",
         "crew_detach",
         "crew_events",
         "crew_inbox",
@@ -113,6 +116,16 @@ def test_tool_list_is_the_agent_facing_set() -> None:
         "stop_session",
         "version",
     ]
+
+
+def test_approval_tool_id_parameter() -> None:
+    async def schemas() -> dict[str, object]:
+        async with Client(server) as client:
+            return {tool.name: tool.input_schema for tool in await client.list_tools()}
+
+    tools = asyncio.run(schemas())
+    for name in ("crew_approve", "crew_deny"):
+        assert "'request_id'" in str(tools[name])
 
 
 def test_no_tool_exposes_claudes_raw_state(fake_claude: FakeClaude, home: Path) -> None:

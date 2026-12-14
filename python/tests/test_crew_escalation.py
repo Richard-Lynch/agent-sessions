@@ -12,7 +12,7 @@ from typer.testing import CliRunner
 from agent_sessions import cli, core, mcp_server, picker, sessions, supervise
 from agent_sessions.claude import view
 from agent_sessions.config import Account, Accounts
-from agent_sessions.crew import escalation, identity, mailbox
+from agent_sessions.crew import approvals, escalation, identity, mailbox
 from agent_sessions.errors import CcError
 from tests.conftest import FakeClaude, fixture_json
 from tests.test_crew import record
@@ -34,6 +34,17 @@ def test_visible_permission_and_question_content() -> None:
         len(escalation.request_text(("Do you want to " + "é" * 1000,), view.PERMISSION).encode())
         <= 1024
     )
+
+
+def test_pending_includes_open_hook_approval(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    request = approvals.create(ctx, ids[1], ids[0], "Bash", {}, "manual")
+    pending = escalation.pending(ctx, identity.Caller(ids[0], "session", "env"))
+    assert len(pending) == 1
+    assert pending[0]["id"] == request["id"]
+    assert str(request["id"])[:8] in str(pending[0]["request"])
 
 
 def test_list_and_picker_show_pending_request(

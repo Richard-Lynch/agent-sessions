@@ -84,6 +84,8 @@ def test_an_int_is_accepted_where_a_float_is_expected() -> None:
 
 def test_crew_defaults_and_overrides() -> None:
     defaults = parse_config("").crew
+    assert defaults.approval_hook is True
+    assert defaults.approval_timeout_s == 300
     assert (defaults.max_depth, defaults.max_children, defaults.base_ref) == (
         5,
         50,
@@ -91,6 +93,15 @@ def test_crew_defaults_and_overrides() -> None:
     )
     crew = parse_config('[crew]\nmax_depth = 3\nmax_children = 7\nbase_ref = "main"\n').crew
     assert (crew.max_depth, crew.max_children, crew.base_ref) == (3, 7, "main")
+    crew = parse_config("[crew]\napproval_hook = false\napproval_timeout_s = 540\n").crew
+    assert crew.approval_hook is False
+    assert crew.approval_timeout_s == 540
+
+
+@pytest.mark.parametrize("timeout", [0, 541])
+def test_crew_approval_timeout_bounds(timeout: int) -> None:
+    with pytest.raises(ConfigError, match="approval_timeout_s"):
+        parse_config(f"[crew]\napproval_timeout_s = {timeout}\n")
 
 
 @pytest.mark.parametrize("key", ["max_depth", "max_children"])
