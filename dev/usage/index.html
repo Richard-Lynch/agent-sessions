@@ -1598,9 +1598,17 @@ records only: parent UUID and name, depth, independence and child count. The par
 the observed session name when available, falling back to its saved name. <code>ccs doctor</code> reports
 cycles and missing parents.</p>
 <h2 id="the-mcp-server">The MCP server</h2>
-<div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>mcp<span class="w"> </span>install<span class="w">    </span><span class="c1"># claude mcp add -s user cc -- &lt;abs path&gt;/ccs mcp</span>
+<div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>mcp<span class="w"> </span>install<span class="w">    </span><span class="c1"># register `cc` as &lt;PATH ccs&gt; mcp, user scope; safe to re-run</span>
 ccs<span class="w"> </span>mcp<span class="w">            </span><span class="c1"># serve over stdio (what Claude Code runs)</span>
 </code></pre></div>
+<p><code>ccs mcp install</code> registers the <code>ccs</code> that PATH finds, as an absolute path with the symlink kept
+(<code>/Users/you/.local/bin/ccs</code>, not the uv tool venv it points into), so a reinstall that moves the
+venv does not break it and Claude Code finds it even with a minimal PATH. It is idempotent: for
+each account it reads the current <code>cc</code> registration from the global config file and prints one
+line, <code>unchanged</code> (already that command: nothing runs), <code>updated</code> (another command, such as the
+venv path registered before 0.18.0: <code>claude mcp remove cc -s user</code>, then add) or <code>added</code>. A
+running session keeps the registration it started with until it is restarted. <code>ccs doctor</code> flags a
+registration that runs anything other than the PATH <code>ccs</code>.</p>
 <p>Registered as <code>cc</code>, so the tools appear in Claude Code as <code>mcp__cc__&lt;tool&gt;</code>. A session running
 with permission mode <code>settings</code> or in auto mode needs allow rules for them, for example <code>mcp__cc</code>
 in the <code>permissions.allow</code> list of <code>~/.claude/settings.json</code>.</p>
