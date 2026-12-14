@@ -1494,6 +1494,8 @@ does not know, or a value of the wrong type, is an error rather than silently ig
 
 <span class="k">[supervise]</span>
 <span class="n">tick</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">15</span><span class="w">                     </span><span class="c1"># seconds between supervisor passes</span>
+<span class="n">waiting_alert</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">5</span><span class="w">             </span><span class="c1"># minutes a non-keepalive session may wait at a prompt before one</span>
+<span class="w">                              </span><span class="c1"># macOS notification (see "Waiting alert"); 0 turns it off</span>
 
 <span class="c1"># One table per always-on session (see "Keepalive sessions"). `key` and `permission` are required.</span>
 <span class="k">[[keepalive]]</span>
@@ -1526,6 +1528,13 @@ health from the session's own debug log and climbs a ladder, one step per pass:<
 <li>Stopped, retired or dead: resume it, backing off from 30 s to 15 min. The first pass after a
    boot resumes every entry.</li>
 </ol>
+<p><strong>Waiting alert.</strong> Each pass also looks at every other session: one that has sat at a prompt
+(state <code>waiting</code>, such as a permission prompt in <code>auto</code> mode) for longer than <code>[supervise]
+waiting_alert</code> minutes (default 5; 0 turns it off) gets one macOS notification, naming the session
+and the prompt's first line from <code>peek</code>. A stall is the session plus the pass that first saw it
+waiting, recorded in <code>supervise-state.json</code>, so it is told once, even across a supervisor restart;
+once the session moves on, its next stall is told again. Keepalive sessions, and <code>idle</code> or <code>busy</code>
+ones, are never told. There is no phone push yet.</p>
 <p>A minimal LaunchAgent, <code>~/Library/LaunchAgents/&lt;label&gt;.plist</code>:</p>
 <div class="highlight"><pre><span></span><code><span class="cp">&lt;?xml version="1.0" encoding="UTF-8"?&gt;</span>
 <span class="cp">&lt;!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"&gt;</span>
