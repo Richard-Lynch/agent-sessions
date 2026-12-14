@@ -16,7 +16,7 @@ from agent_sessions.crew import identity, lineage, mailbox
 from agent_sessions.errors import CcError, SourceUnreadableError
 
 
-def _request(rows: tuple[str, ...], kind: str) -> str:
+def request_text(rows: tuple[str, ...], kind: str) -> str:
     """Extract the visible prompt and options from a waiting screen."""
     lines = [row.rstrip() for row in rows]
 
@@ -175,7 +175,7 @@ def _requests(
             raise CcError(msg)
         try:
             peeked = core.peek(ctx, uuid)
-            request = _request(peeked.rows, peeked.view.kind)
+            request = request_text(peeked.rows, peeked.view.kind)
             if request:
                 requests[uuid] = request
         except CcError:

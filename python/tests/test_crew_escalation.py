@@ -23,15 +23,15 @@ from tests.test_view import rendered
 
 def test_visible_permission_and_question_content() -> None:
     rows, _ = rendered("real_permission")
-    request = escalation._request(tuple(rows), view.PERMISSION)
+    request = escalation.request_text(tuple(rows), view.PERMISSION)
     assert "Create file" in request
     assert "hello.txt" in request
     assert "Do you want to create" in request
     assert "1." in request
     question = ("", "Which option?", "", "\u276f 1. First", "  2. Second", "Esc to cancel")
-    assert escalation._request(question, view.UNRECOGNISED) == "\n".join(question[1:])
+    assert escalation.request_text(question, view.UNRECOGNISED) == "\n".join(question[1:])
     assert (
-        len(escalation._request(("Do you want to " + "é" * 1000,), view.PERMISSION).encode())
+        len(escalation.request_text(("Do you want to " + "é" * 1000,), view.PERMISSION).encode())
         <= 1024
     )
 
