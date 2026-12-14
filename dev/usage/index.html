@@ -1533,8 +1533,9 @@ health from the session's own debug log and climbs a ladder, one step per pass:<
 waiting_alert</code> minutes (default 5; 0 turns it off) gets one macOS notification, naming the session
 and the prompt's first line from <code>peek</code>. A stall is the session plus the pass that first saw it
 waiting, recorded in <code>supervise-state.json</code>, so it is told once, even across a supervisor restart;
-once the session moves on, its next stall is told again. Keepalive sessions, and <code>idle</code> or <code>busy</code>
-ones, are never told. There is no phone push yet.</p>
+once the session moves on, its next stall is told again. Keepalive sessions, <code>idle</code> or <code>busy</code>
+ones, and crew children (their parent gets the escalation) are never told; a child detached from
+its crew is told like any top-level session. There is no phone push yet.</p>
 <p>A minimal LaunchAgent, <code>~/Library/LaunchAgents/&lt;label&gt;.plist</code>:</p>
 <div class="highlight"><pre><span></span><code><span class="cp">&lt;?xml version="1.0" encoding="UTF-8"?&gt;</span>
 <span class="cp">&lt;!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"&gt;</span>
