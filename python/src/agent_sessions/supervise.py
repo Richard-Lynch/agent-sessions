@@ -13,10 +13,15 @@ The heal ladder, one step per tick, re-checking identity and the pause flag befo
 
 Backstop: an entry whose session is stopped, retired or dead is resumed (bare `--resume`), with the
 restart backoff. The supervisor never keeps the Mac awake.
+
+Every tick it also watches the OTHER sessions (#72): one that has sat at a prompt (`waiting`) for
+longer than `[supervise] waiting_alert` minutes gets one macOS notification per stall.
 """
 
 import json
+import re
 import socket
+import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
@@ -36,6 +41,8 @@ from agent_sessions.config import Keepalive, expand
 from agent_sessions.crew import escalation, mailbox
 from agent_sessions.errors import AttachUnknownError, CcError
 
+type Notifier = Callable[[str, str], None]
+
 TICK = 15.0
 STARTUP_GRACE = 60.0  # the bridge needs a few seconds to come up after a (re)start
 WAKE_GRACE = 90.0  # after sleep the bridge reconnects by itself; give it room
@@ -53,6 +60,16 @@ TYPE_RC = "type_rc"
 RESTART = "restart"
 RESUME = "resume"
 PAUSED_MEANWHILE = "paused while waiting for the lock; nothing done"
+NOTIFY_TITLE_MAX = 60
+NOTIFY_TEXT_MAX = 120
+NOTIFY_TIMEOUT = 10.0
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+# The text travels as the run handler's arguments, never spliced into the script's source.
+_NOTIFY_SCRIPT = (
+    "on run argv",
+    "display notification (item 2 of argv) with title (item 1 of argv)",
+    "end run",
+)
 
 
 @dataclass
@@ -138,6 +155,60 @@ def _decide_unhealthy(obs: Observation, mem: Memory, problem: str) -> tuple[str,
     return RESPAWN, problem
 
 
+@dataclass
+class Stall:
+    """A session seen at a prompt: since when (the first tick that saw it) and whether told."""
+
+    since: float
+    account: str = ""
+    alerted: bool = False
+
+
+def clean(text: str, limit: int) -> str:
+    """One line of plain text, at most `limit` characters: control characters become spaces."""
+    flat = " ".join(_CONTROL.sub(" ", text).split())
+    return flat if len(flat) <= limit else flat[: limit - 1].rstrip() + "…"
+
+
+def notify_argv(title: str, message: str) -> list[str]:
+    """`osascript`'s argv for one notification; the text is data, not AppleScript."""
+    script = [arg for line in _NOTIFY_SCRIPT for arg in ("-e", line)]
+    return ["osascript", *script, clean(title, NOTIFY_TITLE_MAX), clean(message, NOTIFY_TEXT_MAX)]
+
+
+def notify_macos(title: str, message: str) -> None:
+    """Show a macOS notification (no shell). Raises OSError or SubprocessError when it cannot."""
+    subprocess.run(
+        notify_argv(title, message), check=True, capture_output=True, timeout=NOTIFY_TIMEOUT
+    )
+
+
+def prompt_summary(rows: tuple[str, ...], kind: str) -> str:
+    """The prompt's first line, and the line under it (a permission prompt's subject)."""
+    lines = [line.strip() for line in escalation.request_text(rows, kind).splitlines()]
+    return ": ".join([line for line in lines if line][:2])
+
+
+def read_stalls(path: Path) -> dict[str, Stall]:
+    """The stalls a previous supervisor recorded in its state file; none when it is unreadable."""
+    try:
+        data: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    raw = data.get("waiting") if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    stalls: dict[str, Stall] = {}
+    for key, item in raw.items():
+        if not isinstance(key, str) or not isinstance(item, dict):
+            continue
+        since, account, alerted = item.get("since"), item.get("account", ""), item.get("alerted")
+        typed = isinstance(account, str) and isinstance(alerted, bool)
+        if typed and isinstance(since, int | float) and not isinstance(since, bool):
+            stalls[key] = Stall(float(since), str(account), alerted is True)
+    return stalls
+
+
 def is_online(timeout: float = 5.0) -> bool:
     """Can the bridge's host be reached at all? Any TCP answer counts."""
     try:
@@ -160,6 +231,8 @@ class Supervisor:
     online: Callable[[], bool] = is_online
     pacing: core.Pacing = field(default_factory=core.Pacing)
     log_lines: list[str] = field(default_factory=list)
+    stalls: dict[str, Stall] = field(default_factory=dict)  # by conversation id
+    notifier: Notifier | None = None  # None: `notify_macos`, looked up when a stall is told
     _last_line: dict[str, str] = field(default_factory=dict)
     _wall: float = field(default_factory=time.time)
     _mono: float = field(default_factory=time.monotonic)
@@ -181,6 +254,7 @@ class Supervisor:
             "at": now,
             "decisions": {k: {"action": a, "reason": r} for k, (a, r) in decisions.items()},
             "memory": {k: asdict(m) for k, m in self.memories.items()},
+            "waiting": {k: asdict(s) for k, s in self.stalls.items()},
         }
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, indent=1) + "\n", encoding="utf-8")
@@ -427,6 +501,14 @@ class Supervisor:
                 decisions[entry.key] = self._record(entry.key, WAIT, foreign)
                 continue
             decisions[entry.key] = self._tick_entry(entry, sessions, now)
+        self._other_passes(sessions, now, unreadable)
+        self.write_state(now, decisions)
+        return decisions
+
+    def _other_passes(
+        self, sessions: list[Session], now: float, unreadable: dict[str, str]
+    ) -> None:
+        """Crew escalation and mail, then stalled prompts: one failing never stops the others."""
         try:
             escalation.tick(self.ctx, sessions, now, unreadable)
         except CcError as error:
@@ -435,8 +517,10 @@ class Supervisor:
             mailbox.retry(self.ctx, now)
         except CcError as error:
             self.log(f"crew mail: {error}")
-        self.write_state(now, decisions)
-        return decisions
+        try:
+            self.watch_waiting(sessions, now, unreadable)
+        except CcError as error:
+            self.log(f"waiting alert: {error}")
 
     def _tick_entry(self, entry: Keepalive, sessions: list[Session], now: float) -> tuple[str, str]:
         mem = self.memory(entry.key)
@@ -469,6 +553,62 @@ class Supervisor:
             reason = f"{reason} -> {note}"
         return self._record(entry.key, action, reason)
 
+    # --- sessions stuck at a prompt (#72) ---------------------------------------------------------
+
+    def keepalive_ids(self, sessions: list[Session]) -> set[str]:
+        """Every id (short and conversation) of a session a `[[keepalive]]` entry owns."""
+        entries = self.ctx.config.keepalive
+        if not entries:
+            return set()
+        bindings = keepalive.read_bindings(self.ctx.paths)
+        ids = {i for b in bindings.values() for i in (b.id, b.session_id) if i}
+        unbound = {e.name for e in entries if e.name and e.key not in bindings}
+        ids.update(s.session_id or s.id for s in sessions if s.name and s.name in unbound)
+        return ids
+
+    def watch_waiting(
+        self, sessions: list[Session], now: float, unreadable: dict[str, str] | None = None
+    ) -> None:
+        """One notification per stall: a non-keepalive session `waiting` past the threshold.
+
+        A stall is the session plus the tick that first saw it waiting; it ends when the session
+        leaves `waiting`, so the next stall is told again. Stalls on an account whose listing
+        could not be read are kept as they were.
+        """
+        minutes = self.ctx.config.supervise.waiting_alert
+        if minutes <= 0:
+            self.stalls = {}
+            return
+        owned = self.keepalive_ids(sessions)
+        stalls = {k: s for k, s in self.stalls.items() if s.account in (unreadable or {})}
+        for session in sessions:
+            key = session.session_id or session.id
+            if session.state is not State.WAITING or key in owned or session.id in owned:
+                continue
+            stall = self.stalls.get(key) or Stall(since=now, account=session.account)
+            stalls[key] = stall
+            if not stall.alerted and now - stall.since >= minutes * 60:
+                stall.alerted = True
+                self._alert(session, now - stall.since)
+        self.stalls = stalls
+
+    def _alert(self, session: Session, waited: float) -> None:
+        label = session.name or session.ref
+        try:
+            peeked = core.peek(self.ctx, session.session_id or session.id)
+            prompt = prompt_summary(peeked.rows, peeked.view.kind)
+        except CcError as error:
+            prompt = ""
+            self.log(f"waiting alert: cannot peek {label}: {error}")
+        message = f"{prompt or 'waiting at a prompt'} ({waited / 60:.0f} min)"
+        send = self.notifier or notify_macos
+        try:
+            send(f"{label} is waiting", message)
+        except (OSError, subprocess.SubprocessError) as error:
+            self.log(f"waiting alert: could not notify for {label}: {error}")
+            return
+        self.log(f"waiting alert: {label} ({session.ref}) has waited {waited:.0f}s: {message}")
+
     def _record(self, key: str, action: str, reason: str) -> tuple[str, str]:
         line = f"{key}: {action}: {reason}"
         head = line.split(";", maxsplit=1)[0]
@@ -492,6 +632,8 @@ def run(
     if lock is None:
         supervisor.log("another supervisor holds the lock; exiting")
         return 0
+    # A restarted supervisor keeps the stalls it already told, so none is told twice.
+    supervisor.stalls = read_stalls(ctx.paths.log_dir / "supervise-state.json")
     try:
         supervisor.log(f"supervising {len(ctx.config.keepalive)} keepalive entries every {tick:g}s")
         while True:

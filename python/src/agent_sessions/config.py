@@ -146,6 +146,7 @@ class SuperviseConfig:
     """`[supervise]`."""
 
     tick: int = 15
+    waiting_alert: int = 5  # minutes a session may sit at a prompt before a notification; 0 = off
 
 
 @dataclass(frozen=True)
@@ -612,6 +613,10 @@ def parse_config(text: str, path: Path | None = None) -> Config:
     if crew.max_depth < 1 or crew.max_children < 1 or crew.max_room_members < 1:
         msg = "config: crew limits must be positive"
         raise ConfigError(msg)
+    supervise = _fill(SuperviseConfig, _table(data.get("supervise", {}), "supervise"), "supervise")
+    if supervise.waiting_alert < 0:
+        msg = "config: supervise.waiting_alert must be 0 (off) or a number of minutes"
+        raise ConfigError(msg)
     return Config(
         new=new,
         list=_fill(ListDefaults, _table(data.get("list", {}), "list"), "list"),
@@ -620,9 +625,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         trust=_fill(TrustConfig, _table(data.get("trust", {}), "trust"), "trust"),
         tmux=tmux,
         logs=_fill(LogsConfig, _table(data.get("logs", {}), "logs"), "logs"),
-        supervise=_fill(
-            SuperviseConfig, _table(data.get("supervise", {}), "supervise"), "supervise"
-        ),
+        supervise=supervise,
         keepalive=keepalives,
         accounts=accounts,
         crew=crew,

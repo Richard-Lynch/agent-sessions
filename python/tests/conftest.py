@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 from hypothesis import settings
 
-from agent_sessions import config, core
+from agent_sessions import config, core, supervise
 from agent_sessions.claude import attach_pty, trust
 
 # Profiles: `standard` by default. Pick another on the command line: `make test
@@ -44,6 +44,16 @@ def pytest_configure(config: pytest.Config) -> None:
     ``config.addinivalue_line("markers", "name: what it means")``, and a dependency's warning you
     accept as a "filterwarnings" line naming its module.
     """
+
+
+@pytest.fixture(autouse=True)
+def no_real_notifications(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test shows a real macOS notification: a supervisor without a fake notifier fails."""
+
+    def refuse(title: str, message: str) -> None:
+        pytest.fail(f"a test tried a real notification: {title}: {message}")
+
+    monkeypatch.setattr(supervise, "notify_macos", refuse)
 
 
 @pytest.fixture(autouse=True)

@@ -452,6 +452,8 @@ keep_days = 14                   # read and validated; nothing prunes the logs y
 
 [supervise]
 tick = 15                     # seconds between supervisor passes
+waiting_alert = 5             # minutes a non-keepalive session may wait at a prompt before one
+                              # macOS notification (see "Waiting alert"); 0 turns it off
 
 # One table per always-on session (see "Keepalive sessions"). `key` and `permission` are required.
 [[keepalive]]
@@ -487,6 +489,14 @@ health from the session's own debug log and climbs a ladder, one step per pass:
 4. Two failed respawns: restart according to the entry's `restart` mode.
 5. Stopped, retired or dead: resume it, backing off from 30 s to 15 min. The first pass after a
    boot resumes every entry.
+
+**Waiting alert.** Each pass also looks at every other session: one that has sat at a prompt
+(state `waiting`, such as a permission prompt in `auto` mode) for longer than `[supervise]
+waiting_alert` minutes (default 5; 0 turns it off) gets one macOS notification, naming the session
+and the prompt's first line from `peek`. A stall is the session plus the pass that first saw it
+waiting, recorded in `supervise-state.json`, so it is told once, even across a supervisor restart;
+once the session moves on, its next stall is told again. Keepalive sessions, and `idle` or `busy`
+ones, are never told. There is no phone push yet.
 
 A minimal LaunchAgent, `~/Library/LaunchAgents/<label>.plist`:
 
