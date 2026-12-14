@@ -12,7 +12,7 @@ from uuid import uuid4
 from agent_sessions import core, keepalive, sessions
 from agent_sessions.claude import view
 from agent_sessions.claude.state import State
-from agent_sessions.crew import identity, lineage, mailbox
+from agent_sessions.crew import approvals, identity, lineage, mailbox
 from agent_sessions.errors import CcError, SourceUnreadableError
 
 
@@ -143,7 +143,7 @@ def pending(ctx: core.Context, who: identity.Caller | None = None) -> list[dict[
     with keepalive.crew_events_lock(ctx.paths):
         current = _latest(_read(ctx))
     now = datetime.now(tz=UTC).timestamp()
-    return [
+    items = [
         {
             **item,
             "age": core.age(int(datetime.fromisoformat(str(item["at"])).timestamp() * 1000), now),
@@ -152,6 +152,26 @@ def pending(ctx: core.Context, who: identity.Caller | None = None) -> list[dict[
         if item["status"] == "open"
         and (not who or not who.uuid or lineage.in_lineage(records, who.uuid, str(item["session"])))
     ]
+    for item in approvals.list_requests(ctx, ctx.config.crew.approval_timeout_s):
+        child = str(item["child"])
+        if item["status"] != "open" or (
+            who and who.uuid and not lineage.in_lineage(records, who.uuid, child)
+        ):
+            continue
+        record = records.get(child)
+        items.append(
+            {
+                **item,
+                "session": child,
+                "name": record.name if record else child,
+                "age": core.age(
+                    int(datetime.fromisoformat(str(item["at"])).timestamp() * 1000), now
+                ),
+                "request": f"[approval needed {str(item['id'])[:8]}] {item['tool_name']}",
+                "attach_cmd": f"ccs crew approve {str(item['id'])[:8]}",
+            }
+        )
+    return items
 
 
 def _requests(

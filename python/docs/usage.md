@@ -549,6 +549,15 @@ keepalive session whose MCP server you want on the new version (`ccs restart SES
 
 The supervisor detects waiting crew sessions and sends approval requests to their parent. Use `ccs crew pending` (or `--json`) or MCP `crew_pending` to see open requests and attach to answer them. Requests resolve when the session leaves waiting and expire after 24 hours.
 
+Crew children also use a permission hook by default. The owner can list requests with
+`ccs crew approvals --json`, approve one with `ccs crew approve ID`, or deny it with
+`ccs crew deny ID --reason TEXT`. A parent can use `crew_approvals()`,
+`crew_approve(request_id)` and `crew_deny(request_id, reason)` for its direct children.
+Approval is limited to tools allowed by the parent's permission mode and account deny rules;
+denial is always allowed. A request expires after `[crew] approval_timeout_s` (default 300,
+maximum 540), then Claude shows its normal prompt. Set `[crew] approval_hook = false` to disable
+the hook. Requests and decisions are recorded in the crew event log.
+
 Use `crew_replies(session, n=1)` or `ccs crew replies SESSION -n 3` to read recent assistant turns. `crew_wait(kind, id, until, mode, timeout_s, since)` waits for idle, replies or mail and reports a timeout with partial results. For each target, replies and messages after the caller’s latest spawn or direct send count, even if they arrived before the wait; without an action the wait starts at the call. Set `since` to a timezone-aware ISO timestamp or a `crew_events` cursor to choose the baseline explicitly. A cursor uses the timestamp of its preceding event (cursor `0` means the beginning). `crew_events` returns a cursor for scoped audit events; `ccs crew log --follow` follows the log.
 
 Stopping a session cascades to attached descendants, deepest first; independent subtrees survive. Use `ccs stop --no-cascade` to stop only the target. MCP `crew_stop`, `crew_resume`, and `crew_detach` act on your descendants; detach makes a child independent from its parent. Doctor reports crew orphans.
@@ -615,6 +624,7 @@ copies of `session.*`.
 | Tool                     | Does                                                                                                                 | Guard                                                                                                                        |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `crew_pending` | List open approval requests. | Lineage scoped. |
+| `crew_approvals`, `crew_approve`, `crew_deny` | List and decide child permission requests. | Direct children; approvals respect the parent's ceiling. |
 | `crew_replies` | Read recent assistant replies. | Lineage scoped. |
 | `crew_wait` | Wait for session, team or room activity; optional `since` is an ISO time or event cursor. | Lineage scoped; timeout is reported. |
 | `crew_events` | Read crew events with a cursor. | Lineage scoped. |

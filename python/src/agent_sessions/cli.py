@@ -32,7 +32,7 @@ from agent_sessions import (
 )
 from agent_sessions._output import _started
 from agent_sessions.config import PickerConfig, load_config
-from agent_sessions.crew import escalation, identity, mailbox, results, rooms
+from agent_sessions.crew import approvals, escalation, identity, mailbox, results, rooms
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 
 EXIT_ERROR = 1
@@ -1188,6 +1188,73 @@ app.add_typer(mcp_app, name="mcp")
 
 crew_app = typer.Typer(help="Inspect crew lineage.")
 app.add_typer(crew_app, name="crew")
+
+
+def _approval_owner(ctx: core.Context) -> None:
+    who = identity.caller(ctx)
+    if who.origin != "unknown" or who.uuid is not None:
+        msg = "owner approval requires a CLI outside a Claude session"
+        raise CcError(msg)
+
+
+@crew_app.command("_approval-hook", hidden=True)
+def crew_approval_hook() -> None:
+    """Handle a Claude PermissionRequest, leaving failures to the normal prompt."""
+    try:
+        decision = approvals.hook(core.Context.load(), json.load(sys.stdin))
+        if decision is not None:
+            typer.echo(
+                json.dumps(
+                    {
+                        "hookSpecificOutput": {
+                            "hookEventName": "PermissionRequest",
+                            "decision": decision,
+                        }
+                    }
+                )
+            )
+    except Exception:
+        return
+
+
+@crew_app.command("approvals")
+def crew_approvals_command(*, json_output: Annotated[bool, typer.Option("--json")] = False) -> None:
+    """List permission requests and their recent decisions."""
+    with _reporting():
+        ctx = core.Context.load()
+        _approval_owner(ctx)
+        items = approvals.list_requests(ctx, ctx.config.crew.approval_timeout_s)
+        if json_output:
+            typer.echo(json.dumps(items, indent=2))
+        else:
+            for item in items:
+                typer.echo(
+                    f"{str(item['id'])[:8]}  {item['status']}  {item['child']}  {item['tool_name']}"
+                )
+            if not items:
+                typer.echo("no approval requests")
+
+
+@crew_app.command("approve")
+def crew_approve_command(ref: str) -> None:
+    """Approve a permission request as the owner."""
+    with _reporting():
+        ctx = core.Context.load()
+        _approval_owner(ctx)
+        item = approvals.decide(ctx, ref, "approved", "owner", ctx.config.crew.approval_timeout_s)
+        typer.echo(f"approved {item['id']}")
+
+
+@crew_app.command("deny")
+def crew_deny_command(ref: str, *, reason: Annotated[str, typer.Option("--reason")] = "") -> None:
+    """Deny a permission request as the owner."""
+    with _reporting():
+        ctx = core.Context.load()
+        _approval_owner(ctx)
+        item = approvals.decide(
+            ctx, ref, "denied", "owner", ctx.config.crew.approval_timeout_s, reason
+        )
+        typer.echo(f"denied {item['id']}")
 
 
 @crew_app.command("pending")

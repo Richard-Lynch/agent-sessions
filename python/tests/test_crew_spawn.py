@@ -58,6 +58,47 @@ def test_owner_spawn_starts_and_records_brief(ctx, fake_claude, tmp_path: Path, 
     )
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_spawn_settings_layer(ctx, fake_claude, tmp_path, monkeypatch, enabled):
+    ctx = replace(
+        ctx, config=replace(ctx.config, crew=replace(ctx.config.crew, approval_hook=enabled))
+    )
+    arm(fake_claude)
+    user_settings = ctx.paths.home / ".claude" / "settings.json"
+    user_settings.parent.mkdir(parents=True, exist_ok=True)
+    original_settings = {"permissions": {"deny": ["Bash"]}, "env": {"EXAMPLE": "kept"}}
+    user_settings.write_text(json.dumps(original_settings))
+    monkeypatch.setattr(core, "mint_uuid", lambda: SID)
+    monkeypatch.setattr(core, "ensure_trusted", lambda *args, **kwargs: None)
+    original = core.new_session_held
+    monkeypatch.setattr(
+        core,
+        "new_session_held",
+        lambda ctx, req: original(
+            ctx, req, core.Pacing(rc_wait=0, find_wait=0.3, poll=0.01, sleep=lambda _: None)
+        ),
+    )
+    core.crew_spawn(
+        ctx,
+        identity.Caller(None, "cli", "env"),
+        core.CrewSpawnRequest("work", workspace="dir", directory=str(tmp_path)),
+    )
+    args = next(argv for argv in fake_claude.argvs() if argv[0] == "--bg")
+    path = ctx.paths.state_dir / "crew" / "settings" / f"{SID}.json"
+    assert path.exists() is enabled
+    assert ("--settings" in args) is enabled
+    if enabled:
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert args[args.index("--session-id") + 1] == SID
+        hook = json.loads(path.read_text())["hooks"]["PermissionRequest"][0]
+        merged = {**json.loads(user_settings.read_text()), **json.loads(path.read_text())}
+        assert merged["permissions"] == original_settings["permissions"]
+        assert merged["env"] == original_settings["env"]
+        assert merged["hooks"]["PermissionRequest"] == [hook]
+        assert hook["matcher"] == "*"
+        assert hook["hooks"][0]["timeout"] == 600
+
+
 def test_refusal_is_audited(ctx):
     with pytest.raises(CcError, match="requires"):
         core.crew_spawn(
