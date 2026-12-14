@@ -1104,8 +1104,8 @@ def test_crew_send_resume_rechecks_scope_under_the_lifecycle_lock(ctx, fake_clau
         sessions.update(ctx.paths, ids[2], lambda _: replace(record(), name="node2"))
     worker.join(10)
     assert not worker.is_alive()
-    assert waiting.is_set()
     assert resumed == []
+    assert waiting.is_set()
     assert results[0]["status"] == "pending"
     assert results[0]["detail"] == f"resume refused: {mailbox.RESUME_SCOPE}"
     mailbox.retry(ctx, time.time())  # the supervisor's retry is refused the same way
