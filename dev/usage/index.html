@@ -1122,7 +1122,10 @@ session takes a message straight away (it starts a turn), like any idle one.</p>
 it). <strong>BACKEND</strong> is where a live session runs (<code>bg</code> for Claude Code's background daemon, <code>ext</code> for
 one running outside cc), and where <code>resume</code> starts a stopped one cc manages (<code>bg</code>). <strong>WHERE</strong> is <code>background</code> for a background session, or where an interactive one runs, found
 by process ancestry: <code>VS Code (external)</code>, <code>iTerm (external)</code>, <code>tmux:&lt;server&gt; (legacy)</code> or
-<code>Unknown (external)</code>. <strong>ATTACHED</strong> says where each terminal attached to a background session
+<code>Unknown (external)</code>; <code>tmux</code> for a session on cc's agents tmux server. A session cc started on
+tmux is never external: its BACKEND is <code>tmux</code> from cc's record, and WHERE is <code>tmux</code> when its pane
+(found by claude's pid) is live, <code>tmux pane gone</code> when no pane of the agents server runs it, or
+<code>tmux (cannot tell)</code> when the server did not answer. <strong>ATTACHED</strong> says where each terminal attached to a background session
 (each <code>claude attach</code> client, by short id, full session uuid or name, including a claude run by
 node or bun) runs, placed the same way: <code>iterm</code>, <code>vscode</code>, <code>terminal</code>,
 <code>ghostty</code>, <code>wezterm</code>, <code>tmux:&lt;server&gt;</code>, or <code>?</code> when no rule places it, joined with <code>+</code> and each
