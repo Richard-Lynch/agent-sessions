@@ -3,6 +3,12 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.36.0 (2026-12-14)
+
+Crew approvals: Owners can answer child permission requests from the CLI. A parent can approve a direct child's request within its own permission ceiling, or deny it over MCP.
+
+**Crew access.** Sessions can request limited access to another team; the owner grants, denies, or revokes it from the CLI.
+
 ## 0.34.0 (2026-12-14)
 
 **Crew lineage.** Children keep their parent relationship when session discovery races with
