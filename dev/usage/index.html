@@ -1579,7 +1579,7 @@ The sender limit defaults to 30 messages per minute; set <code>[crew]</code> and
 and its descendants. Lineage also includes ancestors and siblings. An independent child is
 exempt from a future cascade stop. A caller is the session invoking MCP, identified from the
 Claude parent process or its environment; a client outside Claude is the owner.</p>
-<p><code>ccs crew spawn "TASK"</code> starts a detached worker; use <code>--workspace worktree</code> or <code>--workspace dir --dir PATH</code> to choose its workspace, and <code>--json</code> for structured output. MCP <code>crew_spawn</code> inherits the caller’s account and permission ceiling, and refuses when it cannot identify the calling session. Workers receive a saved brief and can report using <code>crew_send</code>.</p>
+<p><code>ccs crew spawn "TASK"</code> starts a detached worker; use <code>--workspace worktree</code> or <code>--workspace dir --dir PATH</code> to choose its workspace, and <code>--json</code> for structured output. MCP <code>crew_spawn</code> inherits the caller’s account and permission ceiling, and refuses when it cannot identify the calling session. Workers receive a saved brief and can report using <code>crew_send</code>. A child's lineage is retained across discovery, resume, rename and stop on both bg and tmux backends.</p>
 <p><code>ccs crew tree [SESSION]</code> shows teams; add <code>--json</code> for nested objects. The picker groups
 children under parents. <code>ccs list --json</code> and MCP <code>list_sessions</code> include <code>crew</code> on crew
 records only: parent UUID and name, depth, independence and child count. The parent name uses
@@ -1656,7 +1656,7 @@ copies of <code>session.*</code>.</p>
 </tr>
 <tr>
 <td><code>crew_spawn</code></td>
-<td>Start a detached worker with a brief and lineage.</td>
+<td>Start a detached worker on bg with a brief and durable lineage; lineage is retained if later resumed on tmux.</td>
 <td>Parent account, permission ceiling and crew limits apply.</td>
 </tr>
 <tr>
