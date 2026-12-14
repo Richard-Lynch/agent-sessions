@@ -201,10 +201,11 @@ def test_mcp_lifecycle_tools(ctx, monkeypatch):
     monkeypatch.setattr(core, "resolve_session", lambda *args: target)
     monkeypatch.setattr(core, "keepalive_entry", lambda *args: None)
 
-    def stop(ctx, ref, *, result):
-        result.stopped.append(ref)
+    def stop(ctx, ref, *, force, pacing, outcome):
+        assert outcome.by == "parent"
+        outcome.stopped.append(ref)
 
-    monkeypatch.setattr(core, "stop_session", stop)
+    monkeypatch.setattr(core, "_stop_session_locked", stop)
     assert mcp_server.crew_stop("child")["stopped"] == ["child"]
 
 
@@ -507,3 +508,104 @@ def test_failed_resume_and_detach_are_audited(ctx, monkeypatch):
     ]
     assert [event["kind"] for event in events] == ["resume", "detach"]
     assert all(event["reason"] and event["by"] == "caller" for event in events)
+
+
+def _lineage(ctx, monkeypatch, parents):
+    for uuid, parent in parents.items():
+        crew = sessions.Crew(parent, "session", 1, False, "now", "task")
+        sessions.update(ctx.paths, uuid, lambda _, c=crew: sessions.Record("bg", "/", "n", crew=c))
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(core.Context, "read", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        core,
+        "resolve_resumable",
+        lambda ref, reg: Session("background", ref, ref, ref, "/", 1, None, None, None),
+    )
+
+
+@pytest.mark.parametrize("tool", ["crew_stop", "crew_resume"])
+def test_crew_target_is_checked_under_the_lock_that_acts(ctx, monkeypatch, tool):
+    """#99: the target leaves the caller's lineage while the tool waits for the lock: refused."""
+    _lineage(ctx, monkeypatch, {"root": None, "child": "root"})
+    monkeypatch.setattr(identity, "caller", lambda: identity.Caller("root", "session", "env"))
+    live = Session("background", "child", "child", "child", "/", 1, None, None, None)
+    monkeypatch.setattr(core, "read_sessions", lambda *args, **kwargs: [live])
+    monkeypatch.setattr(core, "resolve_session", lambda *args: live)
+    monkeypatch.setattr(core, "keepalive_entry", lambda *args: None)
+    acted = []
+    monkeypatch.setattr(core, "_stop_one", lambda ctx, s, **kwargs: acted.append(s.session_id))
+    monkeypatch.setattr(core, "resume_session", lambda ctx, ref, **kwargs: acted.append(ref))
+    monkeypatch.setattr(mcp_server, "_started", lambda ctx, result: {})
+    original = keepalive.crew_lifecycle_lock
+    waiting = threading.Event()
+
+    def contended(paths, **kwargs):
+        waiting.set()
+        return original(paths, **kwargs)
+
+    monkeypatch.setattr(keepalive, "crew_lifecycle_lock", contended)
+    errors: list[ToolError] = []
+
+    def run():
+        try:
+            getattr(mcp_server, tool)("child")
+        except ToolError as error:
+            errors.append(error)
+
+    worker = threading.Thread(target=run)
+    with original(ctx.paths):
+        worker.start()
+        assert waiting.wait(5)
+        moved = sessions.Crew(None, "session", 1, False, "now", "task")
+        sessions.update(ctx.paths, "child", lambda _: sessions.Record("bg", "/", "n", crew=moved))
+    worker.join(5)
+    assert not worker.is_alive()
+    assert acted == []
+    assert len(errors) == 1
+    assert "descendant" in str(errors[0])
+
+
+@pytest.mark.parametrize("who", [None, identity.Caller(None, "unknown", "env")])
+@pytest.mark.parametrize(
+    ("tool", "kind"),
+    [("crew_stop", "stop-failed"), ("crew_resume", "resume"), ("crew_detach", "detach")],
+)
+def test_mutating_crew_tools_refuse_an_unidentified_caller(ctx, monkeypatch, who, tool, kind):
+    _lineage(ctx, monkeypatch, {"root": None, "child": "root"})
+    monkeypatch.setattr(identity, "caller", lambda: who)
+    with pytest.raises(ToolError, match="cannot identify the calling session; refusing"):
+        getattr(mcp_server, tool)("child")
+    event = json.loads((ctx.paths.state_dir / "crew/events.jsonl").read_text())
+    assert event["kind"] == kind
+    assert event["by"] == "unknown"
+    crew = sessions.read(ctx.paths)["child"].crew
+    assert crew is not None
+    assert not crew.independent
+
+
+@pytest.mark.parametrize(
+    "who", [identity.Caller(None, "unknown", "env"), identity.Caller(None, "session", "env")]
+)
+def test_crew_send_refuses_an_unidentified_caller(ctx, monkeypatch, who):
+    _lineage(ctx, monkeypatch, {"root": None, "child": "root"})
+    monkeypatch.setattr(identity, "caller", lambda ctx=None: who)
+    with pytest.raises(ToolError, match="cannot identify the calling session; refusing"):
+        mcp_server.crew_send("child", "hello")
+    event = json.loads((ctx.paths.state_dir / "crew/events.jsonl").read_text())
+    assert event["record_kind"] == "failure"
+    assert event["from"] == "unknown"
+    assert "cannot identify" in event["detail"]
+
+
+def test_crew_target_refuses_an_unidentified_non_cli_caller(ctx, monkeypatch):
+    _lineage(ctx, monkeypatch, {"root": None, "child": "root"})
+    assert core.crew_target(ctx, identity.Caller(None, "cli", "env"), "child") == "child"
+    with pytest.raises(CcError, match="cannot identify the calling session"):
+        core.crew_target(ctx, identity.Caller(None, "unknown", "env"), "child")
+
+
+def test_caller_label_never_calls_an_mcp_caller_cli():
+    assert core.caller_label(identity.Caller("abc", "session", "env")) == "abc"
+    assert core.caller_label(identity.Caller(None, "cli", "env")) == "cli"
+    assert core.caller_label(identity.Caller(None, "unknown", "env")) == "unknown"
+    assert core.caller_label(None) == "unknown"

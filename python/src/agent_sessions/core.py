@@ -1075,14 +1075,51 @@ def crew_target(ctx: Context, caller: Caller, ref: str) -> str:
     if not record or not sessions.managed(records, uuid, target.account, home):
         msg = "session is not unambiguously managed; choose a managed session"
         raise CcError(msg)
-    if caller.uuid and uuid not in lineage.descendants_of(records, caller.uuid):
+    if caller.uuid is None and caller.origin == "cli":
+        return uuid  # the owner at a terminal: the only caller without a lineage
+    if caller.uuid is None:
+        raise CcError(UNIDENTIFIED_CALLER)
+    if uuid not in lineage.descendants_of(records, caller.uuid):
         msg = "session is not your descendant; choose your own descendant"
         raise CcError(msg)
     return uuid
 
 
+UNIDENTIFIED_CALLER = "cannot identify the calling session; refusing"
+
+
+def caller_label(caller: Caller | None) -> str:
+    """Who to record as acting: the session's uuid; "cli" only for the CLI's owner caller."""
+    if caller is None:
+        return "unknown"
+    if caller.uuid:
+        return caller.uuid
+    return "cli" if caller.origin == "cli" else "unknown"
+
+
+def crew_stop(ctx: Context, caller: Caller, ref: str) -> StopResult:
+    """Stop a crew descendant, authorizing it under the same lifecycle lock as the stop (#99)."""
+    outcome = StopResult(by=caller_label(caller))
+    with contextlib.ExitStack() as stack:
+        with audit_lifecycle_failure(ctx, "stop-failed", ref, outcome.by):
+            stack.enter_context(keepalive.crew_lifecycle_lock(ctx.paths))
+            uuid = crew_target(ctx, caller, ref)
+        _stop_session_locked(ctx, uuid, force=False, pacing=None, outcome=outcome)
+    return outcome
+
+
+def crew_resume(ctx: Context, caller: Caller, ref: str) -> NewResult:
+    """Resume a crew descendant, authorizing it under the same lifecycle lock as the resume."""
+    by = caller_label(caller)
+    with contextlib.ExitStack() as stack:
+        with audit_lifecycle_failure(ctx, "resume", ref, by):
+            stack.enter_context(keepalive.crew_lifecycle_lock(ctx.paths))
+            uuid = crew_target(ctx, caller, ref)
+        return resume_session(ctx, uuid, detach=True, audit_by=by)
+
+
 def crew_detach(ctx: Context, caller: Caller, ref: str) -> str:
-    by = caller.uuid or "cli"
+    by = caller_label(caller)
     uuid = ref
     try:
         with keepalive.crew_lifecycle_lock(ctx.paths):

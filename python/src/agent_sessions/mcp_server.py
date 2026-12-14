@@ -200,7 +200,7 @@ def resume_session(
             detach=True,
             trust=trust,
             account=account,
-            audit_by=caller.uuid if caller and caller.uuid else "cli",
+            audit_by=core.caller_label(caller),
         ),
     )
 
@@ -214,8 +214,7 @@ def stop_session(session: str) -> dict[str, object]:
     not start itself: those are someone's terminal.
     """
     ctx = core.Context.load()
-    caller = _crew_caller()
-    by = caller.uuid or "cli"
+    by = core.caller_label(_crew_caller())
     with core.audit_lifecycle_failure(ctx, "stop-failed", session, by):
         target = core.resolve_session(ctx, session, core.read_sessions(ctx, include_all=False))
         entry = core.keepalive_entry(ctx, target)
@@ -266,19 +265,26 @@ def _crew_caller() -> identity.Caller:
     return caller
 
 
+def _acting_crew_caller(ctx: core.Context, kind: str, ref: str) -> identity.Caller:
+    """The session behind a mutating crew tool; an unidentified MCP caller is refused (#99).
+
+    Only the CLI command acts as the owner, so an MCP caller with no session never does.
+    """
+    caller = _caller.get()
+    if caller is None or caller.uuid is None or caller.origin != "session":
+        core.lifecycle_event(
+            ctx, kind, ref, core.caller_label(caller), ref, core.UNIDENTIFIED_CALLER
+        )
+        raise CcError(core.UNIDENTIFIED_CALLER)
+    return caller
+
+
 @server.tool
 @_guarded
 def crew_stop(session: str) -> dict[str, object]:
     """Stop a descendant and its attached descendants."""
     ctx = core.Context.load()
-    caller = _crew_caller()
-    try:
-        uuid = core.crew_target(ctx, caller, session)
-    except CcError as error:
-        core.lifecycle_event(ctx, "stop-failed", session, caller.uuid or "cli", session, str(error))
-        raise
-    result = core.StopResult(by=caller.uuid or "cli")
-    core.stop_session(ctx, uuid, result=result)
+    result = core.crew_stop(ctx, _acting_crew_caller(ctx, "stop-failed", session), session)
     return {
         "stopped": result.stopped,
         "skipped_independent": result.skipped_independent,
@@ -292,21 +298,16 @@ def crew_stop(session: str) -> dict[str, object]:
 def crew_resume(session: str) -> dict[str, object]:
     """Resume one managed descendant."""
     ctx = core.Context.load()
-    caller = _crew_caller()
-    try:
-        uuid = core.crew_target(ctx, caller, session)
-    except CcError as error:
-        core.lifecycle_event(ctx, "resume", session, caller.uuid or "cli", session, str(error))
-        raise
-    result = core.resume_session(ctx, uuid, detach=True, audit_by=caller.uuid or "cli")
-    return _started(ctx, result)
+    caller = _acting_crew_caller(ctx, "resume", session)
+    return _started(ctx, core.crew_resume(ctx, caller, session))
 
 
 @server.tool
 @_guarded
 def crew_detach(session: str) -> dict[str, object]:
     """Detach a descendant from its parent's stop cascade."""
-    uuid = core.crew_detach(core.Context.load(), _crew_caller(), session)
+    ctx = core.Context.load()
+    uuid = core.crew_detach(ctx, _acting_crew_caller(ctx, "detach", session), session)
     return {"session": uuid, "independent": True}
 
 
@@ -532,7 +533,16 @@ def crew_send(
 ) -> dict[str, object]:
     """Store a crew message and attempt delivery through the send gate."""
     ctx = core.Context.load()
-    return mailbox.send(ctx, lambda: identity.caller(ctx), to, text, on_stopped, reply_to)
+    return mailbox.send(
+        ctx, lambda: _identified(identity.caller(ctx)), to, text, on_stopped, reply_to
+    )
+
+
+def _identified(who: identity.Caller) -> identity.Caller:
+    """Refuse a crew_send caller with no session: only the CLI sends as the owner (#99)."""
+    if who.uuid is None or who.origin != "session":
+        raise CcError(core.UNIDENTIFIED_CALLER)
+    return who
 
 
 def _inbox_alias(fn: Callable[..., dict[str, object]]) -> Callable[..., dict[str, object]]:

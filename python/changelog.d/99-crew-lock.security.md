@@ -1,0 +1,1 @@
+The MCP crew_stop and crew_resume tools check that the target is in the caller's crew under the same lock that stops or resumes it, so the crew cannot change between the check and the action; crew_stop, crew_resume, crew_detach and crew_send refuse a caller whose session cannot be identified, and an MCP caller is never recorded as "cli" in the audit.
