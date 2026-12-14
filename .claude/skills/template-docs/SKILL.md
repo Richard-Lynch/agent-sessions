@@ -16,7 +16,9 @@ top-level directory and a `MODULE.md` in every module, each with frontmatter che
 schema. Navigate by REPO.md, then PURPOSE.md, then MODULE.md.
 
 1. Edit the frontmatter by hand (never `depends_on`: `make deps-sync` writes it).
-2. `make docs-index`: rewrites REPO.md's index from every PURPOSE.md and MODULE.md.
+2. `make docs-index`: rewrites REPO.md's index from every PURPOSE.md and MODULE.md, and its
+   required-checks table (`<!-- dk:checks -->`) from `.github/rulesets/`, adding the table when
+   REPO.md has none. Run it after a ruleset changes (a template update, a stack added or removed).
 3. `make lint`: its docs check names any file that breaks its schema, with the field.
 
 A new top-level directory needs its own `PURPOSE.md` (name, purpose, owner, committed, contents)

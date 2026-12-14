@@ -1,4 +1,8 @@
-# managed by template-core: weekly check that this repo is not behind the template (AU5)
+# managed by template-core: weekly checks that this repo has not drifted. `template`: it is not
+# behind the template (AU5, `make drift`). `rulesets`: GitHub's rulesets match .github/rulesets/
+# (enforcement, conditions and rules; bypass actors are admin-only) and every required check reported
+# on main's newest commit (a job renamed without its ruleset). Read-only: it reports drift, and
+# `make repo-apply` on the host fixes it.
 name: drift
 on:
   schedule:
@@ -8,7 +12,25 @@ permissions:
   contents: read
 jobs:
   template:
-    uses: Richard-Lynch/workflows-python/.github/workflows/drift.yml@v3.2.1
+    uses: Richard-Lynch/workflows-python/.github/workflows/drift.yml@v4.0.0
     permissions:
       contents: read
       packages: read
+
+  rulesets:
+    # The pinned dk, run as the host runs it (`tools/dev.py dk`: uvx at the dev image's pin).
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: read # the check runs on main's newest commit (--contexts)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - run: python3 tools/dev.py dk repo check --rulesets-only --contexts
+        env:
+          GH_TOKEN: ${{ github.token }}
