@@ -7,6 +7,12 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.35.3] - 2026-12-14
+
+### Security
+
+- crew_send with on_stopped=resume re-checks that the caller may resume the target under the crew lifecycle lock, in the same hold as the resume launch, so a session that left the caller's crew is not woken; the supervisor's retry of such a message is checked the same way (#134)
+
 ## [0.35.2] - 2026-12-14
 
 ### Changed

@@ -1,1 +1,0 @@
-crew_send with on_stopped=resume re-checks that the caller may resume the target under the crew lifecycle lock, in the same hold as the resume launch, so a session that left the caller's crew is not woken; the supervisor's retry of such a message is checked the same way
