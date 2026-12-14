@@ -1,5 +1,6 @@
 """Crew cascade order, independence, failures and audit."""
 
+import fcntl
 import json
 import threading
 from pathlib import Path
@@ -186,14 +187,15 @@ def test_mcp_lifecycle_tools(ctx, monkeypatch):
     monkeypatch.setattr(core, "crew_target", lambda ctx, who, ref: ref)
     calls = []
 
-    def resume(*args, **kwargs):
-        calls.append(kwargs)
-        return object()
+    def start(ctx, ref, options):
+        calls.append((ref, options.detach))
+        return "started"
 
-    monkeypatch.setattr(core, "resume_session", resume)
+    monkeypatch.setattr(core, "_resume_start", start)
+    monkeypatch.setattr(core, "_resume_finish", lambda ctx, started, pacing, by: calls.append(by))
     monkeypatch.setattr(mcp_server, "_started", lambda ctx, result: {"outcome": "resumed"})
     assert mcp_server.crew_resume("child") == {"outcome": "resumed"}
-    assert calls == [{"detach": True, "audit_by": "parent"}]
+    assert calls == [("child", True), "parent"]
     monkeypatch.setattr(core, "crew_detach", lambda ctx, who, ref: ref)
     assert mcp_server.crew_detach("child") == {"session": "child", "independent": True}
     target = Session("background", "child", "child", "child", "/", 1, None, None, None)
@@ -523,6 +525,37 @@ def _lineage(ctx, monkeypatch, parents):
     )
 
 
+def test_crew_resume_releases_the_crew_lock_before_the_slow_finish(ctx, monkeypatch):
+    """#99: the finish step (`_wait_for_rc`, up to ~35 s) runs after the crew lock is released."""
+    _lineage(ctx, monkeypatch, {"root": None, "child": "root"})
+    monkeypatch.setattr(identity, "caller", lambda: identity.Caller("root", "session", "env"))
+    monkeypatch.setattr(core, "_resume_held", lambda *args, **kwargs: SimpleNamespace())
+    monkeypatch.setattr(core, "session_account", lambda *args, **kwargs: None)
+    monkeypatch.setattr(core.events, "validate", lambda paths: None)
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_finish(*args, **kwargs):  # stands in for `_finish`, which waits in `_wait_for_rc`
+        entered.set()
+        assert release.wait(10)
+        return SimpleNamespace(outcome="already running")
+
+    monkeypatch.setattr(core, "_finish", slow_finish)
+    worker = threading.Thread(
+        target=lambda: core.crew_resume(
+            core.Context.load(), identity.Caller("root", "session", "env"), "child"
+        )
+    )
+    worker.start()
+    try:
+        assert entered.wait(5)
+        with keepalive.crew_lifecycle_lock(ctx.paths, wait=0.5):
+            pass
+    finally:
+        release.set()
+        worker.join(10)
+    assert not worker.is_alive()
+
+
 @pytest.mark.parametrize("tool", ["crew_stop", "crew_resume"])
 def test_crew_target_is_checked_under_the_lock_that_acts(ctx, monkeypatch, tool):
     """#99: the target leaves the caller's lineage while the tool waits for the lock: refused."""
@@ -534,16 +567,20 @@ def test_crew_target_is_checked_under_the_lock_that_acts(ctx, monkeypatch, tool)
     monkeypatch.setattr(core, "keepalive_entry", lambda *args: None)
     acted = []
     monkeypatch.setattr(core, "_stop_one", lambda ctx, s, **kwargs: acted.append(s.session_id))
-    monkeypatch.setattr(core, "resume_session", lambda ctx, ref, **kwargs: acted.append(ref))
+    monkeypatch.setattr(core, "_resume_start", lambda ctx, ref, options: acted.append(ref))
     monkeypatch.setattr(mcp_server, "_started", lambda ctx, result: {})
     original = keepalive.crew_lifecycle_lock
     waiting = threading.Event()
+    real_flock = fcntl.flock
 
-    def contended(paths, **kwargs):
-        waiting.set()
-        return original(paths, **kwargs)
+    def contended(fd, operation):
+        try:
+            real_flock(fd, operation)
+        except BlockingIOError:
+            waiting.set()  # the worker tried the lock and found it held
+            raise
 
-    monkeypatch.setattr(keepalive, "crew_lifecycle_lock", contended)
+    monkeypatch.setattr(keepalive.fcntl, "flock", contended)
     errors: list[ToolError] = []
 
     def run():

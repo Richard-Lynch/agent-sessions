@@ -1111,11 +1111,13 @@ def crew_stop(ctx: Context, caller: Caller, ref: str) -> StopResult:
 def crew_resume(ctx: Context, caller: Caller, ref: str) -> NewResult:
     """Resume a crew descendant, authorizing it under the same lifecycle lock as the resume."""
     by = caller_label(caller)
-    with contextlib.ExitStack() as stack:
-        with audit_lifecycle_failure(ctx, "resume", ref, by):
-            stack.enter_context(keepalive.crew_lifecycle_lock(ctx.paths))
-            uuid = crew_target(ctx, caller, ref)
-        return resume_session(ctx, uuid, detach=True, audit_by=by)
+    with contextlib.ExitStack() as stack, audit_lifecycle_failure(ctx, "resume", ref, by):
+        stack.enter_context(keepalive.crew_lifecycle_lock(ctx.paths))
+        uuid = crew_target(ctx, caller, ref)
+        started = _resume_start(ctx, uuid, _ResumeOptions(detach=True))
+    # The crew lock is released: the finish step waits up to rc_wait + FIND_WAIT (#99 review).
+    with audit_lifecycle_failure(ctx, "resume", uuid, by):
+        return _resume_finish(ctx, started, Pacing(), by)
 
 
 def crew_detach(ctx: Context, caller: Caller, ref: str) -> str:
@@ -2756,31 +2758,63 @@ def resume_session(  # ruff: ignore[too-many-arguments] one keyword per CLI/MCP 
     running one).
     """
     with audit_lifecycle_failure(ctx, "resume", ref, audit_by):
-        reg = ctx.read(include_all=True, with_transcripts=True, with_subagents=False)
-        target = resolve_resumable(ref, reg)
-        owner = session_account(ctx, target, account)
-        if fork is not None:
-            if backend == sessions.TMUX:
-                msg = (
-                    "a fork starts in the background (bg); `--fork` and `--tmux` cannot be combined"
-                )
-                raise CcError(msg)
-            with keepalive.creation_lock(ctx.paths):
-                request = replace(fork, detach=detach, trust=trust)
-                started = _fork(ctx, target, owner, request, pacing)
-            return _finish(ctx, started, pacing)
-        events.validate(ctx.paths)
-        with contextlib.ExitStack() as held:
-            if not target.background:  # a transcript: cc picks its name
-                held.enter_context(keepalive.creation_lock(ctx.paths))
-            held.enter_context(keepalive.session_lock(ctx.paths, target.session_id))
-            if backend is not None:
-                _repoint(ctx, target, backend)
-            done = _resume_held(ctx, target, owner, detach=detach, trust=trust, pacing=pacing)
-        result = done if isinstance(done, NewResult) else _finish(ctx, done, pacing)
-        if result.outcome != "already running":
-            lifecycle_event(ctx, "resume", target.session_id, audit_by, target.session_id)
-        return result
+        options = _ResumeOptions(detach, fork, trust, pacing, account, backend)
+        started = _resume_start(ctx, ref, options)
+        return _resume_finish(ctx, started, pacing, audit_by)
+
+
+@dataclass(frozen=True)
+class _ResumeOptions:
+    detach: bool
+    fork: NewRequest | None = None
+    trust: bool = False
+    pacing: Pacing = field(default_factory=Pacing)
+    account: str | None = None
+    backend: str | None = None
+
+
+@dataclass(frozen=True)
+class _ResumeStarted:
+    """A resume launched under its locks, waiting for `_resume_finish` to settle it."""
+
+    done: NewResult | Started
+    audit_id: str | None  # the session to record a `resume` event for; None for a fork
+
+
+def _resume_start(ctx: Context, ref: str, options: _ResumeOptions) -> _ResumeStarted:
+    """Resolve and launch under the creation/session locks, released before the finish step."""
+    detach, fork, trust = options.detach, options.fork, options.trust
+    pacing, backend = options.pacing, options.backend
+    reg = ctx.read(include_all=True, with_transcripts=True, with_subagents=False)
+    target = resolve_resumable(ref, reg)
+    owner = session_account(ctx, target, options.account)
+    if fork is not None:
+        if backend == sessions.TMUX:
+            msg = "a fork starts in the background (bg); `--fork` and `--tmux` cannot be combined"
+            raise CcError(msg)
+        with keepalive.creation_lock(ctx.paths):
+            request = replace(fork, detach=detach, trust=trust)
+            return _ResumeStarted(_fork(ctx, target, owner, request, pacing), None)
+    events.validate(ctx.paths)
+    with contextlib.ExitStack() as held:
+        if not target.background:  # a transcript: cc picks its name
+            held.enter_context(keepalive.creation_lock(ctx.paths))
+        held.enter_context(keepalive.session_lock(ctx.paths, target.session_id))
+        if backend is not None:
+            _repoint(ctx, target, backend)
+        done = _resume_held(ctx, target, owner, detach=detach, trust=trust, pacing=pacing)
+    return _ResumeStarted(done, target.session_id)
+
+
+def _resume_finish(
+    ctx: Context, started: _ResumeStarted, pacing: Pacing, audit_by: str
+) -> NewResult:
+    """Wait for the launch to settle (no lock held) and record the resume."""
+    done = started.done
+    result = done if isinstance(done, NewResult) else _finish(ctx, done, pacing)
+    if started.audit_id is not None and result.outcome != "already running":
+        lifecycle_event(ctx, "resume", started.audit_id, audit_by, started.audit_id)
+    return result
 
 
 def _repoint(ctx: Context, target: Session, backend: str) -> None:
