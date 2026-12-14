@@ -547,6 +547,13 @@ keepalive session whose MCP server you want on the new version (`ccs restart SES
 
 ## Crew
 
+Use `crew_request_access(team, scopes, reason, ttl_minutes=240)` to request access to a
+team outside your lineage. Scopes are `send`, `wait`, `replies`, and `events`; the TTL is
+1–1440 minutes. The team root receives an informational message. `crew_access()` shows your
+requests. The owner reviews them with `ccs crew access --json`, grants with `ccs crew access
+grant ID [--ttl MINUTES]`, and can `deny ID` or `revoke ID`. Access expires automatically;
+it never grants lifecycle operations.
+
 The supervisor detects waiting crew sessions and sends approval requests to their parent. Use `ccs crew pending` (or `--json`) or MCP `crew_pending` to see open requests and attach to answer them. Requests resolve when the session leaves waiting and expire after 24 hours.
 
 Crew children also use a permission hook by default. The owner can list requests with
@@ -624,12 +631,13 @@ copies of `session.*`.
 | Tool                     | Does                                                                                                                 | Guard                                                                                                                        |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `crew_pending` | List open approval requests. | Lineage scoped. |
+| `crew_request_access`, `crew_access` | Request cross-team access and inspect your requests. | Managed session callers; only the owner grants via CLI. |
 | `crew_approvals`, `crew_approve`, `crew_deny` | List and decide child permission requests. | Direct children; approvals respect the parent's ceiling. |
-| `crew_replies` | Read recent assistant replies. | Lineage scoped. |
-| `crew_wait` | Wait for session, team or room activity; optional `since` is an ISO time or event cursor. | Lineage scoped; timeout is reported. |
-| `crew_events` | Read crew events with a cursor. | Lineage scoped. |
+| `crew_replies` | Read recent assistant replies. | Lineage or `replies` grant. |
+| `crew_wait` | Wait for session, team or room activity; optional `since` is an ISO time or event cursor. | Lineage or `wait` grant; timeout is reported. |
+| `crew_events` | Read crew events with a cursor. | Lineage or `events` grant. |
 | `crew_stop`, `crew_resume`, `crew_detach` | Stop, resume, or detach a descendant from its parent. | Scoped to descendants; the owner can act on managed sessions. |
-| `crew_send` | Store and deliver crew mail to a session, parent, or team. | Lineage scoped; unconfirmed notices remain in the inbox without another paste. |
+| `crew_send` | Store and deliver crew mail to a session, parent, or team. | Lineage or `send` grant; unconfirmed notices remain in the inbox without another paste. |
 | `crew_room_join`, `crew_room_leave` | Join or leave an open room. | Session caller only. |
 | `crew_rooms`, `crew_room_members` | List rooms or live members with their states; stopped or gone members remain recorded. | Rooms are open. |
 | `crew_inbox` | Read and mark the caller’s mail read. | Session caller only; messages are untrusted. |

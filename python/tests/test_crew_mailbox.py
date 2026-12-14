@@ -439,11 +439,12 @@ def test_broadcast_continues_after_failure(
         records: dict[str, sessions.Record],
         uuid: str,
         message: dict[str, object],
-    ) -> None:
+        who: identity.Caller | None = None,
+    ) -> str:
         if uuid == ids[1]:
             msg = "storage failed"
             raise CcError(msg)
-        original(ctx, records, uuid, message)
+        return original(ctx, records, uuid, message, who)
 
     monkeypatch.setattr(mailbox, "_store", store)
     result = mailbox.send(ctx, identity.Caller(ids[0], "session", "env"), "team", "broadcast")

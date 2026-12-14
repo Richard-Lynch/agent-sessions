@@ -9,10 +9,10 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import BinaryIO, TypedDict
+from typing import BinaryIO, Literal, TypedDict
 
 from agent_sessions import core, keepalive, registry, sessions
-from agent_sessions.crew import identity, lineage, mailbox, rooms
+from agent_sessions.crew import access, identity, lineage, mailbox, rooms
 from agent_sessions.errors import CcError
 
 CHUNK = 64 * 1024
@@ -33,11 +33,19 @@ class EventPage(TypedDict):
 
 
 def _scope(
-    ctx: core.Context, records: dict[str, sessions.Record], who: identity.Caller, ref: str
+    ctx: core.Context,
+    records: dict[str, sessions.Record],
+    who: identity.Caller,
+    ref: str,
+    scope: Literal["wait", "replies"] = "replies",
 ) -> str:
     mailbox.validate_caller(ctx, records, who)
     target = mailbox.resolve(ctx, records, ref)
-    if who.uuid and not lineage.in_lineage(records, who.uuid, target):
+    if (
+        who.uuid
+        and not lineage.in_lineage(records, who.uuid, target)
+        and not access.allowed(ctx, records, who, target, scope)
+    ):
         msg = "outside your lineage; request access to the session"
         raise CcError(msg)
     return target
@@ -170,6 +178,14 @@ def events(
     kinds: list[str] | None = None,
     limit: int = 100,
 ) -> EventPage:
+    path = ctx.paths.state_dir / "crew" / "events.jsonl"
+    try:
+        end = path.stat().st_size
+    except FileNotFoundError:
+        end = 0
+    except OSError as error:
+        msg = f"cannot read crew event log: {error}; repair permissions"
+        raise CcError(msg) from error
     records = sessions.read(ctx.paths)
     mailbox.validate_caller(ctx, records, who)
     if since and (not since.isascii() or not since.isdecimal()):
@@ -188,10 +204,9 @@ def events(
         if who.uuid
         else set()
     )
-    path = ctx.paths.state_dir / "crew" / "events.jsonl"
     try:
         with path.open("rb") as stream:
-            return _event_page(stream, offset, records, who, (kinds, limit), joined)
+            return _event_page(ctx, stream, (offset, end), records, who, (kinds, limit, joined))
     except FileNotFoundError:
         if offset:
             msg = "event log is missing; restart from an empty cursor"
@@ -203,16 +218,16 @@ def events(
 
 
 def _event_page(
+    ctx: core.Context,
     stream: BinaryIO,
-    offset: int,
+    bounds: tuple[int, int],
     records: dict[str, sessions.Record],
     who: identity.Caller,
-    selection: tuple[list[str] | None, int],
-    joined: set[str],
+    selection: tuple[list[str] | None, int, set[str]],
 ) -> EventPage:
-    kinds, limit = selection
-    stream.seek(0, 2)
-    if offset > stream.tell():
+    offset, end = bounds
+    kinds, limit, joined = selection
+    if offset > end:
         msg = "cursor is beyond the event log; restart from an empty cursor"
         raise CcError(msg)
     if offset:
@@ -222,8 +237,9 @@ def _event_page(
             raise CcError(msg)
     stream.seek(offset)
     selected: list[dict[str, object]] = []
-    while len(selected) < limit:
-        line = stream.readline()
+    permitted = access.event_checker(ctx, records, who)
+    while len(selected) < limit and stream.tell() < end:
+        line = stream.readline(end - stream.tell())
         if not line or not line.endswith(b"\n"):
             break
         try:
@@ -243,7 +259,10 @@ def _event_page(
             )
             or any(
                 isinstance(event.get(key), str)
-                and lineage.in_lineage(records, who.uuid, str(event[key]))
+                and (
+                    lineage.in_lineage(records, who.uuid, str(event[key]))
+                    or permitted(str(event[key]))
+                )
                 for key in ("session", "session_id", "from", "to", "parent", "child")
             )
         )
@@ -359,8 +378,10 @@ def _wait_targets(
             msg = "room member is not managed; repair membership"
             raise CcError(msg)
         return targets
-    root = _scope(ctx, records, who, request.ref or (who.uuid or ""))
-    return [root] if request.kind == "session" else lineage.descendants_of(records, root)
+    root = _scope(ctx, records, who, request.ref or (who.uuid or ""), "wait")
+    targets = [root] if request.kind == "session" else lineage.descendants_of(records, root)
+    _recheck_wait_scope(ctx, records, who, targets)
+    return targets
 
 
 def _refresh_baseline(
@@ -377,6 +398,13 @@ def _refresh_baseline(
             added.append(target)
     satisfied.intersection_update(targets)
     return added
+
+
+def _recheck_wait_scope(
+    ctx: core.Context, records: dict[str, sessions.Record], who: identity.Caller, targets: list[str]
+) -> None:
+    for target in targets:
+        _scope(ctx, records, who, target, "wait")
 
 
 async def wait(
@@ -416,6 +444,7 @@ async def wait(
     satisfied: set[str] = set()
     while True:
         records = sessions.read(ctx.paths)
+        _recheck_wait_scope(ctx, records, who, targets if kind != "room" else [])
         if kind == "room":
             targets = _wait_targets(ctx, who, request, records)
             added = _refresh_baseline(ctx, records, targets, baseline, satisfied)
@@ -491,7 +520,9 @@ async def wait(
                     "name": records[target].name,
                     "state": state,
                     "last_reply": None
-                    if who.uuid and not lineage.in_lineage(records, who.uuid, target)
+                    if kind == "room"
+                    and who.uuid
+                    and not lineage.in_lineage(records, who.uuid, target)
                     else (
                         last[-1]
                         if last and complete and state in ("idle", "stopped", "dead")
