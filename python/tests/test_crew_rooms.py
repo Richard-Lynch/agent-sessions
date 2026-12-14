@@ -633,7 +633,7 @@ def test_unknown_caller_cannot_send(ctx, fake_claude, monkeypatch):
     monkeypatch.setattr(core.Context, "load", lambda: ctx)
     monkeypatch.setattr(identity.os, "getppid", lambda: -1)
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
-    assert "caller identity" in refused("crew_send", to=ids[0], text="hello")
+    assert refused("crew_send", to=ids[0], text="hello") == core.UNIDENTIFIED_CALLER
     with pytest.raises(CcError, match="caller identity"):
         mailbox.send(ctx, identity.Caller(None, "unknown", "env"), ids[0], "hello")
     assert (

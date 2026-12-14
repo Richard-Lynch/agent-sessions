@@ -1,5 +1,6 @@
 """Crew cascade order, independence, failures and audit."""
 
+import fcntl
 import json
 import threading
 from pathlib import Path
@@ -186,14 +187,15 @@ def test_mcp_lifecycle_tools(ctx, monkeypatch):
     monkeypatch.setattr(core, "crew_target", lambda ctx, who, ref: ref)
     calls = []
 
-    def resume(*args, **kwargs):
-        calls.append(kwargs)
-        return object()
+    def start(ctx, ref, options):
+        calls.append((ref, options.detach))
+        return "started"
 
-    monkeypatch.setattr(core, "resume_session", resume)
+    monkeypatch.setattr(core, "_resume_start", start)
+    monkeypatch.setattr(core, "_resume_finish", lambda ctx, started, pacing, by: calls.append(by))
     monkeypatch.setattr(mcp_server, "_started", lambda ctx, result: {"outcome": "resumed"})
     assert mcp_server.crew_resume("child") == {"outcome": "resumed"}
-    assert calls == [{"detach": True, "audit_by": "parent"}]
+    assert calls == [("child", True), "parent"]
     monkeypatch.setattr(core, "crew_detach", lambda ctx, who, ref: ref)
     assert mcp_server.crew_detach("child") == {"session": "child", "independent": True}
     target = Session("background", "child", "child", "child", "/", 1, None, None, None)
@@ -201,10 +203,11 @@ def test_mcp_lifecycle_tools(ctx, monkeypatch):
     monkeypatch.setattr(core, "resolve_session", lambda *args: target)
     monkeypatch.setattr(core, "keepalive_entry", lambda *args: None)
 
-    def stop(ctx, ref, *, result):
-        result.stopped.append(ref)
+    def stop(ctx, ref, *, force, pacing, outcome):
+        assert outcome.by == "parent"
+        outcome.stopped.append(ref)
 
-    monkeypatch.setattr(core, "stop_session", stop)
+    monkeypatch.setattr(core, "_stop_session_locked", stop)
     assert mcp_server.crew_stop("child")["stopped"] == ["child"]
 
 
@@ -507,3 +510,139 @@ def test_failed_resume_and_detach_are_audited(ctx, monkeypatch):
     ]
     assert [event["kind"] for event in events] == ["resume", "detach"]
     assert all(event["reason"] and event["by"] == "caller" for event in events)
+
+
+def _lineage(ctx, monkeypatch, parents):
+    for uuid, parent in parents.items():
+        crew = sessions.Crew(parent, "session", 1, False, "now", "task")
+        sessions.update(ctx.paths, uuid, lambda _, c=crew: sessions.Record("bg", "/", "n", crew=c))
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(core.Context, "read", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        core,
+        "resolve_resumable",
+        lambda ref, reg: Session("background", ref, ref, ref, "/", 1, None, None, None),
+    )
+
+
+def test_crew_resume_releases_the_crew_lock_before_the_slow_finish(ctx, monkeypatch):
+    """#99: the finish step (`_wait_for_rc`, up to ~35 s) runs after the crew lock is released."""
+    _lineage(ctx, monkeypatch, {"root": None, "child": "root"})
+    monkeypatch.setattr(identity, "caller", lambda: identity.Caller("root", "session", "env"))
+    monkeypatch.setattr(core, "_resume_held", lambda *args, **kwargs: SimpleNamespace())
+    monkeypatch.setattr(core, "session_account", lambda *args, **kwargs: None)
+    monkeypatch.setattr(core.events, "validate", lambda paths: None)
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_finish(*args, **kwargs):  # stands in for `_finish`, which waits in `_wait_for_rc`
+        entered.set()
+        assert release.wait(10)
+        return SimpleNamespace(outcome="already running")
+
+    monkeypatch.setattr(core, "_finish", slow_finish)
+    worker = threading.Thread(
+        target=lambda: core.crew_resume(
+            core.Context.load(), identity.Caller("root", "session", "env"), "child"
+        )
+    )
+    worker.start()
+    try:
+        assert entered.wait(5)
+        with keepalive.crew_lifecycle_lock(ctx.paths, wait=0.5):
+            pass
+    finally:
+        release.set()
+        worker.join(10)
+    assert not worker.is_alive()
+
+
+@pytest.mark.parametrize("tool", ["crew_stop", "crew_resume"])
+def test_crew_target_is_checked_under_the_lock_that_acts(ctx, monkeypatch, tool):
+    """#99: the target leaves the caller's lineage while the tool waits for the lock: refused."""
+    _lineage(ctx, monkeypatch, {"root": None, "child": "root"})
+    monkeypatch.setattr(identity, "caller", lambda: identity.Caller("root", "session", "env"))
+    live = Session("background", "child", "child", "child", "/", 1, None, None, None)
+    monkeypatch.setattr(core, "read_sessions", lambda *args, **kwargs: [live])
+    monkeypatch.setattr(core, "resolve_session", lambda *args: live)
+    monkeypatch.setattr(core, "keepalive_entry", lambda *args: None)
+    acted = []
+    monkeypatch.setattr(core, "_stop_one", lambda ctx, s, **kwargs: acted.append(s.session_id))
+    monkeypatch.setattr(core, "_resume_start", lambda ctx, ref, options: acted.append(ref))
+    monkeypatch.setattr(mcp_server, "_started", lambda ctx, result: {})
+    original = keepalive.crew_lifecycle_lock
+    waiting = threading.Event()
+    real_flock = fcntl.flock
+
+    def contended(fd, operation):
+        try:
+            real_flock(fd, operation)
+        except BlockingIOError:
+            waiting.set()  # the worker tried the lock and found it held
+            raise
+
+    monkeypatch.setattr(keepalive.fcntl, "flock", contended)
+    errors: list[ToolError] = []
+
+    def run():
+        try:
+            getattr(mcp_server, tool)("child")
+        except ToolError as error:
+            errors.append(error)
+
+    worker = threading.Thread(target=run)
+    with original(ctx.paths):
+        worker.start()
+        assert waiting.wait(5)
+        moved = sessions.Crew(None, "session", 1, False, "now", "task")
+        sessions.update(ctx.paths, "child", lambda _: sessions.Record("bg", "/", "n", crew=moved))
+    worker.join(5)
+    assert not worker.is_alive()
+    assert acted == []
+    assert len(errors) == 1
+    assert "descendant" in str(errors[0])
+
+
+@pytest.mark.parametrize("who", [None, identity.Caller(None, "unknown", "env")])
+@pytest.mark.parametrize(
+    ("tool", "kind"),
+    [("crew_stop", "stop-failed"), ("crew_resume", "resume"), ("crew_detach", "detach")],
+)
+def test_mutating_crew_tools_refuse_an_unidentified_caller(ctx, monkeypatch, who, tool, kind):
+    _lineage(ctx, monkeypatch, {"root": None, "child": "root"})
+    monkeypatch.setattr(identity, "caller", lambda: who)
+    with pytest.raises(ToolError, match="cannot identify the calling session; refusing"):
+        getattr(mcp_server, tool)("child")
+    event = json.loads((ctx.paths.state_dir / "crew/events.jsonl").read_text())
+    assert event["kind"] == kind
+    assert event["by"] == "unknown"
+    crew = sessions.read(ctx.paths)["child"].crew
+    assert crew is not None
+    assert not crew.independent
+
+
+@pytest.mark.parametrize(
+    "who", [identity.Caller(None, "unknown", "env"), identity.Caller(None, "session", "env")]
+)
+def test_crew_send_refuses_an_unidentified_caller(ctx, monkeypatch, who):
+    _lineage(ctx, monkeypatch, {"root": None, "child": "root"})
+    monkeypatch.setattr(identity, "caller", lambda ctx=None: who)
+    with pytest.raises(ToolError, match="cannot identify the calling session; refusing"):
+        mcp_server.crew_send("child", "hello")
+    event = json.loads((ctx.paths.state_dir / "crew/events.jsonl").read_text())
+    assert event["record_kind"] == "failure"
+    assert event["from"] == "unknown"
+    assert "cannot identify" in event["detail"]
+
+
+def test_crew_target_refuses_an_unidentified_non_cli_caller(ctx, monkeypatch):
+    _lineage(ctx, monkeypatch, {"root": None, "child": "root"})
+    assert core.crew_target(ctx, identity.Caller(None, "cli", "env"), "child") == "child"
+    with pytest.raises(CcError, match="cannot identify the calling session"):
+        core.crew_target(ctx, identity.Caller(None, "unknown", "env"), "child")
+
+
+def test_caller_label_never_calls_an_mcp_caller_cli():
+    assert core.caller_label(identity.Caller("abc", "session", "env")) == "abc"
+    assert core.caller_label(identity.Caller(None, "cli", "env")) == "cli"
+    assert core.caller_label(identity.Caller(None, "unknown", "env")) == "unknown"
+    assert core.caller_label(None) == "unknown"
