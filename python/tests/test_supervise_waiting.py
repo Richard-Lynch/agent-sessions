@@ -10,9 +10,9 @@ from agent_sessions.claude import view
 from agent_sessions.config import config_path, load_config
 from agent_sessions.errors import ConfigError
 from tests.conftest import FakeClaude
-from tests.test_crew import record as crew_record
 from tests.test_core_new import FAST, ID, SID
 from tests.test_core_new import record as bg_record
+from tests.test_crew import record as crew_record
 from tests.test_supervise import K1, configured
 
 NOW = 1_800_000_000.0
