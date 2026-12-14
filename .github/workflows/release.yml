@@ -1,5 +1,6 @@
-# managed by template-core: releasing is "merge a PR that bumps [project].version and adds its
-# CHANGELOG.md section". On every push to main this workflow asks whether v<version> is released; if
+# managed by template-core: releasing is "merge the release PR" (`make release-pr` writes it from
+# python/changelog.d/: it bumps [project].version and adds the CHANGELOG.md section). On every push
+# to main this workflow asks whether v<version> is released; if
 # not, it builds in the devcontainer (no secrets), publishes to TestPyPI, then PyPI (Trusted
 # Publishing: OIDC, no tokens; PEP 740 attestations), then creates the tag and GitHub release.
 # Each write-capable job holds one permission, runs no repository code, and deploys only from main
@@ -15,7 +16,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
-    uses: Richard-Lynch/workflows-python/.github/workflows/build.yml@v3.2.1
+    uses: Richard-Lynch/workflows-python/.github/workflows/build.yml@v4.0.0
     permissions:
       contents: read
       packages: read
@@ -69,7 +70,7 @@ jobs:
 
   docs:
     needs: [build, github-release]
-    uses: Richard-Lynch/workflows-python/.github/workflows/docs.yml@v3.2.1
+    uses: Richard-Lynch/workflows-python/.github/workflows/docs.yml@v4.0.0
     permissions:
       contents: write
       packages: read

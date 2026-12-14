@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   deploy:
-    uses: Richard-Lynch/workflows-python/.github/workflows/docs.yml@v3.2.1
+    uses: Richard-Lynch/workflows-python/.github/workflows/docs.yml@v4.0.0
     permissions:
       contents: write
       packages: read
