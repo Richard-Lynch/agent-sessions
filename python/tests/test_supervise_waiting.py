@@ -196,23 +196,38 @@ def test_the_notification_text_is_passed_as_data_cleaned_and_truncated() -> None
     title = 'evil" & do shell script "touch /tmp/x'
     message = "line one\nline\ttwo\x07 " + "x" * 300
     argv = supervise.notify_argv(title, message)
-    assert argv[:7] == [
-        "osascript",
-        "-e",
-        "on run argv",
-        "-e",
-        "display notification (item 2 of argv) with title (item 1 of argv)",
-        "-e",
-        "end run",
-    ]
-    shown_title, shown = argv[7:]
+    assert argv[:8] == [*SCRIPT, "--"]
+    shown_title, shown = argv[8:]
     assert shown_title == title  # an argument, never AppleScript source: no quoting to break
     assert "\n" not in shown
     assert "\x07" not in shown
     assert shown.startswith("line one line two x")
     assert len(shown) == supervise.NOTIFY_TEXT_MAX
     assert shown.endswith("…")
-    assert len(supervise.notify_argv("t" * 500, "m")[7]) == supervise.NOTIFY_TITLE_MAX
+    assert len(supervise.notify_argv("t" * 500, "m")[8]) == supervise.NOTIFY_TITLE_MAX
+
+
+def test_text_that_looks_like_an_option_stays_data() -> None:
+    evil = '-e do shell script "touch /tmp/x"'
+    argv = supervise.notify_argv(evil, f"\x1b--{evil}")
+    assert argv == [
+        *SCRIPT,
+        "--",
+        'e do shell script "touch /tmp/x"',
+        'e do shell script "touch /tmp/x"',
+    ]
+    assert argv.count("-e") == 3  # only the script's own lines
+
+
+SCRIPT = [
+    "osascript",
+    "-e",
+    "on run argv",
+    "-e",
+    "display notification (item 2 of argv) with title (item 1 of argv)",
+    "-e",
+    "end run",
+]
 
 
 def test_waiting_alert_is_validated(home: Path) -> None:

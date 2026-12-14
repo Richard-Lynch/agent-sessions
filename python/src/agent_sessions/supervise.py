@@ -165,15 +165,23 @@ class Stall:
 
 
 def clean(text: str, limit: int) -> str:
-    """One line of plain text, at most `limit` characters: control characters become spaces."""
-    flat = " ".join(_CONTROL.sub(" ", text).split())
+    """One line of plain text, at most `limit` characters.
+
+    Control characters become spaces, and leading dashes go, so the text never reads as an option.
+    """
+    flat = " ".join(_CONTROL.sub(" ", text).split()).lstrip("- ")
     return flat if len(flat) <= limit else flat[: limit - 1].rstrip() + "…"
 
 
 def notify_argv(title: str, message: str) -> list[str]:
-    """`osascript`'s argv for one notification; the text is data, not AppleScript."""
+    """`osascript`'s argv for one notification; the text is data, not AppleScript.
+
+    The text comes from a session's screen, so it is passed after `--` to the run handler's
+    `argv`: never parsed as an option (`-e …`), never spliced into the script's source.
+    """
     script = [arg for line in _NOTIFY_SCRIPT for arg in ("-e", line)]
-    return ["osascript", *script, clean(title, NOTIFY_TITLE_MAX), clean(message, NOTIFY_TEXT_MAX)]
+    data = [clean(title, NOTIFY_TITLE_MAX), clean(message, NOTIFY_TEXT_MAX)]
+    return ["osascript", *script, "--", *data]
 
 
 def notify_macos(title: str, message: str) -> None:
