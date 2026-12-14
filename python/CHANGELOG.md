@@ -7,6 +7,16 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.35.1] - 2026-12-14
+
+### Changed
+
+- ccs mcp install registers the ccs on PATH (~/.local/bin/ccs, absolute, symlink kept) rather than the uv venv path, and can be re-run safely: per account it prints unchanged, updated (replacing an old registration) or added. ccs doctor flags a registration that is not the PATH ccs, and ccs mcp now syncs shims like any other command. Running sessions keep their old registration until restarted. (#82)
+
+### Security
+
+- A relative PATH entry (such as . or bin) can no longer make ccs pick up a ccs from the current directory and write it into the cli_alias shims, the cached zsh init file or the cc MCP registration: only absolute PATH entries count, and the PATH ccs is used only when it is the running file. (#82)
+
 ## [0.35.0] - 2026-12-14
 
 ### Added
