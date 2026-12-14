@@ -29,6 +29,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from agent_sessions import core, keepalive
+from agent_sessions import sessions as session_records
 from agent_sessions.claude.debug_log import (
     HEARTBEAT_STALE,
     TORN_DOWN,
@@ -579,6 +580,7 @@ class Supervisor:
     ) -> None:
         """One notification per stall: a non-keepalive session `waiting` past the threshold.
 
+        Crew children (a record with a `crew.parent`) are skipped: their parent handles them (#129).
         A stall is the session plus the tick that first saw it waiting; it ends when the session
         leaves `waiting`, so the next stall is told again. Stalls on an account whose listing
         could not be read are kept as they were.
@@ -588,11 +590,15 @@ class Supervisor:
             self.stalls = {}
             return
         owned = self.keepalive_ids(sessions)
+        records = session_records.read(self.ctx.paths)
         stalls = {k: s for k, s in self.stalls.items() if s.account in (unreadable or {})}
         for session in sessions:
             key = session.session_id or session.id
             if session.state is not State.WAITING or key in owned or session.id in owned:
                 continue
+            record = records.get(key)
+            if record and record.crew and record.crew.parent:
+                continue  # a crew child: its parent is already escalated (#129)
             stall = self.stalls.get(key) or Stall(since=now, account=session.account)
             stalls[key] = stall
             if not stall.alerted and now - stall.since >= minutes * 60:

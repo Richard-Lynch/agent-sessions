@@ -1,16 +1,18 @@
 """The supervisor's waiting alert (#72): one notification per stall at a prompt."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from agent_sessions import core, keepalive, supervise
+from agent_sessions import core, keepalive, sessions, supervise
 from agent_sessions.claude import view
 from agent_sessions.config import config_path, load_config
 from agent_sessions.errors import ConfigError
 from tests.conftest import FakeClaude
 from tests.test_core_new import FAST, ID, SID
 from tests.test_core_new import record as bg_record
+from tests.test_crew import record as crew_record
 from tests.test_supervise import K1, configured
 
 NOW = 1_800_000_000.0
@@ -240,3 +242,51 @@ def test_waiting_alert_is_validated(home: Path) -> None:
         load_config(home)
     config_path(home).write_text("")
     assert load_config(home).supervise.waiting_alert == 5
+
+
+def test_a_crew_child_is_not_told_but_a_top_level_session_is(
+    home: Path, fake_claude: FakeClaude
+) -> None:
+    ctx = configured(home, fake_claude)
+    other = waiting("other", id=OTHER_ID, sessionId=OTHER_SID)
+    listing(fake_claude, waiting(), other)
+    fake_claude.logs(ID, PERMISSION)
+    fake_claude.logs(OTHER_ID, PERMISSION)
+    sessions.update(ctx.paths, SID, lambda _: replace(crew_record(OTHER_SID), name="worker"))
+    notes = Notes()
+    sup = watcher(ctx, notes)
+    sup.tick(NOW)
+    sup.tick(NOW + 5 * MINUTE)
+    sup.tick(NOW + 30 * MINUTE)
+    assert [title for title, _ in notes.sent] == ["other is waiting"]
+    assert SID not in sup.stalls
+
+
+def test_a_stall_recorded_for_a_session_that_became_a_crew_child_is_dropped(
+    home: Path, fake_claude: FakeClaude
+) -> None:
+    ctx = configured(home, fake_claude)
+    listing(fake_claude, waiting())
+    fake_claude.logs(ID, PERMISSION)
+    notes = Notes()
+    sup = watcher(ctx, notes)
+    sup.tick(NOW)
+    assert SID in sup.stalls
+    sessions.update(ctx.paths, SID, lambda _: replace(crew_record(OTHER_SID), name="worker"))
+    sup.tick(NOW + 10 * MINUTE)
+    assert notes.sent == []
+    assert SID not in sup.stalls
+
+
+def test_a_detached_former_child_is_told_like_a_top_level_session(
+    home: Path, fake_claude: FakeClaude
+) -> None:
+    ctx = configured(home, fake_claude)
+    listing(fake_claude, waiting())
+    fake_claude.logs(ID, PERMISSION)
+    sessions.update(ctx.paths, SID, lambda _: replace(crew_record(None), name="worker"))
+    notes = Notes()
+    sup = watcher(ctx, notes)
+    sup.tick(NOW)
+    sup.tick(NOW + 5 * MINUTE)
+    assert len(notes.sent) == 1
