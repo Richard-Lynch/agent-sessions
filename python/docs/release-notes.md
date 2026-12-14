@@ -3,15 +3,6 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
-## 0.34.0 (2026-12-13)
-
-**A tmux session started from inside another one is a tmux session.** `ccs new` run from a
-session that itself runs on cc's tmux tagged the caller's pane instead of the new one, so the new
-session listed as `ext` / `Unknown (external)` and `ccs send` could not reach it. New panes are
-tagged correctly, and a session cc started on tmux now always lists as `tmux` (or says
-`tmux pane gone`), whatever its tag. `ccs send --wait-idle` to a tmux session no longer fails with
-`no session named ''`.
-
 ## 0.33.0 (2026-12-13)
 
 **Leaving a session never strands you.** In an attached session, Ctrl+C twice or `/exit` opens

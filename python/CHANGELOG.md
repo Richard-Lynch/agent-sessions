@@ -2,30 +2,10 @@
 
 # Changelog
 
-Releasing is merging a PR that bumps `[project].version` and adds its section here: the release
-workflow publishes to PyPI and uses the section as the GitHub release notes.
+Sections here are written by the release PR (`make release-pr`) from the fragments in
+`changelog.d/`; don't edit them in a feature PR. Merging the release PR publishes to PyPI and uses
+the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
-
-## [0.34.0] - 2026-12-13
-
-A tmux session started by `ccs new` from inside another cc pane lists and behaves as tmux (#117).
-
-### Fixed
-
-- `ccs new` on the tmux backend set the new pane's `remain-on-exit` and `@agents_uuid` with an
-  untargeted `set-option -p`. Real tmux resolves that to the client's own pane when the client runs
-  in a pane of the same server (`$TMUX_PANE`), so a `ccs new` run from a session on cc's tmux
-  tagged the CALLER's pane with the new uuid and left the new pane untagged. Both options now name
-  the new pane's tmux session (`-t =agents-<hex>:`).
-- The listing placed a live session on tmux only when its pane carried that tag, so such a session
-  showed BACKEND `ext`, WHERE `Unknown (external)`, and `send`/`attach` found no pane. A session is
-  on tmux when its claude pid is a live pane's in the tmux session named for its conversation (the
-  tag only breaks ties), and a live session with cc's tmux record is never external: BACKEND
-  `tmux`, WHERE `tmux pane gone` when no pane runs it (`tmux (cannot tell)` when the agents server
-  did not answer).
-- `ccs send --wait-idle` re-read the session by its short `id`, which a tmux row does not have, and
-  failed with `no session named ''`. It re-reads by the row's ref (short id, else conversation id)
-  through the same lookup as `send`; messages name a session by its name, else that ref.
 
 ## [0.33.0] - 2026-12-13
 
