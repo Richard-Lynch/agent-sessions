@@ -34,7 +34,16 @@ from fastmcp.exceptions import ToolError
 
 from agent_sessions import __version__, account_ops, core, keepalive, sessions
 from agent_sessions.claude.state import Session
-from agent_sessions.crew import approvals, escalation, identity, lineage, mailbox, results, rooms
+from agent_sessions.crew import (
+    access,
+    approvals,
+    escalation,
+    identity,
+    lineage,
+    mailbox,
+    results,
+    rooms,
+)
 from agent_sessions.errors import CcError
 
 server: FastMCP = FastMCP("agent-sessions")
@@ -659,6 +668,32 @@ def crew_room_members(room: str) -> list[dict[str, str]]:
         msg = "room does not exist; join it first"
         raise CcError(msg)
     return rooms.visible_members(ctx, data, core.read_sessions(ctx, include_all=True))
+
+
+@server.tool
+@_guarded
+def crew_request_access(
+    team: str,
+    scopes: list[Literal["send", "wait", "replies", "events"]],
+    reason: str,
+    ttl_minutes: int = 240,
+) -> dict[str, object]:
+    """Request owner approval for access to another team."""
+    ctx = core.Context.load()
+    try:
+        who = _identified(identity.caller(ctx))
+    except CcError as error:
+        access.audit_failure(ctx, "request", "unknown", team, error)
+        raise
+    return access.request(ctx, who, team, scopes, reason, ttl_minutes)
+
+
+@server.tool
+@_guarded
+def crew_access() -> list[dict[str, object]]:
+    """Read your access requests and grants."""
+    ctx = core.Context.load()
+    return access.listing(ctx, _identified(identity.caller(ctx)))
 
 
 @server.tool

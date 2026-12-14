@@ -32,7 +32,7 @@ from agent_sessions import (
 )
 from agent_sessions._output import _started
 from agent_sessions.config import PickerConfig, load_config
-from agent_sessions.crew import approvals, escalation, identity, mailbox, results, rooms
+from agent_sessions.crew import access, approvals, escalation, identity, mailbox, results, rooms
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 
 EXIT_ERROR = 1
@@ -1188,6 +1188,79 @@ app.add_typer(mcp_app, name="mcp")
 
 crew_app = typer.Typer(help="Inspect crew lineage.")
 app.add_typer(crew_app, name="crew")
+
+access_app = typer.Typer(help="Review cross-team access requests.", invoke_without_command=True)
+crew_app.add_typer(access_app, name="access")
+
+
+def _access_owner(ctx: core.Context) -> None:
+    if identity.caller(ctx).origin != "unknown":
+        msg = "only the owner may manage access; run this outside a session"
+        raise CcError(msg)
+
+
+@access_app.callback()
+def crew_access_command(
+    context: typer.Context,
+    *,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """List requests and grants."""
+    if context.invoked_subcommand is not None:
+        return
+    with _reporting():
+        ctx = core.Context.load()
+        _access_owner(ctx)
+        items = access.listing(ctx)
+        if json_output:
+            typer.echo(json.dumps(items, indent=2))
+        else:
+            for item in items:
+                typer.echo(
+                    f"{item['id']}  {item['status']}  {item['caller']} -> "
+                    f"{item['team_root']}  {item['scopes']}  expires {item['expires_at']}"
+                )
+            if not items:
+                typer.echo("no access requests")
+
+
+def _access_decide(
+    key: str, kind: Literal["grant", "deny", "revoke"], ttl: int | None = None
+) -> None:
+    with _reporting():
+        ctx = core.Context.load()
+        try:
+            who = identity.caller(ctx)
+        except CcError as error:
+            access.audit_failure(ctx, kind, "unknown", key, error)
+            raise
+        if who.origin != "unknown":
+            msg = "only the owner may manage access; run this outside a session"
+            error = CcError(msg)
+            access.audit_failure(ctx, kind, core.caller_label(who), key, error)
+            raise error
+        row = access.decide(ctx, key, kind, ttl)
+        typer.echo(f"{row['id']} {kind}")
+
+
+@access_app.command("grant")
+def crew_access_grant(
+    key: str, *, ttl: Annotated[int | None, typer.Option("--ttl")] = None
+) -> None:
+    """Grant a request."""
+    _access_decide(key, "grant", ttl)
+
+
+@access_app.command("deny")
+def crew_access_deny(key: str) -> None:
+    """Deny a request."""
+    _access_decide(key, "deny")
+
+
+@access_app.command("revoke")
+def crew_access_revoke(key: str) -> None:
+    """Revoke a grant."""
+    _access_decide(key, "revoke")
 
 
 def _approval_owner(ctx: core.Context) -> None:

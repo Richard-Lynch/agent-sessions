@@ -15,7 +15,7 @@ from uuid import UUID, uuid4
 
 from agent_sessions import core, keepalive, registry, sessions
 from agent_sessions.claude.state import State
-from agent_sessions.crew import identity, lineage, rooms
+from agent_sessions.crew import access, identity, lineage, rooms
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 
 NOTICE_LIMIT = 700
@@ -341,8 +341,12 @@ def _targets(
     else:
         targets = [resolve(ctx, records, to)]
     for uuid in targets:
-        if who.uuid and not lineage.in_lineage(records, who.uuid, uuid):
-            msg = "outside your lineage; request access with the future access-request tool"
+        if (
+            who.uuid
+            and not lineage.in_lineage(records, who.uuid, uuid)
+            and not access.allowed(ctx, records, who, uuid, "send")
+        ):
+            msg = "outside your lineage; use the access-request tool crew_request_access"
             raise CcError(msg)
     return targets
 
@@ -513,44 +517,76 @@ def _reconcile_plan(
     return errors
 
 
-def _store(
+def store_access_notice(
     ctx: core.Context, records: dict[str, sessions.Record], uuid: str, message: dict[str, object]
+) -> None:
+    """Store the informational access request notice."""
+    detail = _store(ctx, records, uuid, message)
+    if detail:
+        raise CcError(detail)
+
+
+def check_sender_limits_locked(
+    ctx: core.Context, records: dict[str, sessions.Record], uuid: str, message: dict[str, object]
+) -> None:
+    """Check sender limits while holding the events lock."""
+    recent = []
+    for target in records:
+        for old in _messages(ctx, target):
+            try:
+                if old.get("from") == message["from"] and datetime.fromisoformat(
+                    str(old["at"])
+                ) > datetime.now(tz=UTC) - timedelta(seconds=60):
+                    recent.append(old)
+            except (ValueError, TypeError) as error:
+                msg = "cannot read crew mailbox timestamp"
+                raise SourceUnreadableError(msg) from error
+    recent.extend(_recent_room_history(ctx, str(message["from"])))
+    unique = {str(old.get("room_msg_id") or old["id"]): old for old in recent}
+    recent = list(unique.values())
+    duplicate = any(
+        old.get("to") == uuid
+        and old.get("body") == message["body"]
+        and not (
+            old.get("delivery_status") == "failed" and old.get("detail") == "recipient stopped"
+        )
+        for old in recent
+    )
+    if duplicate or len(recent) >= ctx.config.crew.max_sends_per_minute:
+        detail = (
+            "duplicate message within 60 seconds" if duplicate else "[crew] max_sends_per_minute"
+        )
+        msg = f"{detail}; wait before retrying"
+        raise CcError(msg)
+
+
+def _store(
+    ctx: core.Context,
+    records: dict[str, sessions.Record],
+    uuid: str,
+    message: dict[str, object],
+    who: identity.Caller | None = None,
 ) -> str:
     key = str(message["id"])
     with keepalive.crew_events_lock(ctx.paths):
-        recent = []
-        for target in records:
-            for old in _messages(ctx, target):
-                try:
-                    if old.get("from") == message["from"] and datetime.fromisoformat(
-                        str(old["at"])
-                    ) > datetime.now(tz=UTC) - timedelta(seconds=60):
-                        recent.append(old)
-                except (ValueError, TypeError) as error:
-                    msg = "cannot read crew mailbox timestamp"
-                    raise SourceUnreadableError(msg) from error
-        recent.extend(_recent_room_history(ctx, str(message["from"])))
-        unique = {str(old.get("room_msg_id") or old["id"]): old for old in recent}
-        recent = list(unique.values())
-        duplicate = any(
-            old.get("to") == uuid
-            and old.get("body") == message["body"]
-            and not (
-                old.get("delivery_status") == "failed" and old.get("detail") == "recipient stopped"
-            )
-            for old in recent
-        )
-        if duplicate or len(recent) >= ctx.config.crew.max_sends_per_minute:
-            detail = (
-                "duplicate message within 60 seconds"
-                if duplicate
-                else "[crew] max_sends_per_minute"
-            )
+        if (
+            who is not None
+            and who.uuid
+            and not lineage.in_lineage(records, who.uuid, uuid)
+            and not access.allowed_locked(ctx, records, who, uuid, "send")
+        ):
+            msg = "outside your lineage; use the access-request tool crew_request_access"
+            raise CcError(msg)
+        try:
+            check_sender_limits_locked(ctx, records, uuid, message)
+        except SourceUnreadableError:
+            raise
+        except CcError as error:
+            detail = str(error).removesuffix("; wait before retrying")
             message["rejection"] = detail
             _write(ctx, uuid, message)
             _status(ctx, uuid, key, "failed", detail)
-            msg = f"{detail}; wait before retrying"
-            raise CcError(msg)
+            raise
         _write(ctx, uuid, message)
         try:
             _status(ctx, uuid, key, "stored")
@@ -677,13 +713,13 @@ def audit_refusal(ctx: core.Context, who: identity.Caller | None, to: str, detai
 
 def _store_and_deliver(
     ctx: core.Context,
-    records: dict[str, sessions.Record],
     uuid: str,
     message: dict[str, object],
     on_stopped: str,
     target: core.Session | None,
+    who: identity.Caller,
 ) -> tuple[str, str, bool]:
-    store_error = _store(ctx, records, uuid, message)
+    store_error = _store(ctx, sessions.read(ctx.paths), uuid, message, who)
     if store_error:
         return "stored", store_error, False
     stopped = target is None or target.state in (State.STOPPED, State.DEAD, State.FAILED)
@@ -733,7 +769,7 @@ def _send(
         try:
             with keepalive.crew_delivery_lock(ctx.paths, uuid):
                 status, detail, stopped = _store_and_deliver(
-                    ctx, records, uuid, message, on_stopped, by_id.get(uuid)
+                    ctx, uuid, message, on_stopped, by_id.get(uuid), who
                 )
         except CcError as error:
             if to != "team":
@@ -876,6 +912,10 @@ def inbox(
 def retry(ctx: core.Context, now: float) -> None:
     records = sessions.read(ctx.paths)
     errors: list[str] = []
+    try:
+        access.reconcile_notices(ctx)
+    except (CcError, OSError) as error:
+        errors.append(f"access notice recovery: {error}")
     try:
         with keepalive.crew_events_lock(ctx.paths):
             _reconcile_rooms(ctx)

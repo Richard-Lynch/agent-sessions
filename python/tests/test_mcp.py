@@ -86,6 +86,7 @@ def test_tool_list_is_the_agent_facing_set() -> None:
     assert asyncio.run(names()) == [
         "accounts_status",
         "clear_default_override",
+        "crew_access",
         "crew_approvals",
         "crew_approve",
         "crew_deny",
@@ -94,6 +95,7 @@ def test_tool_list_is_the_agent_facing_set() -> None:
         "crew_inbox",
         "crew_pending",
         "crew_replies",
+        "crew_request_access",
         "crew_resume",
         "crew_room_join",
         "crew_room_leave",
