@@ -1,4 +1,5 @@
 <!-- Seeded by template-core: this file is yours. -->
+
 # AGENTS.md
 
 Rules for any agent working in agent-sessions.
@@ -38,7 +39,17 @@ frontmatter (a flat subset: `key: value` or `key: [a, b]`, one per line):
   one, README.md, REPO.md, the config overlays such as `python/ruff.toml`) were written once and
   are yours. Answers change through `make update ARGS="-d <question>=<value>"`.
 - Python: suppressions name the rule and give a reason (`# ruff: ignore[rule-name] why`); no `Any`,
-  no `cast`. Dependencies: `make python-add ARGS=<pkg>` (respects the cooldown), then commit
+  no `cast`. Add a new suppression only when it is truly required: restructure first (a constant
+  for a magic value, or an existing helper that already carries a justified one, such as
+  `claude.process.clean_env()` instead of a new `os.environ` read). An older ruff than the pinned one
+  (for example the host formatter hook's) re-wraps `# ruff: ignore[...]` lines and drops the
+  comment, so edit files that carry one with a script rather than Edit/Write, and check
+  `git diff -U0 | grep 'ruff: ignore'` before committing.
+- **Specs and issue bodies never name release numbers.** Parallel agents ship releases in between,
+  so a written number goes stale within hours. Say "bump the version (minor for features, patch
+  for fixes)" and order work with issue links ("after #25 merges", "blocked by #13"). Only a
+  deliberate major may be named, as a milestone rather than a sequence.
+- Python dependencies: `make python-add ARGS=<pkg>` (respects the cooldown), then commit
   `python/uv.lock`. Patterns for typing and pydantic: `docs/template/python.md`.
 - Scripts are Python (stdlib where possible); shell only where clearly better.
 - Session output and scratch files go in `logs/` (gitignored); local datasets in `data/`.
