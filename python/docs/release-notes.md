@@ -3,6 +3,11 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.34.0 (2026-12-14)
+
+**Crew lineage.** Children keep their parent relationship when session discovery races with
+spawn, including on tmux, so they remain visible in the crew tree and eligible for crew stops.
+
 ## 0.33.0 (2026-12-13)
 
 **Leaving a session never strands you.** In an attached session, Ctrl+C twice or `/exit` opens

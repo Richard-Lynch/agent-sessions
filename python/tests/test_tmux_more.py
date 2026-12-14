@@ -55,6 +55,38 @@ def test_tmux_on_an_account_runs_claude_as_that_account(
     assert "@agents_account sub2" in calls
 
 
+def test_tmux_spawn_records_crew_before_and_after_registration(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crew = sessions.Crew("parent", "session", 1, False, "now", "task")
+    original = core._registered
+
+    def registered(
+        context: core.Context,
+        server: core.tmux.Server,
+        pane: str,
+        uuid: str,
+        account: core.Account | None,
+        pacing: core.Pacing,
+    ) -> core.Session:
+        assert sessions.read(ctx.paths)[UUID].crew == crew
+        return original(context, server, pane, uuid, account, pacing)
+
+    monkeypatch.setattr(core, "_registered", registered)
+    launch = core.Launch(
+        work_dir=agents,
+        name="t1",
+        args=(),
+        options=(),
+        pending=None,
+        backend=sessions.TMUX,
+        crew=crew,
+    )
+    core._launch(ctx, launch, [], PACE)
+    assert sessions.read(ctx.paths)[UUID].crew == crew
+    del fake_claude
+
+
 def test_doctor_names_a_dead_pane_and_a_suspended_claude(
     ctx: core.Context, fake_claude: FakeClaude, agents: Path
 ) -> None:
