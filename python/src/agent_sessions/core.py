@@ -1120,6 +1120,21 @@ def crew_resume(ctx: Context, caller: Caller, ref: str) -> NewResult:
         return _resume_finish(ctx, started, Pacing(), by)
 
 
+def crew_send_resume(ctx: Context, uuid: str, by: str, authorize: Callable[[], None]) -> NewResult:
+    """Resume a stopped `crew_send` recipient, authorizing it under the lifecycle lock.
+
+    `authorize` re-checks the sender's scope while the crew cannot change, and the launch runs in
+    the same hold; the slow finish runs after the lock is released, as in `crew_resume`
+    (https://github.com/Richard-Lynch/agent-sessions/issues/133).
+    """
+    with contextlib.ExitStack() as stack, audit_lifecycle_failure(ctx, "resume", uuid, by):
+        stack.enter_context(keepalive.crew_lifecycle_lock(ctx.paths))
+        authorize()
+        started = _resume_start(ctx, uuid, _ResumeOptions(detach=True))
+    with audit_lifecycle_failure(ctx, "resume", uuid, by):
+        return _resume_finish(ctx, started, Pacing(), by)
+
+
 def crew_detach(ctx: Context, caller: Caller, ref: str) -> str:
     by = caller_label(caller)
     uuid = ref

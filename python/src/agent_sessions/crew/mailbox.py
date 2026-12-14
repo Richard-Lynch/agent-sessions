@@ -568,8 +568,23 @@ def _store(
     return ""
 
 
-def _resume(ctx: core.Context, uuid: str) -> None:
-    core.resume_session(ctx, uuid, detach=True)
+RESUME_SCOPE = "only descendants may be resumed; use on_stopped=queue"
+
+
+def _check_resume_scope(records: dict[str, sessions.Record], sender: str, uuid: str) -> None:
+    """Refuse unless `sender` (a session uuid, or the CLI owner) may resume `uuid`."""
+    if sender != "cli" and uuid not in lineage.descendants_of(records, sender):
+        raise CcError(RESUME_SCOPE)
+
+
+def _resume(ctx: core.Context, uuid: str, sender: str) -> None:
+    # The scope is re-checked under the crew lifecycle lock, in the same hold as the launch, so
+    # the crew cannot change between them:
+    # https://github.com/Richard-Lynch/agent-sessions/issues/133
+    def authorize() -> None:
+        _check_resume_scope(sessions.read(ctx.paths), sender, uuid)
+
+    core.crew_send_resume(ctx, uuid, sender, authorize)
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
         current = next(
@@ -592,7 +607,7 @@ def _finish_delivery(
         status, detail = "pending", "recipient stopped"
     elif stopped:
         try:
-            _resume(ctx, uuid)
+            _resume(ctx, uuid, str(message.get("from") or ""))
         except CcError as error:
             status, detail = "pending", f"resume refused: {error}"
         else:
@@ -700,13 +715,8 @@ def _send(
     results: list[dict[str, object]] = []
     prefix = str(uuid4())[:8]
     for uuid in targets:
-        if (
-            on_stopped == "resume"
-            and who.uuid
-            and uuid not in lineage.descendants_of(records, who.uuid)
-        ):
-            msg = "only descendants may be resumed; use on_stopped=queue"
-            raise CcError(msg)
+        if on_stopped == "resume" and who.uuid:
+            _check_resume_scope(records, who.uuid, uuid)
         key = prefix + str(uuid4())[8:] if to == "team" else str(uuid4())
         message: dict[str, object] = {
             "kind": "message",

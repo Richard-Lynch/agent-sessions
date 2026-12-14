@@ -245,7 +245,8 @@ def test_stopped_scope_throttle_team(
     def resume(*args: object, **kwargs: object) -> None:
         live[1] = replace(live[1], kind="interactive", pid=1, status="idle")
 
-    monkeypatch.setattr(core, "resume_session", resume)
+    monkeypatch.setattr(core, "_resume_start", resume)
+    monkeypatch.setattr(core, "_resume_finish", lambda *args: None)
     assert mailbox.send(ctx, parent, ids[1], "resume", "resume")["status"] == "delivered"
     with pytest.raises(CcError, match="duplicate"):
         mailbox.send(ctx, parent, ids[1], "resume")
@@ -1057,3 +1058,106 @@ def test_delivered_status_survives_later_pending_record(ctx, fake_claude, monkey
     mailbox.retry(ctx, time.time())
     assert not sent
     assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "delivered"
+
+
+def _stopped_child(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> tuple[list[core.Session], list[str], list[str]]:
+    """ids[2] is ids[0]'s stopped child; resuming it records the uuid and makes it idle."""
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    live[2] = replace(live[2], kind="transcript", pid=None)
+    resumed: list[str] = []
+
+    def resume(ctx: core.Context, ref: str, *args: object, **kwargs: object) -> None:
+        resumed.append(ref)
+        live[2] = replace(live[2], kind="interactive", pid=1, status="idle")
+
+    monkeypatch.setattr(core, "_resume_start", resume)
+    monkeypatch.setattr(core, "_resume_finish", lambda *args: None)
+    monkeypatch.setattr(core, "resume_session", resume)  # the path before issue 133's fix
+    return live, ids, resumed
+
+
+def test_crew_send_resume_rechecks_scope_under_the_lifecycle_lock(ctx, fake_claude, monkeypatch):
+    """https://github.com/Richard-Lynch/agent-sessions/issues/133: the target leaves the
+    caller's crew while the send waits for the lock: the resume is refused, the mail kept."""
+    _, ids, resumed = _stopped_child(ctx, fake_claude, monkeypatch)
+    waiting = threading.Event()
+    real_flock = keepalive.fcntl.flock
+
+    def contended(fd: int, operation: int) -> None:
+        try:
+            real_flock(fd, operation)
+        except BlockingIOError:
+            waiting.set()  # the sender tried the lock and found it held
+            raise
+
+    monkeypatch.setattr(keepalive.fcntl, "flock", contended)
+    results: list[dict[str, object]] = []
+    who = identity.Caller(ids[0], "session", "env")
+    worker = threading.Thread(
+        target=lambda: results.append(mailbox.send(ctx, who, ids[2], "wake", "resume"))
+    )
+    with keepalive.crew_lifecycle_lock(ctx.paths):
+        worker.start()
+        waiting.wait(5)
+        sessions.update(ctx.paths, ids[2], lambda _: replace(record(), name="node2"))
+    worker.join(10)
+    assert not worker.is_alive()
+    assert resumed == []
+    assert waiting.is_set()
+    assert results[0]["status"] == "pending"
+    assert results[0]["detail"] == f"resume refused: {mailbox.RESUME_SCOPE}"
+    mailbox.retry(ctx, time.time())  # the supervisor's retry is refused the same way
+    assert resumed == []
+    assert mailbox._messages(ctx, ids[2])[-1]["delivery_status"] == "pending"
+
+
+def test_crew_send_resume_releases_the_lock_before_the_finish(ctx, fake_claude, monkeypatch):
+    _, ids, resumed = _stopped_child(ctx, fake_claude, monkeypatch)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_finish(*args: object) -> None:
+        entered.set()
+        release.wait(10)
+
+    monkeypatch.setattr(core, "_resume_finish", slow_finish)
+    who = identity.Caller(ids[0], "session", "env")
+    worker = threading.Thread(target=lambda: mailbox.send(ctx, who, ids[2], "wake", "resume"))
+    worker.start()
+    try:
+        assert entered.wait(5)
+        with keepalive.crew_lifecycle_lock(ctx.paths, wait=0.5):
+            pass
+    finally:
+        release.set()
+        worker.join(10)
+    assert not worker.is_alive()
+    assert resumed == [ids[2]]
+    assert mailbox._messages(ctx, ids[2])[-1]["delivery_status"] == "delivered"
+
+
+@pytest.mark.parametrize(
+    ("stopped", "on_stopped", "status"),
+    [(False, "resume", "delivered"), (False, "refuse", "delivered"), (True, "queue", "pending")],
+)
+def test_crew_send_without_a_resume_never_takes_the_lifecycle_lock(
+    ctx, fake_claude, monkeypatch, stopped, on_stopped, status
+):
+    live, ids, resumed = _stopped_child(ctx, fake_claude, monkeypatch)
+    if not stopped:
+        live[2] = replace(live[2], kind="interactive", pid=1, status="idle")
+    who = identity.Caller(ids[0], "session", "env")
+    with keepalive.crew_lifecycle_lock(ctx.paths):  # a send that needed it would time out
+        result = mailbox.send(ctx, who, ids[2], "hello", on_stopped)
+    assert result["status"] == status
+    assert resumed == []
+
+
+def test_crew_send_refuse_to_a_stopped_target_is_unchanged(ctx, fake_claude, monkeypatch):
+    _, ids, resumed = _stopped_child(ctx, fake_claude, monkeypatch)
+    who = identity.Caller(ids[0], "session", "env")
+    with pytest.raises(CcError, match=r'on_stopped="resume".*"queue"'):
+        mailbox.send(ctx, who, ids[2], "hello")
+    assert resumed == []
