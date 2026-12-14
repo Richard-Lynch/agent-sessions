@@ -583,11 +583,41 @@ def test_account_commands_need_accounts(ctx: core.Context) -> None:
 
 
 def test_mcp_install_per_account(multi: core.Context, fake_claude: FakeClaude, home: Path) -> None:
+    old = "/old/uv/tools/agent-sessions/bin/ccs"
+    (home / SUB2_DIR).mkdir(exist_ok=True)
+    (home / SUB2_DIR / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"cc": {"command": old, "args": ["mcp"]}}})
+    )
     exe = Path("/opt/ccs")
-    shown = core.mcp_install(multi, exe, all_accounts=True)
-    assert shown[0].endswith("# on sub1, sub2")
+    assert core.mcp_install(multi, exe, all_accounts=True) == [
+        "sub1: added: cc runs /opt/ccs mcp",
+        f"sub2: updated: cc runs /opt/ccs mcp (was {old} mcp)",
+    ]
     dirs = [c["config_dir"] for c in calls_of(fake_claude, ["mcp", "add"])]
     assert dirs == [None, str(home / SUB2_DIR)]
+    removed = [c["config_dir"] for c in calls_of(fake_claude, ["mcp", "remove"])]
+    assert removed == [str(home / SUB2_DIR)]
+    calls = len(fake_claude.calls())
+    assert core.mcp_install(multi, exe, all_accounts=True) == [
+        "sub1: unchanged: cc runs /opt/ccs mcp",
+        "sub2: unchanged: cc runs /opt/ccs mcp",
+    ]
+    assert len(fake_claude.calls()) == calls
+    assert core.mcp_install(multi, exe, account="sub2") == ["sub2: unchanged: cc runs /opt/ccs mcp"]
+    assert core.mcp_install(multi, exe) == ["sub1: unchanged: cc runs /opt/ccs mcp"]
+
+
+def test_mcp_install_all_reports_the_accounts_done_before_a_failure(
+    multi: core.Context, fake_claude: FakeClaude, home: Path
+) -> None:
+    (home / SUB2_DIR).mkdir(exist_ok=True)
+    (home / SUB2_DIR / ".claude.json").write_text("{not json")
+    with pytest.raises(CcError) as raised:
+        core.mcp_install(multi, Path("/opt/ccs"), all_accounts=True)
+    lines = str(raised.value).splitlines()
+    assert lines[0].startswith("stopped at sub2: cannot read ")
+    assert lines[1:] == ["accounts done before it:", "  sub1: added: cc runs /opt/ccs mcp"]
+    assert len(calls_of(fake_claude, ["mcp", "add"])) == 1  # sub1 was changed, and says so
 
 
 def test_mcp_install_account_needs_accounts(ctx: core.Context) -> None:

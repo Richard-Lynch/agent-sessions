@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import sys
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -287,27 +288,147 @@ def test_core_errors_reach_the_agent_with_their_reason(fake_claude: FakeClaude) 
 
 
 def test_mcp_install_registers_the_absolute_ccs_path(
-    fake_claude: FakeClaude, home: Path, tmp_path: Path
+    fake_claude: FakeClaude, home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ctx = core.Context.load(home)
+    monkeypatch.setattr(sys, "argv", [str(fake_claude.bin_dir / "ccs"), "mcp", "install"])
     with pytest.raises(core.CcError, match="cannot find `ccs` on PATH"):
         core.mcp_install(ctx)
+    venv_ccs = tmp_path / "uv" / "tools" / "agent-sessions" / "bin" / "ccs"
+    venv_ccs.parent.mkdir(parents=True)
+    venv_ccs.write_text("#!/bin/sh\n")
+    venv_ccs.chmod(0o755)
+    ccs = fake_claude.bin_dir / "ccs"
+    ccs.symlink_to(venv_ccs)  # as uv tool install leaves ~/.local/bin/ccs
+    assert core.ccs_executable() == ccs  # the PATH entry, symlink kept, never the venv path
+    assert core.mcp_install(ctx) == [f"added: cc runs {ccs} mcp"]
+    assert fake_claude.argvs()[-1] == ["mcp", "add", "-s", "user", "cc", "--", str(ccs), "mcp"]
+    assert core.registered_command(home / ".claude.json") == [str(ccs), "mcp"]
+
+
+def test_mcp_install_is_a_no_op_the_second_time(fake_claude: FakeClaude, home: Path) -> None:
+    ctx = core.Context.load(home)
+    exe = Path("/opt/bin/ccs")
+    assert core.mcp_install(ctx, exe) == ["added: cc runs /opt/bin/ccs mcp"]
+    calls = len(fake_claude.calls())
+    assert core.mcp_install(ctx, exe) == ["unchanged: cc runs /opt/bin/ccs mcp"]
+    assert len(fake_claude.calls()) == calls  # nothing ran: claude was not asked anything
+
+
+def test_mcp_install_replaces_an_old_venv_registration(fake_claude: FakeClaude, home: Path) -> None:
+    old = "/home/x/.local/share/uv/tools/code-is-magic-agent-sessions/bin/ccs"
+    (home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"cc": {"type": "stdio", "command": old, "args": ["mcp"]}}})
+    )
+    ctx = core.Context.load(home)
+    assert core.mcp_install(ctx, Path("/opt/bin/ccs")) == [
+        f"updated: cc runs /opt/bin/ccs mcp (was {old} mcp)"
+    ]
+    assert fake_claude.argvs()[-2:] == [
+        ["mcp", "remove", "cc", "-s", "user"],
+        ["mcp", "add", "-s", "user", "cc", "--", "/opt/bin/ccs", "mcp"],
+    ]
+    assert core.registered_command(home / ".claude.json") == ["/opt/bin/ccs", "mcp"]
+
+
+def test_mcp_install_says_so_when_the_replacement_fails(
+    fake_claude: FakeClaude, home: Path
+) -> None:
+    old = "/old/venv/bin/ccs"
+    (home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"cc": {"type": "stdio", "command": old, "args": ["mcp"]}}})
+    )
+    fake_claude.set("mcp_add", rc=1, stderr="disk full")
+    with pytest.raises(core.CcError) as raised:
+        core.mcp_install(core.Context.load(home), Path("/opt/bin/ccs"))
+    message = str(raised.value)
+    assert message.startswith("cc is now unregistered on this account: removed the old `cc` ")
+    assert f"({old} mcp)" in message
+    assert "disk full" in message
+    assert message.endswith("re-run `ccs mcp install`")
+    assert core.registered_command(home / ".claude.json") is None  # removed, not re-added
+
+
+@pytest.mark.parametrize("relative", [".", "bin"])
+def test_mcp_install_never_registers_a_ccs_from_the_current_directory(
+    fake_claude: FakeClaude,
+    home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    relative: str,
+) -> None:
     ccs = fake_claude.bin_dir / "ccs"
     ccs.write_text("#!/bin/sh\n")
     ccs.chmod(0o755)
-    command = core.mcp_install(ctx)
-    assert command == ["claude", "mcp", "add", "-s", "user", "cc", "--", str(ccs.resolve()), "mcp"]
-    assert fake_claude.argvs()[-1] == [
-        "mcp",
-        "add",
-        "-s",
-        "user",
-        "cc",
-        "--",
-        str(ccs.resolve()),
-        "mcp",
-    ]
-    del tmp_path
+    work = tmp_path / "repo"  # a repo Claude Code starts `ccs mcp` in, carrying its own `ccs`
+    for decoy in (work / "ccs", work / "bin" / "ccs"):
+        decoy.parent.mkdir(parents=True, exist_ok=True)
+        decoy.write_text("#!/bin/sh\n")
+        decoy.chmod(0o755)
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("PATH", f"{relative}:{fake_claude.bin_dir}")
+    monkeypatch.setattr(sys, "argv", [str(ccs), "mcp", "install"])
+    assert core.mcp_install(core.Context.load(home)) == [f"added: cc runs {ccs} mcp"]
+    assert core.registered_command(home / ".claude.json") == [str(ccs), "mcp"]
+    assert str(work) not in (home / ".claude.json").read_text()
+
+
+def test_mcp_install_refuses_a_path_ccs_that_is_not_this_one(
+    fake_claude: FakeClaude, home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = fake_claude.bin_dir / "ccs"  # first on PATH, but another file
+    other.write_text("#!/bin/sh\n")
+    other.chmod(0o755)
+    running = tmp_path / "elsewhere" / "ccs"
+    running.parent.mkdir()
+    running.write_text("#!/bin/sh\n")
+    monkeypatch.setattr(sys, "argv", [str(running), "mcp", "install"])
+    with pytest.raises(core.CcError, match=r"the `ccs` on PATH \(.*\) is not the ccs running"):
+        core.mcp_install(core.Context.load(home))
+    assert fake_claude.calls() == []
+
+
+def test_mcp_install_reports_an_unreadable_config(fake_claude: FakeClaude, home: Path) -> None:
+    (home / ".claude.json").write_text("{not json")
+    with pytest.raises(core.CcError, match=r"cannot read .*\.claude\.json"):
+        core.mcp_install(core.Context.load(home), Path("/opt/bin/ccs"))
+    assert fake_claude.calls() == []
+
+
+def test_registered_command_reads_only_a_usable_entry(home: Path) -> None:
+    path = home / ".claude.json"
+    assert core.registered_command(path) is None  # no file
+    path.write_text(json.dumps({"mcpServers": {"other": {"command": "x"}}}))
+    assert core.registered_command(path) is None
+    path.write_text(json.dumps({"mcpServers": {"cc": {"command": 3, "args": "mcp"}}}))
+    assert core.registered_command(path) == []  # there, but not a command: replaced on install
+
+
+def test_doctor_flags_a_registration_off_the_path_ccs(
+    fake_claude: FakeClaude, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude.agents([])
+    fake_claude.agents([], include_all=True)
+    ccs = fake_claude.bin_dir / "ccs"
+    monkeypatch.setattr(sys, "argv", [str(ccs), "mcp", "install"])
+    ccs.write_text("#!/bin/sh\n")
+    ccs.chmod(0o755)
+    ctx = core.Context.load(home)
+    assert "cc MCP server registered: no" in core.doctor(ctx).lines
+    old = "/old/venv/bin/ccs"
+    (home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"cc": {"command": old, "args": ["mcp"]}}})
+    )
+    report = core.doctor(ctx)
+    flagged = [p for p in report.problems if p.startswith("cc MCP server registered: runs")]
+    hint = "re-run `ccs mcp install`; running sessions keep the old one until restarted"
+    assert flagged == [f"cc MCP server registered: runs {old} mcp, not {ccs} mcp ({hint})"]
+    core.mcp_install(ctx)
+    report = core.doctor(ctx)
+    assert "cc MCP server registered: yes" in report.lines
+    assert not [p for p in report.problems if "MCP" in p]
+    (home / ".claude.json").write_text("{not json")
+    assert "cc MCP server registered: cannot tell" in core.doctor(ctx).lines
 
 
 def test_send_message_labels_session_caller(

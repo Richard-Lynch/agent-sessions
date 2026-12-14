@@ -8,6 +8,7 @@ appends a line to `calls.jsonl` (argv, cwd, the CLAUDE* variables it saw). An op
 answers the n-th call instead, when present) and `logs/<id>.txt`.
 `--bg` also writes `bg.json`'s `debug_lines` into the `--debug-file` it was given, as claude would
 (`{ts}` in a line becomes the current timestamp, so the lines belong to this generation).
+`mcp add` / `mcp remove` keep `mcpServers` in the global config file, as claude does (`_mcp`).
 
 Accounts: each call also logs `config_dir`, the `CLAUDE_CONFIG_DIR` it saw (`null` when unset).
 With the variable set, `agents --json` answers from `accounts/<basename of the dir>/` instead of
@@ -282,6 +283,35 @@ def _auth_status(root: Path, config_dir: str | None) -> None:
     _answer({}, text)
 
 
+def _mcp(root: Path, argv: list[str], config_dir: str | None) -> None:
+    """`mcp add -s user <name> -- <cmd…>` / `mcp remove <name> -s user`, on the global config.
+
+    As claude does: the user-scope servers live in `mcpServers` of `$CLAUDE_CONFIG_DIR/.claude.json`
+    (`~/.claude.json` when unset); add refuses a name that exists, remove one that does not. An
+    `mcp_add.json` / `mcp_remove.json` answers instead and leaves the file alone.
+    """
+    adding = argv[1] == "add"
+    spec = _spec(root, "mcp_add" if adding else "mcp_remove")
+    if spec:
+        _answer(spec)
+    path = (Path(config_dir) if config_dir else Path.home()) / ".claude.json"
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    servers = data.setdefault("mcpServers", {})
+    name = argv[4] if adding else argv[2]
+    if adding and name in servers:
+        _answer({"rc": 1, "stderr": f"MCP server {name} already exists in user config\n"})
+    if not adding and name not in servers:
+        _answer({"rc": 1, "stderr": f"No user-scoped MCP server found with name: {name}\n"})
+    if adding:
+        servers[name] = {"type": "stdio", "command": argv[6], "args": argv[7:], "env": {}}
+    else:
+        del servers[name]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    verb = f"Added stdio MCP server {name} to" if adding else f"Removed MCP server {name} from"
+    _answer({}, f"{verb} user config\n")
+
+
 def _background(root: Path, argv: list[str]) -> None:
     """`--bg`: what `stop` made gone comes back; `bg.json`'s debug lines go to the debug file."""
     _revive(root)
@@ -327,8 +357,8 @@ def main(argv: list[str]) -> None:
         _attach(root, argv[1])
     if argv[:1] == ["stop"] and len(argv) > 1:
         _stop(root, data_root, argv[1])
-    if argv[:2] == ["mcp", "add"]:
-        _answer(_spec(root, "mcp_add"), f"Added stdio MCP server {argv[5]} to user config\n")
+    if argv[:2] in (["mcp", "add"], ["mcp", "remove"]):
+        _mcp(root, argv, config_dir)
     if argv[:1] == ["respawn"] and len(argv) > 1:
         _revive(root)
         _answer(_spec(root, "respawn"), f"respawned {argv[1]}\n")

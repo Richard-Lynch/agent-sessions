@@ -12,6 +12,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import sys
@@ -26,7 +27,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from agent_sessions import __version__, accounts, keepalive, registry, sessions, worktrees
+from agent_sessions import __version__, accounts, aliases, keepalive, registry, sessions, worktrees
 from agent_sessions.claude import (
     attach_pty,
     jobs,
@@ -3405,6 +3406,9 @@ def doctor(ctx: Context) -> Report:
     if ctx.multi:
         for line, bad in _account_doctor_lines(ctx):
             add(line, problem=bad)
+    else:
+        line, bad = _mcp_finding("", ctx.paths.claude_json)
+        add(line, problem=bad)
     return Report(lines=tuple(lines), problems=tuple(problems))
 
 
@@ -3566,15 +3570,21 @@ def _version_lines(ctx: Context, reg: registry.Registry) -> list[tuple[str, bool
     return [(f"running sessions: {shown}; installed {_claude_version(ctx)}", False)]
 
 
-def _mcp_registered(global_config: Path) -> str:
+def _mcp_finding(prefix: str, global_config: Path) -> tuple[str, bool]:
+    """Whether `cc` is registered, and a problem when it runs anything but the PATH ccs (#44)."""
+    head = f"{prefix}cc MCP server registered"
     try:
-        data = json.loads(global_config.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return "no"
-    except (OSError, ValueError):
-        return "cannot tell"
-    servers = data.get("mcpServers") if isinstance(data, dict) else None
-    return "yes" if isinstance(servers, dict) and MCP_SERVER_NAME in servers else "no"
+        current = registered_command(global_config)
+    except CcError:
+        return f"{head}: cannot tell", False
+    if current is None:
+        return f"{head}: no", False
+    wanted = aliases.path_ccs()
+    if wanted is None or current == [str(wanted), "mcp"]:
+        return f"{head}: yes", False
+    hint = "re-run `ccs mcp install`; running sessions keep the old one until restarted"
+    found, path_command = shlex.join(current), shlex.join([str(wanted), "mcp"])
+    return f"{head}: runs {found}, not {path_command} ({hint})", True
 
 
 def _account_uuid(global_config: Path) -> str:
@@ -3639,9 +3649,8 @@ def _one_account_lines(
         for item, state in accounts.share_state(account, table, home).items()
         if state != "ok"
     )
-    registered = _mcp_registered(paths.global_config)
     out.append((f"account {account.name}: global config: {paths.global_config}", False))
-    out.append((f"account {account.name}: cc MCP server registered: {registered}", False))
+    out.append(_mcp_finding(f"account {account.name}: ", paths.global_config))
     out.append(_bridge_line(ctx, account, paths.global_config))
     return out
 
@@ -4595,40 +4604,110 @@ MCP_SERVER_NAME = "cc"
 
 
 def ccs_executable() -> Path:
-    """The absolute path of the `ccs` command, for a registration that outlives this shell."""
-    found = shutil.which("ccs")
+    """The `ccs` on PATH, absolute and unresolved (`~/.local/bin/ccs`), for a registration.
+
+    Absolute, because Claude Code starts MCP servers with its own environment (a launchd-started
+    session may not have `~/.local/bin` on PATH); unresolved, because uv repoints that symlink on
+    a reinstall while the tool venv's own path can move (issue #44). Only when it is this very
+    program: a `ccs` PATH finds that is another file (an earlier PATH entry) is refused rather than
+    registered. Under `python -m` the running file is unknown, and PATH's is taken as found
+    (absolute entries only, `aliases.path_ccs`).
+    """
+    found = aliases.path_ccs()
     if found is None:
         msg = "cannot find `ccs` on PATH to register; install the package (uv tool install) first"
         raise CcError(msg)
-    return Path(found).resolve()
+    running = aliases.running_executable()
+    if running is not None and not aliases.same_file(found, running):
+        msg = (
+            f"the `ccs` on PATH ({found}) is not the ccs running ({running}); refusing to "
+            "register it: fix PATH so it finds this ccs, or run `ccs mcp install` as the PATH ccs"
+        )
+        raise CcError(msg)
+    return found
+
+
+def registered_command(global_config: Path) -> list[str] | None:
+    """The user-scope `cc` server's command and args in a global config file; `None` if absent."""
+    try:
+        data = json.loads(global_config.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        msg = f"cannot read {global_config} for the current `cc` registration: {error}"
+        raise CcError(msg) from error
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    entry = servers.get(MCP_SERVER_NAME) if isinstance(servers, dict) else None
+    if not isinstance(entry, dict):
+        return None
+    command = entry.get("command")
+    args = entry.get("args")
+    words = [command] if isinstance(command, str) else []
+    words.extend(a for a in (args if isinstance(args, list) else []) if isinstance(a, str))
+    return words
+
+
+def _install_one(claude: Claude, global_config: Path, command: list[str], account: str) -> str:
+    """Make one account's `cc` registration run `command`: unchanged, updated or added.
+
+    `account` names it in the error when the old registration was removed and the new one could
+    not be added, which leaves the account with no `cc` at all.
+    """
+    current = registered_command(global_config)
+    wanted = shlex.join(command)
+    if current == command:
+        return f"unchanged: cc runs {wanted}"
+    if current is not None:
+        claude.mcp_remove(MCP_SERVER_NAME)
+        try:
+            claude.mcp_add(MCP_SERVER_NAME, command)
+        except CcError as error:
+            msg = (
+                f"cc is now unregistered on {account}: removed the old `cc` "
+                f"({shlex.join(current)}), then adding {wanted} failed: {error}; "
+                "re-run `ccs mcp install`"
+            )
+            raise CcError(msg) from error
+        return f"updated: cc runs {wanted} (was {shlex.join(current)})"
+    claude.mcp_add(MCP_SERVER_NAME, command)
+    return f"added: cc runs {wanted}"
 
 
 def mcp_install(
     ctx: Context, executable: Path | None = None, *, account: str = "", all_accounts: bool = False
 ) -> list[str]:
-    """`claude mcp add -s user cc -- <abs path>/ccs mcp` (spec §4.2). Returns the command run.
+    """Register `cc` as `<PATH ccs> mcp` in user scope (spec §4.2); one line per account.
 
-    The registration lives in each account's global config file, so in multi-account mode it is
-    made for `account` (default: the home account) or for every account with `all_accounts`.
+    Idempotent: each account's registration is read from its global config file and left alone
+    when it already runs that command; any other command is removed (`claude mcp remove cc -s
+    user`) and added again; a missing one is added. In multi-account mode it is done for `account`
+    (default: the home account) or for every account with `all_accounts`, through each account's
+    own `claude` (`Context.claude_for`).
     """
     exe = executable or ccs_executable()
     command = [str(exe), "mcp"]
-    shown = ["claude", "mcp", "add", "-s", "user", MCP_SERVER_NAME, "--", *command]
     if not ctx.multi:
         if account or all_accounts:
             msg = "--account/--all need [accounts] in ~/.config/cc/config.toml"
             raise CcError(msg)
-        ctx.claude.mcp_add(MCP_SERVER_NAME, command)
-        return shown
+        return [_install_one(ctx.claude, ctx.paths.claude_json, command, "this account")]
     table = accounts.table(ctx.config)
     targets = (
         list(table.accounts)
         if all_accounts
         else [accounts.get(ctx.config, account or table.home.name)]
     )
+    lines: list[str] = []
     for target in targets:
-        ctx.claude_for(target).mcp_add(MCP_SERVER_NAME, command)
-    return [f"{' '.join(shown)}  # on {', '.join(t.name for t in targets)}"]
+        claude, config = ctx.claude_for(target), ctx.paths_for(target).claude_json
+        try:
+            lines.append(f"{target.name}: " + _install_one(claude, config, command, target.name))
+        except CcError as error:
+            # Accounts already changed must still be reported, with what failed after them.
+            done = "".join(f"\n  {line}" for line in lines) or " none"
+            msg = f"stopped at {target.name}: {error}\naccounts done before it:{done}"
+            raise CcError(msg) from error
+    return lines
 
 
 def _crew_tree_match(

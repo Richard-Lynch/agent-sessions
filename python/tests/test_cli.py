@@ -872,5 +872,8 @@ def test_mcp_install_command(fake_claude: FakeClaude) -> None:
     ccs.chmod(0o755)
     result = runner.invoke(app, ["mcp", "install"])
     assert result.exit_code == 0, result.output
-    assert result.output == f"claude mcp add -s user cc -- {ccs.resolve()} mcp\n"
+    assert result.output == f"added: cc runs {ccs} mcp\n"
     assert fake_claude.argvs()[-1][:5] == ["mcp", "add", "-s", "user", "cc"]
+    result = runner.invoke(app, ["mcp", "install"])
+    assert result.exit_code == 0, result.output
+    assert result.output == f"unchanged: cc runs {ccs} mcp\n"

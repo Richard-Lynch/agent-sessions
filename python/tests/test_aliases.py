@@ -373,20 +373,65 @@ def test_entry_warns_on_stderr_and_still_runs(
     )
 
 
-def test_entry_skips_the_sync_for_mcp(
-    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+def test_entry_syncs_for_mcp_through_the_path_symlink(
+    home: Path, ccs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     write_config(home)
+    venv = tmp_path / "uv" / "tools" / "agent-sessions" / "bin"
+    venv.mkdir(parents=True)
+    ccs.rename(venv / "ccs")
+    ccs.symlink_to(venv / "ccs")  # ~/.local/bin/ccs -> the uv tool venv, as uv leaves it
+    tree = cli._command_tree()  # the zsh init is written from the real tree, `app` stubbed below
+    monkeypatch.setattr(cli, "_command_tree", lambda: tree)
     monkeypatch.setattr(cli, "app", lambda _argv: None)
-    monkeypatch.setattr(sys, "argv", [str(ccs), "mcp"])
+    monkeypatch.setattr(sys, "argv", [str(ccs), "mcp"])  # as Claude Code starts the server now
     cli.entry()
-    assert not (ccs.parent / "cc1").exists()
+    assert (ccs.parent / "cc1").exists()
+    assert str(ccs) in (ccs.parent / "cc1").read_text(encoding="utf-8")
+
+
+def test_entry_for_mcp_through_the_old_venv_path_names_the_path_ccs(
+    home: Path, ccs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_config(home)
+    venv = tmp_path / "uv" / "tools" / "agent-sessions" / "bin"
+    venv.mkdir(parents=True)
+    ccs.rename(venv / "ccs")
+    ccs.symlink_to(venv / "ccs")
+    tree = cli._command_tree()  # the zsh init is written from the real tree, `app` stubbed below
+    monkeypatch.setattr(cli, "_command_tree", lambda: tree)
+    monkeypatch.setattr(cli, "app", lambda _argv: None)
+    monkeypatch.setattr(sys, "argv", [str(venv / "ccs"), "mcp"])  # a pre-0.18.0 registration
+    cli.entry()
+    shim = (ccs.parent / "cc1").read_text(encoding="utf-8")
+    assert str(ccs) in shim
+    assert str(venv) not in shim
+    assert sorted(p.name for p in venv.iterdir()) == ["ccs"]
+
+
+def test_entry_for_mcp_with_a_minimal_path_skips_cleanly(
+    home: Path,
+    ccs: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write_config(home)
+    seen: list[list[str]] = []
+    monkeypatch.setattr(cli, "app", seen.append)
+    monkeypatch.setattr(sys, "argv", [str(ccs), "mcp"])
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")  # e.g. a launchd-started claude's environment
+    cli.entry()
+    assert seen == [["mcp"]]
+    assert sorted(p.name for p in ccs.parent.iterdir()) == ["ccs"]
+    assert capsys.readouterr().err == ""
 
 
 def test_entry_skips_the_sync_while_completing(
     home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     write_config(home)
+    tree = cli._command_tree()  # the zsh init is written from the real tree, `app` stubbed below
+    monkeypatch.setattr(cli, "_command_tree", lambda: tree)
     monkeypatch.setattr(cli, "app", lambda _argv: None)
     monkeypatch.setattr(sys, "argv", [str(ccs), "new"])
     monkeypatch.setenv("_CCS_COMPLETE", "complete_zsh")

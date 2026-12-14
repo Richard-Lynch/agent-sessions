@@ -25,4 +25,5 @@ ignore = [
 "src/agent_sessions/shell_init.py" = ["TID251"]
 # Startup time (#45): the commands that need a heavy module (`ccs mcp` the MCP server, the
 # supervisor its loop) import it themselves, so `ccs --version` or a TAB never pays for it.
-"src/agent_sessions/cli.py" = ["PLR0913", "PLC0415"]
+# BLE001: `ccs mcp` catches anything its shim and zsh init sync raises, so the server still starts.
+"src/agent_sessions/cli.py" = ["PLR0913", "PLC0415", "BLE001"]
