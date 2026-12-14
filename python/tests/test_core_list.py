@@ -99,8 +99,28 @@ def test_unrunnable_claude(ctx: core.Context, fake_claude: FakeClaude) -> None:
         ctx.claude.agents_json(include_all=False)
 
 
+def write_messages(ctx: core.Context, sid: str, cwd: str, agent_s: int, user_s: int) -> None:
+    """A transcript whose agent last replied `agent_s` and user last typed `user_s` before NOW."""
+
+    def at(seconds: int) -> str:
+        return core.iso_from_ms(int((NOW - seconds) * 1000))
+
+    folder = ctx.paths.projects_dir / cwd.replace("/", "-")
+    folder.mkdir(parents=True, exist_ok=True)
+    lines = [
+        {"type": "user", "promptSource": "typed", "timestamp": at(user_s), "message": {}},
+        {
+            "type": "assistant",
+            "timestamp": at(agent_s),
+            "message": {"content": [{"type": "text", "text": "done"}]},
+        },
+    ]
+    (folder / f"{sid}.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+
+
 def test_format_plain(ctx: core.Context, fake_claude: FakeClaude) -> None:
     fake_claude.agents(fixture_json("agents_live.json"))
+    write_messages(ctx, "00000000-0000-4000-8000-00000000000c", "/home/user/widgets", 120, 600)
     text = core.format_plain(core.list_sessions(ctx, now=NOW))
     lines = text.splitlines()
     assert lines[0].split() == [
@@ -109,8 +129,11 @@ def test_format_plain(ctx: core.Context, fake_claude: FakeClaude) -> None:
         "RC",
         "BACKEND",
         "WHERE",
+        "ATTACHED",
         "REPO",
-        "AGE",
+        "STARTED",
+        "AGENT",
+        "USER",
         "ID",
         "LAST",
     ]
@@ -120,12 +143,16 @@ def test_format_plain(ctx: core.Context, fake_claude: FakeClaude) -> None:
         "?",
         "bg",
         "background",
+        "-",
         "widgets",
         "5h",
+        "2m",
+        "10m",
         "0c0c0c0c",
     ]
     demo = next(line for line in lines if line.endswith("0a0a0a0a"))
     assert demo.split()[:2] == ["demo", "idle"]
+    assert demo.split()[-3:-1] == ["-", "-"]  # no transcript: unknown
     assert len(lines) == 1 + 8
 
 
@@ -135,6 +162,30 @@ def test_format_plain_empty_and_unreadable() -> None:
         core.Listing(rows=(), sources={"claude agents --json": "cannot read: gone"})
     )
     assert text == "(claude agents --json) cannot read: gone"
+
+
+def test_the_times_in_json(ctx: core.Context, fake_claude: FakeClaude) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    write_messages(ctx, "00000000-0000-4000-8000-00000000000c", "/home/user/widgets", 120, 600)
+    rows = {r.session.ref: r.as_dict() for r in core.list_sessions(ctx, now=NOW).rows}
+    widgets = rows["0c0c0c0c"]
+    assert widgets["started_at"] == core.iso_from_ms(int((NOW - 5 * 3600) * 1000))
+    assert widgets["last_agent_at"] == core.iso_from_ms(int((NOW - 120) * 1000))
+    assert widgets["last_user_at"] == core.iso_from_ms(int((NOW - 600) * 1000))
+    assert (widgets["last_agent_s"], widgets["last_user_s"]) == (120, 600)
+    demo = rows["0a0a0a0a"]
+    assert (demo["last_agent_at"], demo["last_user_at"]) == (None, None)
+    assert (demo["last_agent_s"], demo["last_user_s"]) == (None, None)
+
+
+def test_time_helpers() -> None:
+    assert core.iso_from_ms(1_700_000_000_123) == "2023-11-14T22:13:20.123Z"
+    assert core.seconds_since("2023-11-14T22:13:20Z", NOW + 5) == 5
+    assert core.seconds_since("2023-11-14T22:13:20", NOW + 5) == 5  # no zone: UTC
+    assert core.seconds_since("2023-11-14T22:13:20Z", NOW - 5) == 0  # never negative
+    assert core.seconds_since("", NOW) is None
+    assert core.seconds_since("yesterday", NOW) is None
+    assert (core.ago(None), core.ago(59), core.ago(3600)) == ("-", "59s", "1h")
 
 
 def test_age() -> None:

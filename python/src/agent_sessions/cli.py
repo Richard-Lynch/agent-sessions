@@ -8,21 +8,31 @@ import json
 import os
 import shlex
 import shutil
-import signal
-import subprocess
 import sys
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Literal
 
 import typer
 from typer.core import TyperGroup
 
-from agent_sessions import __version__, account_ops, aliases, core, picker, picker_keys, shell_init
+from agent_sessions import (
+    __version__,
+    account_ops,
+    aliases,
+    core,
+    foreground,
+    picker,
+    picker_keys,
+    sessions,
+    shell_init,
+)
 from agent_sessions._output import _started
 from agent_sessions.config import PickerConfig, load_config
-from agent_sessions.crew import identity
+from agent_sessions.crew import escalation, identity, mailbox, results, rooms
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
 
 EXIT_ERROR = 1
@@ -118,17 +128,16 @@ def _exec_in(argv: list[str], env: dict[str, str] | None) -> None:
 def _run_attached(argv: list[str], env: dict[str, str] | None) -> int:
     """Run `claude attach` as a child in this terminal; its exit status (tests swap this out).
 
-    Claude's detach (Ctrl+Z) makes it exit 0. While it runs, Ctrl+C and Ctrl+Backslash are claude's:
-    ccs ignores them (after the child started, so the child keeps the default handlers).
+    Claude's detach (Ctrl+Z on the session screen) makes it exit 0. The child runs as a foreground
+    job of its own (`foreground.run`): Ctrl+C and Ctrl+Z reach only it, so ccs never dies of the
+    SIGINT nor is suspended with it, and a client that suspends itself is ended (`SUSPENDED`).
     """
-    sys.stdout.flush()
-    child = subprocess.Popen(argv, env=env)
-    previous = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGQUIT)}
-    try:
-        return child.wait()
-    finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
+    return foreground.run(argv, env)
+
+
+def _left_on_purpose(status: int) -> bool:
+    """A way out of `claude attach` (issue #62): a detach, a Ctrl+C, or a suspended client."""
+    return status in (0, foreground.SUSPENDED) or foreground.left_by_ctrl_c(status)
 
 
 def _attach_here(
@@ -136,11 +145,13 @@ def _attach_here(
 ) -> None:
     """Attach in this terminal. A detach then lands on the agents view, not the shell.
 
-    The detach is Claude's Ctrl+Z for a bg session, and tmux's prefix+d (or Ctrl+Z, issue #13 §6B)
-    for a tmux one: either ends the child. In the view, enter attaches the next session (resuming
-    a stopped one) and esc leaves to the shell. Without fzf, or with `[attach] view = false`, ccs
-    becomes the attach command as before. A `switch` (already inside cc's tmux) returns at once,
-    so ccs runs it and is done: drawing the view would draw it in the pane just left.
+    The detach is Claude's Ctrl+Z for a bg session (or Ctrl+C twice from Claude's own agents view,
+    or a Ctrl+Z there, which ccs turns from a suspend into a way out: issue #62), and tmux's
+    prefix+d (or Ctrl+Z, issue #13 §6B) for a tmux one: each ends the child, quietly. In the
+    view, enter attaches the next session (resuming a stopped one) and esc leaves to the shell.
+    Without fzf, or with `[attach] view = false`, ccs becomes the attach command as before. A
+    `switch` (already inside cc's tmux) returns at once, so ccs runs it and is done: drawing the
+    view would draw it in the pane just left.
     """
     fzf = _fzf()
     with _reporting():
@@ -150,7 +161,7 @@ def _attach_here(
         return
     while True:
         status = _run_attached(argv, env)
-        if status != 0:
+        if not _left_on_purpose(status):
             typer.echo(f"`{Path(argv[0]).name} attach` exited {status}", err=True)
         chosen = _agents_view(context, fzf, current)
         if chosen is None:
@@ -170,7 +181,8 @@ def _agents_view(ctx: core.Context, fzf: str, current: str) -> core.AttachTarget
     """
     while True:
         with _reporting():
-            listing = core.list_sessions(ctx)
+            caller = identity.caller(ctx)
+            listing = core.list_sessions(ctx, caller=caller)
         for name, status in listing.sources.items():
             if status != "ok":
                 typer.echo(f"({name}) {status}", err=True)
@@ -181,7 +193,7 @@ def _agents_view(ctx: core.Context, fzf: str, current: str) -> core.AttachTarget
                 ctx.config.picker,
                 ccs=_ccs_command(),
                 view=current,
-                scope=_scope(ctx),
+                scope=replace(_scope(ctx), caller=caller),
             )
         if picked is None:
             return None
@@ -230,7 +242,9 @@ def _start_picked(
             raise CcError(msg)
         return core.new_session(ctx, core.NewRequest(dir=session.cwd, worktree=None))
     if picked.verb == "adopt":
-        found = core.resolve_adoptable(str(session.pid or session.ref), ctx.read())
+        found = core.resolve_adoptable(
+            str(session.pid or session.ref), ctx.read(with_subagents=False)
+        )
         typer.echo(f"adopt {session.name or session.pid}: pid {session.pid} in {found.where}")
         typer.echo("  it will be STOPPED (SIGTERM) and resumed as a background session, same id")
         if not typer.confirm("Continue?", default=False):
@@ -702,7 +716,8 @@ def _attach(
 ) -> None:
     """Open the session in this terminal (`claude attach`, or tmux). It keeps running after.
 
-    Ctrl+Z (and, in tmux, prefix+d) returns to the agents view.
+    Ctrl+Z (and, in tmux, prefix+d) returns to the agents view; so do Ctrl+C twice and Ctrl+Z
+    from Claude's own agents view, which Ctrl+C twice and `/exit` open.
     """
     if not _has_tty():
         msg = "attach needs a terminal (`ccs peek` shows the screen without one)"
@@ -725,23 +740,52 @@ def stop(
     force: Annotated[
         bool, typer.Option("--force", help="A keepalive session too: pauses its supervision first.")
     ] = False,
+    no_cascade: Annotated[
+        bool, typer.Option("--no-cascade", help="Stop only this session.")
+    ] = False,
 ) -> None:
     """Stop a background session (`claude stop <id>`); its conversation is kept."""
     session = _pick_session(session, "stop it")
-    with _reporting():
-        stopped = core.stop_session(core.Context.load(), session, force=force)
-    typer.echo(f"stopped {stopped.name} ({_shown_id(stopped)})")
+    result = core.StopResult(cascade=not no_cascade)
+    stopped = None
+    failure = None
+    try:
+        stopped = core.stop_session(core.Context.load(), session, force=force, result=result)
+    except CcError as error:
+        failure = error
+    for uuid in result.stopped[:-1] if stopped else result.stopped:
+        typer.echo(f"stopped {uuid}")
+    if stopped:
+        typer.echo(f"stopped {stopped.name} ({_shown_id(stopped)})")
+    for uuid in result.skipped_independent:
+        typer.echo(f"skipped {uuid}: independent")
+    for item in result.skipped + result.failed:
+        typer.echo(f"{item['session']}: {item['reason']}")
+    if result.failed:
+        if failure:
+            typer.echo(f"error: {failure}", err=True)
+        raise typer.Exit(3)
+    if failure:
+        with _reporting():
+            raise failure
 
 
 @app.command()
-def heal(session: LiveSession = None) -> None:
+def heal(
+    session: LiveSession = None,
+    *,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Even when ps cannot tell whether a terminal is attached."),
+    ] = False,
+) -> None:
     """Reconnect Remote Control: respawn when idle and unattached, else type /remote-control.
 
     Reports healed only on a fresh heartbeat; otherwise "cannot verify" and exit 3.
     """
     session = _pick_session(session, "heal it")
     with _reporting():
-        result = core.heal_session(core.Context.load(), session)
+        result = core.heal_session(core.Context.load(), session, force=force)
     typer.echo(
         f"healed {result.session.name} ({result.session.id}): {result.step}, {result.evidence}"
     )
@@ -832,9 +876,13 @@ def run_picker(
     return None if picked is None else (picked.key, picked.ref)
 
 
-def _picked(ctx: core.Context, listing: core.Listing, fzf: str, scope: picker.Scope) -> None:
+def _picked(
+    ctx: core.Context, listing: core.Listing, fzf: str, scope: picker.Scope, caller: identity.Caller
+) -> None:
     with _reporting():
-        picked = picker.pick(listing, fzf, ctx.config.picker, ccs=_ccs_command(), scope=scope)
+        picked = picker.pick(
+            listing, fzf, ctx.config.picker, ccs=_ccs_command(), scope=replace(scope, caller=caller)
+        )
     if picked is None:
         return
     row = next((r for r in listing.rows if r.session.ref == picked.ref), None)
@@ -864,7 +912,8 @@ def _pick_session(session: str | None, action: str, *, stopped: bool = False) ->
     scope = picker.Scope(pick="stopped" if stopped else "live", action=action)
     with _reporting():
         context = core.Context.load()
-        listing = picker.relist(context, scope)
+        caller = identity.caller(context)
+        listing = picker.relist(context, scope, caller)
     for name, status in listing.sources.items():
         if status != "ok":  # what could not be read may hold the session wanted
             typer.echo(f"({name}) {status}", err=True)
@@ -872,7 +921,13 @@ def _pick_session(session: str | None, action: str, *, stopped: bool = False) ->
         typer.echo(f"no {'stopped' if stopped else 'live'} session to pick", err=True)
         raise typer.Exit(EXIT_ERROR)
     with _reporting():
-        picked = picker.pick(listing, fzf, context.config.picker, ccs=_ccs_command(), scope=scope)
+        picked = picker.pick(
+            listing,
+            fzf,
+            context.config.picker,
+            ccs=_ccs_command(),
+            scope=replace(scope, caller=caller),
+        )
     if picked is None:
         raise typer.Exit(EXIT_ERROR)
     return picked.ref
@@ -962,11 +1017,13 @@ def lines_command(
     """The picker's list again (fzf reloads it): alt-a and alt-1… change what it holds first."""
     scope = picker.rescope(state, toggle_all=toggle_all, account=account)
     try:
-        listing = picker.relist(core.Context.load(), scope)
+        ctx = core.Context.load()
+        listing = picker.relist(ctx, scope, identity.caller(ctx))
     except CcError as error:
         typer.echo(f"error: {error}\t\t\t")  # in the header line's place, where fzf shows it
         return
-    typer.echo("\n".join(picker.lines(listing, action=scope.action)))
+    width = picker.list_width(ctx.config.picker, picker.terminal_columns())
+    typer.echo("\n".join(picker.lines(listing, action=scope.action, width=width)))
 
 
 @app.command("_help", hidden=True)
@@ -997,7 +1054,10 @@ def _list(
     """
     with _reporting():
         context = core.Context.load()
-        listing = core.list_sessions(context, include_all=include_all, account=account)
+        caller = identity.caller(context)
+        listing = core.list_sessions(
+            context, include_all=include_all, account=account, caller=caller
+        )
     fzf = _fzf()
     if as_json:
         typer.echo(json.dumps(listing.as_dict(), indent=2))
@@ -1007,7 +1067,9 @@ def _list(
                 typer.echo(f"({name}) {status}")
         for notice in listing.notices:
             typer.echo(notice)
-        _picked(context, listing, fzf, _scope(context, include_all=include_all, account=account))
+        _picked(
+            context, listing, fzf, _scope(context, include_all=include_all, account=account), caller
+        )
         return
     else:
         typer.echo(core.format_plain(listing))
@@ -1034,7 +1096,7 @@ def claude_passthrough(ctx: typer.Context) -> None:
         context = core.Context.load()
         if not context.multi:
             argv = context.claude.passthrough_argv(tuple(ctx.args))
-            _exec(argv)
+            _exec_in(argv, context.exec_env(None))
             return
         argv, env = core.passthrough_command(context, list(ctx.args), Path.cwd())
     _execve(argv, env)
@@ -1055,7 +1117,11 @@ def peek_command(
     with _reporting():
         ctx = core.Context.load()
         result = core.peek(ctx, session, lines=lines)
-        read = core.session_row(ctx, result.session) if as_json and not raw else None
+        read = (
+            core.session_row(ctx, result.session, identity.caller(ctx))
+            if as_json and not raw
+            else None
+        )
     if raw:
         sys.stdout.write(result.raw)
     elif read is not None:
@@ -1124,6 +1190,30 @@ crew_app = typer.Typer(help="Inspect crew lineage.")
 app.add_typer(crew_app, name="crew")
 
 
+@crew_app.command("pending")
+def crew_pending_command(
+    *,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """List open crew approvals."""
+    with _reporting():
+        ctx = core.Context.load()
+        who = identity.caller(ctx)
+        items = escalation.pending(
+            ctx, identity.Caller(None, "cli", "env") if who.origin == "unknown" else who
+        )
+        if json_output:
+            typer.echo(json.dumps(items, indent=2))
+        else:
+            for item in items:
+                typer.echo(
+                    f"{item['name']}  parent: {item['parent'] or '-'}  age: {item['age']}\n"
+                    f"{item['request']}\n{item['attach_cmd']}"
+                )
+            if not items:
+                typer.echo("no pending approvals")
+
+
 @crew_app.command("spawn")
 def crew_spawn_command(
     task: str,
@@ -1161,7 +1251,13 @@ def crew_spawn_command(
         independent,
     )
     with _reporting():
-        result = core.crew_spawn(core.Context.load(), identity.Caller(None, "cli", "env"), request)
+        ctx = core.Context.load()
+
+        def spawning_caller() -> identity.Caller:
+            who = identity.caller(ctx)
+            return identity.Caller(None, "cli", "env") if who.origin == "unknown" else who
+
+        result = core.crew_spawn(ctx, spawning_caller, request)
         if json_output:
             data = _started(result.started)
             data["crew"] = result.crew
@@ -1185,6 +1281,148 @@ def crew_tree_command(
             if json_output
             else core.format_crew_tree(trees)
         )
+
+
+@crew_app.command("send")
+def crew_send_command(
+    to: str,
+    text: Annotated[str, typer.Argument()] = "",
+    *,
+    on_stopped: str = "refuse",
+    reply_to: str = "",
+) -> None:
+    """Send durable crew mail, reading stdin when TEXT is omitted."""
+    with _reporting():
+        ctx = core.Context.load()
+        modes: dict[str, Literal["refuse", "resume", "queue"]] = {
+            "refuse": "refuse",
+            "resume": "resume",
+            "queue": "queue",
+        }
+
+        def caller() -> identity.Caller:
+            who = identity.caller(ctx)
+            if on_stopped not in modes:
+                msg = "choose refuse, resume or queue"
+                raise CcError(msg)
+            return identity.Caller(None, "cli", "env") if who.origin == "unknown" else who
+
+        mode = modes.get(on_stopped, "refuse")
+        typer.echo(
+            json.dumps(
+                mailbox.send(
+                    ctx,
+                    caller,
+                    to,
+                    text or sys.stdin.read(),
+                    mode,
+                    reply_to,
+                )
+            )
+        )
+
+
+@crew_app.command("rooms")
+def crew_rooms_command() -> None:
+    """List open crew rooms."""
+    with _reporting():
+        ctx = core.Context.load()
+        typer.echo(json.dumps(rooms.list_rooms(ctx, identity.caller(ctx)), indent=2))
+
+
+@crew_app.command("room")
+def crew_room_command(
+    room: str,
+    action: Annotated[str, typer.Argument()] = "",
+    text: Annotated[str, typer.Argument()] = "",
+) -> None:
+    """Show a room or send a message as a room member."""
+    with _reporting():
+        ctx = core.Context.load()
+        who = identity.caller(ctx)
+        if action == "send":
+            typer.echo(json.dumps(mailbox.send(ctx, who, f"room:{room}", text)))
+        elif action:
+            msg = "unknown room action; use send TEXT"
+            raise CcError(msg)
+        else:
+            if who.uuid:
+                rooms.require_session(ctx, who)
+            data = rooms.read(ctx, room)
+            if data is None:
+                msg = "room does not exist; join it first"
+                raise CcError(msg)
+            typer.echo(json.dumps({**data, "messages": rooms.history(ctx, room)[-20:]}, indent=2))
+
+
+@crew_app.command("inbox")
+def crew_inbox_command(session: Annotated[str, typer.Argument()] = "") -> None:
+    """Read a managed session's mail without marking it read."""
+    with _reporting():
+        ctx = core.Context.load()
+        who = identity.caller(ctx)
+        if not session and not who.uuid:
+            msg = "owner must specify a session"
+            raise CcError(msg)
+        uuid = mailbox.resolve(ctx, sessions.read(ctx.paths), session) if session else who.uuid
+        if uuid is None:
+            msg = "owner must specify a session"
+            raise CcError(msg)
+        if who.uuid and who.uuid != uuid:
+            msg = "session callers may only read their own inbox; specify your session"
+            raise CcError(msg)
+        if who.uuid:
+            mailbox.validate_caller(ctx, sessions.read(ctx.paths), who)
+        typer.echo(
+            json.dumps(mailbox.inbox(ctx, uuid, unread_only=False, mark_read=False), indent=2)
+        )
+
+
+@crew_app.command("replies")
+def crew_replies_command(
+    session: str,
+    n: Annotated[int, typer.Option("-n")] = 1,
+    *,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Show the last assistant replies."""
+    with _reporting():
+        ctx = core.Context.load()
+        who = identity.caller(ctx)
+        data = results.replies(
+            ctx, identity.Caller(None, "cli", "env") if who.origin == "unknown" else who, session, n
+        )
+        if json_output:
+            typer.echo(json.dumps(data, indent=2))
+        else:
+            for reply in data["replies"]:
+                typer.echo(reply["text"])
+
+
+@crew_app.command("log")
+def crew_log_command(
+    *,
+    follow: bool = False,
+    since: str = "",
+    kind: Annotated[list[str] | None, typer.Option("--kind")] = None,
+) -> None:
+    """Read or follow crew audit events."""
+    with _reporting():
+        ctx = core.Context.load()
+        who = identity.caller(ctx)
+        if who.origin == "unknown":
+            who = identity.Caller(None, "cli", "env")
+        while True:
+            page = results.events(ctx, who, since, kind)
+            for event in page["events"]:
+                typer.echo(json.dumps(event))
+            previous = since
+            since = str(page["cursor"])
+            if not follow:
+                if since == previous or not page["events"]:
+                    break
+            elif since == previous:
+                time.sleep(2)
 
 
 @mcp_app.callback()

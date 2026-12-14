@@ -3,20 +3,102 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.33.0 (2026-12-13)
+
+**Leaving a session never strands you.** In an attached session, Ctrl+C twice or `/exit` opens
+Claude's own agents view, where Ctrl+Z suspended Claude and ccs with it, dropping you at the shell
+with a stopped job. Now Ctrl+Z there, Ctrl+C twice there, or a burst of Ctrl+C anywhere all land on
+ccs's agents view, with no "exited -2" message. The session keeps running every time.
+
+## 0.32.0 (2026-12-13)
+
+**Crew stops and rooms.** An explicitly stopped idle child now shows as stopped. Room member
+listings show each live member's state and hide stopped or gone members until they return.
+
+## 0.31.0 (2026-12-13)
+
+**Crew mail delivery.** Unconfirmed notices are checked against the recipient transcript and
+are not pasted again. The full message remains available in the inbox.
+
+## 0.30.0 (2026-12-13)
+
+**Crew waits.** A fast reply or message received after a spawn or send now satisfies a subsequent wait. Use `since` to choose an ISO time or event cursor.
+
+## 0.29.0 (2026-12-13)
+
+**ATTACHED for tmux sessions.** A session started with `ccs new --tmux` used to show ATTACHED `-`
+even while you were looking at it. Now it shows where each terminal attached to its tmux session
+runs (`iterm`, `vscode`…), in the table, the picker, `--json` and MCP. `ccs send` uses the same
+check, so it won't type into a session someone is watching unless you pass `--force`.
+
+## 0.28.0 (2026-12-13)
+
+**Crew rooms.** Join named open channels, send room mail, and wait for activity.
+
+## 0.27.0 (2026-12-13)
+
+**Every attached terminal counts.** A terminal attached by the session's full id
+(`claude attach <uuid>`), or running Claude Code through node, was invisible: ATTACHED showed
+`-` and `ccs send` would type into a session someone was watching. Both are found now. And when
+ccs cannot read the process list, `send`, `restart`, `heal` and `move` stop and say so instead of
+assuming nobody is looking; `--force` goes ahead. The supervisor plays it safe and types
+`/remote-control` rather than respawn.
+
+## 0.26.0 (2026-12-13)
+
+**Crew follow-ups.** Listings show observed parent names after a rename, and doctor checks deep lineage efficiently.
+
+## 0.25.0 (2026-12-13)
+
+**Crew approvals.** Waiting crew sessions notify their parent; use `ccs crew pending` or MCP `crew_pending` to find requests and attach to answer.
+
+## 0.24.0 (2026-12-13)
+
+**Which account am I on?** With `[accounts]`, every claude cc starts now has `CCS_ACCOUNT` set to its account's name (the home account too), so hooks, scripts and statuslines can tell. Without `[accounts]` it is never set.
+
+## 0.23.0 (2026-12-13)
+
+**Crew results and waiting.** Read replies, wait for sessions or teams, and follow the crew event log.
+
+## 0.22.0 (2026-12-13)
+
+**Crew lifecycle.** Stopping a session stops attached descendants first. Detach a child from its parent to keep it running; doctor reports orphans.
+
+## 0.21.0 (2026-12-13)
+
+**When did it last talk, and when did you?** `ccs list` and the picker now show three times for
+every session in place of AGE: STARTED, AGENT (the agent's last reply) and USER (the last message
+you typed, queued or sent with `ccs send`). The picker's card gives the exact local times.
+`ccs list --json` and the MCP `list_sessions` tool carry them as `started_at`, `last_agent_at`
+and `last_user_at`. On a narrow terminal the picker cuts REPO, ATTACHED and NAME before
+it drops USER, then AGENT.
+
+## 0.20.0 (2026-12-13)
+
+**Crew mailbox.** Send durable messages with `crew_send` or `ccs crew send`, and read them with `crew_inbox` or `ccs crew inbox`. The supervisor retries queued delivery.
+
+## 0.19.0 (2026-12-13)
+
+**Busy means busy, subagents included.** A session that handed its work to background subagents
+and is waiting on them could read `idle`, which looked like nothing was happening. It now shows
+as `busy` in `ccs list`, the picker, `ccs list --json` and MCP, and the new `agents` field (and an
+`agents   N running` line on the picker's card) says how many are running. You can still send it
+a message straight away, as before.
+
+## 0.18.1 (2026-12-13)
+
+**Security fix for crew spawning.** MCP `crew_spawn` now refuses when it cannot tell which session
+is calling, instead of starting a worker with no permission limit. A session that can be
+identified still gets workers capped at its own permission mode, and `ccs crew spawn` from your
+terminal works as before.
+
 ## 0.18.0 (2026-12-13)
 
-**The MCP server is registered as the `ccs` you run.** `ccs mcp install` now registers
-`~/.local/bin/ccs mcp` (the PATH entry, absolute, symlink kept) instead of the path inside uv's
-tool venv, so a reinstall or a renamed venv no longer breaks it. Re-running it is safe: each
-account reports `unchanged`, `updated` (an old registration replaced) or `added`, and
-`ccs mcp install --all` does every account. `ccs doctor` flags a registration that still runs
-the old path. Running sessions keep the old registration until they are restarted
-(`ccs restart SESSION`); new sessions get the new one. `ccs mcp` now keeps the `cli_alias` shims
-and the zsh init file up to date like every other command.
-
-**A `ccs` in the current directory is never trusted.** Relative PATH entries such as `.` or
-`node_modules/.bin` are ignored when ccs looks itself up, so a repo carrying its own `ccs` file
-cannot get it written into your zsh init file, a shim or the MCP registration.
+**See which terminal is looking at a session.** `ccs list` and the picker gain an ATTACHED column
+next to WHERE. For a background session it shows where each attached terminal runs (`iterm`,
+`vscode`, `tmux:cc`…), or `-` when none is. WHERE still says where the session itself runs. The
+same information (with each terminal's pid) is in `ccs list --json` and every MCP result, and
+`ccs send` now says which terminal is in the way when it refuses.
 
 ## 0.17.0 (2026-12-13)
 

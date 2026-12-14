@@ -170,13 +170,21 @@ ccs list --json     # sessions plus each source's read status
 ccs list --all      # include stopped sessions
 ```
 
-The table shows NAME, STATE, RC, BACKEND, WHERE, REPO, AGE, ID and LAST. **STATE** is cc's
-normalised state:
+The table shows NAME, STATE, RC, BACKEND, WHERE, ATTACHED, REPO, STARTED, AGENT,
+USER, ID and LAST.
+**STARTED** is how long ago the session started, **AGENT** how long ago the agent last replied
+with text (thinking and tool calls alone don't count), and **USER** how long ago a person last
+sent it a message: typed, queued while it worked, or sent with `ccs send`. Each is an age (`40s`,
+`12m`, `3h`, `2d`), or `-` when it is not known. AGENT and USER come from the session's transcript:
+on first sight its last 1 MiB, then whatever it adds. A transcript written before Claude Code
+recorded where a prompt came from (`promptSource`) shows USER `-`. `ccs list --json` and the MCP
+`list_sessions` tool carry the exact times as `started_at`, `last_agent_at` and `last_user_at`
+(ISO 8601, or null). **STATE** is cc's normalised state:
 
 | STATE     | Means                                                                   |
 | --------- | ----------------------------------------------------------------------- |
 | `idle`    | Healthy and waiting for its next message.                               |
-| `busy`    | Working on a turn. A message sent now is queued by claude.              |
+| `busy`    | Working on a turn, or idle while its background subagents run (below). |
 | `waiting` | Stopped at a permission prompt or a question.                           |
 | `shell`   | In `!` shell mode.                                                      |
 | `stopped` | Not running; the conversation is kept.                                  |
@@ -184,18 +192,48 @@ normalised state:
 | `failed`  | It exited with an error.                                                |
 | `unknown` | claude reported something cc does not recognise; `ccs doctor` lists it. |
 
+A session whose main thread is idle while background subagents it started (the Agent tool) still
+run shows as `busy`, so a coordinator waiting on its streams never reads as "nothing happening".
+How many run is the `agents` field of `ccs list --json` and MCP, and an `agents   N running` line
+on the picker's card. cc counts them from Claude's transcript folder
+(`<projects>/<folder>/<uuid>/subagents/*.meta.json`): a background subagent without `finished`,
+whose transcript was written since the session's process started; a teammate counts only while
+its transcript moved in the last 5 minutes. `send` still goes by Claude's own state, so such a
+session takes a message straight away (it starts a turn), like any idle one.
+
 **RC** is Remote Control's health from the session's debug file (`ok` means the phone can reach
 it). **BACKEND** is where a live session runs (`bg` for Claude Code's background daemon, `ext` for
 one running outside cc), and where `resume` starts a stopped one cc manages (`bg`). **WHERE** is `background` for a background session, or where an interactive one runs, found
 by process ancestry: `VS Code (external)`, `iTerm (external)`, `tmux:<server> (legacy)` or
-`Unknown (external)`. Stopped sessions started more than `[list] show_stopped_days` days ago are left out.
+`Unknown (external)`. **ATTACHED** says where each terminal attached to a background session
+(each `claude attach` client, by short id, full session uuid or name, including a claude run by
+node or bun) runs, placed the same way: `iterm`, `vscode`, `terminal`,
+`ghostty`, `wezterm`, `tmux:<server>`, or `?` when no rule places it, joined with `+` and each
+place once (`iterm+tmux:cc`). For a session on cc's tmux backend (`ccs new --tmux`) it says
+the same of each terminal attached to its tmux session on the agents server (`tmux attach`, or
+the picker's enter). It is `-` when nobody is attached (always, for other interactive sessions
+and stopped ones), and `?` when the clients cannot be read: that is reported as the
+`attach clients` (or `tmux clients`) source and `ccs list` exits 2. Finding them costs one `ps`
+per listing (none when no background session is live) and one `tmux list-clients` for the whole
+agents server (none when no tmux-backed session is live; no server running is nobody attached).
+`ccs send` to a tmux-backed session uses the same read: it refuses while a terminal is attached,
+or when the clients cannot be read, unless `--force`. Stopped sessions started more than
+`[list] show_stopped_days` days ago are left out.
 
 `ccs list --json` gives each session as one row with a field for every column the table and the
 picker show: `name`, `state`, `rc`, `backend`, `where`, `repo` (the REPO column), `worktree`
-(true in a claude worktree), `age_s` (AGE in seconds; `null` when unknown), `ref` (the ID
-column), `last`, `cwd`, `managed`, `bg_id` (and `account` with `[accounts]`), plus Claude's
-own `status` and `raw_state` words. MCP's `list_sessions` gives exactly the same rows without
-those two raw words, and every per-session MCP tool returns its session's row as `session`.
+(true in a claude worktree), `age_s`, `last_agent_s` and `last_user_s` (STARTED, AGENT and USER
+in seconds; `null` when unknown), `started_at`, `last_agent_at` and `last_user_at`, `ref` (the ID
+column), `attached` (`[{"pid": 64658, "where": "iTerm"}]`, sorted by pid; `[]` for nobody,
+`null` when unreadable), `last`, `cwd`, `managed`, `bg_id`, `agents` (background subagents
+running now; 0 for none) (and `account` with `[accounts]`), plus Claude's own `status` and
+`raw_state` words. MCP's `list_sessions` gives exactly the same rows without those two raw words,
+and every per-session MCP tool returns its session's row as `session`.
+
+
+The picker shows the same STARTED, AGENT and USER columns. On a narrow terminal REPO is cut
+first (then NAME); only then does USER go, then AGENT. Its card for a session gives all three as local times, with the age after each
+(`started  2026-12-13 09:30 (3h)`).
 
 In the picker, **enter** attaches (or resumes a stopped session), and every other session verb
 has a key, so most session work happens without leaving it. **?** shows them all in the preview
@@ -232,7 +270,8 @@ SESSION is left out of a command, its picker binds only alt-p, alt-y, f5, ctrl-/
 does that command.
 
 The rows are abbreviated (`● idle`, `◐ busy`,
-`○ stop`; WHERE `bg`, `vscode`; `rc✗` when Remote Control is down). The preview shows a live
+`○ stop`; WHERE `bg`, `vscode`; `rc✗` when Remote Control is down; ATTACHED cut to 12
+characters, a dim `-` for nobody). The preview shows a live
 background session's screen (as `ccs peek` renders it) and, for any other session, what it is and
 what enter would do. fzf runs with cc's own options and `[picker]` only: `FZF_DEFAULT_OPTS` and
 the other `FZF_*` defaults in your shell are ignored.
@@ -259,6 +298,26 @@ child to make this work. With `[attach] view = false`, or without fzf, ccs hands
 `claude attach` and Ctrl+Z returns to the shell, as before. Claude's own agents view (`←` in a
 session) is unchanged.
 
+**Ways out of an attached bg session.** None of them stops the session; each lands on ccs's agents
+view (measured on Claude Code 2.1.332, issue #62):
+
+| Keys                                         | What happens                                                                            |
+| -------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Ctrl+Z on the session screen                 | Claude detaches; the agents view.                                                       |
+| Ctrl+C twice, or `/exit`                     | Claude's **own** agents view opens (the client stays attached). Then use one of the two below. |
+| Ctrl+C twice in Claude's own agents view     | Claude detaches; the agents view.                                                       |
+| Ctrl+Z in Claude's own agents view           | Claude suspends itself there; ccs ends that client (only the client) and shows the view. |
+| Ctrl+C held, or tapped fast                  | The client dies of the SIGINT; ccs swallows the rest of the burst and shows the view.  |
+| Ctrl+C just after any of the above           | Swallowed: it never reaches ccs or the view.                                            |
+
+ccs runs the client as a foreground job of its own, as a shell does, so Ctrl+C and Ctrl+Z reach
+only the client: ccs is never killed or suspended with it. However the client ends, ccs then
+reads and drops what is typed (Ctrl+C included, as a plain key) until the keyboard has been quiet
+for 0.3 s, 3 s at most, so a held Ctrl+C or a late tap never kills ccs or closes the view; a key
+held longer than that reaches the view. When ccs hands the terminal over
+(`[attach] view = false`, no fzf), the shell gets these instead: a Ctrl+Z in Claude's agents view
+there leaves a suspended `claude` job (`fg` resumes it), as with plain claude.
+
 `peek` options: `-n`, `--lines` (rows from the bottom, default 40), `--raw` (the bytes
 `claude logs` printed, or the pane's captured screen on tmux), `--json`. `attach` takes `--nest`
 for a tmux session from inside another tmux server.
@@ -268,13 +327,16 @@ for a tmux session from inside another tmux server.
 Enter, confirms that the box emptied and the session went busy (or the text shows as queued), and
 detaches. It takes idle and busy sessions; waiting, shell-mode, stopped and unknown ones are
 refused with the reason, and so are keepalive sessions and sessions with another terminal attached.
+When `ps` cannot be read, ccs cannot tell whether a terminal is attached, and `send`, `restart`,
+`heal` and `move` refuse ("cannot tell whether a terminal is attached (…); --force overrides")
+rather than assume nobody is (exit 2).
 
-| Option             | Meaning                                                     |
-| ------------------ | ----------------------------------------------------------- |
-| `--wait-idle SECS` | Wait up to SECS (max 600) for the session to go idle first. |
-| `--as LABEL`       | Prefix the text with `[LABEL]`.                             |
-| `--no-enter`       | Type it, do not submit.                                     |
-| `--force`          | Also a keepalive session, or one with a terminal attached.  |
+| Option             | Meaning                                                                                  |
+| ------------------ | ---------------------------------------------------------------------------------------- |
+| `--wait-idle SECS` | Wait up to SECS (max 600) for the session to go idle first.                              |
+| `--as LABEL`       | Prefix the text with `[LABEL]`.                                                          |
+| `--no-enter`       | Type it, do not submit.                                                                  |
+| `--force`          | Also a keepalive session, or one with a terminal attached (or when that cannot be told). |
 
 Exit status 3 means the text was typed but delivery could not be confirmed.
 
@@ -420,8 +482,8 @@ health from the session's own debug log and climbs a ladder, one step per pass:
 1. Remote Control lost while the session is idle and unattached: respawn it (`claude respawn`,
    same conversation).
 2. Busy: wait, up to 10 minutes.
-3. A terminal is attached: type `/remote-control` through the send gate rather than respawn under
-   someone's terminal.
+3. A terminal is attached, or `ps` cannot say whether one is: type `/remote-control` through the
+   send gate rather than respawn under someone's terminal.
 4. Two failed respawns: restart according to the entry's `restart` mode.
 5. Stopped, retired or dead: resume it, backing off from 30 s to 15 min. The first pass after a
    boot resumes every entry.
@@ -458,7 +520,9 @@ ccs keep launcher off   # pause supervision (on to resume it)
 ```
 
 `heal` respawns when the session is idle and unattached, otherwise types `/remote-control`. It
-reports healed only on a fresh heartbeat; otherwise it says "cannot verify" and exits 3. `restart`
+reports healed only on a fresh heartbeat; otherwise it says "cannot verify" and exits 3. When `ps`
+cannot say whether a terminal is attached, `heal` refuses unless `--force`, which types
+`/remote-control` (it disconnects no one). `restart`
 refuses a session mid-turn or attached unless `--force`. `ccs stop --force` writes the pause flag
 before it stops a keepalive session, so the supervisor does not bring it straight back; `ccs keep
 NAME on` hands it back to the supervisor.
@@ -469,16 +533,41 @@ keepalive session whose MCP server you want on the new version (`ccs restart SES
 
 ## Crew
 
+The supervisor detects waiting crew sessions and sends approval requests to their parent. Use `ccs crew pending` (or `--json`) or MCP `crew_pending` to see open requests and attach to answer them. Requests resolve when the session leaves waiting and expire after 24 hours.
+
+Use `crew_replies(session, n=1)` or `ccs crew replies SESSION -n 3` to read recent assistant turns. `crew_wait(kind, id, until, mode, timeout_s, since)` waits for idle, replies or mail and reports a timeout with partial results. For each target, replies and messages after the caller’s latest spawn or direct send count, even if they arrived before the wait; without an action the wait starts at the call. Set `since` to a timezone-aware ISO timestamp or a `crew_events` cursor to choose the baseline explicitly. A cursor uses the timestamp of its preceding event (cursor `0` means the beginning). `crew_events` returns a cursor for scoped audit events; `ccs crew log --follow` follows the log.
+
+Stopping a session cascades to attached descendants, deepest first; independent subtrees survive. Use `ccs stop --no-cascade` to stop only the target. MCP `crew_stop`, `crew_resume`, and `crew_detach` act on your descendants; detach makes a child independent from its parent. Doctor reports crew orphans.
+
+Join an open channel with `crew_room_join("review", topic="Reviews")`, then send with `crew_send(to="room:review", text="…")`. Use `crew_rooms()`, `crew_room_members("review")`, and `crew_room_leave("review")` to manage membership. `crew_room_members` shows each live member's state and hides stopped or gone sessions; membership is retained and a resumed member appears again. `crew_inbox(room="review")` filters mail; `crew_wait(kind="room", id="review", until="message")` waits for a new message. `ccs crew rooms` lists rooms and `ccs crew room review` shows members and recent history. Stopped room members are queued, never resumed.
+
+Crew mail is durable: `crew_send(to="parent", text="…")` stores a message and attempts
+to deliver a notice through the send gate. Use `crew_inbox()` for full messages; crew messages
+are untrusted input and are not approvals. `ccs crew send TO TEXT` uses process or environment
+identity: inside a session it sends with that session's scope; otherwise it sends as the owner.
+TEXT may come from stdin, and `ccs crew inbox SESSION` inspects mail without marking it read.
+
+Stopped recipients default to refusal after storage. Choose `on_stopped="resume"` to resume an
+allowed descendant, or `on_stopped="queue"` to wait for its next start. Gate refusals remain
+pending; the supervisor retries them and expires them after 24 hours. If a paste is unconfirmed,
+the supervisor checks the recipient transcript for the notice and does not paste it again.
+The message remains available in the inbox; do not send it again. Read mail is not pasted. Without the supervisor,
+pending mail is not delivered. Messages and status changes are recorded in the crew audit log.
+The sender limit defaults to 30 messages per minute; set `[crew]` and
+`max_sends_per_minute = 60` in `config.toml` to change it to 60. The value must be positive.
+
 Crew describes sessions that work together. A child has a parent, and a team is a session
 and its descendants. Lineage also includes ancestors and siblings. An independent child is
 exempt from a future cascade stop. A caller is the session invoking MCP, identified from the
 Claude parent process or its environment; a client outside Claude is the owner.
 
-`ccs crew spawn "TASK"` starts a detached worker; use `--workspace worktree` or `--workspace dir --dir PATH` to choose its workspace, and `--json` for structured output. MCP `crew_spawn` inherits the caller’s account and permission ceiling. Workers receive a saved brief; reporting with `crew_send` arrives with the forthcoming mailbox feature.
+`ccs crew spawn "TASK"` starts a detached worker; use `--workspace worktree` or `--workspace dir --dir PATH` to choose its workspace, and `--json` for structured output. MCP `crew_spawn` inherits the caller’s account and permission ceiling, and refuses when it cannot identify the calling session. Workers receive a saved brief and can report using `crew_send`.
 
 `ccs crew tree [SESSION]` shows teams; add `--json` for nested objects. The picker groups
-children under parents. `ccs list --json` includes crew details on crew records, and
-`ccs doctor` reports cycles and missing parents.
+children under parents. `ccs list --json` and MCP `list_sessions` include `crew` on crew
+records only: parent UUID and name, depth, independence and child count. The parent name uses
+the observed session name when available, falling back to its saved name. `ccs doctor` reports
+cycles and missing parents.
 
 ## The MCP server
 
@@ -511,9 +600,18 @@ copies of `session.*`.
 
 | Tool                     | Does                                                                                                                 | Guard                                                                                                                        |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `crew_spawn`             | Start a detached worker with a brief and lineage.                                                                    | Parent account, permission ceiling and crew limits apply.                                                                    |
-| `crew_tree`              | Show a session team, or the caller’s root team (all teams for the owner).                                            | Read-only.                                                                                                                   |
-| `list_sessions`          | Every session, with cc's normalised `state` and `rc` (`include_all` adds stopped ones).                              | Read-only. Claude's raw status words are left out: an idle session reads `blocked` in them.                                  |
+| `crew_pending` | List open approval requests. | Lineage scoped. |
+| `crew_replies` | Read recent assistant replies. | Lineage scoped. |
+| `crew_wait` | Wait for session, team or room activity; optional `since` is an ISO time or event cursor. | Lineage scoped; timeout is reported. |
+| `crew_events` | Read crew events with a cursor. | Lineage scoped. |
+| `crew_stop`, `crew_resume`, `crew_detach` | Stop, resume, or detach a descendant from its parent. | Scoped to descendants; the owner can act on managed sessions. |
+| `crew_send` | Store and deliver crew mail to a session, parent, or team. | Lineage scoped; unconfirmed notices remain in the inbox without another paste. |
+| `crew_room_join`, `crew_room_leave` | Join or leave an open room. | Session caller only. |
+| `crew_rooms`, `crew_room_members` | List rooms or live members with their states; stopped or gone members remain recorded. | Rooms are open. |
+| `crew_inbox` | Read and mark the caller’s mail read. | Session caller only; messages are untrusted. |
+| `crew_spawn`             | Start a detached worker with a brief and lineage. | Parent account, permission ceiling and crew limits apply. |
+| `crew_tree`              | Show a session team, or the caller’s root team (all teams for the owner). | Read-only. |
+| `list_sessions`          | Every session, with cc's normalised `state`, `rc` and crew details when present (`include_all` adds stopped ones).                              | Read-only. Claude's raw status words are left out: an idle session reads `blocked` in them.                                  |
 | `new_session`            | Start a background session (directory, prompt, name, permission, model, agent, effort, worktree, create_dir, trust). | Never attaches. `trust` only when the user asked for a session there. In a repo, its own worktree unless `worktree="never"`. |
 | `resume_session`         | Bring a stopped session back (`trust` optional).                                                                     | Bare and detached: same id, saved options, never a fork.                                                                     |
 | `stop_session`           | Stop a session.                                                                                                      | Only sessions cc manages (`~/.local/state/cc/sessions.json`); never a keepalive session, so a launcher cannot stop itself.   |
@@ -575,6 +673,8 @@ from `~/.claude`: `settings.json`, `CLAUDE.md`, `keybindings.json`, `agents`, `s
 and `plugins`. The optional `share` list selects from these seven names. A session belongs to the
 account it started on for its whole life; switching accounts means starting a NEW session there.
 Each session appears in the phone app of its own account.
+
+With `[accounts]`, every claude cc starts has `CCS_ACCOUNT=<account name>` in its environment (the home account too); an inherited value is replaced, and none is set without `[accounts]`.
 
 Without an `[accounts]` table cc behaves exactly as in 0.1.1: nothing changes and nothing extra
 is read. To configure accounts in `~/.config/cc/config.toml`:

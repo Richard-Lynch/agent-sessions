@@ -37,8 +37,8 @@ def ceiling(saved: str | None, requested: str | None, settings: Path) -> tuple[s
     parent = _settings_mode(settings) if saved in {"", "settings"} else saved
     note = ""
     if parent not in _RANK:
-        parent = "manual"
-        note = "parent permission could not be determined; using manual"
+        msg = "parent permission could not be determined; repair the saved options or settings"
+        raise CcError(msg)
     child = parent if requested is None else requested
     if child not in _RANK:
         msg = f"{child!r} is not an explicit permission mode; choose one at or below {parent}"

@@ -4,6 +4,8 @@ session argument left out on the command line."""
 import re
 import shlex
 import subprocess
+import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -14,6 +16,7 @@ from agent_sessions.claude.state import State
 from agent_sessions.config import PickerConfig, config_path, parse_config
 from agent_sessions.errors import ConfigError
 from tests.conftest import FakeClaude, fixture_json, screen_fixture
+from tests.test_core_list import NOW, write_messages
 
 runner = CliRunner()
 ID = "0a0a0a0a"
@@ -65,6 +68,140 @@ def test_rows_are_aligned_under_the_header(ctx: core.Context, fake_claude: FakeC
     assert all(line[column - 2 : column] == "  " for line in drawn[1:])
     assert header.split("\t")[1] == ""  # the header carries no ref, so it cannot be picked
     assert rows[0].split("\t")[1] == "0c0c0c0c"  # waiting first
+
+
+def _titles(header: str) -> list[str]:
+    return ANSI.sub("", header.split("\t", maxsplit=1)[0]).split()
+
+
+def test_the_time_columns_and_what_a_narrow_terminal_drops(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    write_messages(ctx, "00000000-0000-4000-8000-00000000000c", "/home/user/widgets", 120, 600)
+    listing = core.list_sessions(ctx, now=NOW)
+    header, first, *_ = picker.lines(listing, now=NOW)
+    assert _titles(header)[-3:] == ["STARTED", "AGENT", "USER"]
+    assert ANSI.sub("", first.split("\t")[0]).split()[-3:] == ["5h", "2m", "10m"]
+    assert "\x1b[2m2m\x1b[0m" in first  # dimmed, like AGE was
+    widest = max(len(ANSI.sub("", line.split("\t")[0])) for line in picker.lines(listing, now=NOW))
+    assert _titles(picker.lines(listing, now=NOW, width=widest)[0])[-1] == "USER"
+    # One column short: REPO gives it up (`widgets` → `widge…`), and every time stays.
+    assert _titles(picker.lines(listing, now=NOW, width=widest - 1)[0])[-1] == "USER"
+    cut = widest - 1 - 4  # past what REPO and NAME can give: USER goes, AGENT still fits
+    assert _titles(picker.lines(listing, now=NOW, width=cut - 1)[0])[-2:] == ["STARTED", "AGENT"]
+    narrow = picker.lines(listing, now=NOW, width=widest - 14)
+    assert _titles(narrow[0])[-1] == "STARTED"  # USER, then AGENT, left out
+    assert ANSI.sub("", narrow[1].split("\t")[0]).split()[-1] == "5h"
+    assert _titles(picker.lines(listing, now=NOW, width=10)[0])[-1] == "STARTED"  # never more
+
+
+def _long_row(fake_claude: FakeClaude) -> None:
+    long = {
+        **fixture_json("agents_live.json")[0],
+        "name": "agent-sessions-branch-hygien",
+        "cwd": "/home/user/a-very-long-repository-name",
+    }
+    fake_claude.agents([long])
+
+
+def test_repo_then_name_are_cut_before_a_time_is_dropped(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    _long_row(fake_claude)
+    listing = core.list_sessions(ctx, now=NOW)
+    header, _ = picker.lines(listing, now=NOW)
+    widest = len(ANSI.sub("", header.split("\t")[0]))  # the header is as wide as the table
+    cut_repo = picker.lines(listing, now=NOW, width=widest - 10)
+    drawn = ANSI.sub("", cut_repo[1].split("\t")[0])
+    assert _titles(cut_repo[0])[-1] == "USER"  # every time column kept
+    assert len(drawn) <= widest - 10
+    assert "a-very-long" in drawn
+    assert "a-very-long-repository-name" not in drawn  # REPO was cut, with an ellipsis
+    assert "…" in drawn
+    assert "agent-sessions-branch-hygien" in drawn  # NAME is cut only after REPO
+    cut_name = ANSI.sub("", picker.lines(listing, now=NOW, width=widest - 25)[1].split("\t")[0])
+    assert "agent-sessions-branch-hygien" not in cut_name
+    assert cut_name.split()[-3:] == ["9h", "-", "-"]  # still every time
+    assert _titles(picker.lines(listing, now=NOW, width=widest - 48)[0])[-1] == "STARTED"
+
+
+def test_owner_sized_rows_keep_every_time_at_200_columns(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    """The owner's rows: 28-column names and repos; a 200-column terminal, preview 60% right."""
+    _long_row(fake_claude)
+    listing = core.list_sessions(ctx, now=NOW)
+    width = picker.list_width(PickerConfig(preview_window="right,60%,border-left"), 200)
+    header = picker.lines(listing, now=NOW, width=width)[0]
+    assert _titles(header)[-3:] == ["STARTED", "AGENT", "USER"]
+
+
+def test_the_card_gives_the_times_as_local_times(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TZ", "Asia/Kolkata")  # UTC+5:30, no daylight saving
+    time.tzset()
+    fake_claude.agents(fixture_json("agents_live.json"))
+    write_messages(ctx, "00000000-0000-4000-8000-00000000000c", "/home/user/widgets", 120, 600)
+    rows = {r.session.ref: r for r in core.list_sessions(ctx, now=NOW).rows}
+    widgets = rows["0c0c0c0c"]
+    card = picker.card(widgets)
+    started = datetime.fromisoformat(widgets.started_at).astimezone().strftime("%Y-%m-%d %H:%M")
+    assert f"started  {started} (5h)" in card
+    assert "agent    2023-11-15 03:41 (2m)" in card  # NOW is 2023-11-14 22:13:20 UTC
+    assert "user     2023-11-15 03:33 (10m)" in card
+    other = picker.card(rows["0a0a0a0a"])
+    assert "agent    -" in other
+    assert "user     -" in other
+    monkeypatch.delenv("TZ")
+    time.tzset()
+
+
+def test_the_list_width_leaves_out_a_side_preview_and_the_frame() -> None:
+    """The widths fzf 0.74 really gives the list text, measured in a 200-column terminal."""
+    assert picker.list_width(PickerConfig(), None) is None
+    side = PickerConfig(preview_window="right,60%,border-left")
+    assert picker.list_width(side, 200) == 77  # measured; 61 at 160 and 45 at 120
+    assert picker.list_width(side, 160) == 61
+    assert picker.list_width(side, 120) == 45
+    assert picker.list_width(PickerConfig(preview_window="right:60%:border-left"), 200) == 77
+    assert picker.list_width(PickerConfig(preview_window="right,60%"), 200) == 76  # measured
+    assert picker.list_width(PickerConfig(preview_window="right:60%:noborder"), 200) == 77
+    assert picker.list_width(PickerConfig(preview_window="down,40%"), 200) == 193  # measured
+    assert picker.list_width(PickerConfig(preview_window="up:40%:wrap"), 200) == 193
+    assert picker.list_width(PickerConfig(preview_window="right,60%,hidden"), 200) == 193
+    assert picker.list_width(PickerConfig(preview=False), 200) == 193
+    assert picker.list_width(PickerConfig(preview_window="left,50"), 200) == 196 - 52 - 2
+    assert picker.list_width(PickerConfig(preview_window="left,50,border-right"), 200) == 143
+    assert picker.list_width(PickerConfig(preview_window="left,50,noborder"), 200) == 144
+    # The alternative layout: taken when the side preview would be narrower than its limit.
+    responsive = PickerConfig(preview_window="right,50%,border-left,<100(down,40%)")
+    assert picker.list_width(responsive, 300) == 296 - 148 - 2  # a 148-column preview: no switch
+    assert picker.list_width(responsive, 160) == 156 - 3  # a 78-column preview: below the list
+    smaller = PickerConfig(preview_window="right:60%:<120(right:30%)")
+    assert picker.list_width(smaller, 150) == 146 - 44 - 2
+    assert picker.list_width(PickerConfig(preview_window="down,<80(right,50%)"), 100) == 93
+
+
+def test_the_terminal_width_in_a_reload_is_fzfs_plus_its_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FZF_COLUMNS", "196")
+    assert picker.terminal_columns() == 200
+
+
+def test_the_terminal_width_is_fzfs_in_a_reload(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FZF_COLUMNS", "123")
+    assert picker.terminal_columns() == 127
+    monkeypatch.delenv("FZF_COLUMNS")
+    monkeypatch.setattr(picker.os, "get_terminal_size", _no_terminal)
+    assert picker.terminal_columns() is None
+
+
+def _no_terminal(fd: int) -> object:
+    msg = f"no terminal on {fd}"
+    raise OSError(msg)
 
 
 def test_long_names_are_cut(ctx: core.Context, fake_claude: FakeClaude) -> None:

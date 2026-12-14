@@ -16,6 +16,7 @@ the root when a test created that folder, and `auth status --json` prints `auth/
 (`auth/home.json` when unset), else a logged-out answer.
 """
 
+import fcntl
 import json
 import os
 import signal
@@ -122,8 +123,13 @@ def _attach(root: Path, session_id: str) -> None:
 def _agents(root: Path, data_root: Path, argv: list[str]) -> None:
     base = "agents_all" if "--all" in argv else "agents"
     counter = data_root / f"{base}.calls"
-    n = int(counter.read_text()) + 1 if counter.exists() else 1
-    counter.write_text(str(n))
+    with counter.open("a+") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        handle.seek(0)
+        n = int(handle.read() or "0") + 1
+        handle.seek(0)
+        handle.truncate()
+        handle.write(str(n))
     # The n-th call answers from `<base>.<n>.json` when a test staged one (state changes
     # between reads, as after `--bg --resume`), else from `<base>.json`.
     data = data_root / f"{base}.{n}.json"

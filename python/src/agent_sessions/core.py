@@ -4,7 +4,10 @@ Each one takes a `Context` (the `claude` executable, the preferences, the paths)
 it at a fake `claude` and a scratch home, and returns data the wrappers print.
 """
 
+from __future__ import annotations
+
 import contextlib
+import importlib
 import json
 import os
 import re
@@ -16,7 +19,7 @@ import sys
 import time
 import uuid as uuids
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -25,7 +28,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from agent_sessions import __version__, accounts, aliases, keepalive, registry, sessions, worktrees
-from agent_sessions.claude import attach_pty, jobs, process_tree, screen, tmux, view
+from agent_sessions.claude import (
+    attach_pty,
+    jobs,
+    legacy_tmux,
+    process_tree,
+    screen,
+    tmux,
+    view,
+)
 from agent_sessions.claude.argv import NewArgv, launch_options, permission_args
 from agent_sessions.claude.debug_log import (
     CONNECTED,
@@ -40,21 +51,24 @@ from agent_sessions.claude.process import Claude, Output, clean_env
 from agent_sessions.claude.state import (
     RECORD_KIND,
     SHORT_ID,
+    SORT_ORDER,
     TRANSCRIPT_KIND,
     UUID,
     Session,
     State,
     parse_agents,
+    shown_state,
     sort_key,
 )
 from agent_sessions.claude.trust import ensure_trusted, grant, is_repo, is_trusted, trust_key
 from agent_sessions.config import Account, Config, Keepalive, Paths, expand, load_config
-from agent_sessions.crew import brief, events, lineage, permissions, workspace
+from agent_sessions.crew import brief, escalation, events, lineage, permissions, workspace
 
 if TYPE_CHECKING:
     from agent_sessions.crew.identity import Caller
 from agent_sessions.dirs import resolve_dir
 from agent_sessions.errors import (
+    AttachUnknownError,
     CcError,
     ClaudeFailedError,
     NotConfirmedError,
@@ -82,7 +96,7 @@ class Context:
     tmux_dir: Path | None = None  # None: tmux's own socket directory for this uid
 
     @classmethod
-    def load(cls, home: Path | None = None, tmux_dir: Path | None = None) -> "Context":
+    def load(cls, home: Path | None = None, tmux_dir: Path | None = None) -> Context:
         """The real thing: `claude` on PATH, `~/.config/cc/config.toml`, paths under `home`."""
         home = home or Path.home()
         config = load_config(home)
@@ -132,9 +146,17 @@ class Context:
         )
 
     def read(
-        self, *, include_all: bool = False, with_transcripts: bool | None = None
+        self,
+        *,
+        include_all: bool = False,
+        with_transcripts: bool | None = None,
+        with_subagents: bool = True,
     ) -> registry.Registry:
-        """Every source read once (spec §6)."""
+        """Every source read once (spec §6).
+
+        Actions that act on Claude's own state pass `with_subagents=False`; every listing and
+        row keeps the default, so the count has one source.
+        """
         try:
             records: dict[str, sessions.Record] | None = sessions.read(self.paths)
         except SourceUnreadableError:
@@ -149,6 +171,7 @@ class Context:
             agents=tmux.Server.named(self.config.tmux.socket, self.tmux_dir),
             records=records,
             home_account=self.config.accounts.home.name if self.config.accounts else "",
+            with_subagents=with_subagents,
         )
 
 
@@ -180,14 +203,30 @@ class Row:
     managed: bool = False  # its uuid is in sessions.json (on its account)
     bg_id: str = ""  # its background job's short id, live or ended ("" for none)
     crew: dict[str, object] | None = None
-    # When the sources were read; AGE is as of then (None: unknown). A field, not an InitVar, so
-    # `replace(row, rc=...)` keeps it and never re-ages a row behind its caller's back.
+    escalation: str = ""
+    agents: int = 0  # background subagents running now (issue #65); 0 for none
+    # From its transcript (issue #57): the agent's last reply with text, and the last message a
+    # person typed or queued (`ccs send` too); ISO 8601, "" when unknown.
+    last_agent_at: str = ""
+    last_user_at: str = ""
+    # When the sources were read; the ages are as of then (None: unknown). A field, not an
+    # InitVar, so `replace(row, rc=...)` keeps it and never re-ages a row behind its caller's back.
     now: float | None = field(default=None, repr=False, compare=False)
+    # Its `claude attach` clients, by pid (a live background session's; () for any other); None
+    # when they could not be read.
+    attached: tuple[registry.Client, ...] | None = ()
     repo: str = field(init=False)  # the REPO column: the folder's name, a worktree's repo's
     worktree: bool = field(init=False)  # it runs in a claude worktree (the card's `worktree`)
-    age_s: int | None = field(init=False)  # seconds since it started (AGE); None when unknown
+    age_s: int | None = field(init=False)  # seconds since it started (STARTED); None: unknown
+    started_at: str = field(init=False)  # ISO 8601 (UTC) when it started, "" when unknown
+    last_agent_s: int | None = field(init=False)  # seconds since `last_agent_at` (AGENT)
+    last_user_s: int | None = field(init=False)  # seconds since `last_user_at` (USER)
+    # The STATE every surface shows: Claude's, except idle with subagents running is busy. The
+    # send gate reads `session.state` instead, so such a session still takes queued input.
+    state: State = field(init=False)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "state", shown_state(self.session.state, self.agents))
         cwd = self.session.cwd
         started = self.session.started_at_ms
         in_worktree = bool(cwd) and worktrees.claude_worktree_root(Path(cwd)) is not None
@@ -197,6 +236,13 @@ class Row:
         if started is not None and self.now is not None:
             age = age_seconds(started, self.now)
         object.__setattr__(self, "age_s", age)
+        object.__setattr__(self, "started_at", "" if started is None else iso_from_ms(started))
+        agent_s = user_s = None
+        if self.now is not None:
+            agent_s = seconds_since(self.last_agent_at, self.now)
+            user_s = seconds_since(self.last_user_at, self.now)
+        object.__setattr__(self, "last_agent_s", agent_s)
+        object.__setattr__(self, "last_user_s", user_s)
 
     def as_dict(self, *, raw: bool = True) -> dict[str, object]:
         """The row as JSON. `raw=False` leaves out Claude's own `status` and `state` words.
@@ -212,7 +258,8 @@ class Row:
         if not raw:
             for name in RAW_CLAUDE_FIELDS:
                 data.pop(name, None)
-        data["state"] = self.session.state.value
+        data["state"] = self.state.value
+        data["agents"] = self.agents
         data["ref"] = self.session.ref
         data["rc"] = self.rc
         data["where"] = self.where
@@ -222,9 +269,17 @@ class Row:
         data["bg_id"] = self.bg_id or None
         if self.crew is not None:
             data["crew"] = self.crew
+        if self.escalation:
+            data["escalation"] = self.escalation
         data["repo"] = self.repo
         data["worktree"] = self.worktree
         data["age_s"] = self.age_s
+        data["attached"] = None if self.attached is None else [asdict(c) for c in self.attached]
+        data["started_at"] = self.started_at or None
+        data["last_agent_at"] = self.last_agent_at or None
+        data["last_agent_s"] = self.last_agent_s
+        data["last_user_at"] = self.last_user_at or None
+        data["last_user_s"] = self.last_user_s
         return data
 
 
@@ -248,6 +303,39 @@ def session_result(row: Row, sources: dict[str, str]) -> dict[str, object]:
 
 def age_seconds(started_at_ms: int, now: float) -> int:
     return max(0, int(now - started_at_ms / 1000))
+
+
+NOBODY = "-"  # the ATTACHED cell of a session no terminal is attached to
+
+
+def attached_cell(clients: tuple[registry.Client, ...] | None) -> str:
+    """`iterm+tmux:cc` (each place once), `-` for nobody, `?` when unreadable."""
+    if clients is None:
+        return "?"
+    labels = dict.fromkeys(process_tree.client_label(c.where) for c in clients)
+    return "+".join(labels) or NOBODY
+
+
+def iso_from_ms(epoch_ms: int) -> str:
+    """`2026-12-13T09:30:00.000Z`: the form Claude's transcripts use."""
+    moment = datetime.fromtimestamp(epoch_ms / 1000, UTC)
+    return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def seconds_since(iso: str, now: float) -> int | None:
+    """Whole seconds from `iso` to `now` (never negative); None for "" or a time not understood."""
+    try:
+        moment = datetime.fromisoformat(iso)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return max(0, int(now - moment.timestamp()))
+
+
+def ago(seconds: int | None) -> str:
+    """A time column's cell: `format_age`, or `-` when the time is not known."""
+    return "-" if seconds is None else format_age(seconds)
 
 
 def format_age(seconds: int | None) -> str:
@@ -277,13 +365,16 @@ class Column:
 # with no `--json`/MCP field cannot exist (the parity test checks every key).
 COLUMNS: tuple[Column, ...] = (
     Column("NAME", "name", lambda row: row.session.name or "(unnamed)"),
-    Column("STATE", "state", lambda row: row.session.state.value),
+    Column("STATE", "state", lambda row: row.state.value + ("*" if row.escalation else "")),
     Column("RC", "rc", lambda row: row.rc),
     Column("BACKEND", "backend", lambda row: row.backend or NOT_APPLICABLE),
     Column("WHERE", "where", lambda row: row.where),
+    Column("ATTACHED", "attached", lambda row: attached_cell(row.attached)),
     Column("ACCOUNT", "account", lambda row: row.session.account),
     Column("REPO", "repo", lambda row: row.repo),
-    Column("AGE", "age_s", lambda row: format_age(row.age_s)),
+    Column("STARTED", "age_s", lambda row: ago(row.age_s)),
+    Column("AGENT", "last_agent_s", lambda row: ago(row.last_agent_s)),
+    Column("USER", "last_user_s", lambda row: ago(row.last_user_s)),
     Column("ID", "ref", lambda row: row.session.ref),
     Column("LAST", "last", lambda row: row.last[:40]),
 )
@@ -441,6 +532,13 @@ def _backend_of(
     return sessions.BG if session.background else ""
 
 
+def effective_state(session: Session, record: sessions.Record | None) -> Session:
+    """Apply verified stop evidence to the matching background job."""
+    if record and session.id and record.stopped_job == session.id and session.state is State.DEAD:
+        return replace(session, raw_state="stopped")
+    return session
+
+
 def _row(
     ctx: Context,
     reg: registry.Registry,
@@ -453,16 +551,33 @@ def _row(
     )
     where = reg.placements.get(session.ref, registry.UNPLACED)
     record = records.get(session.session_id) if records and managed else None
+    session = effective_state(session, record)
     crew: dict[str, object] | None = None
     if record and record.crew and records is not None:
         parent = record.crew.parent
+        observed = [
+            s
+            for s in reg.sessions
+            if s.session_id == parent
+            and sessions.managed(records, s.session_id, s.account, _home_name(ctx))
+        ]
+        parent_row = min(
+            observed, key=lambda s: (not s.live, -(s.started_at_ms or 0)), default=None
+        )
         crew = {
             "parent": parent,
-            "parent_name": records[parent].name if parent in records else None,
+            "parent_name": (
+                parent_row.name
+                if parent_row
+                else records[parent].name
+                if parent in records
+                else None
+            ),
             "depth": record.crew.depth,
             "independent": record.crew.independent,
             "children": len(lineage.children_of(records, session.session_id)),
         }
+    agent_at, user_at = reg.messages.get(session.ref, ("", ""))
     return Row(
         session=session,
         rc=_rc(ctx, session, now),
@@ -473,11 +588,43 @@ def _row(
         managed=managed,
         bg_id=reg.bg_ids.get(session.ref, session.id if session.background else ""),
         crew=crew,
+        agents=reg.agents.get(session.ref, 0),
+        attached=_attached_of(reg, session),
+        last_agent_at=agent_at,
+        last_user_at=user_at,
         now=now,
     )
 
 
-def session_row(ctx: Context, session: Session) -> tuple[Row, dict[str, str]]:
+def _attached_of(reg: registry.Registry, session: Session) -> tuple[registry.Client, ...] | None:
+    """Its attached terminals; None when they cannot be read.
+
+    A live background session's `claude attach` clients, or the clients of a live tmux-backed
+    session's tmux session (issue #79); nobody for any other session.
+    """
+    if session.background and session.live:
+        found = reg.attached
+    elif reg.placements.get(session.ref) == registry.TMUX_PLACEMENT:
+        found = reg.tmux_attached
+    else:
+        return ()
+    return None if found is None else found.get(session.ref, ())
+
+
+def _with_message_times(
+    ctx: Context, reg: registry.Registry, shown: list[Session]
+) -> registry.Registry:
+    """`reg` with the message times of every session in `shown`, from its transcript (#57)."""
+    listers = ctx.listers() or (
+        registry.Lister("", ctx.claude, ctx.paths.projects_dir, ctx.paths.transcript_cache),
+    )
+    wanted = [s for s in shown if s.ref not in reg.messages]
+    return replace(reg, messages={**registry.message_times(listers, wanted), **reg.messages})
+
+
+def session_row(
+    ctx: Context, session: Session, caller: Caller | None = None
+) -> tuple[Row, dict[str, str]]:
     """`session` as `ccs list --json` shows it now, and how each source's read went.
 
     Every source is read again: a full `--all` listing without transcripts (every account's
@@ -497,7 +644,30 @@ def session_row(ctx: Context, session: Session) -> tuple[Row, dict[str, str]]:
     by_uuid = [s for s in mine if session.session_id and s.session_id == session.session_id]
     found = by_job or by_uuid
     current = min(found, key=lambda s: (not s.live, -(s.started_at_ms or 0)), default=session)
-    return _row(ctx, reg, current, records, now), sources
+    approvals = _approvals(ctx, records, sources, caller)
+    return replace(
+        _row(ctx, _with_message_times(ctx, reg, [current]), current, records, now),
+        escalation=approvals.get(current.session_id, ""),
+    ), sources
+
+
+def _approvals(
+    ctx: Context,
+    records: dict[str, sessions.Record] | None,
+    sources: dict[str, str],
+    caller: Caller | None,
+) -> dict[str, str]:
+    if caller is not None and caller.origin == "unknown":
+        return {}
+    if records is not None:
+        try:
+            return {
+                str(item["session"]): str(item["request"])
+                for item in escalation.pending(ctx, caller)
+            }
+        except CcError as error:
+            sources["crew escalations"] = str(error)
+    return {}
 
 
 def _recent_enough(session: Session, now: float, days: int) -> bool:
@@ -513,6 +683,7 @@ def list_sessions(
     now: float | None = None,
     account: str = "",
     every_age: bool = False,
+    caller: Caller | None = None,
 ) -> Listing:
     """Spec §4.5: every session, sorted waiting → busy → idle → failed → stopped, then by recency.
 
@@ -536,10 +707,21 @@ def list_sessions(
     follow_rotation(ctx.paths.log_dir)
     days = ctx.config.list.show_stopped_days
     records = _records_tolerant(ctx, reg.sources)
-    rows = tuple(
-        _row(ctx, reg, s, records, now)
-        for s in sorted(reg.sessions, key=sort_key)
+    shown = [
+        s
+        for s in reg.sessions
         if (every_age or _recent_enough(s, now, days)) and (not account or s.account == account)
+    ]
+    reg = _with_message_times(ctx, reg, shown)
+    approvals = _approvals(ctx, records, reg.sources, caller)
+    rows = tuple(
+        sorted(
+            (
+                replace(_row(ctx, reg, s, records, now), escalation=approvals.get(s.session_id, ""))
+                for s in shown
+            ),
+            key=row_sort_key,
+        )
     )
     if not ctx.multi:
         return Listing(rows=rows, sources=reg.sources)
@@ -555,13 +737,18 @@ def list_sessions(
     )
 
 
+def row_sort_key(row: Row) -> tuple[int, int]:
+    """`sort_key` on the STATE a row shows: busy with subagents sorts among the busy."""
+    return (SORT_ORDER[row.state], -(row.session.started_at_ms or 0))
+
+
 def age(started_at_ms: int | None, now: float) -> str:
     """`42s`, `5m`, `3h`, `9d`, or `?`."""
     return format_age(None if started_at_ms is None else age_seconds(started_at_ms, now))
 
 
 def aged(listing: Listing, now: float | None) -> Listing:
-    """`listing` with every row's AGE as of `now` (None: as read)."""
+    """`listing` with every row's ages as of `now` (None: as read)."""
     if now is None:
         return listing
     return replace(listing, rows=tuple(replace(row, now=now) for row in listing.rows))
@@ -570,7 +757,7 @@ def aged(listing: Listing, now: float | None) -> Listing:
 def format_plain(listing: Listing, now: float | None = None) -> str:
     """The `--plain` table, followed by one line per source that is not `ok`.
 
-    AGE is as of the listing's read, or of `now` when given.
+    The ages are as of the listing's read, or of `now` when given.
     """
     listing = aged(listing, now)
     shown = columns(TABLE_KEYS, account=listing.account_column)
@@ -710,34 +897,213 @@ def attach_command(ctx: Context, ref: str) -> tuple[list[str], dict[str, str] | 
     return target.argv, target.env
 
 
-def stop_session(
-    ctx: Context, ref: str, *, force: bool = False, pacing: "Pacing | None" = None
-) -> Session:
-    """Stop a session, and wait until its process is gone; the conversation is kept.
+@dataclass
+class StopResult:
+    stopped: list[str] = field(default_factory=list)
+    skipped_independent: list[str] = field(default_factory=list)
+    skipped: list[dict[str, str]] = field(default_factory=list)
+    failed: list[dict[str, str]] = field(default_factory=list)
+    by: str = "cli"
+    cascade: bool = True
 
-    A keepalive session needs `force`, which writes its pause flag BEFORE the stop so the
-    supervisor cannot resume it in between (spec §5); the lifecycle lock is taken after the flag.
-    Returns the session it stopped.
-    """
+
+def lifecycle_event(
+    ctx: Context, kind: str, uuid: str, by: str, root: str, reason: str = ""
+) -> None:
+    events.append(
+        ctx.paths,
+        {
+            "kind": kind,
+            "session": uuid,
+            "by": by,
+            "cascade_root": root,
+            "reason": reason,
+            "at": sessions.now_iso(),
+        },
+    )
+
+
+@contextlib.contextmanager
+def audit_lifecycle_failure(ctx: Context, kind: str, ref: str, by: str) -> Generator[None]:
     try:
-        session = resolve_session(ctx, ref, read_sessions(ctx, include_all=False))
-    except CcError:
-        stopped = _stopped_tmux(ctx, ref)  # a crashed claude: its dead pane is cleared
-        if stopped is None:
-            raise
-        session = stopped
+        yield
+    except CcError as error:
+        lifecycle_event(ctx, kind, ref, by, ref, str(error))
+        raise
+
+
+def stop_session(
+    ctx: Context,
+    ref: str,
+    *,
+    force: bool = False,
+    pacing: Pacing | None = None,
+    result: StopResult | None = None,
+) -> Session:
+    """Stop descendants first, then the target; preserve the target's historical return value."""
+    outcome = result if result is not None else StopResult()
+    with contextlib.ExitStack() as stack:
+        with audit_lifecycle_failure(ctx, "stop-failed", ref, outcome.by):
+            stack.enter_context(keepalive.crew_lifecycle_lock(ctx.paths))
+        return _stop_session_locked(ctx, ref, force=force, pacing=pacing, outcome=outcome)
+
+
+def _stop_session_locked(
+    ctx: Context, ref: str, *, force: bool, pacing: Pacing | None, outcome: StopResult
+) -> Session:
+    with audit_lifecycle_failure(ctx, "stop-failed", ref, outcome.by):
+        found = read_sessions(ctx, include_all=False)
+        try:
+            target = resolve_session(ctx, ref, found)
+        except CcError:
+            target = _stopped_tmux(ctx, ref)
+            if target is None:
+                raise
+        root = target.session_id or target.id
+        entry = keepalive_entry(ctx, target)
+    if entry is not None and not force:
+        msg = (
+            f"{target.name or target.id} is the keepalive session {entry.key!r}; "
+            "`cc stop --force` pauses its supervision and stops it"
+        )
+        lifecycle_event(ctx, "stop-skipped", root, outcome.by, root, msg)
+        raise CcError(msg)
+    with audit_lifecycle_failure(ctx, "stop-failed", root, outcome.by):
+        events.validate(ctx.paths)
+        _cascade(ctx, target, found, outcome, pacing)
+    try:
+        _stop_one(ctx, target, force=force, pacing=pacing)
+    except CcError as error:
+        lifecycle_event(ctx, "stop-failed", root, outcome.by, root, str(error))
+        raise
+    outcome.stopped.append(root)
+    lifecycle_event(ctx, "stop", root, outcome.by, root)
+    return target
+
+
+def _cascade(
+    ctx: Context,
+    target: Session,
+    found: list[Session],
+    outcome: StopResult,
+    pacing: Pacing | None,
+) -> None:
+    root = target.session_id or target.id
+    ordered = _cascade_order(ctx, root, outcome)
+    records = sessions.read(ctx.paths)
+    home = ctx.config.accounts.home.name if ctx.config.accounts else ""
+    live = {
+        s.session_id: s
+        for s in found
+        if s.session_id and s.live and sessions.managed(records, s.session_id, s.account, home)
+    }
+    for child in ordered:
+        session = live.get(child)
+        if session is None:
+            if any(s.session_id == child and s.live for s in found):
+                reason = "session is not managed on this account"
+                outcome.skipped.append({"session": child, "reason": reason})
+                lifecycle_event(ctx, "stop-skipped", child, outcome.by, root, reason)
+            continue
+        entry = keepalive_entry(ctx, session)
+        if entry is not None:
+            reason = f"keepalive session {entry.key!r}"
+            outcome.skipped.append({"session": child, "reason": reason})
+            lifecycle_event(ctx, "stop-skipped", child, outcome.by, root, reason)
+            continue
+        try:
+            _stop_one(ctx, session, force=False, pacing=pacing)
+        except CcError as error:
+            outcome.failed.append({"session": child, "reason": str(error)})
+            lifecycle_event(ctx, "stop-failed", child, outcome.by, root, str(error))
+        else:
+            outcome.stopped.append(child)
+            lifecycle_event(ctx, "stop", child, outcome.by, root)
+
+
+def _cascade_order(ctx: Context, root: str, outcome: StopResult) -> list[str]:
+    records = sessions.read(ctx.paths)
+    ordered: list[str] = []
+    seen = {root}
+
+    stack = (
+        [(child, False) for child in reversed(lineage.children_of(records, root))]
+        if outcome.cascade
+        else []
+    )
+    while stack:
+        node, expanded = stack.pop()
+        if expanded:
+            ordered.append(node)
+            continue
+        if node in seen:
+            continue
+        seen.add(node)
+        record = records[node]
+        if record.crew and record.crew.independent:
+            outcome.skipped_independent.append(node)
+            lifecycle_event(ctx, "stop-skipped", node, outcome.by, root, "independent")
+            continue
+        stack.append((node, True))
+        stack.extend((child, False) for child in reversed(lineage.children_of(records, node)))
+    return ordered
+
+
+def _stop_one(ctx: Context, session: Session, *, force: bool, pacing: Pacing | None) -> None:
     entry = keepalive_entry(ctx, session)
     if entry is not None:
         if not force:
             msg = (
                 f"{session.name or session.id} is the keepalive session {entry.key!r}; "
-                f"`cc stop --force` pauses its supervision and stops it"
+                "`cc stop --force` pauses its supervision and stops it"
             )
             raise CcError(msg)
         keepalive.set_paused(ctx.paths, entry.key, paused=True)
     with keepalive.session_lock(ctx.paths, session.session_id or session.id):
         stop_held(ctx, session.session_id, ctx.account(session.account), pacing or Pacing())
-    return session
+
+
+def crew_target(ctx: Context, caller: Caller, ref: str) -> str:
+    """Resolve and authorize a managed descendant without widening scope on errors."""
+    records = sessions.read(ctx.paths)
+    reg = ctx.read(include_all=True, with_transcripts=True)
+    target = resolve_resumable(ref, reg)
+    uuid = target.session_id
+    record = records.get(uuid)
+    home = ctx.config.accounts.home.name if ctx.config.accounts else ""
+    if not record or not sessions.managed(records, uuid, target.account, home):
+        msg = "session is not unambiguously managed; choose a managed session"
+        raise CcError(msg)
+    if caller.uuid and uuid not in lineage.descendants_of(records, caller.uuid):
+        msg = "session is not your descendant; choose your own descendant"
+        raise CcError(msg)
+    return uuid
+
+
+def crew_detach(ctx: Context, caller: Caller, ref: str) -> str:
+    by = caller.uuid or "cli"
+    uuid = ref
+    try:
+        with keepalive.crew_lifecycle_lock(ctx.paths):
+            uuid = crew_target(ctx, caller, ref)
+            events.validate(ctx.paths)
+            with keepalive.session_lock(ctx.paths, uuid):
+                _detach_held(ctx, uuid)
+    except CcError as error:
+        lifecycle_event(ctx, "detach", uuid, by, uuid, str(error))
+        raise
+    lifecycle_event(ctx, "detach", uuid, by, uuid)
+    return uuid
+
+
+def _detach_held(ctx: Context, uuid: str) -> None:
+    def change(record: sessions.Record | None) -> sessions.Record:
+        if record is None or record.conflict or record.crew is None:
+            msg = "session has no crew parent; choose a crew descendant"
+            raise CcError(msg)
+        return replace(record, crew=replace(record.crew, independent=True))
+
+    sessions.update(ctx.paths, uuid, change)
 
 
 def completion_names(incomplete: str, load: Callable[[], Context] = Context.load) -> list[str]:
@@ -1158,7 +1524,7 @@ def _with_pane_attach(ctx: Context, result: NewResult) -> NewResult:
 
 
 def _wait_for_rc_pane(
-    ctx: Context, started: "Started", pacing: Pacing
+    ctx: Context, started: Started, pacing: Pacing
 ) -> tuple[str, str | None, list[str]]:
     """RC on tmux (§3): the link from this pane's screen, connected from this launch's lines.
 
@@ -1253,6 +1619,9 @@ class CrewSpawnRequest:
     independent: bool = False
 
 
+UNIDENTIFIED_SPAWNER = "cannot identify the calling session; refusing to spawn"
+
+
 @dataclass(frozen=True)
 class CrewSpawnResult:
     started: NewResult
@@ -1260,7 +1629,7 @@ class CrewSpawnResult:
 
 
 def crew_spawn(
-    ctx: Context, caller: "Caller | Callable[[], Caller]", request: CrewSpawnRequest
+    ctx: Context, caller: Caller | Callable[[], Caller], request: CrewSpawnRequest
 ) -> CrewSpawnResult:
     """Start a delegated session and record its outcome in the crew audit."""
     event: dict[str, object] = {
@@ -1277,7 +1646,7 @@ def crew_spawn(
         if callable(caller):
             caller = caller()
             event["parent"] = caller.uuid
-        with keepalive.creation_lock(ctx.paths):
+        with keepalive.crew_lifecycle_lock(ctx.paths), keepalive.creation_lock(ctx.paths):
             result = _crew_spawn(ctx, caller, request, event)
     except CcError as error:
         event["error"] = str(error)
@@ -1299,7 +1668,7 @@ def crew_spawn(
 
 
 def _crew_parent(
-    ctx: Context, caller: "Caller", event: dict[str, object] | None = None
+    ctx: Context, caller: Caller, event: dict[str, object] | None = None
 ) -> tuple[dict[str, sessions.Record], sessions.Record | None, Session | None, int]:
     records = sessions.read(ctx.paths)
     record = _record_of(ctx, caller.uuid, "caller") if caller.uuid else None
@@ -1313,6 +1682,10 @@ def _crew_parent(
         )
         raise CcError(msg)
     if not caller.uuid:
+        if caller.origin != "cli":
+            # Fail closed: with no parent there is no permission ceiling, so only the CLI
+            # command (the owner at a terminal) may spawn without one.
+            raise CcError(UNIDENTIFIED_SPAWNER)
         return records, record, None, depth
     listed = read_sessions(ctx, include_all=True)
     children = {
@@ -1352,8 +1725,32 @@ def _crew_parent(
     return records, record, parent, depth
 
 
+def _crew_ceiling(ctx: Context, parent: Session, requested: str | None) -> tuple[str, str]:
+    settings = (
+        accounts.claude_paths(ctx.config, ctx.account(parent.account), ctx.paths.home).dir
+        / "settings.json"
+    )
+    saved = saved_options(ctx, parent)
+    if saved.settings_override:
+        msg = "parent uses alternate settings; cannot establish permission ceiling; remove override"
+        raise CcError(msg)
+    if saved.permission in {"", "settings"} and parent.cwd:
+        directory = Path(parent.cwd).expanduser()
+        if any(
+            (folder / ".claude" / filename).exists()
+            for folder in (directory, *directory.parents)
+            for filename in ("settings.json", "settings.local.json")
+        ):
+            msg = (
+                "parent uses project settings; cannot establish permission ceiling; "
+                "set an explicit permission mode"
+            )
+            raise CcError(msg)
+    return permissions.ceiling(saved.permission, requested, settings)
+
+
 def _crew_spawn(
-    ctx: Context, caller: "Caller", request: CrewSpawnRequest, event: dict[str, object]
+    ctx: Context, caller: Caller, request: CrewSpawnRequest, event: dict[str, object]
 ) -> CrewSpawnResult:
     _records, parent_record, parent, depth = _crew_parent(ctx, caller, event)
     event["depth"] = depth
@@ -1361,13 +1758,7 @@ def _crew_spawn(
     mode = request.permission if request.permission is not None else ctx.config.new.permission
     notes: list[str] = []
     if parent:
-        settings = (
-            accounts.claude_paths(ctx.config, ctx.account(account), ctx.paths.home).dir
-            / "settings.json"
-        )
-        mode, note = permissions.ceiling(
-            saved_options(ctx, parent).permission, request.permission, settings
-        )
+        mode, note = _crew_ceiling(ctx, parent, request.permission)
         if note:
             notes.append(note)
     event["permission"] = mode
@@ -1405,7 +1796,12 @@ def _crew_spawn(
         context=request.context,
     ).render()
     crew = sessions.Crew(
-        caller.uuid, caller.origin, depth, request.independent, sessions.now_iso(), request.task
+        caller.uuid,
+        "session" if parent else "cli",
+        depth,
+        request.independent,
+        sessions.now_iso(),
+        request.task,
     )
     events.validate(ctx.paths)
     brief.validate(ctx.paths)
@@ -1475,7 +1871,7 @@ def new_session_held(ctx: Context, request: NewRequest, pacing: Pacing = Pacing(
     return _finish(ctx, _launch(ctx, launch, notes, pacing), pacing)
 
 
-def _plan_new(ctx: Context, request: NewRequest, *, unique: bool) -> tuple["Launch", list[str]]:
+def _plan_new(ctx: Context, request: NewRequest, *, unique: bool) -> tuple[Launch, list[str]]:
     cfg = ctx.config.new
     target = request.dir or (cfg.detached_default_dir if request.detach else ".")
     work_dir, notes = resolve_dir(
@@ -1727,6 +2123,15 @@ def stop_held(ctx: Context, uuid: str, account: Account | None, pacing: Pacing =
     if seen.where is Where.TMUX:
         return _stop_pane(ctx, live, seen.pane, who, pacing)
     _stop_job(ctx, account, live, pacing)
+
+    def mark_stopped(record: sessions.Record | None) -> sessions.Record | None:
+        return replace(record, stopped_job=live.id) if record is not None else None
+
+    try:
+        sessions.update(ctx.paths, uuid, mark_stopped)
+    except OSError as error:
+        msg = f"{who} stopped but recording the stop failed: {error}"
+        raise CcError(msg) from error
     return f"stopped {who} ({live.id}): pid {live.pid} is gone"
 
 
@@ -1936,7 +2341,7 @@ def _launch_tmux(
         account=account.name if account else "",
         chosen_by=launch.chosen_by,
     )
-    sessions.commit(ctx.paths, uuid, seen_record, keep_argv=resuming)
+    sessions.commit(ctx.paths, uuid, seen_record, keep_argv=resuming, preserve_stop=True)
     try:
         pane = server.start(
             name, launch.work_dir, wrapper, uuid=uuid, account=account.name if account else ""
@@ -2290,6 +2695,7 @@ def resume_session(  # ruff: ignore[too-many-arguments] one keyword per CLI/MCP 
     pacing: Pacing = Pacing(),
     account: str | None = None,
     backend: str | None = None,
+    audit_by: str = "cli",
 ) -> NewResult:
     """Bring a session back: a bare `claude --bg --resume <uuid>` reuses its saved options.
 
@@ -2307,25 +2713,32 @@ def resume_session(  # ruff: ignore[too-many-arguments] one keyword per CLI/MCP 
     `backend` starts a stopped session cc manages on that backend from now on (`ccs move` moves a
     running one).
     """
-    reg = ctx.read(include_all=True, with_transcripts=True)
-    target = resolve_resumable(ref, reg)
-    owner = session_account(ctx, target, account)
-    if fork is not None:
-        if backend == sessions.TMUX:
-            msg = "a fork starts in the background (bg); `--fork` and `--tmux` cannot be combined"
-            raise CcError(msg)
-        with keepalive.creation_lock(ctx.paths):
-            request = replace(fork, detach=detach, trust=trust)
-            started = _fork(ctx, target, owner, request, pacing)
-        return _finish(ctx, started, pacing)
-    with contextlib.ExitStack() as held:
-        if not target.background:  # a transcript: cc picks its name
-            held.enter_context(keepalive.creation_lock(ctx.paths))
-        held.enter_context(keepalive.session_lock(ctx.paths, target.session_id))
-        if backend is not None:
-            _repoint(ctx, target, backend)
-        done = _resume_held(ctx, target, owner, detach=detach, trust=trust, pacing=pacing)
-    return done if isinstance(done, NewResult) else _finish(ctx, done, pacing)
+    with audit_lifecycle_failure(ctx, "resume", ref, audit_by):
+        reg = ctx.read(include_all=True, with_transcripts=True, with_subagents=False)
+        target = resolve_resumable(ref, reg)
+        owner = session_account(ctx, target, account)
+        if fork is not None:
+            if backend == sessions.TMUX:
+                msg = (
+                    "a fork starts in the background (bg); `--fork` and `--tmux` cannot be combined"
+                )
+                raise CcError(msg)
+            with keepalive.creation_lock(ctx.paths):
+                request = replace(fork, detach=detach, trust=trust)
+                started = _fork(ctx, target, owner, request, pacing)
+            return _finish(ctx, started, pacing)
+        events.validate(ctx.paths)
+        with contextlib.ExitStack() as held:
+            if not target.background:  # a transcript: cc picks its name
+                held.enter_context(keepalive.creation_lock(ctx.paths))
+            held.enter_context(keepalive.session_lock(ctx.paths, target.session_id))
+            if backend is not None:
+                _repoint(ctx, target, backend)
+            done = _resume_held(ctx, target, owner, detach=detach, trust=trust, pacing=pacing)
+        result = done if isinstance(done, NewResult) else _finish(ctx, done, pacing)
+        if result.outcome != "already running":
+            lifecycle_event(ctx, "resume", target.session_id, audit_by, target.session_id)
+        return result
 
 
 def _repoint(ctx: Context, target: Session, backend: str) -> None:
@@ -2365,7 +2778,7 @@ def resume_held(
 
     It never takes the creation lock (issue #13 §4: creation, then uuid, never the other way).
     """
-    reg = ctx.read(include_all=True, with_transcripts=True)
+    reg = ctx.read(include_all=True, with_transcripts=True, with_subagents=False)
     target = resolve_resumable(uuid, reg)
     owner = session_account(ctx, target, account)
     done = _resume_held(ctx, target, owner, detach=detach, trust=False, pacing=pacing)
@@ -2782,7 +3195,7 @@ def drain_legacy(  # ruff: ignore[too-many-arguments] one keyword per `adopt --a
     `pending: …` with the reason, so `--retry` (after approving it, or with `--trust`) takes it.
     Nothing that is not Claude is touched; the tmux sessions are left to close by hand.
     """
-    reg = ctx.read()
+    reg = ctx.read(with_subagents=False)
     targets = {t.session.session_id: t for t in legacy_targets(reg)}
     if retry:
         loaded = json.loads(manifest.read_text(encoding="utf-8"))
@@ -2913,7 +3326,10 @@ def _supervisor_line(ctx: Context) -> tuple[str, bool]:
     try:
         data = json.loads(state.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return "supervisor: never ran (no state file)", bool(ctx.config.keepalive)
+        return (
+            "supervisor: never ran (no state file); pending crew mail will not be delivered",
+            bool(ctx.config.keepalive),
+        )
     except ValueError:
         return f"supervisor: {state} is not JSON", True
     at = data.get("at") if isinstance(data, dict) else None
@@ -2925,7 +3341,11 @@ def _supervisor_line(ctx: Context) -> tuple[str, bool]:
     )
     if age is None:
         return "supervisor: state file has no timestamp", True
-    return f"supervisor: last tick {age:.0f}s ago ({summary})", age > 4 * 15
+    return (
+        f"supervisor: last tick {age:.0f}s ago ({summary})"
+        + ("; pending crew mail will not be delivered while stopped" if age > 4 * 15 else ""),
+        age > 4 * 15,
+    )
 
 
 def _unknown_label(s: Session) -> str:
@@ -2975,6 +3395,8 @@ def doctor(ctx: Context) -> Report:
     add(f"worktrees with no live session: {len(left)} (remove with `git worktree remove`)")
     for leftover in left:
         add(f"  {leftover.describe()}")
+    for line, bad in _room_doctor_lines(ctx):
+        add(line, problem=bad)
     add(f"config: {ctx.config.path or 'defaults (no file)'}")
     if ctx.multi:
         for line, bad in _account_doctor_lines(ctx):
@@ -2983,6 +3405,14 @@ def doctor(ctx: Context) -> Report:
         line, bad = _mcp_finding("", ctx.paths.claude_json)
         add(line, problem=bad)
     return Report(lines=tuple(lines), problems=tuple(problems))
+
+
+def _room_doctor_lines(ctx: Context) -> list[tuple[str, bool]]:
+    rooms = importlib.import_module("agent_sessions.crew.rooms")
+    try:
+        return [(f"empty room older than 7 days: {room}", False) for room in rooms.empty_old(ctx)]
+    except CcError as error:
+        return [(f"rooms: {error}", True)]
 
 
 ORPHANS_SHOWN = 5
@@ -2998,10 +3428,25 @@ def _sessions_lines(ctx: Context, reg: registry.Registry) -> list[tuple[str, boo
     out: list[tuple[str, bool]] = [
         (f"sessions.json: {len(records)} managed conversation(s)", False)
     ]
-    cycles, crew_orphans = lineage.problems(records)
-    out.append((f"crew orphans: {len(crew_orphans)}", bool(crew_orphans)))
+    cycles, missing = lineage.problems(records)
+    live = {s.session_id for s in reg.sessions if s.live and s.session_id}
+    crew_orphans = sorted(
+        uuid
+        for uuid, record in records.items()
+        if not record.conflict
+        and record.crew
+        and record.crew.parent
+        and not record.crew.independent
+        and (uuid in missing or record.crew.parent not in live)
+    )
+    out.append((f"crew orphans: {len(crew_orphans)}", any(uuid in live for uuid in crew_orphans)))
     if crew_orphans:
-        out.append((f"crew orphan parents: {', '.join(crew_orphans)} (see `ccs crew tree`)", True))
+        out.append(
+            (
+                f"crew orphan parents: {', '.join(crew_orphans)} (see `ccs crew tree`)",
+                any(uuid in live for uuid in crew_orphans),
+            )
+        )
     if cycles:
         out.append((f"crew lineage cycle: {', '.join(cycles)}", True))
     out.extend(
@@ -3302,11 +3747,11 @@ class Peek:
     def result(self, row: Row, sources: dict[str, str]) -> dict[str, object]:
         """The screen, with `row` and `sources` (`session_row`) as `session_result` gives them.
 
-        The top-level `state` is a deprecated copy of `session.state`, like the id fields.
+        The top-level `state` is a deprecated copy of `session.state` (the row's), like the ids.
         """
         return {
             **session_result(row, sources),
-            "state": row.session.state.value,
+            "state": row.state.value,
             "rows": list(self.rows),
             "view": self.view.as_dict(),
             "phone_link": self.phone_link,
@@ -3376,20 +3821,51 @@ def is_keepalive(ctx: Context, session: Session) -> bool:
 
 
 def attached_clients(session: Session) -> list[int]:
-    """The pids of `claude attach <id|name>` clients for this session (spec S4: argv, via ps)."""
+    """The pids of `claude attach <id|uuid|name>` clients for this session (spec S4: argv, via ps).
+
+    Raises AttachUnknownError when `ps` cannot be read: "cannot tell" is never "nobody attached"
+    (issue #78), so a gate refuses unless forced and the supervisor assumes a terminal.
+    """
     try:
         lines = process_tree.command_lines()
+    except SourceUnreadableError as error:
+        msg = f"cannot tell whether a terminal is attached ({error}); --force overrides"
+        raise AttachUnknownError(msg) from error
+    try:  # ccs's own clients (a concurrent send's) are not terminals; checked against ps
+        table: process_tree.ProcessTable | None = process_tree.read_process_table()
     except SourceUnreadableError:
-        return []
-    targets = {session.id, session.name} - {""}
-    found: list[int] = []
-    for pid, args in lines.items():
-        words = args.split()
-        if "attach" in words and words[0].endswith("claude"):
-            tail = " ".join(words[words.index("attach") + 1 :]).strip("'\"")
-            if tail in targets:
-                found.append(pid)
-    return found
+        table = None
+    helpers = attach_pty.helper_pids(table)
+    return registry.clients_of(session, process_tree.attach_clients(lines, helpers))
+
+
+def tmux_clients(ctx: Context, session: Session) -> list[int]:
+    """The pids of the terminals attached to this session's tmux session (issue #79).
+
+    The listing's read (`Server.clients`, one `list-clients`). Raises AttachUnknownError when it
+    fails: "cannot tell" is never "nobody attached", so a gate refuses unless forced.
+    """
+    try:
+        clients = agents_server(ctx).clients()
+    except SourceUnreadableError as error:
+        msg = f"cannot tell whether a terminal is attached ({error}); --force overrides"
+        raise AttachUnknownError(msg) from error
+    return [c.pid for c in clients.get(tmux.session_name(session.session_id), ())]
+
+
+def describe_clients(ctx: Context, pids: list[int]) -> str:
+    """`iTerm, pid 64658; tmux:cc, pid 1234`: where each attach client runs, read now.
+
+    Just the pids (`pid 1, 2`) when the process table cannot be read.
+    """
+    try:
+        table = process_tree.read_process_table()
+    except SourceUnreadableError:
+        return f"pid {', '.join(map(str, pids))}"
+    panes = legacy_tmux.pane_pids(legacy_tmux.read_servers(ctx.tmux_dir))
+    return "; ".join(
+        f"{process_tree.client_where(table.place(pid, panes))}, pid {pid}" for pid in pids
+    )
 
 
 @dataclass(frozen=True)
@@ -3495,6 +3971,18 @@ def _is_busy(ctx: Context, session: Session) -> bool:
     )
 
 
+@contextlib.contextmanager
+def _typing_may_have_started() -> Generator[None]:
+    """Distinguish a safe gate refusal from an error during or after typing."""
+    try:
+        yield
+    except NotConfirmedError:
+        raise
+    except CcError as error:
+        msg = f"typing may have started but delivery could not be confirmed: {error}"
+        raise NotConfirmedError(msg) from error
+
+
 def send_message(
     ctx: Context,
     ref: str,
@@ -3536,14 +4024,15 @@ def send_message_held(
     """
     if session.session_id:
         _record_of(ctx, session.session_id, session.name or session.id)
+    session_account(ctx, session)
     _gate_state(session)
     if not session.background:
         return _send_pane(ctx, session, request, pacing, expect)
-    others = attached_clients(session)
-    if others and not request.force:
+    others = [] if request.force else attached_clients(session)
+    if others:
         msg = (
-            f"another terminal is attached to {session.name or session.id} (pid "
-            f"{', '.join(map(str, others))}); the text would land in its view. --force overrides"
+            f"another terminal is attached to {session.name or session.id} "
+            f"({describe_clients(ctx, others)}); the text would land in its view. --force overrides"
         )
         raise CcError(msg)
     text = f"[{request.label}] {request.text}" if request.label else request.text
@@ -3554,6 +4043,7 @@ def send_message_held(
         if ctx.multi
         else attach_pty.Attachment.open(argv)
     )
+    typing_started = False
     try:
         if not attachment.wait_for(lambda _: _view_of(attachment).recognised, pacing.attach_wait):
             msg = (
@@ -3568,25 +4058,31 @@ def send_message_held(
         if not before.input_empty:
             msg = f"not sending: the input box holds text ({before.input_text!r}); never cleared"
             raise CcError(msg)
-        attachment.paste(text)
-        if not request.enter:
-            wanted = " ".join(text.split())
-            attachment.wait_for(
-                lambda _: " ".join(_view_of(attachment).input_text.split()) == wanted,
-                pacing.confirm_wait,
+        typing_started = True
+        with _typing_may_have_started():
+            attachment.paste(text)
+            if not request.enter:
+                wanted = " ".join(text.split())
+                attachment.wait_for(
+                    lambda _: " ".join(_view_of(attachment).input_text.split()) == wanted,
+                    pacing.confirm_wait,
+                )
+                after = _view_of(attachment)
+                if " ".join(after.input_text.split()) != wanted:
+                    msg = "typed without Enter, but the input box does not show the text"
+                    raise NotConfirmedError(msg)
+                return SendResult(session, text, before, after, "typed, not submitted")
+            attachment.enter()
+            after, how = _confirmed(
+                ctx, session, text, attachment, before=before, pacing=pacing, expect=expect
             )
-            after = _view_of(attachment)
-            if " ".join(after.input_text.split()) != wanted:
-                msg = "typed without Enter, but the input box does not show the text"
-                raise NotConfirmedError(msg)
-            return SendResult(session, text, before, after, "typed, not submitted")
-        attachment.enter()
-        after, how = _confirmed(
-            ctx, session, text, attachment, before=before, pacing=pacing, expect=expect
-        )
-        return SendResult(session, text, before, after, how)
+            return SendResult(session, text, before, after, how)
     finally:
-        attachment.detach()
+        if typing_started:
+            with _typing_may_have_started():
+                attachment.detach()
+        else:
+            attachment.detach()
 
 
 def _send_pane(
@@ -3603,8 +4099,13 @@ def _send_pane(
     """
     who = session.name or session.ref
     pane = _pane_of(ctx, session)
-    if pane.attached and not request.force:
-        msg = f"a terminal is attached to {who} in tmux; the text would land in its view. --force"
+    pids = [] if request.force else tmux_clients(ctx, session)
+    if pids:
+        where = describe_clients(ctx, pids)
+        msg = (
+            f"a terminal is attached to {who} in tmux ({where}); the text would land in its view."
+            " --force"
+        )
         raise CcError(msg)
     text = f"[{request.label}] {request.text}" if request.label else request.text
 
@@ -3613,22 +4114,23 @@ def _send_pane(
         return view.parse_view(rendered.rows(), rendered.faint())
 
     before = _ready_view(look(), who)
-    agents_server(ctx).paste(pane.id, text, enter=request.enter)
-    if not request.enter:
-        return SendResult(session, text, before, look(), "typed, not submitted")
-    deadline = time.monotonic() + pacing.confirm_wait
-    while True:
-        after = look()
-        how = _accepted(ctx, _Sent(session, text, before), after, expect)
-        if how:
-            return SendResult(session, text, before, after, how)
-        if time.monotonic() >= deadline:
-            msg = (
-                f"pasted into {who} but could not confirm it was accepted "
-                f"(view: {after.kind}, input empty: {after.input_empty})"
-            )
-            raise NotConfirmedError(msg)
-        pacing.sleep(pacing.poll)
+    with _typing_may_have_started():
+        agents_server(ctx).paste(pane.id, text, enter=request.enter)
+        if not request.enter:
+            return SendResult(session, text, before, look(), "typed, not submitted")
+        deadline = time.monotonic() + pacing.confirm_wait
+        while True:
+            after = look()
+            how = _accepted(ctx, _Sent(session, text, before), after, expect)
+            if how:
+                return SendResult(session, text, before, after, how)
+            if time.monotonic() >= deadline:
+                msg = (
+                    f"pasted into {who} but could not confirm it was accepted "
+                    f"(view: {after.kind}, input empty: {after.input_empty})"
+                )
+                raise NotConfirmedError(msg)
+            pacing.sleep(pacing.poll)
 
 
 def _ready_view(before: view.View, who: str) -> view.View:
@@ -3731,12 +4233,19 @@ def _fresh_heartbeat(
 
 
 def heal_session(
-    ctx: Context, ref: str, *, wait: float = HEAL_WAIT, pacing: Pacing = Pacing()
+    ctx: Context,
+    ref: str,
+    *,
+    force: bool = False,
+    wait: float = HEAL_WAIT,
+    pacing: Pacing = Pacing(),
 ) -> HealResult:
     """One rung of the heal ladder (spec §5, D11).
 
     Respawn when idle and unattached, else type `/remote-control` through the send gate. Healed
     only on a fresh heartbeat; otherwise "cannot verify" (NotConfirmedError, exit 3). bg only.
+    When `ps` cannot say whether a terminal is attached it refuses, and `force` takes the
+    attached rung (typing disconnects no one).
     """
     session = resolve_session(ctx, ref, read_sessions(ctx, include_all=False))
     if not session.background:
@@ -3759,7 +4268,12 @@ def heal_session(
             healed=True,
             evidence=f"heartbeat {now - bridge.heartbeat:.0f}s ago",
         )
-    attached = attached_clients(session)
+    try:
+        attached = bool(attached_clients(session))
+    except AttachUnknownError:
+        if not force:
+            raise
+        attached = True
     with keepalive.session_lock(ctx.paths, session.session_id or session.id):
         if attached or session.state is State.BUSY:
             step = "type_rc"
@@ -3814,8 +4328,8 @@ def restart_session(
         clients = attached_clients(session)
         if clients:
             msg = (
-                f"a terminal is attached to {session.name or session.id} (pid "
-                f"{', '.join(map(str, clients))}); a respawn disconnects it. --force overrides"
+                f"a terminal is attached to {session.name or session.id} "
+                f"({describe_clients(ctx, clients)}); a respawn disconnects it. --force overrides"
             )
             raise CcError(msg)
     entry = keepalive_entry(ctx, session)
@@ -3931,7 +4445,7 @@ def move_session(
     if to not in sessions.BACKENDS:
         msg = f"--to must be one of {', '.join(sessions.BACKENDS)}, not {to!r}"
         raise CcError(msg)
-    reg = ctx.read(include_all=True, with_transcripts=True)
+    reg = ctx.read(include_all=True, with_transcripts=True, with_subagents=False)
     target = resolve_resumable(ref, reg)
     owner = session_account(ctx, target, None)
     uuid = target.session_id
@@ -4005,6 +4519,7 @@ class SavedOptions:
     model: str | None = None
     agent: str | None = None
     effort: str | None = None
+    settings_override: bool = False
 
 
 def saved_options(ctx: Context, session: Session) -> SavedOptions:
@@ -4038,7 +4553,14 @@ def saved_options(ctx: Context, session: Session) -> SavedOptions:
                 values[key] = arg[len(flag) + 1 :] or None
     if "--dangerously-skip-permissions" in flags:
         values["permission"] = "danger"
-    return SavedOptions(**values)
+    return SavedOptions(
+        **values,
+        settings_override=any(
+            arg == flag or arg.startswith(flag + "=")
+            for arg in flags
+            for flag in accounts.SETTINGS_FLAGS
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -4220,7 +4742,7 @@ def crew_tree(ctx: Context, session: str | None = None) -> list[dict[str, object
         return {
             "session_id": key,
             "name": row.session.name if row else record.name,
-            "state": row.session.state.value if row else "unknown",
+            "state": row.state.value if row else "unknown",
             "account": row.session.account if row else record.account,
             "age": age(row.session.started_at_ms, time.time()) if row else "?",
             "independent": record.crew.independent if record.crew else False,

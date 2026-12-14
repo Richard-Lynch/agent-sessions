@@ -33,7 +33,8 @@ from agent_sessions.claude.debug_log import (
 )
 from agent_sessions.claude.state import Session, State
 from agent_sessions.config import Keepalive, expand
-from agent_sessions.errors import CcError
+from agent_sessions.crew import escalation, mailbox
+from agent_sessions.errors import AttachUnknownError, CcError
 
 TICK = 15.0
 STARTUP_GRACE = 60.0  # the bridge needs a few seconds to come up after a (re)start
@@ -282,7 +283,11 @@ class Supervisor:
         if bridge_problem(obs):
             obs.online = self.online()
             obs.busy = session.state is State.BUSY
-            obs.attached = bool(core.attached_clients(session))
+            try:
+                obs.attached = bool(core.attached_clients(session))
+            except AttachUnknownError as error:  # unknown is the safe side: no respawn (#78)
+                self.log(f"{entry.key}: {error.__cause__}; treated as attached")
+                obs.attached = True
         return obs
 
     # --- acting ----------------------------------------------------------------------------------
@@ -422,6 +427,14 @@ class Supervisor:
                 decisions[entry.key] = self._record(entry.key, WAIT, foreign)
                 continue
             decisions[entry.key] = self._tick_entry(entry, sessions, now)
+        try:
+            escalation.tick(self.ctx, sessions, now, unreadable)
+        except CcError as error:
+            self.log(f"crew escalation: {error}")
+        try:
+            mailbox.retry(self.ctx, now)
+        except CcError as error:
+            self.log(f"crew mail: {error}")
         self.write_state(now, decisions)
         return decisions
 

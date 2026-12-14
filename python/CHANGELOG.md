@@ -6,47 +6,246 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
-## [0.18.0] - 2026-12-13
+## [0.33.0] - 2026-12-13
 
-The MCP server is registered as the PATH `ccs`, and `ccs mcp install` is idempotent (#44).
+Every way out of an attached bg session lands on the agents view, and none of them stops ccs or
+the session (#62).
 
-### Changed
+### Fixed
 
-- `ccs mcp install` registers `cc` as `<absolute, unresolved PATH ccs> mcp` (for example
-  `~/.local/bin/ccs mcp`) instead of the resolved uv tool venv path. `core.ccs_executable()`
-  returns `aliases.path_ccs()`: PATH's `ccs` with `~` entries expanded and the symlink kept.
-- `ccs mcp install` (and `--account`, `--all`) is idempotent: per account it reads the user-scope
-  `mcpServers.cc` from the account's global config file; the same command and args run nothing,
-  another command is replaced (`claude mcp remove cc -s user`, then `claude mcp add`), a missing
-  one is added. It prints one line per account: `unchanged`, `updated` (with the old command) or
-  `added`. Running sessions keep the old registration until restarted.
-- `ccs mcp` no longer skips the shim and zsh init sync in `entry()`: it runs as the PATH `ccs`
-  now. A run through the venv's own path (an old registration) counts as the PATH `ccs` it is the
-  same file as, so shims and the init file keep naming the PATH path; with a minimal PATH the sync
-  is skipped as for any command. The completion guard (`_*_COMPLETE`) stays.
-- The zsh init file (`~/.cache/ccs/init.zsh`) and `ccs shell-init` name `aliases.path_ccs()`,
-  never a uv venv or cache path, when it is the running ccs (`os.path.samefile`); otherwise they
-  name the running ccs (`aliases.own_ccs`).
-- `ccs mcp install` replacing a registration says so when the new `claude mcp add` fails after
-  the old one was removed: `cc` is now unregistered on that account, with the old command and
-  "re-run `ccs mcp install`". With `--all`, a failure on one account still reports the accounts
-  already changed, then exits non-zero.
-- `ccs mcp` never lets the shim and zsh init sync stop the server: an unexpected error there is
-  one line on stderr; stdout (the JSON-RPC stream) stays empty.
-
-### Security
-
-- Relative PATH entries (`.`, `bin`, `node_modules/.bin`) are ignored when ccs looks itself up
-  on PATH: a `ccs` file in the current directory (say a repo Claude Code starts `ccs mcp` in) can
-  no longer be written into the zsh init file, a shim or the MCP registration. `ccs mcp install`
-  also refuses a PATH `ccs` that is not the running one.
+- Ctrl+Z in Claude's own agents view (which Ctrl+C twice and `/exit` open inside `claude attach`)
+  suspended Claude, and with it the whole ccs job: you landed at the shell with a stopped job. ccs
+  now runs `claude attach` (and `tmux attach`) as a foreground job of its own, in its own process
+  group with the terminal handed over, waits for it with `WUNTRACED`, and ends a client that
+  suspended itself (SIGTERM + SIGCONT to its process group, SIGKILL after 3 s), then shows the
+  agents view. Only that client ends; the session keeps running.
+- A Ctrl+C typed while the client is leaving kills it by SIGINT (`-2`): ccs printed
+  "`claude attach` exited -2", and a further Ctrl+C killed ccs (a `KeyboardInterrupt`) or closed
+  the agents view. A SIGINT death or exit 130 is now a way out, with no message. After the
+  client ends (any status, a clean detach too) ccs, with SIGINT still ignored, reads the terminal
+  with `-ISIG -ICANON` so a Ctrl+C arrives as a byte, and drops what is typed until the keyboard
+  has been quiet for 0.3 s (3 s at most): a held Ctrl+C or a late tap never reaches ccs or fzf.
+- ccs gets the terminal and its modes back after the client, whatever it left behind, and also
+  when ccs itself is sent SIGTERM or SIGHUP while the client runs.
 
 ### Added
 
-- `ccs doctor` reports the `cc` MCP registration in single-account mode too, and flags one (per
-  account) whose command is not the PATH `ccs mcp`.
-- `Claude.mcp_remove`, `core.registered_command`, `aliases.path_ccs`, `aliases.own_ccs`,
-  `aliases.same_file`.
+- `foreground.run`, `foreground.left_by_ctrl_c` and `foreground.SUSPENDED`. Without a terminal
+  ccs owns, `run` runs the client as a plain child, as before.
+- `usage.md` lists the ways out of an attached session, measured on Claude Code 2.1.332.
+
+## [0.32.0] - 2026-12-13
+
+### Fixed
+
+- A verified stop of an idle background session now reports stopped rather than dead (#111).
+- Room member listings show live members' states and hide stopped or gone sessions without
+  deleting their membership; resumed members appear again.
+
+## [0.31.0] - 2026-12-13
+
+### Fixed
+
+- Crew mail never repeats an uncertain paste. The supervisor checks the recipient transcript
+  for the notice and leaves unconfirmed messages in the inbox; read mail is not pasted.
+
+## [0.30.0] - 2026-12-13
+
+### Fixed
+
+- Crew waits include replies and messages received after the caller’s latest spawn or send, including before the wait starts. An optional `since` accepts an ISO timestamp or crew event cursor.
+
+## [0.29.0] - 2026-12-13
+
+ATTACHED covers sessions on cc's tmux backend (#79).
+
+### Added
+
+- ATTACHED, `--json` `attached` and the MCP `list_sessions` rows now list the terminals attached
+  to a live tmux-backed session's tmux session, each placed by process ancestry like a
+  `claude attach` client (`iterm`, `vscode`, `tmux:<server>`…). They come from one
+  `tmux list-clients` per listing for the whole agents server, and none when no tmux-backed
+  session is live. No server running is nobody attached.
+- A failed read is `?` / `null` and reported as the `tmux clients` source (`ccs list` exits 2).
+- `tmux.Server.clients()` and `tmux.parse_clients()`: the agents server's clients by session
+  name; `registry.Registry.tmux_attached`; `core.tmux_clients(ctx, session)`.
+
+### Changed
+
+- `ccs send` to a tmux-backed session gates on the same `list-clients` read instead of tmux's
+  `session_attached` count. Its refusal names where each terminal runs, and when the clients
+  cannot be read it refuses with "cannot tell whether a terminal is attached (…); --force
+  overrides".
+
+## [0.28.0] - 2026-12-13
+
+### Added
+
+- Named open crew rooms with membership, fan-out, history and waiting.
+
+## [0.27.0] - 2026-12-13
+
+Attached terminals are found however they attached, and "cannot tell" never reads as "nobody"
+(#78).
+
+### Fixed
+
+- A terminal attached with `claude attach <session uuid>` now counts: a client's target is
+  matched against the session's short id, its full session id and its name. It shows in
+  ATTACHED, and `send`, `restart`, `heal`, `move` and the supervisor see it.
+- A claude run through node or bun (`node …/@anthropic-ai/claude-code/cli.js attach <id>`, or a
+  wrapper whose script is `…/claude`) is found: `attach` is looked for after any word that is
+  claude (its base name is `claude`, or it is an npm install's `cli.js`), past any flags, not
+  only after `argv[0]`. Other commands that merely contain the word `attach` are not clients.
+- When `ps` cannot be read, `send`, `restart`, `heal` and `move` refuse with "cannot tell whether
+  a terminal is attached (…); --force overrides" (exit 2) instead of going ahead, and the
+  supervisor treats the session as attached (it types `/remote-control` rather than respawn).
+  The listing still shows `?` / `null`.
+
+### Added
+
+- `ccs heal --force`: heal even when `ps` cannot tell whether a terminal is attached; it takes
+  the attached rung and types `/remote-control`, which disconnects no one.
+- `process_tree.attach_target(args)`: the target of one `claude attach` command line, or None.
+- `errors.AttachUnknownError` (a `SourceUnreadableError`), raised by `core.attached_clients`
+  when the command lines cannot be read.
+
+## [0.26.0] - 2026-12-13
+
+### Changed
+
+- Crew listing parent names follow observed session names, with the saved name as a fallback.
+- Doctor checks crew lineage cycles in linear time.
+
+## [0.25.0] - 2026-12-13
+
+### Added
+
+- Crew approval escalations, parent notifications, and pending listings.
+
+## [0.24.0] - 2026-12-13
+
+### Added
+
+- With `[accounts]`, every claude cc starts (new, resume, attach, `ccs claude`, keepalive) has
+  `CCS_ACCOUNT=<account name>` in its environment, the home account included (#67). An inherited
+  `CCS_ACCOUNT` is replaced, and removed when `[accounts]` is absent.
+
+## [0.23.0] - 2026-12-13
+
+### Added
+
+- Scoped crew replies, waiting with progress, and cursor-based event logs.
+
+## [0.22.0] - 2026-12-13
+
+### Added
+
+- Cascade stops through attached crew, with scoped stop, resume and detach tools and orphan reporting.
+
+## [0.21.0] - 2026-12-13
+
+Three times for every session (#57): when it started, when the agent last replied and when a
+person last sent it a message.
+
+### Added
+
+- `ccs list` and the picker show STARTED, AGENT and USER in place of AGE, as ages (`40s`, `12m`,
+  `3h`, `2d`), `-` when unknown. AGENT is the agent's last reply with text (thinking or tool
+  calls alone don't count, nor do replies Claude makes up for API errors); USER is the last
+  prompt typed or queued, which includes text sent with `ccs send` and typed slash commands (not
+  meta prompts, tool results or task notifications). On a narrow terminal the picker cuts REPO
+  (then NAME) first, and only then leaves out USER, then AGENT.
+- The picker's card shows all three as local times with their ages
+  (`started  2026-12-13 09:30 (3h)`).
+- `ccs list --json` and MCP `list_sessions` rows (and the `session` row of every per-session MCP
+  result) gain `started_at`, `last_agent_at` and `last_user_at` (ISO 8601, or null), and
+  `last_agent_s` and `last_user_s` (seconds, like `age_s`).
+- `transcripts.Transcript` gains `last_agent_at` and `last_user_at`, read from the tail of the
+  transcript and, when the tail has neither, further back: up to 1 MiB on a first read, and only
+  the bytes added since on later ones (a time not among them is kept). `transcripts.lookup` finds
+  and caches the transcripts of given sessions (and which have none, for 5 minutes); `list` uses it
+  for the sessions it shows.
+
+### Changed
+
+- The transcript cache (`~/.cache/cc/transcripts.json`) moves to version 3: each transcript is
+  read once more. It is now written through a temporary file, so a concurrent `list` never reads
+  half of it.
+- The table's and the picker's AGE column is now STARTED, and shows `-` rather than `?` when the
+  start time is unknown.
+
+## [0.20.0] - 2026-12-13
+
+### Added
+
+- Durable crew mail, delivery through the send gate, supervisor retries and audit records.
+
+## [0.19.0] - 2026-12-13
+
+A session idle while its background subagents run shows as busy (#65).
+
+### Added
+
+- `ccs list --json`, MCP `list_sessions` and every per-session MCP result's `session` row gain
+  `agents`: how many background subagents the session runs now (0 for none). The picker's card
+  shows `agents   N running` when there are any.
+- The `subagents` source (`subagents [<account>]` with `[accounts]`) in a listing's `sources`:
+  Claude's per-subagent meta files under its transcripts folder, read for live sessions only.
+  A background subagent counts while it has no `finished` mark, its transcript was written since
+  the session's process started and within the last 30 minutes (a subagent stopped inside a live
+  process may never be marked finished); a session whose start is unknown counts none. One
+  unreadable session folder is reported and counts 0 without hiding the others' counts.
+
+### Changed
+
+- STATE (the table, the picker, `--json` and MCP alike, from the shared row) is `busy` for a
+  session whose own status is `idle` while background subagents it started still run, and such a
+  session sorts among the busy ones. No new state word. `Row.state` is that state;
+  `Row.session.state` stays Claude's own.
+- The send gate, `--wait-idle`, heal and restart keep reading Claude's own state, so a session
+  busy with subagents still takes a message as an idle one does.
+
+## [0.18.1] - 2026-12-13
+
+### Security
+
+- MCP `crew_spawn` fails closed when it cannot identify the calling session (#85). The child's
+  permission ceiling comes from its parent session, so a caller with no session (no
+  `CLAUDE_CODE_SESSION_ID` and no live session behind the MCP server's parent process) used to
+  spawn uncapped, `danger` included; it is now refused with `cannot identify the calling session;
+  refusing to spawn`, the refusal is audited and nothing starts. An identified caller stays capped
+  at its own mode. `ccs crew spawn` from a terminal (the owner) is unchanged. Caller identity over
+  MCP never reports the `cli` origin any more: an unidentified caller is `unknown`.
+
+## [0.18.0] - 2026-12-13
+
+An ATTACHED column (#58): where each terminal attached to a background session runs.
+
+### Added
+
+- ATTACHED, right after WHERE in `ccs list` and the picker: where each `claude attach` client of
+  a live background session runs, placed by process ancestry like an interactive session
+  (`iterm`, `vscode`, `tmux:<server>`, `?` when no rule matches), each place once and joined
+  with `+`; `-` for nobody. The picker cuts it to 12 characters and dims `-`; the card says
+  `attached iTerm (pid 64658), tmux:cc (pid 1234)` or `attached nobody`, and the preview title
+  shows it.
+- `attached: [{"pid", "where"}]` on every session row, in the shared model only: `ccs list
+--json`, MCP `list_sessions` and every per-session MCP result's `session` carry the same
+  content. `[]` for nobody, `null` when the clients cannot be read.
+- One `ps -o args=` per listing finds the clients (none when no background session is live). An
+  unreadable read gives `?`/`null`, reports the `attach clients` source and makes `list` exit 2.
+
+### Changed
+
+- WHERE is unchanged. `send`'s and `restart`'s "attached elsewhere" refusals name where each
+  client runs (`another terminal is attached to demo (iTerm, pid 64658)`); the gate still reads
+  the clients afresh at action time, with the same matcher as the listing
+  (`process_tree.attach_clients`).
+- The clients ccs itself runs to type into a session (`send`, `heal`) are never counted as
+  attached: each is noted in `~/.local/state/cc/attach/` (client pid → the ccs pid running it)
+  while it runs, so a concurrent `send` is not refused because of another one. An entry counts
+  only while that ccs is alive and is the client's parent in `ps`; a dead one's entry is deleted.
 
 ## [0.17.0] - 2026-12-13
 

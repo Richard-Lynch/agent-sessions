@@ -12,14 +12,15 @@ import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
-from agent_sessions import core, keepalive, picker
+from agent_sessions import core, keepalive, picker, sessions
 from agent_sessions.cli import app
 from agent_sessions.config import config_path
-from agent_sessions.crew import identity
+from agent_sessions.crew import identity, mailbox
 from agent_sessions.errors import CcError
 from agent_sessions.mcp_server import server
 from tests.conftest import FakeClaude, fixture_json
 from tests.test_cli import runner
+from tests.test_core_list import write_messages
 from tests.test_core_new import CONNECTED, ID, LINK, SID, record
 
 RAW_CLAUDE_KEYS = {"raw_state", "status"}
@@ -85,8 +86,21 @@ def test_tool_list_is_the_agent_facing_set() -> None:
     assert asyncio.run(names()) == [
         "accounts_status",
         "clear_default_override",
+        "crew_detach",
+        "crew_events",
+        "crew_inbox",
+        "crew_pending",
+        "crew_replies",
+        "crew_resume",
+        "crew_room_join",
+        "crew_room_leave",
+        "crew_room_members",
+        "crew_rooms",
+        "crew_send",
         "crew_spawn",
+        "crew_stop",
         "crew_tree",
+        "crew_wait",
         "heal_session",
         "keepalive_status",
         "list_sessions",
@@ -193,6 +207,10 @@ def test_stop_session_guards(fake_claude: FakeClaude, home: Path) -> None:
         "backend": "bg",
         "sources": {},
         "stopped": True,
+        "stopped_sessions": ["00000000-0000-4000-8000-00000000000b"],
+        "skipped_independent": [],
+        "skipped": [],
+        "failed": [],
     }
     assert (row["ref"], row["backend"], row["managed"]) == ("0b0b0b0b", "bg", True)
     assert ["stop", "0b0b0b0b"] in fake_claude.argvs()
@@ -413,6 +431,85 @@ def test_doctor_flags_a_registration_off_the_path_ccs(
     assert "cc MCP server registered: cannot tell" in core.doctor(ctx).lines
 
 
+def test_send_message_labels_session_caller(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    row = core.read_sessions(ctx, include_all=False)[0]
+    sessions.update(
+        ctx.paths, row.session_id, lambda _: sessions.Record(backend="bg", dir="/work", name="name")
+    )
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(
+        identity, "caller", lambda: identity.Caller(row.session_id, "session", "env")
+    )
+    labels: list[str] = []
+
+    def capture(ctx: core.Context, session: str, request: core.SendRequest) -> core.SendResult:
+        labels.append(request.label)
+        msg = "captured"
+        raise CcError(msg)
+
+    monkeypatch.setattr(core, "send_message", capture)
+    assert "captured" in refused("send_message", session="target", text="hello")
+    assert labels == [row.name]
+
+
+def test_send_message_labels_unmanaged_caller(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    row = core.read_sessions(ctx, include_all=False)[0]
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(
+        identity, "caller", lambda: identity.Caller(row.session_id, "session", "env")
+    )
+    labels: list[str] = []
+
+    def capture(ctx: core.Context, session: str, request: core.SendRequest) -> core.SendResult:
+        labels.append(request.label)
+        msg = "captured"
+        raise CcError(msg)
+
+    monkeypatch.setattr(core, "send_message", capture)
+    assert "captured" in refused("send_message", session="target", text="hello")
+    assert labels == [row.name or row.session_id]
+
+
+def test_crew_inbox_id_parameter(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    row = core.read_sessions(ctx, include_all=False)[0]
+    sessions.update(
+        ctx.paths, row.session_id, lambda _: sessions.Record(backend="bg", dir="/work", name="name")
+    )
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(
+        identity, "caller", lambda: identity.Caller(row.session_id, "session", "env")
+    )
+    with keepalive.crew_events_lock(ctx.paths):
+        for key in ("12345678-aaaa", "87654321-bbbb"):
+            mailbox._write(
+                ctx,
+                row.session_id,
+                {
+                    "kind": "message",
+                    "id": key,
+                    "at": "2026-01-01T00:00:00+00:00",
+                    "from": "cli",
+                    "from_name": "cli",
+                    "to": row.session_id,
+                    "body": key,
+                },
+            )
+    messages = mailbox._messages(ctx, row.session_id)
+    result = call("crew_inbox", id="12345678")
+    assert result == {"messages": [messages[0]]}
+    remaining = call("crew_inbox")
+    assert remaining == {"messages": [messages[1]]}
+
+
 def test_crew_spawn_schema() -> None:
     async def schema() -> dict[str, object]:
         async with Client(server) as client:
@@ -442,8 +539,72 @@ def test_crew_spawn_schema() -> None:
     assert props["workspace"]["enum"] == ["parent", "worktree", "dir"]
 
 
-def test_crew_spawn_guarded_refusal(fake_claude: FakeClaude) -> None:
-    assert "requires" in refused("crew_spawn", task="work", workspace="dir")
+@pytest.mark.parametrize("permission", [None, "danger"])
+def test_crew_spawn_unidentified_caller_is_refused(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    permission: str | None,
+) -> None:
+    """No parent session means no permission ceiling, so MCP refuses rather than spawn uncapped."""
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(identity.os, "getppid", lambda: -1)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    started: list[core.NewRequest] = []
+    monkeypatch.setattr(core, "new_session_held", lambda _ctx, request: started.append(request))
+    arguments: dict[str, object] = {"task": "work"}
+    if permission is not None:
+        arguments["permission"] = permission
+    assert refused("crew_spawn", **arguments) == core.UNIDENTIFIED_SPAWNER
+    assert started == []
+    assert not any(args and args[0] == "--bg" for args in fake_claude.argvs())
+    assert not ctx.paths.sessions_file.exists()
+    event = json.loads((ctx.paths.state_dir / "crew/events.jsonl").read_text())
+    assert event["ok"] is False
+    assert event["parent"] is None
+    assert event["error"] == core.UNIDENTIFIED_SPAWNER
+
+
+def test_mcp_identity_never_yields_the_cli_origin(
+    ctx: core.Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(identity.os, "getppid", lambda: -1)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    assert identity.caller(ctx) == identity.Caller(None, "unknown", "env")
+    with pytest.raises(CcError, match="cannot identify the calling session"):
+        core.crew_spawn(ctx, identity.caller(ctx), core.CrewSpawnRequest("work"))
+
+
+def test_crew_spawn_known_parent_is_capped_at_its_mode(
+    ctx: core.Context, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(identity.os, "getppid", lambda: 123)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    parent = core.parse_agents(json.dumps([record("parent", pid=123, cwd=str(tmp_path))]))[0]
+    monkeypatch.setattr(core, "read_sessions", lambda *args, **kwargs: [parent])
+    monkeypatch.setattr(core, "saved_options", lambda *_args: core.SavedOptions(permission="plan"))
+    started: list[core.NewRequest] = []
+
+    def start(_ctx: core.Context, request: core.NewRequest) -> core.NewResult:
+        started.append(request)
+        child = replace(parent, session_id=SID.replace("a", "b"), name=request.name, pid=456)
+        return core.NewResult(child, tmp_path, tmp_path, "started", None, (), None)
+
+    monkeypatch.setattr(core, "new_session_held", start)
+    assert "exceeds parent mode plan" in refused("crew_spawn", task="work", permission="danger")
+    assert started == []
+    call("crew_spawn", task="work", name="worker")
+    assert [request.permission for request in started] == ["plan"]
+    assert started[0].crew is not None
+    assert started[0].crew.parent == SID
+    assert started[0].crew.origin == "session"
+
+
+def test_crew_spawn_guarded_refusal(ctx: core.Context, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(identity.os, "getppid", lambda: -1)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    assert refused("crew_spawn", task="work", workspace="dir") == core.UNIDENTIFIED_SPAWNER
 
 
 @pytest.mark.parametrize("failure", ["invalid", "ambiguous", "listing"])
@@ -479,6 +640,24 @@ def test_crew_spawn_identity_failures_are_audited(
     assert not any(args and args[0] == "--bg" for args in fake_claude.argvs())
 
 
+@pytest.mark.parametrize("failure", ["invalid", "listing"])
+def test_crew_send_identity_failure_audited(ctx, monkeypatch, failure):
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "invalid" if failure == "invalid" else SID)
+    if failure == "listing":
+
+        def fail(*args, **kwargs):
+            msg = "listing unavailable"
+            raise CcError(msg)
+
+        monkeypatch.setattr(core, "read_sessions", fail)
+    error = refused("crew_send", to="parent", text="hello")
+    event = json.loads((ctx.paths.state_dir / "crew/events.jsonl").read_text())
+    assert event["record_kind"] == "failure"
+    assert event["from"] == "unknown"
+    assert event["detail"] == error
+
+
 # --- parity with the table, the picker and `ccs list --json` (issue #59) ----------------------
 
 
@@ -490,16 +669,17 @@ def rows_of(data: object) -> list[dict[str, object]]:
 
 
 def same_row(cli: dict[str, object], mcp: dict[str, object]) -> None:
-    """Equal apart from Claude's raw words (CLI only) and AGE ticking on in between."""
+    """Equal apart from Claude's raw words (CLI only) and the ages ticking on in between."""
     cli = {k: v for k, v in cli.items() if k not in core.RAW_CLAUDE_FIELDS}
     mcp = dict(mcp)
-    ages = cli.pop("age_s"), mcp.pop("age_s")
+    for key in ("age_s", "last_agent_s", "last_user_s"):
+        ages = cli.pop(key), mcp.pop(key)
+        if None in ages:
+            assert ages == (None, None), key
+        else:
+            assert all(isinstance(age, int) for age in ages), key
+            assert abs(int(str(ages[0])) - int(str(ages[1]))) <= 60, key  # a slow machine
     assert cli == mcp
-    if None in ages:
-        assert ages == (None, None)
-    else:
-        assert all(isinstance(age, int) for age in ages)
-        assert abs(int(str(ages[0])) - int(str(ages[1]))) <= 60  # a slow machine
 
 
 def test_list_sessions_rows_are_the_ccs_list_json_rows(fake_claude: FakeClaude) -> None:
@@ -509,6 +689,21 @@ def test_list_sessions_rows_are_the_ccs_list_json_rows(fake_claude: FakeClaude) 
     assert len(cli) == len(mcp) > 1
     for cli_row, mcp_row in zip(cli, mcp, strict=True):
         same_row(cli_row, mcp_row)
+
+
+def test_list_sessions_carries_the_three_times(fake_claude: FakeClaude, home: Path) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    ctx = core.Context.load(home)
+    write_messages(ctx, "00000000-0000-4000-8000-00000000000c", "/home/user/widgets", 120, 600)
+    cli = rows_of(json.loads(runner.invoke(app, ["list", "--json"]).output))
+    mcp = rows_of(call("list_sessions"))
+    for cli_row, mcp_row in zip(cli, mcp, strict=True):
+        same_row(cli_row, mcp_row)
+    widgets = next(row for row in mcp if row["ref"] == "0c0c0c0c")
+    assert {"started_at", "last_agent_at", "last_user_at"} <= set(widgets)
+    assert all(isinstance(widgets[k], str) for k in ("started_at", "last_agent_at", "last_user_at"))
+    demo = next(row for row in mcp if row["ref"] == ID)
+    assert (demo["last_agent_at"], demo["last_user_at"]) == (None, None)
 
 
 SHOWN = {c.key for c in core.COLUMNS} | set(picker.CARD_FIELDS.values())

@@ -2,9 +2,11 @@
 # The core's targets are here; each stack adds its own in <stack>/stack.mk and feeds the aggregates
 # through STACK_SETUP, STACK_LINT, STACK_CHECK, STACK_FIX, STACK_TEST, STACK_AUDIT and STACK_UPGRADE
 # (not LINT etc.: make predefines some of those). A stack's STACK_CHECK entry is its whole gate,
-# `<stack>-check`, which its CI caller runs (.github/workflows/<stack>.yml); a stack with its own
-# prek project adds it to STACK_PREK (`python/`), and the core's hooks skip it. This project's own
-# targets go in project.mk (seeded; yours), never here. The stacks' files and project.mk come before
+# `<stack>-check`, which its CI caller runs (.github/workflows/<stack>.yml); a check that needs the
+# full history (the python library's changelog fragments) goes in STACK_CHECK_CORE, which the core's
+# job runs with every commit fetched. A stack with its own prek project adds it to STACK_PREK
+# (`python/`), and the core's hooks skip it. This project's own targets go in project.mk (seeded;
+# yours), never here. The stacks' files and project.mk come before
 # the bridge, so a `HOST_TARGETS += x` in them reaches it; each keeps its devcontainer targets inside
 # `ifeq ($(IN_DEVCONTAINER),1)`.
 include $(sort $(wildcard */stack.mk))
@@ -22,7 +24,7 @@ setup-core:
 
 check: check-core $(STACK_CHECK) ## the gate: everything CI checks (the core's and each stack's)
 
-check-core: lint-core ## the core's gate (CI's core job): its lint, then gitleaks over every commit
+check-core: lint-core $(STACK_CHECK_CORE) ## the core's gate (CI's core job, full history): its lint, the stacks' history checks, then gitleaks over every commit
 	gitleaks git --redact --no-banner
 
 lint: lint-core $(STACK_LINT) ## every prek hook over every file (each stack's too), then each stack's lint
@@ -32,7 +34,7 @@ lint-core:
 	prek run --all-files $(addprefix --skip ,$(STACK_PREK))
 	dk docs check
 
-docs-index: ## rewrite REPO.md's index from every PURPOSE.md and MODULE.md (`make lint` fails if stale)
+docs-index: ## rewrite REPO.md's index and required-checks table from every PURPOSE.md, MODULE.md and ruleset (`make lint` fails if stale)
 	dk docs index
 
 fix: $(STACK_FIX) ## format + autofix every stack

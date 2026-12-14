@@ -182,6 +182,34 @@ def test_home_account_unsets_an_inherited_config_dir(
     assert other["CLAUDE_CONFIG_DIR"] == f"{home}/.claude-sub2"  # exactly its own string
 
 
+def test_ccs_account_names_the_chosen_account_on_every_path(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CCS_ACCOUNT", "stale")
+    config = parsed()
+    for chosen in (account("sub1", ""), account()):
+        assert accounts.account_env(config, chosen, home)["CCS_ACCOUNT"] == chosen.name
+        inherited = accounts.inherited_env(config, chosen, home)
+        assert inherited is not None
+        assert inherited["CCS_ACCOUNT"] == chosen.name
+        child = accounts.claude_for(Claude(Path("/bin/claude")), config, chosen, home).child_env()
+        assert child["CCS_ACCOUNT"] == chosen.name
+
+
+def test_ccs_account_is_removed_without_accounts(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = parse_config("")
+    assert "CCS_ACCOUNT" not in accounts.account_env(config, None, home)
+    assert accounts.inherited_env(config, None, home) is None  # nothing inherited, exec unchanged
+    monkeypatch.setenv("CCS_ACCOUNT", "stale")
+    assert "CCS_ACCOUNT" not in accounts.account_env(config, None, home)
+    assert "CCS_ACCOUNT" not in Claude(Path("/bin/claude")).child_env()
+    env = accounts.inherited_env(config, None, home)
+    assert env is not None
+    assert "CCS_ACCOUNT" not in env
+
+
 def test_inherited_env_keeps_everything_but_the_account(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

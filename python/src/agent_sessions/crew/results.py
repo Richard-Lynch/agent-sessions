@@ -1,0 +1,520 @@
+"""Scoped transcript replies, audit cursors, and asynchronous crew waits."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import BinaryIO, TypedDict
+
+from agent_sessions import core, keepalive, registry, sessions
+from agent_sessions.crew import identity, lineage, mailbox, rooms
+from agent_sessions.errors import CcError
+
+CHUNK = 64 * 1024
+MAX_READ = 8 * 1024 * 1024
+MAX_REPLY = 16 * 1024
+MAX_REPLIES = 20
+MAX_EVENTS = 1000
+MAX_TIMEOUT = 1800
+
+
+class ReplyPage(TypedDict):
+    replies: list[dict[str, object]]
+
+
+class EventPage(TypedDict):
+    events: list[dict[str, object]]
+    cursor: str
+
+
+def _scope(
+    ctx: core.Context, records: dict[str, sessions.Record], who: identity.Caller, ref: str
+) -> str:
+    mailbox.validate_caller(ctx, records, who)
+    target = mailbox.resolve(ctx, records, ref)
+    if who.uuid and not lineage.in_lineage(records, who.uuid, target):
+        msg = "outside your lineage; request access to the session"
+        raise CcError(msg)
+    return target
+
+
+def _turns(
+    data: bytes,
+) -> tuple[list[dict[str, object]], int | None, bool, int | None, dict[str, object] | None]:
+    turns: list[dict[str, object]] = []
+    text = ""
+    at: object = None
+    position = 0
+    marker = None
+    closed_marker = None
+    closed_reply = None
+    pending_tool = False
+    for line in data.splitlines(keepends=True):
+        line_start = position
+        position += len(line)
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        message = row.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if row.get("type") == "user":
+            tool_result = isinstance(content, list) and any(
+                isinstance(block, dict) and block.get("type") == "tool_result" for block in content
+            )
+            if not tool_result and text:
+                closed_reply = _reply(at, text)
+                closed_marker = marker
+                turns.append(closed_reply)
+                text = ""
+        elif row.get("type") == "assistant" and isinstance(content, list):
+            pending_tool = any(
+                isinstance(block, dict) and block.get("type") == "tool_use" for block in content
+            )
+            if text:
+                at = row.get("timestamp")
+            blocks = [
+                block.get("text")
+                for block in content
+                if isinstance(block, dict)
+                and block.get("type") == "text"
+                and isinstance(block.get("text"), str)
+            ]
+            if blocks:
+                marker = line_start
+                text += "".join(blocks)
+                at = row.get("timestamp")
+    if text:
+        turns.append(_reply(at, text))
+    return turns, marker, not pending_tool, closed_marker, closed_reply
+
+
+def _reply(at: object, text: str) -> dict[str, object]:
+    match = re.match(r"^STATUS: (done|partial|failed|blocked)(?:\r?\n|$)", text)
+    encoded = text.encode("utf-8")
+    result: dict[str, object] = {
+        "at": at,
+        "text": encoded[:MAX_REPLY].decode("utf-8", errors="ignore"),
+        "status": match.group(1) if match else None,
+    }
+    if len(encoded) > MAX_REPLY:
+        result["truncated"] = True
+    return result
+
+
+def _replies(
+    ctx: core.Context, who: identity.Caller, session: str, n: int = 1
+) -> tuple[ReplyPage, int | None, bool, int | None, dict[str, object] | None]:
+    if not 1 <= n <= MAX_REPLIES:
+        msg = "n must be between 1 and 20"
+        raise CcError(msg)
+    records = sessions.read(ctx.paths)
+    uuid = _scope(ctx, records, who, session)
+    return _read_reply(ctx, records, uuid, n)
+
+
+def _read_reply(
+    ctx: core.Context, records: dict[str, sessions.Record], uuid: str, n: int
+) -> tuple[ReplyPage, int | None, bool, int | None, dict[str, object] | None]:
+    path = identity.transcript(ctx, records[uuid], uuid)
+    if path is None:
+        return {"replies": []}, None, False, None, None
+    try:
+        with path.open("rb") as stream:
+            stream.seek(0, 2)
+            end = stream.tell()
+            start = end
+            data = b""
+            found: list[dict[str, object]] = []
+            marker = None
+            complete = False
+            closed_marker = None
+            closed_reply = None
+            while start > max(0, end - MAX_READ):
+                size = min(CHUNK, start, MAX_READ - len(data))
+                start -= size
+                stream.seek(start)
+                data = stream.read(size) + data
+                usable = data if start == 0 else data.partition(b"\n")[2]
+                usable_start = start + len(data) - len(usable)
+                if not usable.endswith(b"\n"):
+                    usable = usable.rpartition(b"\n")[0]
+                found, marker, complete, closed_marker, closed_reply = _turns(usable)
+                if marker is not None:
+                    marker += usable_start
+                if closed_marker is not None:
+                    closed_marker += usable_start
+                if len(found) > n:
+                    break
+    except OSError as error:
+        msg = f"cannot read transcript: {error}; repair permissions"
+        raise CcError(msg) from error
+    return {"replies": found[-n:] if end else []}, marker, complete, closed_marker, closed_reply
+
+
+def replies(ctx: core.Context, who: identity.Caller, session: str, n: int = 1) -> ReplyPage:
+    return _replies(ctx, who, session, n)[0]
+
+
+def events(
+    ctx: core.Context,
+    who: identity.Caller,
+    since: str = "",
+    kinds: list[str] | None = None,
+    limit: int = 100,
+) -> EventPage:
+    records = sessions.read(ctx.paths)
+    mailbox.validate_caller(ctx, records, who)
+    if since and (not since.isascii() or not since.isdecimal()):
+        msg = "invalid cursor; use a cursor returned by crew_events"
+        raise CcError(msg)
+    if not 1 <= limit <= MAX_EVENTS:
+        msg = "limit must be between 1 and 1000"
+        raise CcError(msg)
+    try:
+        offset = int(since or "0")
+    except ValueError as error:
+        msg = "invalid cursor; use a cursor returned by crew_events"
+        raise CcError(msg) from error
+    joined = (
+        {str(room["name"]) for room in rooms.list_rooms(ctx, who, joined_only=True)}
+        if who.uuid
+        else set()
+    )
+    path = ctx.paths.state_dir / "crew" / "events.jsonl"
+    try:
+        with path.open("rb") as stream:
+            return _event_page(stream, offset, records, who, (kinds, limit), joined)
+    except FileNotFoundError:
+        if offset:
+            msg = "event log is missing; restart from an empty cursor"
+            raise CcError(msg) from None
+        return {"events": [], "cursor": "0"}
+    except OSError as error:
+        msg = f"cannot read crew event log: {error}; repair permissions"
+        raise CcError(msg) from error
+
+
+def _event_page(
+    stream: BinaryIO,
+    offset: int,
+    records: dict[str, sessions.Record],
+    who: identity.Caller,
+    selection: tuple[list[str] | None, int],
+    joined: set[str],
+) -> EventPage:
+    kinds, limit = selection
+    stream.seek(0, 2)
+    if offset > stream.tell():
+        msg = "cursor is beyond the event log; restart from an empty cursor"
+        raise CcError(msg)
+    if offset:
+        stream.seek(offset - 1)
+        if stream.read(1) != b"\n":
+            msg = "cursor is not at a record boundary; use a returned cursor"
+            raise CcError(msg)
+    stream.seek(offset)
+    selected: list[dict[str, object]] = []
+    while len(selected) < limit:
+        line = stream.readline()
+        if not line or not line.endswith(b"\n"):
+            break
+        try:
+            event = json.loads(line)
+        except ValueError as error:
+            msg = "crew event log is unreadable; repair it"
+            raise CcError(msg) from error
+        if not isinstance(event, dict):
+            msg = "crew event log is unreadable; repair it"
+            raise CcError(msg)
+        offset = stream.tell()
+        visible = (
+            not who.uuid
+            or (
+                event.get("kind") in ("room-create", "room-join", "room-leave")
+                and event.get("room") in joined
+            )
+            or any(
+                isinstance(event.get(key), str)
+                and lineage.in_lineage(records, who.uuid, str(event[key]))
+                for key in ("session", "session_id", "from", "to", "parent", "child")
+            )
+        )
+        if visible and (not kinds or event.get("kind", event.get("event")) in kinds):
+            selected.append(event)
+    return {"events": selected, "cursor": str(offset)}
+
+
+@dataclass(frozen=True)
+class WaitRequest:
+    kind: str
+    ref: str
+    until: str
+    mode: str
+    timeout_s: int
+    since: str = ""
+
+
+def _timestamp(value: object) -> datetime:
+    msg = "invalid timestamp; use an ISO time with a timezone"
+    if not isinstance(value, str):
+        raise CcError(msg)
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise CcError(msg) from error
+    if parsed.tzinfo is None:
+        raise CcError(msg)
+    return parsed.astimezone(UTC)
+
+
+def _wait_audit(ctx: core.Context) -> bytes:
+    path = ctx.paths.state_dir / "crew" / "events.jsonl"
+    try:
+        with keepalive.crew_events_lock(ctx.paths):
+            try:
+                data = path.read_bytes()
+            except FileNotFoundError:
+                data = b""
+            identity.validate_audit(data, str(path))
+    except OSError as error:
+        msg = f"cannot read crew event log: {error}; repair permissions"
+        raise CcError(msg) from error
+    return data
+
+
+def _cursor_time(data: bytes, since: str) -> datetime:
+    msg = "invalid cursor; use a cursor returned by crew_events"
+    try:
+        cursor = int(since)
+    except ValueError as error:
+        raise CcError(msg) from error
+    if cursor > len(data) or (cursor and data[cursor - 1 : cursor] != b"\n"):
+        raise CcError(msg)
+    if not cursor:
+        return datetime.min.replace(tzinfo=UTC)
+    event = json.loads(data[:cursor].splitlines()[-1])
+    return _timestamp(event.get("at"))
+
+
+def _wait_times(
+    ctx: core.Context, who: identity.Caller, targets: list[str], since: str
+) -> dict[str, datetime]:
+    if not targets and not since:
+        return {}
+    if since and not (since.isascii() and since.isdecimal()):
+        return dict.fromkeys(targets, _timestamp(since))
+    data = _wait_audit(ctx)
+    if since:
+        return dict.fromkeys(targets, _cursor_time(data, since))
+    times: dict[str, datetime] = {}
+    for line in data.splitlines():
+        event = json.loads(line)
+        for target in targets:
+            spawn = (
+                event.get("kind") == "spawn"
+                and event.get("ok") is True
+                and event.get("parent") == who.uuid
+                and event.get("child") == target
+            )
+            sent = (
+                event.get("kind") == "mail"
+                and event.get("record_kind") == "message"
+                and event.get("from") == (who.uuid or "cli")
+                and event.get("to") == target
+                and event.get("room") is None
+                and not event.get("rejection")
+            )
+            if spawn or sent:
+                at = _timestamp(event.get("at"))
+                times[target] = max(at, times.get(target, at))
+    return times
+
+
+def _after(value: object, baseline: datetime) -> bool:
+    return _timestamp(value) > baseline
+
+
+def _wait_targets(
+    ctx: core.Context,
+    who: identity.Caller,
+    request: WaitRequest,
+    records: dict[str, sessions.Record],
+) -> list[str]:
+    if request.kind == "room":
+        rooms.require_session(ctx, who)
+        data = rooms.read(ctx, request.ref)
+        if data is None or not any(m["uuid"] == who.uuid for m in rooms.members(data)):
+            msg = "join the room before waiting on it"
+            raise CcError(msg)
+        targets = [m["uuid"] for m in rooms.members(data) if m["uuid"] != who.uuid]
+        if any(target not in records or records[target].conflict for target in targets):
+            msg = "room member is not managed; repair membership"
+            raise CcError(msg)
+        return targets
+    root = _scope(ctx, records, who, request.ref or (who.uuid or ""))
+    return [root] if request.kind == "session" else lineage.descendants_of(records, root)
+
+
+def _refresh_baseline(
+    ctx: core.Context,
+    records: dict[str, sessions.Record],
+    targets: list[str],
+    baseline: dict[str, int | None],
+    satisfied: set[str],
+) -> list[str]:
+    added = []
+    for target in targets:
+        if target not in baseline:
+            baseline[target] = _read_reply(ctx, records, target, 1)[1]
+            added.append(target)
+    satisfied.intersection_update(targets)
+    return added
+
+
+async def wait(
+    ctx: core.Context,
+    who: identity.Caller,
+    request: WaitRequest,
+    progress: Callable[[float, float], Awaitable[None]],
+) -> dict[str, object]:
+    kind, ref, until, mode, timeout_s = (
+        request.kind,
+        request.ref,
+        request.until,
+        request.mode,
+        request.timeout_s,
+    )
+    if (
+        kind not in ("session", "team", "room")
+        or until not in ("idle", "reply", "message", "any")
+        or mode not in ("any", "all")
+        or not 1 <= timeout_s <= MAX_TIMEOUT
+    ):
+        msg = "invalid wait options; check kind, until, mode and timeout_s"
+        raise CcError(msg)
+    records = sessions.read(ctx.paths)
+    targets = _wait_targets(ctx, who, request, records)
+    if not targets and kind != "room":
+        msg = "team has no descendants; choose a session with children"
+        raise CcError(msg)
+    times = _wait_times(ctx, who, targets, request.since)
+    room_since = (
+        _wait_times(ctx, who, [""], request.since)[""] if kind == "room" and request.since else None
+    )
+    baseline = {target: _read_reply(ctx, records, target, 1)[1] for target in targets}
+    old_mail = {str(m["id"]) for m in mailbox.read_messages(ctx, who.uuid)} if who.uuid else set()
+    started = time.monotonic()
+    next_progress = 20.0
+    satisfied: set[str] = set()
+    while True:
+        records = sessions.read(ctx.paths)
+        if kind == "room":
+            targets = _wait_targets(ctx, who, request, records)
+            added = _refresh_baseline(ctx, records, targets, baseline, satisfied)
+            times.update(_wait_times(ctx, who, added, request.since))
+        rows, _, _ = registry.by_conversation(core.read_sessions(ctx, include_all=True))
+        home = ctx.config.accounts.home.name if ctx.config.accounts else ""
+        current = {
+            s.session_id: s
+            for s in rows
+            if s.session_id in records
+            and (not home or records[s.session_id].owner(home) == s.account)
+        }
+        mail = mailbox.read_messages(ctx, who.uuid) if who.uuid else []
+        room_message = kind == "room" and any(
+            m.get("room") == ref
+            and m.get("from") != who.uuid
+            and (
+                _after(m.get("at"), room_since)
+                if room_since is not None
+                else _after(m.get("at"), times[str(m.get("from"))])
+                if str(m.get("from")) in times
+                else str(m["id"]) not in old_mail
+            )
+            for m in mail
+        )
+        result: list[dict[str, object]] = []
+        for target in targets:
+            row = current.get(target)
+            state = str(core.effective_state(row, records.get(target)).state) if row else "stopped"
+            page, marker, complete, closed_marker, closed_reply = _read_reply(
+                ctx, records, target, 1
+            )
+            last = page["replies"]
+            previous = baseline[target]
+            closed_new = closed_marker is not None and (
+                closed_reply is not None and _after(closed_reply.get("at"), times[target])
+                if target in times
+                else previous is None or closed_marker > previous
+            )
+            reply_new = marker is not None and (
+                bool(last) and _after(last[-1].get("at"), times[target])
+                if target in times
+                else marker != previous
+            )
+            new = [
+                str(m["id"])
+                for m in mail
+                if m.get("from") == target
+                and (
+                    _after(m.get("at"), times[target])
+                    if target in times
+                    else str(m["id"]) not in old_mail
+                )
+                and (kind != "room" or m.get("room") == ref)
+            ]
+            if (
+                (until in ("idle", "any") and state in ("idle", "stopped", "dead"))
+                or (
+                    until in ("reply", "any")
+                    and (
+                        closed_new
+                        or (
+                            reply_new and complete and state in ("idle", "stopped", "dead") and last
+                        )
+                    )
+                )
+                or (until in ("message", "any") and new)
+            ):
+                satisfied.add(target)
+            result.append(
+                {
+                    "session": target,
+                    "name": records[target].name,
+                    "state": state,
+                    "last_reply": None
+                    if who.uuid and not lineage.in_lineage(records, who.uuid, target)
+                    else (
+                        last[-1]
+                        if last and complete and state in ("idle", "stopped", "dead")
+                        else closed_reply
+                        if closed_new
+                        else (last[-1] if last else None)
+                    ),
+                    "new_messages": new,
+                }
+            )
+        elapsed = time.monotonic() - started
+        done = (
+            bool(satisfied) if mode == "any" else bool(targets) and len(satisfied) == len(targets)
+        )
+        if mode == "any" and until in ("message", "any") and room_message:
+            done = True
+        if done or elapsed >= timeout_s:
+            return {
+                "outcome": "satisfied" if done else "timeout",
+                "waited_s": elapsed,
+                "results": result,
+            }
+        if elapsed >= next_progress:
+            await progress(elapsed, float(timeout_s))
+            next_progress += 20
+        await asyncio.sleep(min(2, timeout_s - elapsed, max(0, next_progress - elapsed)))

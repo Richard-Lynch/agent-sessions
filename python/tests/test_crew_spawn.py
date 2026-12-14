@@ -127,6 +127,44 @@ def test_cli_owner(ctx, fake_claude, tmp_path: Path, monkeypatch):
     assert json.loads(result.stdout)["crew"]["parent"] is None
 
 
+def test_cli_spawn_session_cannot_escalate(ctx, monkeypatch, tmp_path):
+    parent = Session("tmux", "pane", SID, "parent", str(tmp_path), 123, "idle", None, None)
+    sessions.update(
+        ctx.paths,
+        SID,
+        lambda _: sessions.Record("tmux", str(tmp_path), "parent", ("--permission-mode", "plan")),
+    )
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(core, "read_sessions", lambda *args, **kwargs: [parent])
+    monkeypatch.setattr(identity.os, "getppid", lambda: -1)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", SID)
+    result = CliRunner().invoke(cli.app, ["crew", "spawn", "work", "--perm", "danger"])
+    assert result.exit_code != 0
+    assert "exceeds parent mode plan" in result.output
+
+
+@pytest.mark.parametrize("flag", ["--settings", "--setting-sources"])
+def test_spawn_refuses_alternate_settings(ctx, monkeypatch, tmp_path, flag):
+    parent = Session("tmux", "pane", SID, "parent", str(tmp_path), 123, "idle", None, None)
+    override = tmp_path / "override.json"
+    override.write_text('{"permissions":{"defaultMode":"plan"}}')
+    settings = ctx.paths.home / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text('{"permissions":{"defaultMode":"bypassPermissions"}}')
+    sessions.update(
+        ctx.paths,
+        SID,
+        lambda _: sessions.Record("tmux", str(tmp_path), "parent", (flag, str(override))),
+    )
+    monkeypatch.setattr(core, "read_sessions", lambda *args, **kwargs: [parent])
+    with pytest.raises(CcError, match="alternate settings"):
+        core.crew_spawn(
+            ctx,
+            identity.Caller(SID, "session", "ppid", parent),
+            core.CrewSpawnRequest("work", permission="danger"),
+        )
+
+
 def test_flagless_saved_permission_uses_settings(ctx, monkeypatch, tmp_path):
     session = Session("background", "job", "uuid", "parent", str(tmp_path), 1, None, None, None)
 
@@ -380,7 +418,12 @@ def test_saved_job_flags_fail_closed(ctx, tmp_path, flags, expected, note):
     settings = tmp_path / "settings.json"
     settings.write_text('{"permissions":{"defaultMode":"bypassPermissions"}}')
     parent = Session("background", "job", SID, "parent", str(tmp_path), 1, None, None, None)
-    mode, message = permissions.ceiling(core.saved_options(ctx, parent).permission, None, settings)
+    saved = core.saved_options(ctx, parent).permission
+    if note:
+        with pytest.raises(CcError, match="could not be determined"):
+            permissions.ceiling(saved, None, settings)
+        return
+    mode, message = permissions.ceiling(saved, None, settings)
     assert mode == expected
     assert bool(message) == note
 

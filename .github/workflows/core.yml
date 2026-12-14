@@ -4,6 +4,8 @@
 name: core
 on:
   pull_request:
+    # labeled/unlabeled too: the `no-changelog` label changes what the fragments check (check-core) says
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main]
 permissions:
@@ -13,12 +15,15 @@ concurrency:
   cancel-in-progress: true
 jobs:
   core:
-    uses: Richard-Lynch/workflows-python/.github/workflows/python.yml@v3.2.1
+    uses: Richard-Lynch/workflows-python/.github/workflows/python.yml@v4.0.0
     # The ceiling for the called jobs: each keeps only what it needs, and only the image-cache job
     # (pushes to main; the core's caller owns it) writes packages.
     permissions:
       contents: read
       packages: write
+      # a library's fragments check asks gh for this PR (its branch and labels), which a private
+      # repo's token reads only with this; workflows-python's gate job asks for it in every caller
+      pull-requests: read
     with:
       target: check-core
       audit: "" # the core locks no dependencies; each stack audits its own

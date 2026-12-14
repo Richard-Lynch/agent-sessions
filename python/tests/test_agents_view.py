@@ -1,4 +1,4 @@
-"""The agents view: a detach (Ctrl+Z) from a session ccs attached lands on ccs's own view."""
+"""The agents view: a way out (Ctrl+Z, Ctrl+C) of a session ccs attached lands on ccs's own view."""
 
 import signal
 import sys
@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from agent_sessions import cli, core, sessions
+from agent_sessions import cli, core, foreground, sessions
 from agent_sessions.config import AttachConfig, config_path, parse_config
 from agent_sessions.errors import ConfigError
 from tests.conftest import FakeClaude, fixture_json
@@ -141,6 +141,30 @@ def test_a_failing_attach_is_said_and_still_shows_the_view(
     result = runner.invoke(cli.app, ["attach", "demo"])
     assert result.exit_code == 0, result.output
     assert "`claude attach` exited 1" in result.output
+    assert (fake_claude.tools.root / "fzf_argv.txt").exists()
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        0,  # Claude's detach
+        -signal.SIGINT,  # a Ctrl+C that landed while the client was leaving
+        128 + signal.SIGINT,
+        foreground.SUSPENDED,  # Ctrl+Z in Claude's own agents view
+    ],
+)
+def test_every_way_out_lands_on_the_view_quietly(
+    fake_claude: FakeClaude,
+    tty: None,
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+) -> None:
+    del tty
+    monkeypatch.setattr(cli, "_run_attached", lambda _argv, _env: status)
+    fake_claude.agents(fixture_json("agents_live.json"))
+    result = runner.invoke(cli.app, ["attach", "demo"])
+    assert result.exit_code == 0, result.output
+    assert "exited" not in result.output
     assert (fake_claude.tools.root / "fzf_argv.txt").exists()
 
 

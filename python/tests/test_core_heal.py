@@ -7,10 +7,11 @@ import pytest
 from agent_sessions import core, keepalive
 from agent_sessions.claude.debug_log import HEARTBEAT_STALE
 from agent_sessions.config import config_path
-from agent_sessions.errors import CcError, NotConfirmedError
+from agent_sessions.errors import AttachUnknownError, CcError, NotConfirmedError
 from tests.conftest import FakeClaude
 from tests.test_core_new import CONNECTED, FAST, ID
 from tests.test_core_new import record as bg_record
+from tests.test_core_send import ps_fails
 from tests.test_supervise import K1, debug_log
 
 QUICK = core.Pacing(poll=0.01, sleep=lambda _: None, attach_wait=3.0, confirm_wait=1.0)
@@ -121,9 +122,38 @@ def test_restart_respawns_unless_busy_or_attached(
     fake_claude.agents([bg_record("demo")])
     fake_claude.tools.ps_args(f"  1 /sbin/launchd\n 9001 claude attach {ID}\n")
     with pytest.raises(
-        CcError, match=r"a terminal is attached to demo \(pid 9001\); a respawn disconnects it"
+        CcError,
+        match=r"a terminal is attached to demo \(Unknown, pid 9001\); a respawn disconnects it",
     ):
         core.restart_session(ctx, "demo", pacing=FAST)
+    core.restart_session(ctx, "demo", force=True, pacing=FAST)
+    assert fake_claude.argvs()[-1] == ["respawn", ID]
+
+
+def test_heal_and_restart_refuse_when_ps_cannot_tell_unless_forced(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #78: no respawn when nobody can say whether a terminal is attached."""
+    fake_claude.agents([bg_record("demo")])
+    debug_log(ctx, ID, heartbeat_age=HEARTBEAT_STALE + 60)
+    ps_fails(monkeypatch)
+    unknown = r"cannot tell whether a terminal is attached \(cannot read: ps hung\); --force"
+    with pytest.raises(AttachUnknownError, match=unknown):
+        core.heal_session(ctx, "demo", wait=0.3, pacing=QUICK)
+    with pytest.raises(AttachUnknownError, match=unknown):
+        core.restart_session(ctx, "demo", pacing=FAST)
+    assert not any(a[0] == "respawn" for a in fake_claude.argvs())
+    typed: list[str] = []
+
+    def type_rc(*args: object, **kwargs: object) -> None:
+        del kwargs
+        typed.append(str(args[2]))
+        debug_log(ctx, ID, heartbeat_age=-2)
+
+    monkeypatch.setattr(core, "send_message_held", type_rc)
+    result = core.heal_session(ctx, "demo", force=True, wait=2.0, pacing=QUICK)
+    assert result.step == "type_rc"  # forced, it takes the rung that disconnects no one
+    assert "/remote-control" in typed[0]
     core.restart_session(ctx, "demo", force=True, pacing=FAST)
     assert fake_claude.argvs()[-1] == ["respawn", ID]
 
