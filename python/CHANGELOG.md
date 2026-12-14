@@ -7,6 +7,16 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.35.2] - 2026-12-14
+
+### Changed
+
+- The supervisor's waiting alert no longer fires for crew children, whose parent already gets the escalation; only top-level sessions, and children detached from their crew, are told (#129). (#131)
+
+### Security
+
+- The MCP crew_stop and crew_resume tools check that the target is in the caller's crew under the same lock that stops or resumes it, so the crew cannot change between the check and the action; crew_stop, crew_resume, crew_detach and crew_send refuse a caller whose session cannot be identified, and an MCP caller is never recorded as "cli" in the audit. (#130)
+
 ## [0.35.1] - 2026-12-14
 
 ### Changed
