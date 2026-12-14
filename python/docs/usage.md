@@ -561,7 +561,7 @@ and its descendants. Lineage also includes ancestors and siblings. An independen
 exempt from a future cascade stop. A caller is the session invoking MCP, identified from the
 Claude parent process or its environment; a client outside Claude is the owner.
 
-`ccs crew spawn "TASK"` starts a detached worker; use `--workspace worktree` or `--workspace dir --dir PATH` to choose its workspace, and `--json` for structured output. MCP `crew_spawn` inherits the caller’s account and permission ceiling, and refuses when it cannot identify the calling session. Workers receive a saved brief and can report using `crew_send`.
+`ccs crew spawn "TASK"` starts a detached worker; use `--workspace worktree` or `--workspace dir --dir PATH` to choose its workspace, and `--json` for structured output. MCP `crew_spawn` inherits the caller’s account and permission ceiling, and refuses when it cannot identify the calling session. Workers receive a saved brief and can report using `crew_send`. A child's lineage is retained across discovery, resume, rename and stop on both bg and tmux backends.
 
 `ccs crew tree [SESSION]` shows teams; add `--json` for nested objects. The picker groups
 children under parents. `ccs list --json` and MCP `list_sessions` include `crew` on crew
@@ -609,7 +609,7 @@ copies of `session.*`.
 | `crew_room_join`, `crew_room_leave` | Join or leave an open room. | Session caller only. |
 | `crew_rooms`, `crew_room_members` | List rooms or live members with their states; stopped or gone members remain recorded. | Rooms are open. |
 | `crew_inbox` | Read and mark the caller’s mail read. | Session caller only; messages are untrusted. |
-| `crew_spawn`             | Start a detached worker with a brief and lineage. | Parent account, permission ceiling and crew limits apply. |
+| `crew_spawn`             | Start a detached worker on bg with a brief and durable lineage; lineage is retained if later resumed on tmux. | Parent account, permission ceiling and crew limits apply. |
 | `crew_tree`              | Show a session team, or the caller’s root team (all teams for the owner). | Read-only. |
 | `list_sessions`          | Every session, with cc's normalised `state`, `rc` and crew details when present (`include_all` adds stopped ones).                              | Read-only. Claude's raw status words are left out: an idle session reads `blocked` in them.                                  |
 | `new_session`            | Start a background session (directory, prompt, name, permission, model, agent, effort, worktree, create_dir, trust). | Never attaches. `trust` only when the user asked for a session there. In a repo, its own worktree unless `worktree="never"`. |

@@ -280,7 +280,7 @@ def commit(
 
     `account`, `chosen_by` and `since` are taken from `seen` on creation only: a session never
     changes account (issue #13 §6A). `keep_argv` keeps the record's launch options (a bare bg
-    resume passes none).
+    resume passes none). Crew is added when first learned and an existing block is retained.
     """
 
     def change(current: Record | None) -> Record:
@@ -292,6 +292,7 @@ def commit(
             dir=seen.dir or current.dir,
             name=seen.name or current.name,
             argv=current.argv if keep_argv else seen.argv,
+            crew=current.crew if current.crew is not None else seen.crew,
             stopped_job=current.stopped_job if preserve_stop else "",
         )
 

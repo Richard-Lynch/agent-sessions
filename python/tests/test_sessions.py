@@ -1,17 +1,68 @@
 """`sessions.json` (issue #13 §1): one record per conversation, the migration, unreadable files."""
 
 import json
+import tempfile
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
-from agent_sessions import sessions
+from agent_sessions import core, sessions
+from agent_sessions.claude.state import Session
 from agent_sessions.config import Config, Paths
+from agent_sessions.crew import lineage
 from agent_sessions.errors import SourceUnreadableError
 
 UUID = "00000000-0000-4000-8000-00000000000a"
 OTHER = "00000000-0000-4000-8000-00000000000b"
+CREW = sessions.Crew(OTHER, "session", 1, False, "2026-12-14", "task")
+
+
+def observed() -> Session:
+    return Session("background", "12345678", UUID, "child", "/w", 1, "idle", None, None)
+
+
+def test_discovery_before_spawn_commit_keeps_lineage(paths: Paths) -> None:
+    sessions.commit(paths, OTHER, sessions.Record("bg", "/w", "parent"))
+    core._record_started(paths, observed())
+    assert sessions.read(paths)[UUID].crew is None
+    sessions.commit(paths, UUID, sessions.Record("bg", "/w", "child", crew=CREW))
+    records = sessions.read(paths)
+    assert records[UUID].crew == CREW
+    assert lineage.descendants_of(records, OTHER) == [UUID]
+
+
+@given(st.permutations(("spawn", "discovery", "resume", "rename", "stop", "sync")))
+def test_write_order_preserves_first_crew(order: list[str]) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        paths = Paths.build(Path(directory), Config())
+        initial = sessions.Record("bg", "/w", "child")
+        detached = replace(CREW, independent=True)
+        for operation in order:
+            if operation == "spawn":
+                sessions.commit(paths, UUID, replace(initial, crew=CREW))
+            elif operation in ("discovery", "sync"):
+                core._record_started(paths, observed())
+            elif operation == "resume":
+                sessions.commit(paths, UUID, initial, keep_argv=True)
+            elif operation == "rename":
+                sessions.update(
+                    paths, UUID, lambda record: replace(record or initial, name="renamed")
+                )
+            else:
+                sessions.update(
+                    paths, UUID, lambda record: replace(record or initial, stopped_job="12345678")
+                )
+            current = sessions.read(paths)[UUID]
+            if "spawn" in order[: order.index(operation) + 1]:
+                assert current.crew == CREW
+        context = core.Context(core.Claude(Path("/fake/claude")), Config(), paths)
+        core._detach_held(context, UUID)
+        sessions.commit(paths, UUID, replace(initial, crew=CREW))
+        assert sessions.read(paths)[UUID].crew == detached
 
 
 @pytest.fixture

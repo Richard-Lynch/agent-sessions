@@ -6,6 +6,13 @@ Releasing is merging a PR that bumps `[project].version` and adds its section he
 workflow publishes to PyPI and uses the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.34.0] - 2026-12-14
+
+### Fixed
+
+- Preserve crew lineage when session discovery races with spawn, and record it on tmux starts
+  (#118). Later lifecycle writes retain the existing lineage and detach state.
+
 ## [0.33.0] - 2026-12-13
 
 Every way out of an attached bg session lands on the agents view, and none of them stops ccs or
