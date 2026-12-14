@@ -7,6 +7,12 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.35.0] - 2026-12-14
+
+### Added
+
+- ccs supervise sends one macOS notification when a non-keepalive session has waited at a prompt longer than [supervise] waiting_alert minutes (default 5; 0 turns it off), naming the session and the prompt's first line (#126)
+
 ## [0.34.1] - 2026-12-14
 
 ### Fixed

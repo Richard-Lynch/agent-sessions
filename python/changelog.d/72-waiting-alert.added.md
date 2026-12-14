@@ -1,1 +1,0 @@
-ccs supervise sends one macOS notification when a non-keepalive session has waited at a prompt longer than [supervise] waiting_alert minutes (default 5; 0 turns it off), naming the session and the prompt's first line
