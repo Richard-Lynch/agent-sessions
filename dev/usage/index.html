@@ -1571,6 +1571,12 @@ NAME on</code> hands it back to the supervisor.</p>
 until it restarts: restart the LaunchAgent (<code>launchctl kickstart -k gui/$(id -u)/&lt;label&gt;</code>) and any
 keepalive session whose MCP server you want on the new version (<code>ccs restart SESSION</code>).</p>
 <h2 id="crew">Crew</h2>
+<p>Use <code>crew_request_access(team, scopes, reason, ttl_minutes=240)</code> to request access to a
+team outside your lineage. Scopes are <code>send</code>, <code>wait</code>, <code>replies</code>, and <code>events</code>; the TTL is
+1–1440 minutes. The team root receives an informational message. <code>crew_access()</code> shows your
+requests. The owner reviews them with <code>ccs crew access --json</code>, grants with <code>ccs crew access
+grant ID [--ttl MINUTES]</code>, and can <code>deny ID</code> or <code>revoke ID</code>. Access expires automatically;
+it never grants lifecycle operations.</p>
 <p>The supervisor detects waiting crew sessions and sends approval requests to their parent. Use <code>ccs crew pending</code> (or <code>--json</code>) or MCP <code>crew_pending</code> to see open requests and attach to answer them. Requests resolve when the session leaves waiting and expire after 24 hours.</p>
 <p>Crew children also use a permission hook by default. The owner can list requests with
 <code>ccs crew approvals --json</code>, approve one with <code>ccs crew approve ID</code>, or deny it with
@@ -1644,6 +1650,11 @@ copies of <code>session.*</code>.</p>
 <td>Lineage scoped.</td>
 </tr>
 <tr>
+<td><code>crew_request_access</code>, <code>crew_access</code></td>
+<td>Request cross-team access and inspect your requests.</td>
+<td>Managed session callers; only the owner grants via CLI.</td>
+</tr>
+<tr>
 <td><code>crew_approvals</code>, <code>crew_approve</code>, <code>crew_deny</code></td>
 <td>List and decide child permission requests.</td>
 <td>Direct children; approvals respect the parent's ceiling.</td>
@@ -1651,17 +1662,17 @@ copies of <code>session.*</code>.</p>
 <tr>
 <td><code>crew_replies</code></td>
 <td>Read recent assistant replies.</td>
-<td>Lineage scoped.</td>
+<td>Lineage or <code>replies</code> grant.</td>
 </tr>
 <tr>
 <td><code>crew_wait</code></td>
 <td>Wait for session, team or room activity; optional <code>since</code> is an ISO time or event cursor.</td>
-<td>Lineage scoped; timeout is reported.</td>
+<td>Lineage or <code>wait</code> grant; timeout is reported.</td>
 </tr>
 <tr>
 <td><code>crew_events</code></td>
 <td>Read crew events with a cursor.</td>
-<td>Lineage scoped.</td>
+<td>Lineage or <code>events</code> grant.</td>
 </tr>
 <tr>
 <td><code>crew_stop</code>, <code>crew_resume</code>, <code>crew_detach</code></td>
@@ -1671,7 +1682,7 @@ copies of <code>session.*</code>.</p>
 <tr>
 <td><code>crew_send</code></td>
 <td>Store and deliver crew mail to a session, parent, or team.</td>
-<td>Lineage scoped; unconfirmed notices remain in the inbox without another paste.</td>
+<td>Lineage or <code>send</code> grant; unconfirmed notices remain in the inbox without another paste.</td>
 </tr>
 <tr>
 <td><code>crew_room_join</code>, <code>crew_room_leave</code></td>
