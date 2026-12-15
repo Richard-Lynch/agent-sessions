@@ -5,11 +5,16 @@ session's ref (the key a pick returns) and the preview card. fzf runs with cc's 
 `[picker]` only: `FZF_DEFAULT_OPTS` and friends are removed from its environment, so the picker
 looks the same whatever the shell sets.
 
-Every session verb has a key (`config.PICKER_KEYS`, rebound in `[picker] keys`). Verbs that start
-a session and attach to it (fork, adopt, new) end the picker, like enter. The others run in fzf
-(`ccs _key VERB REF`) and leave you in the picker; those that change the listing then reload it
-(`ccs _lines STATE`), and alt-a and alt-1… change what is listed. STATE is a small JSON file the
-picker writes, so a reload lists the same thing again. On fzf 0.71+ every reload tracks the
+The keys are modal, like vim. The picker opens in insert mode: typing filters the list. Esc
+switches to normal mode, where single characters act (fzf `unbind`/`rebind`s them, and the prompt
+and header change): j and k move, i or / go back to insert mode, q (or esc, on fzf 0.46+) leaves.
+Every session verb has a key (`config.PICKER_KEYS`, rebound in `[picker] keys`); a key of one
+character is a normal mode key, any other works in both modes. Verbs that start a session and
+attach to it (fork, adopt, new) end the picker, like enter: fzf `become`s a printf of the key and
+the ref, so the output reads as `--expect`'s would. The others run in fzf (`ccs _key VERB REF`)
+and leave you in the picker; those that change the listing then reload it (`ccs _lines STATE`),
+and `a` and the digits change what is listed. STATE is a small JSON file the picker writes, so a
+reload lists the same thing again. On fzf 0.71+ every reload tracks the
 session under the cursor by its ref (`--id-nth=2`, `track-current`), so the cursor stays on it
 even when rows above it come or go; an older fzf keeps the cursor's row number instead.
 """
@@ -18,6 +23,7 @@ import json
 import os
 import re
 import shlex
+import string
 import subprocess
 import sys
 import tempfile
@@ -48,25 +54,71 @@ FZF_NOTHING_PICKED = frozenset({1, 130})
 FZF_MINIMUM = "0.42"  # --info=inline-right
 # --id-nth: from this fzf on, a reload keeps the cursor on the same session (field 2, its ref).
 FZF_TRACKS = (0, 71)
+# `transform` and `$FZF_PROMPT`: from this fzf on, esc in normal mode leaves (else only q does).
+FZF_ESC_LEAVES = (0, 46)
+# The prompt says the mode; esc's transform tells normal mode by it.
+INSERT_PROMPT = "> "
+NORMAL_PROMPT = "[N] > "
+# Normal mode's own keys (`config.MODE_KEYS`): moving, back to insert mode, and leaving.
+MOTIONS = {"j": "down", "k": "up"}
+INSERT_KEYS = ("i", "/")
+QUIT_KEY = "q"
+# Esc's first action: in normal mode (told by the prompt) fzf aborts, else this does nothing.
+ESC_LEAVES = f"transform([ \"$FZF_PROMPT\" = '{NORMAL_PROMPT}' ] && echo abort)"
+# In normal mode every other printable key does nothing, rather than type into the search (all but
+# the characters an fzf key list cannot hold: `,:()+`).
+IDLE_KEYS = (
+    *string.ascii_letters,
+    *string.digits,
+    *(c for c in string.punctuation if c not in ",:()+"),
+    "space",
+)
+# fzf's action argument delimiters: the first pair the text holds neither of wraps it.
+_DELIMITERS = ("()", "[]", "{}", "<>", "~~", "!!", "@@", "##", "%%", "^^", "&&", "**", ";;", "||")
 # The card lines whose values make the preview's title, above a live screen.
 TITLE_LABELS = ("state ", "where ", "backend ", "attached ", "account ")
-# The picker's columns (`core.COLUMNS` keys), in its order.
+# The picker's columns (`core.COLUMNS` keys), in its order. WHERE is one column for where it
+# runs and where it is open (`bg → iterm`): ATTACHED's clients are drawn after its arrow. STARTED
+# and AGENT stay in `--json`, MCP, `--plain` and the card; UPDATED is the newest of them and USER.
 PICKER_KEYS = (
     "name",
     "state",
     "account",
     "repo",
     "where",
-    "attached",
-    "age_s",
-    "last_agent_s",
+    "updated_s",
     "last_user_s",
 )
-# The time columns, dimmed. On a terminal too narrow for the row, `SHRINK_FIRST`'s columns are
-# cut, in turn, to their minimum (or their header's width); only then does USER go, then AGENT.
-TIME_KEYS = frozenset({"age_s", "last_agent_s", "last_user_s"})
-SHRINK_FIRST = (("repo", 6), ("attached", 8), ("name", 10))
-DROP_FIRST = ("last_user_s", "last_agent_s")
+# The time columns, dimmed. NAME and REPO take the text's whole width while the row fits. On a
+# terminal too narrow for it, `SHRINK_FIRST`'s columns are cut together (the one furthest over
+# its width first) down to that width, then `DROP_FIRST`'s are left out, then `SHRINK_LAST`'s
+# are cut, in turn, to theirs (never below a header's width). UPDATED always stays.
+TIME_KEYS = frozenset({"updated_s", "last_user_s"})
+NAME_WIDTH = 28
+REPO_WIDTH = 22
+SHRINK_FIRST = (("repo", REPO_WIDTH), ("name", NAME_WIDTH))
+DROP_FIRST = ("last_user_s",)
+SHRINK_LAST = (("repo", 6), ("where", 8), ("name", 10))
+# Without a known width (not a terminal), NAME and REPO are cut to these widths ("…" marks it).
+WIDTHS = {"name": NAME_WIDTH, "repo": REPO_WIDTH}
+# WHERE: where it runs, then (after ARROW) the terminals it is open in; a stopped session cc
+# manages reads `stopped·bg` (where `resume` starts it); RC_DOWN marks a Remote Control the
+# phone cannot reach. `LEGEND` says so in the help pane, and the card in words.
+ARROW = " → "
+STOPPED_AT = "stopped·"
+EXTERNAL = " (ext)"
+RC_DOWN = "⊘"
+LEGEND = (
+    "",
+    "WHERE: where it runs → where it is open",
+    "  bg            a cc background job, no terminal attached",
+    "  bg → iterm    attached from iTerm (+ joins several)",
+    "  tmux          cc's tmux; tmux:s:w.p a legacy pane",
+    "  iterm (ext)   runs in that app, outside cc",
+    "  stopped·bg    stopped; resume starts it in bg",
+    f"  {RC_DOWN} bg          Remote Control down: the phone cannot reach it",
+    "UPDATED: its newest start, agent reply or message",
+)
 # Each card label and the `Row.as_dict` field it shows (the parity test checks every one).
 CARD_FIELDS = {
     "state": "state",
@@ -81,13 +133,10 @@ CARD_FIELDS = {
     "started": "started_at",
     "agent": "last_agent_at",
     "user": "last_user_at",
+    "updated": "updated_at",
+    "rc": "rc",
     "last prompt": "last",
 }
-NAME_WIDTH = 28
-REPO_WIDTH = 22
-ATTACHED_WIDTH = 12  # the time columns stay on screen at common widths
-# The picker cuts these columns to a width ("…" marks the cut).
-WIDTHS = {"name": NAME_WIDTH, "repo": REPO_WIDTH, "attached": ATTACHED_WIDTH}
 # fzf's layout with cc's options, measured on fzf 0.74: its rounded border and padding take 4
 # columns; the list's pointer gutter 2 beside a side preview, 3 (with the right margin) without.
 FZF_FRAME = 4
@@ -103,7 +152,6 @@ _SIZE = re.compile(r"\d+%?")
 _RESET = "\x1b[0m"
 _DIM = "\x1b[2m"
 _BOLD = "\x1b[1m"
-_RED = "\x1b[31m"
 # STATE: a glyph, a short word, a colour (SGR).
 _STATES: dict[State, tuple[str, str, str]] = {
     State.WAITING: ("▲", "wait", "1;35"),
@@ -117,7 +165,7 @@ _STATES: dict[State, tuple[str, str, str]] = {
 }
 
 
-# Verbs that end the picker (fzf --expect): ccs starts a session, then attaches to it.
+# Verbs that end the picker (fzf `become`): ccs starts a session, then attaches to it.
 EXIT_VERBS = ("fork", "adopt", "new")
 # Verbs run inside fzf that change the listing: it is reloaded after them.
 CHANGE_VERBS = ("stop", "restart", "heal", "send", "rename", "keep", "move")
@@ -165,7 +213,7 @@ class Scope:
     action: str | None = None  # what enter does in a left-out session's picker
     help: bool = False
     help_lines: tuple[str, ...] = ()
-    accounts: tuple[str, ...] = ()  # alt-1, alt-2… show only these accounts' sessions
+    accounts: tuple[str, ...] = ()  # 1, 2… (normal mode) show only these accounts' sessions
     caller: identity.Caller | None = None
 
     def save(self, path: Path) -> None:
@@ -247,38 +295,96 @@ def _fit(text: str, width: int) -> str:
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
-def _where_cell(row: core.Row) -> tuple[str, str]:
-    where = short_where(row.where)
+def _paint(text: str, sgr: str) -> str:
+    """`text` drawn in an SGR colour (`2`, `1;35`…); as it is for "" or no text."""
+    return f"\x1b[{sgr}m{text}{_RESET}" if sgr and text else text
+
+
+# A cell's pieces: (text, SGR), joined without a separator. One place draws them, so a later
+# tint (an account's colour) can be applied to a whole cell or to one piece.
+Pieces = list[tuple[str, str]]
+
+
+def _runs_in(row: core.Row) -> Pieces:
+    """WHERE's first part: where it runs (`bg`, `tmux`, `iterm (ext)`), or `stopped·bg`."""
     if not row.session.live and row.managed and row.backend:  # where `resume` will start it
-        where = f"→{row.backend}"
-    dim = where in {"bg", "tmux"} or where.startswith("→")
-    shown = f"{_DIM}{where}{_RESET}" if dim else where
-    if row.rc == "down":  # Remote Control is down: the phone cannot reach it
-        where, shown = f"{where} rc✗".lstrip(), f"{shown} {_RED}rc✗{_RESET}".lstrip()
-    return where, shown
+        return [(f"{STOPPED_AT}{row.backend}", "2")]
+    where = short_where(row.where)
+    if row.where.endswith(" (external)"):
+        return [(f"{'?' if where == 'unknown' else where}{EXTERNAL}", "")]
+    return [(where, "2" if where in {"bg", "tmux"} else "")]
 
 
-def _drawn(row: core.Row, column: core.Column) -> tuple[str, str]:
-    """(plain text, how it is drawn) for one picker column: the row's field, formatted."""
+def where_pieces(row: core.Row) -> Pieces:
+    """The WHERE cell: `⊘` for Remote Control down, where it runs, `→` where it is open.
+
+    The terminals it is open in are ATTACHED's (`iterm+tmux:cc`); `→ ?` when they cannot be read
+    (a live session's only). `⊘` leads, so a narrow list that cuts the cell never cuts it off.
+    """
+    pieces = _runs_in(row)
+    if row.session.live and (row.attached is None or row.attached):
+        pieces.append((f"{ARROW}{core.attached_cell(row.attached)}", ""))
+    if pieces[0][0] == "":  # runs nowhere known: no leading gap before the rest
+        pieces = [(text.lstrip(), sgr) for text, sgr in pieces[1:]]
+    if row.rc == "down":  # the phone cannot reach it
+        pieces.insert(0, (f"{RC_DOWN} " if pieces else RC_DOWN, "31"))
+    return pieces
+
+
+def where_words(row: core.Row) -> str:
+    """The WHERE cell in words, for the card: `runs as a cc background job; open in iterm`."""
+    s = row.session
+    if not s.live:
+        if row.managed and row.backend:
+            return f"stopped: resume starts it in {row.backend}"
+        return ""
+    where = short_where(row.where)
+    if where == "bg":
+        runs = "runs as a cc background job"
+    elif where == "tmux":
+        runs = "runs in cc's tmux"
+    elif row.where.endswith(" (external)"):
+        runs = f"runs in {row.where.removesuffix(' (external)')}, outside cc"
+    elif where:
+        runs = f"runs in {where}"
+    else:
+        return ""
+    if row.attached is None:
+        return f"{runs}; who is attached cannot be read"
+    if row.attached:
+        return f"{runs}; open in {core.attached_cell(row.attached)}"
+    return f"{runs}; no terminal attached" if row.backend in {"bg", "tmux"} else runs
+
+
+def _drawn_pieces(pieces: Pieces) -> tuple[str, str]:
+    return "".join(text for text, _ in pieces), "".join(_paint(t, sgr) for t, sgr in pieces)
+
+
+def _drawn(row: core.Row, column: core.Column, *, width: int | None) -> tuple[str, str]:
+    """(plain text, how it is drawn) for one picker column: the row's field, formatted.
+
+    Without a `width` (not a terminal) NAME and REPO are cut to `WIDTHS`; with one, `_fitted`
+    cuts them only when the row does not fit.
+    """
     if column.key == "state":
         _, word, _ = _STATES[row.state]
-        return f"x {word}{'*' if row.escalation else ''}", short_state(row.state) + (
-            "*" if row.escalation else ""
-        )
+        mark = "*" if row.escalation else ""
+        return f"x {word}{mark}", short_state(row.state) + mark
     if column.key == "where":
-        return _where_cell(row)
+        return _drawn_pieces(where_pieces(row))
     text = column.text(row)
-    plain = _fit(text, WIDTHS.get(column.key, len(text)))
+    plain = _fit(text, WIDTHS[column.key]) if width is None and column.key in WIDTHS else text
     if column.key == "name":
-        return plain, f"{_BOLD}{plain}{_RESET}"
-    if column.key in TIME_KEYS or (column.key == "attached" and plain == core.NOBODY):
-        return plain, f"{_DIM}{plain}{_RESET}"
+        return plain, _paint(plain, "1")
+    if column.key in TIME_KEYS:
+        return plain, _paint(plain, "2")
     return plain, plain
 
 
-def _cells(row: core.Row, *, account: bool) -> list[tuple[str, str]]:
+def _cells(row: core.Row, *, account: bool, width: int | None) -> list[tuple[str, str]]:
     """(plain text, how it is drawn) per column, so widths come from the plain text."""
-    return [_drawn(row, column) for column in core.columns(PICKER_KEYS, account=account)]
+    shown = core.columns(PICKER_KEYS, account=account)
+    return [_drawn(row, column, width=width) for column in shown]
 
 
 def _when(iso: str, seconds: int | None) -> str:
@@ -297,6 +403,16 @@ def _attached_line(clients: tuple[Client, ...] | None) -> str:
     return ", ".join(f"{c.where} (pid {c.pid})" for c in clients) or "nobody"
 
 
+def _where_lines(row: core.Row) -> list[str]:
+    """The card's `where`, the WHERE cell in words under it, and `rc` when it is down."""
+    lines = [f"where    {row.where}"]
+    if words := where_words(row):  # an unlabelled line: the preview's title leaves it out
+        lines.append(f"         {words}")
+    if row.rc == "down":
+        lines.append(f"rc       down ({RC_DOWN}): the phone cannot reach it; heal reconnects it")
+    return lines
+
+
 def card(row: core.Row, action: str | None = None) -> list[str]:
     """The preview for a session whose screen cannot be shown: what it is and what enter does.
 
@@ -308,7 +424,7 @@ def card(row: core.Row, action: str | None = None) -> list[str]:
     lines = [
         f"{s.name or '(unnamed)'}",
         f"state    {row.state.value}",
-        f"where    {row.where}",
+        *_where_lines(row),
     ]
     if row.agents:
         lines.append(f"agents   {row.agents} running")
@@ -325,6 +441,7 @@ def card(row: core.Row, action: str | None = None) -> list[str]:
             f"started  {_when(row.started_at, row.age_s)}",
             f"agent    {_when(row.last_agent_at, row.last_agent_s)}",
             f"user     {_when(row.last_user_at, row.last_user_s)}",
+            f"updated  {_when(row.updated_at, row.updated_s)}",
         ]
     )
     if row.last:
@@ -348,7 +465,7 @@ MAX_CREW_INDENT = 5
 
 
 def _crew_cells(
-    listing: core.Listing, *, account: bool
+    listing: core.Listing, *, account: bool, width: int | None = None
 ) -> tuple[list[core.Row], list[list[tuple[str, str]]]]:
     rows = list(listing.rows)
     by_id = {row.session.session_id: i for i, row in enumerate(rows) if row.managed}
@@ -377,7 +494,7 @@ def _crew_cells(
             ordered_indices.append(current)
             stack.extend(reversed(children.get(current, [])))
     ordered = [rows[i] for i in ordered_indices]
-    return ordered, _crew_indent(rows, ordered_indices, parents, account=account)
+    return ordered, _crew_indent(rows, ordered_indices, parents, account=account, width=width)
 
 
 def _crew_indent(
@@ -386,10 +503,11 @@ def _crew_indent(
     parents: dict[int, int],
     *,
     account: bool,
+    width: int | None,
 ) -> list[list[tuple[str, str]]]:
     table = []
     for i in ordered_indices:
-        cells = _cells(rows[i], account=account)
+        cells = _cells(rows[i], account=account, width=width)
         depth = 0
         current = i
         visited = {i}
@@ -486,11 +604,65 @@ def _cut(cell: tuple[str, str], width: int) -> tuple[str, str]:
 def _fitted(
     keys: list[str], titles: list[str], table: list[list[tuple[str, str]]], width: int | None
 ) -> tuple[list[str], list[list[tuple[str, str]]]]:
-    """(titles, table) to draw in `width`: `SHRINK_FIRST` cut, then `DROP_FIRST` left out."""
+    """(titles, table) to draw in `width`.
+
+    `SHRINK_FIRST` cut together, then `DROP_FIRST` left out, then `SHRINK_LAST` cut in turn:
+    each only while the row is still wider than `width`.
+    """
     if width is None:
         return titles, table
+    table = _shared(keys, titles, table, width, dict(SHRINK_FIRST))
     widths = _widths(titles, table)
-    for key, smallest in SHRINK_FIRST:
+    for key in DROP_FIRST:
+        if _row_width(widths) <= width or key not in keys:
+            continue
+        i = keys.index(key)
+        keys, titles = keys[:i] + keys[i + 1 :], titles[:i] + titles[i + 1 :]
+        table = [cells[:i] + cells[i + 1 :] for cells in table]
+        widths = widths[:i] + widths[i + 1 :]
+    return titles, _shrunk(keys, titles, table, width, SHRINK_LAST)
+
+
+def _shared(
+    keys: list[str],
+    titles: list[str],
+    table: list[list[tuple[str, str]]],
+    width: int,
+    floors: dict[str, int],
+) -> list[list[tuple[str, str]]]:
+    """`table` with `floors`' columns cut together, while the row is over `width`.
+
+    Each step cuts the column furthest over its floor (or its header's width), so one long NAME
+    gives way before a fair REPO does; none goes below its floor.
+    """
+    widths = _widths(titles, table)
+    floor = {
+        keys.index(key): max(smallest, len(titles[keys.index(key)]))
+        for key, smallest in floors.items()
+        if key in keys
+    }
+    target = {i: widths[i] for i in floor}
+    for _ in range(max(0, _row_width(widths) - width)):
+        i = max(target, key=lambda i: target[i] - floor[i], default=None)
+        if i is None or target[i] <= floor[i]:
+            break
+        target[i] -= 1
+    for i, cut in target.items():
+        if cut < widths[i]:
+            table = [[*cells[:i], _cut(cells[i], cut), *cells[i + 1 :]] for cells in table]
+    return table
+
+
+def _shrunk(
+    keys: list[str],
+    titles: list[str],
+    table: list[list[tuple[str, str]]],
+    width: int,
+    steps: tuple[tuple[str, int], ...],
+) -> list[list[tuple[str, str]]]:
+    """`table` with each of `steps`' columns cut, in turn, to its width, while the row is over."""
+    widths = _widths(titles, table)
+    for key, smallest in steps:
         over = _row_width(widths) - width
         if over <= 0 or key not in keys:
             continue
@@ -499,14 +671,7 @@ def _fitted(
         if target < widths[i]:
             table = [[*cells[:i], _cut(cells[i], target), *cells[i + 1 :]] for cells in table]
             widths = _widths(titles, table)
-    for key in DROP_FIRST:
-        if _row_width(widths) <= width or key not in keys:
-            continue
-        i = keys.index(key)
-        keys, titles = keys[:i] + keys[i + 1 :], titles[:i] + titles[i + 1 :]
-        table = [cells[:i] + cells[i + 1 :] for cells in table]
-        widths = widths[:i] + widths[i + 1 :]
-    return titles, table
+    return table
 
 
 def lines(
@@ -519,16 +684,18 @@ def lines(
 
     The last field is `screen` for a live background session (the preview shows its screen),
     `conversation␟ACCOUNT␟ID` for any other with a conversation id (its transcript's last turns)
-    and `card` for the rest (the card); only a screen asks claude. When a row is
-    wider than `width`, REPO, then ATTACHED, then NAME are cut first; then USER is left out,
-    then AGENT. The ages are as of the listing's read, or of `now` when given.
+    and `card` for the rest (the card); only a screen asks claude. NAME and REPO take their
+    whole text when `width` holds the row; when it does not, they are cut (the longer first)
+    to 22 and 28, then USER is left out, then REPO, WHERE and NAME are cut further (`_fitted`).
+    Without a `width` NAME and REPO are cut to 28 and 22. The ages are as of the listing's
+    read, or of `now` when given.
     """
     listing = core.aged(listing, now)
     account = listing.account_column
     # STATE's cells start with a glyph: "x " makes its header as wide, and is not shown.
     every = core.columns(PICKER_KEYS, account=account)
     titles = [f"x {c.header}" if c.key == "state" else c.header for c in every]
-    ordered, table = _crew_cells(listing, account=account)
+    ordered, table = _crew_cells(listing, account=account, width=width)
     titles, table = _fitted([c.key for c in every], titles, table, width)
     widths = _widths(titles, table)
     header = "  ".join(
@@ -550,15 +717,20 @@ def show_key(key: str) -> str:
     return f"^{rest.upper()}" if rest != key and len(rest) == 1 else key
 
 
+def normal_only(key: str) -> bool:
+    """A key of one character acts in normal mode only: in insert mode it types."""
+    return len(key) == 1
+
+
 @dataclass(frozen=True)
 class Keys:
-    """The picker's key bindings for one mode: fzf's `--bind`s and `--expect` keys, and the help."""
+    """The picker's key bindings, both modes': fzf's `--bind`s, the help and each mode's header."""
 
     binds: tuple[str, ...]
-    expect: tuple[str, ...]
-    verbs: dict[str, str]  # key → verb, for what fzf returns
+    verbs: dict[str, str]  # key → verb, for the keys that end the picker
     help: tuple[str, ...]  # one line per key, for the help pane
-    header: str
+    header: str  # insert mode's, which the picker opens in
+    normal_header: str
 
 
 def keys(
@@ -567,38 +739,106 @@ def keys(
     """Every binding for `ccs list` (or the agents view, `view`), or (`action`) a left-out session.
 
     `ccs` is the shell command for this ccs, `state` the scope file a reload reads, and
-    `accounts` how many accounts alt-1… choose between (none below two).
+    `accounts` how many accounts 1… choose between (none below two). Esc in normal mode leaves,
+    as q does: that needs fzf 0.46+ (`esc_stays` makes an older fzf's bindings).
     """
     bound = {verb: key for verb, key in settings.key_map().items() if key}
     if action is not None:
         bound = {verb: key for verb, key in bound.items() if verb in SAFE_VERBS}
-    enter = action or "attach (a stopped session: resume it)"
-    help_lines = [f"{'enter':<11} {enter}"]
-    help_lines.extend(f"{show_key(key):<11} {DESCRIPTIONS[verb]}" for verb, key in bound.items())
-    verbs = {key: verb for verb, key in bound.items() if verb in EXIT_VERBS}
-    binds = [_bind(verb, key, ccs, state) for verb, key in bound.items() if verb not in EXIT_VERBS]
-    if action is None and accounts > 1:
+    binds = [
+        _exit_bind(key) if verb in EXIT_VERBS else _bind(verb, key, ccs, state)
+        for verb, key in bound.items()
+    ]
+    binds.extend(f"{key}:{motion}" for key, motion in MOTIONS.items())
+    binds.append(f"{QUIT_KEY}:abort")
+    digits = action is None and accounts > 1
+    if digits:
         relist = f"{ccs} {shlex.join(['_lines', str(state)])}"
-        binds.extend(f"alt-{n}:reload({relist} --account {n})" for n in range(10))
-        help_lines.append(f"{'alt-1…':<11} only account 1, 2… (alt-0: every account)")
-    help_lines.append(f"{'esc':<11} {'back to the shell' if view else 'cancel'}")
+        binds.extend(f"{n}:reload({relist} --account {n})" for n in range(10))
+    acting = {b.partition(":")[0] for b in binds if normal_only(b.partition(":")[0])}
+    acting.update(INSERT_KEYS)
+    binds.extend(f"{key}:ignore" for key in IDLE_KEYS if key not in acting)
+    normal = ",".join(sorted({*acting, *IDLE_KEYS}))
+    leave = "back to the shell" if view else "cancel" if action else "quit"
+    header = f"type to search · enter {action or 'attach'} · esc keys"
+    normal_header = _normal_header(bound, action, leave, help_pane=settings.preview)
+    to_insert = f"unbind({normal})+change-prompt({INSERT_PROMPT})+{_arg('change-header', header)}"
+    to_normal = (
+        f"rebind({normal})+change-prompt({NORMAL_PROMPT})+{_arg('change-header', normal_header)}"
+    )
+    # fzf runs the transform first: in normal mode it says abort, else nothing.
+    to_normal = f"{ESC_LEAVES}+{to_normal}"
+    binds.extend(
+        [f"start:unbind({normal})", f"esc:{to_normal}", *(f"{k}:{to_insert}" for k in INSERT_KEYS)]
+    )
+
+    enter = action or "attach (a stopped session: resume it)"
+    both = {verb: key for verb, key in bound.items() if not normal_only(key)}
+    help_lines = [
+        f'insert mode: typing searches (prompt "{INSERT_PROMPT.strip()}")',
+        f"{'enter':<11} {enter}",
+        *(f"{show_key(key):<11} {DESCRIPTIONS[verb]}" for verb, key in both.items()),
+        f"{'esc':<11} normal mode",
+        f'normal mode: single keys act (prompt "{NORMAL_PROMPT.strip()}")',
+        f"{'j / k':<11} down / up",
+        f"{'enter':<11} {enter}",
+        *(f"{show_key(key):<11} {DESCRIPTIONS[verb]}" for verb, key in bound.items()),
+        *([f"{'1…9':<11} only account 1, 2… (0: every account)"] if digits else []),
+        f"{'i or /':<11} back to insert mode (search)",
+        f"{'q or esc':<11} {leave}",
+    ]
+    return Keys(
+        binds=tuple(binds),
+        verbs={key: verb for verb, key in bound.items() if verb in EXIT_VERBS},
+        help=tuple(help_lines),
+        header=header,
+        normal_header=normal_header,
+    )
+
+
+def _normal_header(
+    bound: dict[str, str], action: str | None, leave: str, *, help_pane: bool
+) -> str:
+    """Normal mode's header: enter, stop, the help key and leaving; every key without a preview."""
     short = [f"enter {action or 'attach'}"]
     if "stop" in bound:
         short.append(f"{show_key(bound['stop'])} stop")
-    if view:
-        short.append("esc shell")
-    if "help" in bound and settings.preview:
+    if "help" in bound and help_pane:
         # The header shares the list's side with the preview: the rest is behind the help key.
         short.append(f"{show_key(bound['help'])} keys")
     else:  # no pane to show the help in: every key in the header, which has the whole width
+        short.append("j/k move")
         short.extend(f"{show_key(key)} {verb}" for verb, key in bound.items() if verb != "stop")
-    return Keys(
-        binds=tuple(binds),
-        expect=tuple(verbs),
-        verbs=verbs,
-        help=tuple(help_lines),
-        header=" · ".join(short),
+    short.extend(["/ search", f"{QUIT_KEY} {leave.removeprefix('back to the ')}"])
+    return " · ".join(short)
+
+
+def esc_stays(bindings: Keys) -> Keys:
+    """`bindings` for an fzf older than 0.46 (no `transform`): esc in normal mode stays there."""
+    return replace(
+        bindings,
+        binds=tuple(b.replace(f"{ESC_LEAVES}+", "", 1) for b in bindings.binds),
+        help=tuple(
+            line.replace(f"{'q or esc':<11}", f"{QUIT_KEY:<11}", 1) for line in bindings.help
+        ),
     )
+
+
+def _arg(action: str, text: str) -> str:
+    """`action(text)`, between the first pair of fzf's delimiters that `text` holds neither of."""
+    for pair in _DELIMITERS:
+        if pair[0] not in text and pair[1] not in text:
+            return f"{action}{pair[0]}{text}{pair[1]}"
+    msg = f"no fzf delimiter fits {text!r}"
+    raise ValueError(msg)
+
+
+def _exit_bind(key: str) -> str:
+    """The `--bind` for a key that ends the picker: fzf prints the key, then a row with the ref.
+
+    That is what `--expect` prints, but `--expect` keys cannot be unbound in insert mode.
+    """
+    return f"{key}:become(printf '%s\\n\\t%s\\n' {shlex.quote(key)} {{2}})"
 
 
 def _bind(verb: str, key: str, ccs: str, state: Path) -> str:
@@ -634,7 +874,6 @@ def fzf_argv(
     *,
     preview: str | None,
     header: str,
-    keys: tuple[str, ...],
     binds: tuple[str, ...] = (),
 ) -> list[str]:
     """The arguments to fzf: cc's look first, then `[picker]` (its `options` last, so they win)."""
@@ -651,14 +890,12 @@ def fzf_argv(
         f"--height={settings.height}",
         "--border=rounded",
         "--info=inline-right",
-        "--prompt=> ",
+        f"--prompt={INSERT_PROMPT}",
         "--pointer=▶",  # not ▌: fzf 0.5x+ draws its gutter with that
         "--no-scrollbar",
         "--color=header:dim,info:dim,prompt:cyan,pointer:cyan,hl:yellow,hl+:yellow",
         *(f"--bind={bind}" for bind in binds),
     ]
-    if keys:
-        argv.append(f"--expect={','.join(keys)}")
     if preview is not None and settings.preview:
         argv.extend([f"--preview={preview}", f"--preview-window={settings.preview_window}"])
     argv.extend(shlex.split(settings.options))
@@ -717,9 +954,9 @@ def pick(
     with it, the picker answers a command's left-out session, enter does `action`, and only keys
     that act on no session work.
 
-    With `view` this is the agents view a detach (Ctrl+Z) lands on: esc goes back to the shell,
-    and the cursor starts on the session `view` names (a ref, id or name; "" for none): the one
-    just left.
+    With `view` this is the agents view a detach (Ctrl+Z) lands on: esc twice (or esc, q) goes
+    back to the shell, and the cursor starts on the session `view` names (a ref, id or name; ""
+    for none): the one just left.
 
     Raises:
         CcError: fzf itself failed (too old for these options, or a bad `[picker]` setting).
@@ -727,7 +964,8 @@ def pick(
     if not listing.rows:
         return None
     action = scope.action
-    track = fzf_version(fzf) >= FZF_TRACKS
+    version = fzf_version(fzf)
+    track = version >= FZF_TRACKS
     width = list_width(settings, terminal_columns())
     with tempfile.TemporaryDirectory(prefix="ccs-picker-") as folder:
         state = Path(folder) / "scope.json"
@@ -739,14 +977,15 @@ def pick(
             view=view is not None,
             accounts=len(scope.accounts),
         )
-        replace(scope, help_lines=bindings.help, caller=None).save(state)
+        if version < FZF_ESC_LEAVES:
+            bindings = esc_stays(bindings)
+        replace(scope, help_lines=bindings.help + LEGEND, caller=None).save(state)
         quoted = shlex.quote(str(state))
         argv = fzf_argv(
             fzf,
             settings,
             preview=f"{ccs} _preview --state {quoted} -- {{2}} {{3}} {{4}}",
             header=bindings.header,
-            keys=bindings.expect,
             binds=tracked(bindings.binds) if track else bindings.binds,
         )
         if track:  # a row's identity is its ref, so a tracked reload finds the session again
@@ -772,13 +1011,20 @@ def pick(
         detail = " ".join(done.stderr.split()[:40]) or "no message"
         msg = f"fzf failed (exit {done.returncode}; cc needs fzf {FZF_MINIMUM}+): {detail}"
         raise core.CcError(msg)
-    # With --expect, fzf prints the key pressed (empty for enter) on a line of its own first.
-    expecting = bool(bindings.expect)
-    key, _, chosen = done.stdout.partition("\n") if expecting else ("", "", done.stdout)
-    _, _, after = chosen.strip("\n").partition("\t")
-    ref = after.partition("\t")[0]
-    key = key.strip() or "enter"
+    key, ref = picked_key_and_ref(done.stdout)
     return Pick(key=key, ref=ref, verb=bindings.verbs.get(key, "attach")) if ref else None
+
+
+def picked_key_and_ref(output: str) -> tuple[str, str]:
+    """The key and the session's ref from fzf's output: a row (enter), or a key line then a row.
+
+    A key that ends the picker prints its name on a line of its own first (`_exit_bind`), as
+    `--expect` would; a row always holds a tab, a key line never does.
+    """
+    first, _, rest = output.partition("\n")
+    key, chosen = ("enter", first) if "\t" in first else (first.strip() or "enter", rest)
+    _, _, after = chosen.strip("\n").partition("\t")
+    return key, after.partition("\t")[0]
 
 
 def toggle_help(state: Path) -> None:
@@ -788,7 +1034,7 @@ def toggle_help(state: Path) -> None:
 
 
 def rescope(state: Path, *, toggle_all: bool = False, account: int | None = None) -> Scope:
-    """alt-a (`toggle_all`) and alt-1… (`account`, 0 for every account) change what is listed."""
+    """`a` (`toggle_all`) and 1… (`account`, 0 for every account) change what is listed."""
     scope = Scope.load(state)
     if toggle_all:
         scope = replace(scope, include_all=not scope.include_all)
