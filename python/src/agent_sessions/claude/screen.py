@@ -251,6 +251,8 @@ class Screen:
         x = 0
         while x < columns:
             char = line[x]
+            if x + 1 == columns < self.columns and char.data and line[x + 1].data == "":
+                break  # a wide character the crop cuts in half: left out, as it does not fit
             wide = x + 1 < columns and char.data != "" and line[x + 1].data == ""
             style = Style(
                 fg=char.fg,

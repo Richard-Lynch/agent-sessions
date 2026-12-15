@@ -308,7 +308,10 @@ The rows are abbreviated (`● idle`, `◐ busy`,
 `○ stop`; WHERE as above). With several accounts, each account's name is drawn in its own colour
 (`[picker.account_colors]`, below), in the picker, on the preview's account line and in
 `ccs list --plain` on a terminal (not when piped, nor with `NO_COLOR` set). The preview shows a live
-background session's screen (as `ccs peek` renders it); any other session with a transcript shows
+background session's conversation from its screen, in its own colours, with Claude Code's
+boilerplate left out (the welcome banner, notices, hints and an empty input box; the status line is
+one dimmed row), long tool output folded, and a waiting permission prompt pinned on top under a red
+`▲ waiting for permission`; any other session with a transcript shows
 its last turns as Claude Code draws them (your prompts after `❯`, the agent's replies after `⏺`,
 its tool calls dimmed after `⎿`), read from the transcript without asking claude; a session with
 neither shows what it is and what enter would do. Everything is wrapped to the pane's width. fzf

@@ -185,3 +185,10 @@ def test_a_recording_shows_the_placeholder_faint() -> None:
     faint = s.faint()[prompt]
     assert rows[prompt].index("Try") in faint
     assert 0 not in faint  # the mark itself is not faint
+
+
+def test_a_wide_character_the_crop_cuts_in_half_is_left_out() -> None:
+    rendered = screen.render_logs(("─" * 9 + "\r\nab漢漢漢漢").encode())
+    assert rendered.width == 9
+    assert rendered.rows()[1] == "ab漢漢漢"
+    assert sum(cell.width for cell in rendered.styled_rows()[1]) == 8
