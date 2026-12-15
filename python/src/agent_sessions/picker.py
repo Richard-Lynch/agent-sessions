@@ -29,6 +29,7 @@ from agent_sessions import core
 from agent_sessions.claude import display, transcripts
 from agent_sessions.claude.process import clean_env
 from agent_sessions.claude.state import RECORD_KIND, TRANSCRIPT_KIND, UUID, State
+from agent_sessions.claude.terminal_text import printable
 from agent_sessions.config import PickerConfig
 from agent_sessions.crew import identity
 from agent_sessions.registry import NO_PLACEMENT, Client
@@ -808,9 +809,14 @@ def preview_kind(row: core.Row) -> str:
     return CARD
 
 
+def _card_lines(card_field: str, ref: str) -> list[str]:
+    """The card's lines from its fzf field, each made printable (a name may hold escapes)."""
+    return [printable(line) for line in (card_field.split(CARD_SEP) if card_field else [ref])]
+
+
 def card_preview(card_field: str, ref: str, columns: int) -> list[str]:
     """The card, each line wrapped to the pane's `columns` (a value continues under itself)."""
-    return display.wrap_card(card_field.split(CARD_SEP) if card_field else [ref], columns)
+    return display.wrap_card(_card_lines(card_field, ref), columns)
 
 
 def _title(card_lines: list[str], columns: int) -> str:
@@ -831,12 +837,13 @@ def preview(
     The screen is `ccs peek`'s render, its blank rows dropped, each row wrapped to `columns`
     cells, and its bottom rows kept so that it fills `rows` under a one-line title.
     """
-    card_lines = card_field.split(CARD_SEP) if card_field else [ref]
+    card_lines = _card_lines(card_field, ref)
     try:
         peeked = core.peek(ctx, ref, lines=1000)
     except core.CcError:
         return card_preview(card_field, ref, columns)
-    screen = [line.rstrip() for line in peeked.rows]
+    # pyte's cells hold only drawn characters; `printable` also covers a tmux pane's capture.
+    screen = [printable(line).rstrip() for line in peeked.rows]
     while screen and not screen[0]:
         screen.pop(0)
     while screen and not screen[-1]:
@@ -847,7 +854,10 @@ def preview(
 
 def _projects_dir(ctx: core.Context, account: str) -> Path:
     """Where the account's Claude keeps its transcripts (the default one's without accounts)."""
-    found = ctx.account(account) if account else None
+    try:
+        found = ctx.account(account) if account else None
+    except core.CcError:  # an account since removed from the config: the default folder
+        found = None
     return ctx.lister(found).projects_dir if found is not None else ctx.paths.projects_dir
 
 
@@ -860,7 +870,7 @@ def conversation_preview(
     not a conversation's, or its transcript is missing, unreadable or has no turns yet.
     """
     _, account, session_id = [*shows.split(CARD_SEP), "", ""][:3]
-    card_lines = card_field.split(CARD_SEP) if card_field else [session_id]
+    card_lines = _card_lines(card_field, session_id)
     fallback = card_preview(card_field, session_id, columns)
     if not UUID.match(session_id):
         return fallback

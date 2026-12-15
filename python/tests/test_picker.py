@@ -351,6 +351,20 @@ def test_the_conversation_is_looked_up_in_the_rows_account(
     assert f"{display.PROMPT_MARK} and now?" in [ANSI.sub("", line) for line in shown]
 
 
+def test_a_removed_account_looks_in_the_default_projects_folder(
+    ctx: core.Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def gone(_self: core.Context, name: str) -> None:
+        msg = f"no account {name}"
+        raise core.CcError(msg)
+
+    monkeypatch.setattr(core.Context, "account", gone)
+    put_transcript(ctx.paths.projects_dir)
+    shows = picker.CARD_SEP.join([picker.CONVERSATION, "removed", SID])
+    shown = picker.conversation_preview(ctx, conversation_card(), shows, rows=30, columns=50)
+    assert f"{display.PROMPT_MARK} and now?" in [ANSI.sub("", line) for line in shown]
+
+
 def test_a_conversation_falls_back_to_the_card(ctx: core.Context) -> None:
     card = conversation_card()
     missing = picker.CARD_SEP.join([picker.CONVERSATION, "", SID])

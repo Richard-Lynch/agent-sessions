@@ -17,5 +17,6 @@ not json, though it says "type":"user"
 {"type":"user","origin":{"kind":"task-notification"},"message":{"role":"user","content":"<task-notification>done</task-notification>"}}
 {"type":"user","message":{"role":"user","content":"<command-name>/clear</command-name>"}}
 {"type":"system","subtype":"turn_duration"}
+{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"This session is being continued from a previous conversation."}}
 {"type":"user","promptSource":"typed","origin":{"kind":"human"},"message":{"role":"user","content":"and now?"}}
 {"type":"assistant","message":{"id":"msg_2","role":"assistant","content":[{"type":"text","text":"## Done\n\nAll **clean**.\n```diff\n+added\n-removed\n```"}]}}

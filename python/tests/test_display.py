@@ -84,6 +84,12 @@ def test_the_conversation_keeps_its_newest_rows_and_fits_the_pane() -> None:
     assert display.strip_ansi(rows[-1]) == "      -removed"
 
 
+def test_the_cut_marker_fits_a_narrow_pane() -> None:
+    turns = [Turn("user", "\n".join(f"l{i}" for i in range(20)))]
+    rows = display.conversation(turns, columns=10, lines=20, colour=False)
+    assert all(display.width(row) <= 10 for row in rows)
+
+
 def test_long_prompts_and_older_replies_are_cut() -> None:
     turns = [
         Turn("assistant", ""),  # nothing to draw: no row, no blank row

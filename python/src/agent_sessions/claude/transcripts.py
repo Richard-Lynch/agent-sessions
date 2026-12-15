@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from agent_sessions.claude.state import UUID
+from agent_sessions.claude.terminal_text import printable
 
 HEAD_BYTES = 64 * 1024
 TAIL_BYTES = 64 * 1024
@@ -480,9 +481,9 @@ def _prompt(record: dict[str, object]) -> str:
     if record.get("type") != USER or record.get("isMeta") or record.get("isSidechain"):
         return ""
     content = _message(record).get("content")
-    if _has_block(content, "tool_result"):
+    if record.get("isCompactSummary") or _has_block(content, "tool_result"):
         return ""
-    text = _joined_text(content).strip()
+    text = printable(_joined_text(content)).strip()
     origin = record.get("origin")
     if isinstance(origin, dict):
         return text if origin.get("kind") == HUMAN_ORIGIN else ""
@@ -498,10 +499,10 @@ def _tool_call(item: dict[str, object]) -> str:
     first = ""
     if isinstance(arguments, dict):
         first = next((v for v in arguments.values() if isinstance(v, str)), "")
-    first = " ".join(first.split())
+    first = " ".join(printable(first).split())
     if len(first) > TOOL_ARG_CHARS:
         first = first[: TOOL_ARG_CHARS - 1] + "…"
-    return f"{name}({first})"
+    return f"{' '.join(printable(name).split())}({first})"
 
 
 def _agent_turns(turns: list[Turn], record: dict[str, object]) -> None:
@@ -516,7 +517,7 @@ def _agent_turns(turns: list[Turn], record: dict[str, object]) -> None:
         last = turns[-1] if turns and turns[-1].role == ASSISTANT else None
         raw = item.get("text")
         if item.get("type") == "text" and isinstance(raw, str):
-            text = raw.strip()
+            text = printable(raw).strip()
             if not text:
                 continue
             if last is not None and not last.tools:
@@ -567,9 +568,11 @@ def conversation(path: Path, *, max_turns: int = 40) -> list[Turn]:
             want = CONVERSATION_BYTES
             while True:
                 start = max(0, size - want)
-                handle.seek(start)
+                handle.seek(max(0, start - 1))
+                # A read that starts just past a newline starts on a whole line: keep it.
+                whole = handle.read(1) == b"\n" if start else True
                 data = handle.read(size - start)
-                if start:
+                if not whole:
                     data = _split_first_line(data)[1]
                 turns = conversation_turns(data)
                 prompts = sum(turn.role == USER for turn in turns)

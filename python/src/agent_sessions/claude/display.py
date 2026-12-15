@@ -14,6 +14,7 @@ import re
 import unicodedata
 from collections.abc import Sequence
 
+from agent_sessions.claude.terminal_text import printable
 from agent_sessions.claude.transcripts import ASSISTANT, Turn
 
 RESET = "\x1b[0m"
@@ -107,7 +108,7 @@ def wrap(text: str, columns: int, *, indent: int | None = None, words: bool = Tr
 def wrap_card(lines: Sequence[str], columns: int) -> list[str]:
     """The picker's card fitted to the pane: a labelled line continues under its value."""
     out: list[str] = []
-    for line in lines:
+    for line in map(printable, lines):
         label = _CARD_LABEL_RE.match(line)
         out.extend(wrap(line, columns, indent=label.end() if label else 2))
     return out
@@ -151,22 +152,24 @@ def _markdown(text: str, columns: int, *, colour: bool) -> list[str]:
     return out
 
 
-def _capped(rows: list[str], cap: int | None, *, colour: bool) -> list[str]:
+def _capped(rows: list[str], cap: int | None, columns: int, *, colour: bool) -> list[str]:
     if cap is None or len(rows) <= cap:
         return rows
-    more = f"  {ELLIPSIS} +{len(rows) - cap + 1} lines"
+    more = crop(f"  {ELLIPSIS} +{len(rows) - cap + 1} lines", columns)
     return [*rows[: cap - 1], f"{DIM}{more}{RESET}" if colour else more]
 
 
 def _turn_rows(turn: Turn, columns: int, *, colour: bool, last: bool) -> list[str]:
+    # `transcripts` already made its turns printable; a Turn from anywhere else is made so here.
+    turn = Turn(turn.role, printable(turn.text), tuple(map(printable, turn.tools)))
     if turn.role != ASSISTANT:
         rows: list[str] = []
         for i, line in enumerate(turn.text.splitlines() or [""]):
             rows.extend(wrap(f"{PROMPT_MARK if i == 0 else ' '} {line}", columns, indent=2))
-        rows = _capped(rows, PROMPT_ROWS, colour=False)
+        rows = _capped(rows, PROMPT_ROWS, columns, colour=False)
         return [f"{BOLD}{row}{RESET}" for row in rows] if colour else rows
     rows = _markdown(turn.text, columns, colour=colour) if turn.text else []
-    rows = _capped(rows, None if last else REPLY_ROWS, colour=colour)
+    rows = _capped(rows, None if last else REPLY_ROWS, columns, colour=colour)
     if turn.tools:
         calls = crop(f"  {TOOLS_MARK}  {' · '.join(turn.tools)}", columns)
         rows.append(f"{DIM}{calls}{RESET}" if colour else calls)
