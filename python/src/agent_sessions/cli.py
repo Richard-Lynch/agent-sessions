@@ -31,6 +31,7 @@ from agent_sessions import (
     shell_init,
 )
 from agent_sessions._output import _started
+from agent_sessions.claude.screen import ansi
 from agent_sessions.config import PickerConfig, load_config
 from agent_sessions.crew import access, approvals, escalation, identity, mailbox, results, rooms
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
@@ -1117,6 +1118,14 @@ def peek_command(
         bool, typer.Option("--raw", help="What was read: `claude logs`, or the tmux pane.")
     ] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Rows plus the parsed view.")] = False,
+    color: Annotated[
+        bool | None,
+        typer.Option(
+            "--color/--no-color",
+            help="The screen's own colours (default: on a terminal, unless NO_COLOR is set).",
+            show_default=False,
+        ),
+    ] = None,
 ) -> None:
     """The session's screen without attaching: `claude logs`, rendered."""
     session = _pick_session(session, "show its screen")
@@ -1132,8 +1141,23 @@ def peek_command(
         sys.stdout.write(result.raw)
     elif read is not None:
         typer.echo(json.dumps(result.result(*read), indent=2))
+    elif _colour_wanted(flag=color) and result.rendered is not None:
+        styled = result.rendered.styled_rows()[-lines:] if lines > 0 else []
+        # color=True: click strips escapes from output that is not a terminal, even when asked.
+        typer.echo("\n".join(ansi(row) for row in styled), color=True)
     else:
         typer.echo("\n".join(result.rows))
+
+
+def _colour_wanted(*, flag: bool | None) -> bool:
+    """`--color`/`--no-color` as given, else colour on a terminal unless NO_COLOR is set."""
+    if flag is not None:
+        return flag
+    return _stdout_is_tty() and not core.clean_env().get("NO_COLOR")
+
+
+def _stdout_is_tty() -> bool:
+    return sys.stdout.isatty()
 
 
 @app.command()

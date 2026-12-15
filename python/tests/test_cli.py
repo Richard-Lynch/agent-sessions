@@ -714,6 +714,25 @@ def test_peek_plain_raw_and_json(fake_claude: FakeClaude) -> None:
     assert data["view"]["input_empty"] is True
 
 
+def test_peek_colour_is_on_for_a_terminal_and_off_when_piped(
+    fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.logs(ID, screen_fixture("real_done").read_bytes().decode())
+    coloured = runner.invoke(app, ["peek", "demo", "--color"])
+    assert coloured.exit_code == 0, coloured.output
+    assert "\x1b[" in coloured.output
+    assert "\x1b[" not in runner.invoke(app, ["peek", "demo"]).output  # CliRunner: not a TTY
+    assert "\x1b[" not in runner.invoke(app, ["peek", "demo", "--no-color"]).output
+    # On a terminal: colour by default, unless NO_COLOR is set.
+    monkeypatch.setattr(cli, "_stdout_is_tty", lambda: True)
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    assert "\x1b[" in runner.invoke(app, ["peek", "demo"]).output
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert "\x1b[" not in runner.invoke(app, ["peek", "demo"]).output
+    assert "\x1b[" in runner.invoke(app, ["peek", "demo", "--color"]).output
+
+
 def test_peek_unreadable_is_exit_1(fake_claude: FakeClaude) -> None:
     fake_claude.agents(fixture_json("agents_live.json"))
     fake_claude.logs(ID, f"Couldn't read logs for {ID} — connect ENOENT control.sock\n")

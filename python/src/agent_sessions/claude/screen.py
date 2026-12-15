@@ -9,10 +9,12 @@ suggested-prompt text from text the user typed (recorded 2026-12-04: `ESC[2m Try
 `_FaintScreen` records which cells were drawn faint, so a prompt line that is all faint is empty.
 """
 
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 import pyte
+from pyte.graphics import BG_AIXTERM, BG_ANSI, FG_AIXTERM, FG_ANSI, FG_BG_256
 
 DEFAULT_COLUMNS = 120
 DEFAULT_LINES = 50
@@ -108,12 +110,107 @@ class _FaintScreen(pyte.Screen):
         self.faint_cells.clear()
 
 
+DEFAULT_COLOUR = "default"
+# pyte's names for the 16 colours, back to their SGR numbers (the bright ones from 90 and 100).
+_FG_CODES = {name: code for code, name in {**FG_ANSI, **FG_AIXTERM}.items()}
+_BG_CODES = {name: code for code, name in {**BG_ANSI, **BG_AIXTERM}.items()}
+# A 6-hex colour that is one of the 256 palette entries goes out as `38;5;n`: what recordings use.
+_PALETTE = {colour: index for index, colour in reversed(list(enumerate(FG_BG_256)))}
+_HEX_DIGITS = 6
+
+
+@dataclass(frozen=True)
+class Style:
+    """How a cell is drawn: pyte's colours (a name, a 6-hex value or `default`) and attributes."""
+
+    fg: str = DEFAULT_COLOUR
+    bg: str = DEFAULT_COLOUR
+    bold: bool = False
+    faint: bool = False
+    italics: bool = False
+    underscore: bool = False
+    strikethrough: bool = False
+    reverse: bool = False
+
+    def sgr(self) -> str:
+        """The SGR parameters that draw this style after a reset (`1;38;5;174`); "" for none."""
+        params = [
+            code
+            for on, code in (
+                (self.bold, "1"),
+                (self.faint, "2"),
+                (self.italics, "3"),
+                (self.underscore, "4"),
+                (self.reverse, "7"),
+                (self.strikethrough, "9"),
+            )
+            if on
+        ]
+        params.extend(_colour(self.fg, _FG_CODES, "38"))
+        params.extend(_colour(self.bg, _BG_CODES, "48"))
+        return ";".join(params)
+
+
+def _colour(colour: str, names: dict[str, int], extended: str) -> list[str]:
+    """One colour's SGR parameters: a named one's number, a palette entry, or truecolor."""
+    if colour == DEFAULT_COLOUR:
+        return []
+    if colour in names:
+        return [str(names[colour])]
+    if colour in _PALETTE:
+        return [extended, "5", str(_PALETTE[colour])]
+    if len(colour) == _HEX_DIGITS:
+        try:
+            rgb = [str(int(colour[i : i + 2], 16)) for i in range(0, _HEX_DIGITS, 2)]
+        except ValueError:
+            return []
+        return [extended, "2", *rgb]
+    return []
+
+
+@dataclass(frozen=True)
+class Cell:
+    """One character on the screen, its style, and how many columns it takes (2 when wide)."""
+
+    text: str
+    style: Style
+    width: int = 1
+
+
+DEFAULT_STYLE = Style()
+
+
+def ansi(row: Sequence[Cell]) -> str:
+    """A styled row as terminal text: one `ESC[0;…m` per change of style, `ESC[0m` at its end."""
+    out: list[str] = []
+    current = DEFAULT_STYLE
+    for cell in row:
+        if cell.style != current:
+            params = cell.style.sgr()
+            out.append(f"\x1b[0;{params}m" if params else "\x1b[0m")
+            current = cell.style
+        out.append(cell.text)
+    if current != DEFAULT_STYLE:
+        out.append("\x1b[0m")
+    return "".join(out)
+
+
+def plain(row: Sequence[Cell]) -> str:
+    """A styled row's text alone."""
+    return "".join(cell.text for cell in row)
+
+
 @dataclass
 class Screen:
-    """A terminal of a fixed size that accumulates output."""
+    """A terminal of a fixed size that accumulates output.
+
+    `width`, when set, crops every row to that many columns: `render_logs` renders wider than the
+    session's terminal (so nothing wraps wrongly) and crops back to the width it really had.
+    """
 
     columns: int = DEFAULT_COLUMNS
     lines: int = DEFAULT_LINES
+    width: int | None = None
     _screen: _FaintScreen = field(init=False, repr=False)
     _stream: pyte.ByteStream = field(init=False, repr=False)
 
@@ -129,10 +226,46 @@ class Screen:
 
     def rows(self) -> list[str]:
         """Every row, right-trimmed, trailing blank rows dropped."""
-        rows = [row.rstrip() for row in self._screen.display]
+        rows = [row[: self.width].rstrip() for row in self._screen.display]
         while rows and not rows[-1]:
             rows.pop()
         return rows
+
+    def styled_rows(self) -> list[tuple[Cell, ...]]:
+        """`rows()` with each cell's style: `plain(styled_rows()[i]) == rows()[i]`.
+
+        A wide character is one cell of width 2 (pyte leaves an empty cell after it).
+        """
+        count = len(self.rows())
+        faint = self._screen.faint_cells
+        columns = self.columns if self.width is None else min(self.width, self.columns)
+        out: list[tuple[Cell, ...]] = []
+        for y in range(count):
+            line = self._screen.buffer[y]
+            cells: list[Cell] = []
+            x = 0
+            while x < columns:
+                char = line[x]
+                wide = x + 1 < columns and char.data != "" and line[x + 1].data == ""
+                style = Style(
+                    fg=char.fg,
+                    bg=char.bg,
+                    bold=char.bold,
+                    faint=(y, x) in faint,
+                    italics=char.italics,
+                    underscore=char.underscore,
+                    strikethrough=char.strikethrough,
+                    reverse=char.reverse,
+                )
+                if char.data:
+                    cells.append(Cell(char.data, style, 2 if wide else 1))
+                x += 2 if wide else 1
+            # Trailing blanks go even when styled (the user prompt's grey band runs to the edge),
+            # as `rows()` right-trims: a pane narrower than the screen should not wrap a band.
+            while cells and cells[-1].text.isspace():
+                cells.pop()
+            out.append(tuple(cells))
+        return out
 
     def faint(self) -> list[frozenset[int]]:
         """For each row of `rows()`, the columns that were drawn faint."""
@@ -149,4 +282,43 @@ def render(data: bytes, *, columns: int = DEFAULT_COLUMNS, lines: int = DEFAULT_
     """`data` played into a fresh screen."""
     screen = Screen(columns=columns, lines=lines)
     screen.feed(data)
+    return screen
+
+
+# Claude Code parks the cursor after every frame: `ESC[<lines>;1H ESC[<lines-3>;3H`. The last park
+# gives the terminal's real line count (recorded on 3 recordings and 3 live sessions, 2026-12-13).
+_PARK_RE = re.compile(rb"\x1b\[(\d+);1H\x1b\[\d+;\d+H")
+_CUP_RE = re.compile(rb"\x1b\[\d+;(\d+)[Hf]")  # cursor position: its column
+_CHA_RE = re.compile(rb"\x1b\[(\d+)G")  # cursor to a column
+# Rendered this much wider than the widest column the output moves to, so nothing wraps early.
+COLUMN_SLACK = 64
+# More than any terminal: a bigger number in the output is not a size.
+MAX_SIZE = 1000
+_RULE_RE = re.compile(r"^─{8,}")
+
+
+def logs_size(data: bytes) -> tuple[int, int]:
+    """(columns, lines) to render a session's `claude logs` output at, read from the output.
+
+    Lines are the last cursor park's row (else `DEFAULT_LINES`); columns are at least
+    `DEFAULT_COLUMNS` and `COLUMN_SLACK` past the widest column the cursor is moved to.
+    """
+    parks = [int(m[1]) for m in _PARK_RE.finditer(data) if 0 < int(m[1]) <= MAX_SIZE]
+    lines = parks[-1] if parks else DEFAULT_LINES
+    moves = [int(m[1]) for regex in (_CUP_RE, _CHA_RE) for m in regex.finditer(data)]
+    widest = max((column for column in moves if column <= MAX_SIZE), default=0)
+    return max(DEFAULT_COLUMNS, widest + COLUMN_SLACK), lines
+
+
+def render_logs(data: bytes) -> Screen:
+    """`claude logs` output rendered at the session's own size (`logs_size`).
+
+    Rendering at a wrong size garbles Claude Code's redraws (a status row half over a rule), so
+    the screen is rendered wide enough for every cursor move, then cropped to the width of its
+    last full-width rule row (the terminal's real width), or left at `columns` without one.
+    """
+    columns, lines = logs_size(data)
+    screen = render(data, columns=columns, lines=lines)
+    rules = [len(row) for row in screen.rows() if _RULE_RE.match(row)]
+    screen.width = rules[-1] if rules else None
     return screen

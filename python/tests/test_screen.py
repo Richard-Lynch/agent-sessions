@@ -17,6 +17,80 @@ def test_clear_and_home_replace_the_screen() -> None:
     assert s.text() == "new"
 
 
+def styled(data: bytes) -> tuple[screen.Cell, ...]:
+    return screen.render(data, columns=40, lines=3).styled_rows()[0]
+
+
+def test_cells_keep_pytes_colours_and_attributes() -> None:
+    first = styled(b"\x1b[1;38;5;174mX")[0]
+    assert first.style == screen.Style(fg="d78787", bold=True)
+    assert "38;5;174" in screen.ansi([first])
+    assert "38;2;1;2;3" in screen.ansi(styled(b"\x1b[38;2;1;2;3mY"))
+    red, bright, blue = styled(b"\x1b[31mr\x1b[91mb\x1b[0;44mz")
+    assert (red.style.fg, bright.style.fg, blue.style.bg) == ("red", "brightred", "blue")
+    assert screen.ansi([red, bright, blue]) == "\x1b[0;31mr\x1b[0;91mb\x1b[0;44mz\x1b[0m"
+    attrs = styled(b"\x1b[3;4;9;7mi")[0].style
+    assert (attrs.italics, attrs.underscore, attrs.strikethrough, attrs.reverse) == (True,) * 4
+    assert screen.ansi(styled(b"\x1b[3;4;9;7mi")) == "\x1b[0;3;4;7;9mi\x1b[0m"
+
+
+def test_faint_cells_come_out_faint_and_rows_end_reset() -> None:
+    row = styled(b"\x1b[2mdim\x1b[22m plain")
+    assert row[0].style.faint
+    assert not row[-1].style.faint
+    assert screen.ansi(row).startswith("\x1b[0;2mdim\x1b[0m plain")
+    assert screen.ansi(styled(b"\x1b[1mbold")).endswith("\x1b[0m")
+    assert screen.ansi(styled(b"plain")) == "plain"
+
+
+def test_a_wide_character_is_one_cell_of_width_two() -> None:
+    row = styled("漢x".encode())
+    assert [(c.text, c.width) for c in row] == [("漢", 2), ("x", 1)]
+
+
+def test_an_odd_colour_name_is_left_out() -> None:
+    assert screen.Style(fg="zzzzzz").sgr() == ""
+    assert screen.Style(fg="nonsense").sgr() == ""
+
+
+def test_styled_rows_read_as_the_plain_rows_on_every_fixture() -> None:
+    for name in REAL:
+        for rendered in (screen.render_logs(data(name)), screen.render(data(name))):
+            assert [screen.plain(row) for row in rendered.styled_rows()] == rendered.rows()
+
+
+REAL = (
+    "real_done",
+    "real_idle",
+    "real_midturn",
+    "real_midturn_bash",
+    "real_permission",
+    "real_permission_moved",
+    "real_shell",
+    "real_suggestion",
+    "real_typed",
+)
+
+
+def data(name: str) -> bytes:
+    return screen_fixture(name).read_bytes()
+
+
+def test_logs_size_reads_the_park_and_the_widest_column() -> None:
+    assert screen.logs_size(b"no escapes") == (120, 50)
+    assert screen.logs_size(b"\x1b[59;1H\x1b[56;3H")[1] == 59
+    assert screen.logs_size(b"\x1b[150Gx")[0] >= 150
+    assert screen.logs_size(b"\x1b[99999;1H\x1b[1;1H\x1b[99999G") == (120, 50)  # not sizes
+    assert screen.render_logs(b"\x1b[H\x1b[190Gend").rows()[0].endswith("end")
+
+
+def test_render_logs_crops_to_the_last_rule() -> None:
+    rule = "─" * 30
+    rendered = screen.render_logs(f"{rule}\r\nshort\x1b[2;40Hfar".encode())
+    assert rendered.width == 30
+    assert rendered.rows() == [rule, "short"]
+
+
 def test_wide_output_wraps_at_the_column_count() -> None:
     assert screen.render(b"abcdefghij", columns=4, lines=5).rows() == ["abcd", "efgh", "ij"]
 
