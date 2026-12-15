@@ -14,7 +14,7 @@ from typer.testing import CliRunner
 
 from agent_sessions import cli, config, core, sessions
 from agent_sessions.config import Account, Accounts
-from agent_sessions.crew import access, identity, mailbox, results
+from agent_sessions.crew import access, identity, lineage, mailbox, results
 from agent_sessions.errors import CcError
 from tests.test_crew import record
 from tests.test_crew_mailbox import setup_mail
@@ -643,7 +643,7 @@ def test_cli_access_validation(ctx, fake_claude, monkeypatch):
 def test_scope_enforcement_at_operations(ctx, fake_claude, monkeypatch, end):
     _, ids = setup_mail(ctx, fake_claude, monkeypatch)
     sessions.update(ctx.paths, ids[1], lambda _: replace(record(), name="other", crew=None))
-    sessions.update(ctx.paths, ids[2], lambda _: replace(record(ids[1]), name="team"))
+    sessions.update(ctx.paths, ids[2], lambda _: replace(record(), name="team", crew=None))
     who = identity.Caller(ids[0], "session", "env")
     key = str(
         access.request(ctx, who, ids[2], ["send", "wait", "replies", "events"], "review", 1)["id"]
@@ -701,3 +701,41 @@ def test_team_wait_checks_all_targets_before_reading_transcripts(ctx, fake_claud
     request = results.WaitRequest("team", ids[2], "reply", "all", 1)
     with pytest.raises(CcError, match="lineage"):
         asyncio.run(results.wait(ctx, who, request, progress))
+
+
+def test_request_naming_a_member_resolves_to_the_team_root(ctx, fake_claude, monkeypatch):
+    """https://github.com/Richard-Lynch/agent-sessions/issues/141"""
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    root, child, outsider = ids
+    sessions.update(ctx.paths, outsider, lambda _: replace(record(), name="outsider", crew=None))
+    sessions.update(ctx.paths, root, lambda _: replace(record(), name="lead", crew=None))
+    sessions.update(ctx.paths, child, lambda _: replace(record(root), name="worker"))
+    who = identity.Caller(outsider, "session", "env")
+    key = str(access.request(ctx, who, "worker", ["send"], "review", 30)["id"])
+    row = next(r for r in access.listing(ctx) if r["id"] == key)
+    assert row["team_root"] == root
+    assert str(mailbox.read_messages(ctx, root)[0]["body"]).startswith("[access requested]")
+    assert mailbox.read_messages(ctx, child) == []
+    # A grant now covers the whole team, not only the named member's subtree.
+    access.decide(ctx, key, "grant")
+    records = sessions.read(ctx.paths)
+    assert access.allowed(ctx, records, who, root, "send")
+    assert access.allowed(ctx, records, who, child, "send")
+
+
+def test_team_root_stops_at_an_independent_member():
+    def member(parent, *, independent=False):
+        crew = sessions.Crew(parent, "session", 1, independent, "2026-01-01", "work")
+        return replace(record(), crew=crew)
+
+    records = {
+        "a": replace(record(), crew=None),
+        "b": member("a"),
+        "c": member("b", independent=True),
+        "d": member("c"),
+        "x": member("y"),
+        "y": member("x"),
+    }
+    assert [lineage.team_root_of(records, k) for k in "abcd"] == ["a", "a", "c", "c"]
+    assert lineage.team_root_of(records, "x") in {"x", "y"}
+    assert lineage.team_root_of(records, "missing") == "missing"

@@ -57,7 +57,9 @@ def _guarded[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
     def run(*args: P.args, **kwargs: P.kwargs) -> R:
         try:
             token = _caller.set(
-                None if fn.__name__ in {"crew_spawn", "crew_send"} else identity.caller()
+                None
+                if fn.__name__ in {"crew_spawn", "crew_send", "crew_approve", "crew_deny"}
+                else identity.caller()
             )
             try:
                 return fn(*args, **kwargs)
@@ -532,22 +534,16 @@ def crew_approvals() -> list[dict[str, object]]:
 @_guarded
 def crew_approve(request_id: str) -> dict[str, object]:
     """Approve a direct child's request within the parent's permission ceiling."""
-    who = _caller.get()
-    if who is None:
-        msg = "cannot establish parent identity; retry"
-        raise CcError(msg)
-    return approvals.parent_decide(core.Context.load(), who, request_id, "approved")
+    ctx = core.Context.load()
+    return approvals.parent_decide(ctx, lambda: identity.caller(ctx), request_id, "approved")
 
 
 @server.tool
 @_guarded
 def crew_deny(request_id: str, reason: str = "") -> dict[str, object]:
     """Deny a direct child's permission request."""
-    who = _caller.get()
-    if who is None:
-        msg = "cannot establish parent identity; retry"
-        raise CcError(msg)
-    return approvals.parent_decide(core.Context.load(), who, request_id, "denied", reason)
+    ctx = core.Context.load()
+    return approvals.parent_decide(ctx, lambda: identity.caller(ctx), request_id, "denied", reason)
 
 
 @server.tool

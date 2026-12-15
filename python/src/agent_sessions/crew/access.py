@@ -283,7 +283,7 @@ def _request(
     if not who.uuid or who.origin != "session":
         msg = "access requires a managed session caller"
         raise CcError(msg)
-    root = mailbox.resolve(ctx, records, team)
+    root = lineage.team_root_of(records, mailbox.resolve(ctx, records, team))
     if lineage.in_lineage(records, who.uuid, root):
         msg = "team is already in your lineage; access is unnecessary"
         raise CcError(msg)
