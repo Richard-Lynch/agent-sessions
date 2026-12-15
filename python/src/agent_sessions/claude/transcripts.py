@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from agent_sessions.claude.state import UUID
+from agent_sessions.claude.terminal_text import printable
 
 HEAD_BYTES = 64 * 1024
 TAIL_BYTES = 64 * 1024
@@ -425,3 +426,158 @@ def lookup(
     if changed:
         _save_cache(cache, Cache(cached.entries, _recent(cached.missing, now)))
     return found
+
+
+# --- the conversation, for the picker's preview ---------------------------------------------------
+
+# The first read of a conversation's tail; it doubles (up to the most) while too few prompts show.
+CONVERSATION_BYTES = 256 * 1024
+CONVERSATION_MAX_BYTES = 4 * 1024 * 1024
+# Enough people's prompts to fill a preview pane: reading further back stops once this many show.
+CONVERSATION_PROMPTS = 4
+# A tool call's argument, as the preview shows it, is cut to this many characters.
+TOOL_ARG_CHARS = 60
+USER = "user"
+ASSISTANT = "assistant"
+# Only these lines are parsed: a record's own `"type"` is written unescaped, while the same text
+# inside a string (an API request blob, a tool's result) is escaped, so this skips the bulk cheaply.
+_TURN_MARKERS = (b'"type":"user"', b'"type":"assistant"', b'"type": "user"', b'"type": "assistant"')
+
+
+@dataclass(frozen=True)
+class Turn:
+    """One step of a conversation: a person's prompt, or the agent's reply and its tool calls.
+
+    An agent's reply is cut at each new piece of text, so each turn is some text and then the
+    tools it called before saying anything else (`Bash(git status)`).
+    """
+
+    role: str  # USER or ASSISTANT
+    text: str
+    tools: tuple[str, ...] = ()
+
+
+def _joined_text(content: object, kind: str = "text") -> str:
+    """Every `text` item of a message's content (or the content itself, a string), joined."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for item in content:
+        text = item.get("text") if isinstance(item, dict) and item.get("type") == kind else None
+        if isinstance(text, str):
+            parts.append(text)
+    return "\n\n".join(parts)
+
+
+def _prompt(record: dict[str, object]) -> str:
+    """A person's prompt in a `user` record, else "" (meta, a side chain, a tool's result…).
+
+    A record with an `origin` is a person's only when its kind is human; one without (older
+    transcripts, `-p` and SDK prompts) is when its text does not start with `<`, which is how
+    Claude wraps what it injects (`<task-notification>`, `<command-name>`).
+    """
+    if record.get("type") != USER or record.get("isMeta") or record.get("isSidechain"):
+        return ""
+    content = _message(record).get("content")
+    if record.get("isCompactSummary") or _has_block(content, "tool_result"):
+        return ""
+    text = printable(_joined_text(content)).strip()
+    origin = record.get("origin")
+    if isinstance(origin, dict):
+        return text if origin.get("kind") == HUMAN_ORIGIN else ""
+    return "" if text.startswith("<") else text
+
+
+def _tool_call(item: dict[str, object]) -> str:
+    """`Bash(git status)`: a tool's name and its first string argument, cut short."""
+    name = item.get("name")
+    if not isinstance(name, str):
+        return ""
+    arguments = item.get("input")
+    first = ""
+    if isinstance(arguments, dict):
+        first = next((v for v in arguments.values() if isinstance(v, str)), "")
+    first = " ".join(printable(first).split())
+    if len(first) > TOOL_ARG_CHARS:
+        first = first[: TOOL_ARG_CHARS - 1] + "…"
+    return f"{' '.join(printable(name).split())}({first})"
+
+
+def _agent_turns(turns: list[Turn], record: dict[str, object]) -> None:
+    """Add an `assistant` record's text and tool calls to `turns`; thinking is left out."""
+    content = _message(record).get("content")
+    items: list[object] = [{"type": "text", "text": content}] if isinstance(content, str) else []
+    if isinstance(content, list):
+        items = list(content)
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        last = turns[-1] if turns and turns[-1].role == ASSISTANT else None
+        raw = item.get("text")
+        if item.get("type") == "text" and isinstance(raw, str):
+            text = printable(raw).strip()
+            if not text:
+                continue
+            if last is not None and not last.tools:
+                turns[-1] = replace(last, text=f"{last.text}\n\n{text}".strip())
+            else:
+                turns.append(Turn(ASSISTANT, text))
+        elif item.get("type") == "tool_use":
+            call = _tool_call(item)
+            if not call:
+                continue
+            if last is None:
+                turns.append(Turn(ASSISTANT, "", (call,)))
+            else:
+                turns[-1] = replace(last, tools=(*last.tools, call))
+
+
+def conversation_turns(chunk: bytes) -> list[Turn]:
+    """The people's prompts and the agent's replies in `chunk` (whole JSONL lines), in order."""
+    turns: list[Turn] = []
+    for line in chunk.split(b"\n"):
+        if not any(marker in line for marker in _TURN_MARKERS):
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        if record.get("type") == ASSISTANT:
+            if record.get("isSidechain") or record.get("isApiErrorMessage"):
+                continue
+            _agent_turns(turns, record)
+        elif prompt := _prompt(record):
+            turns.append(Turn(USER, prompt))
+    return turns
+
+
+def conversation(path: Path, *, max_turns: int = 40) -> list[Turn]:
+    """The last turns of the conversation in the transcript at `path`, oldest first.
+
+    Reads the file's tail, `CONVERSATION_BYTES` at first and twice as much each time while fewer
+    than `CONVERSATION_PROMPTS` prompts show, up to `CONVERSATION_MAX_BYTES`; a read that starts
+    mid-file drops its first, cut, line. An unreadable file has no turns.
+    """
+    try:
+        with path.open("rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            want = CONVERSATION_BYTES
+            while True:
+                start = max(0, size - want)
+                handle.seek(max(0, start - 1))
+                # A read that starts just past a newline starts on a whole line: keep it.
+                whole = handle.read(1) == b"\n" if start else True
+                data = handle.read(size - start)
+                if not whole:
+                    data = _split_first_line(data)[1]
+                turns = conversation_turns(data)
+                prompts = sum(turn.role == USER for turn in turns)
+                if not start or prompts >= CONVERSATION_PROMPTS or want >= CONVERSATION_MAX_BYTES:
+                    return turns[-max_turns:]
+                want *= 2
+    except OSError:
+        return []
