@@ -917,7 +917,7 @@ the phone); its <code>backend</code> argument takes <code>"tmux"</code>. Keepali
 <li><strong>heal</strong> is bg-only: <code>ccs restart SESSION</code> restarts a tmux session (a stop, then a resume in a
   new pane), and Remote Control reconnects.</li>
 <li><code>ccs list</code> shows BACKEND <code>tmux</code> and WHERE <code>tmux</code>. A stopped tmux session stays listed (from
-  <code>~/.local/state/cc/sessions.json</code>), resumable; its WHERE in the picker is <code>→tmux</code>.</li>
+  <code>~/.local/state/cc/sessions.json</code>), resumable; its WHERE in the picker is <code>stopped·tmux</code>.</li>
 </ul>
 <p><strong>Move a session between them</strong> without losing anything:</p>
 <div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>move<span class="w"> </span>SESSION<span class="w"> </span>--to<span class="w"> </span>tmux<span class="w">      </span><span class="c1"># or `ccs tmux SESSION`; `ccs bg SESSION` goes back</span>
@@ -1059,15 +1059,16 @@ ccs<span class="w"> </span>list<span class="w"> </span>--json<span class="w">   
 ccs<span class="w"> </span>list<span class="w"> </span>--all<span class="w">      </span><span class="c1"># include stopped sessions</span>
 </code></pre></div>
 <p>The table shows NAME, STATE, RC, BACKEND, WHERE, ATTACHED, REPO, STARTED, AGENT,
-USER, ID and LAST.
+USER, UPDATED, ID and LAST.
 <strong>STARTED</strong> is how long ago the session started, <strong>AGENT</strong> how long ago the agent last replied
 with text (thinking and tool calls alone don't count), and <strong>USER</strong> how long ago a person last
 sent it a message: typed, queued while it worked, or sent with <code>ccs send</code>. Each is an age (<code>40s</code>,
 <code>12m</code>, <code>3h</code>, <code>2d</code>), or <code>-</code> when it is not known. AGENT and USER come from the session's transcript:
 on first sight its last 1 MiB, then whatever it adds. A transcript written before Claude Code
-recorded where a prompt came from (<code>promptSource</code>) shows USER <code>-</code>. <code>ccs list --json</code> and the MCP
-<code>list_sessions</code> tool carry the exact times as <code>started_at</code>, <code>last_agent_at</code> and <code>last_user_at</code>
-(ISO 8601, or null). <strong>STATE</strong> is cc's normalised state:</p>
+recorded where a prompt came from (<code>promptSource</code>) shows USER <code>-</code>. <strong>UPDATED</strong> is the newest
+of the three: how long ago anything cc can date happened to it. <code>ccs list --json</code> and the MCP
+<code>list_sessions</code> tool carry the exact times as <code>started_at</code>, <code>last_agent_at</code>, <code>last_user_at</code> and
+<code>updated_at</code> (ISO 8601, or null). <strong>STATE</strong> is cc's normalised state:</p>
 <table>
 <thead>
 <tr>
@@ -1141,16 +1142,62 @@ or when the clients cannot be read, unless <code>--force</code>. Stopped session
 <code>[list] show_stopped_days</code> days ago are left out.</p>
 <p><code>ccs list --json</code> gives each session as one row with a field for every column the table and the
 picker show: <code>name</code>, <code>state</code>, <code>rc</code>, <code>backend</code>, <code>where</code>, <code>repo</code> (the REPO column), <code>worktree</code>
-(true in a claude worktree), <code>age_s</code>, <code>last_agent_s</code> and <code>last_user_s</code> (STARTED, AGENT and USER
-in seconds; <code>null</code> when unknown), <code>started_at</code>, <code>last_agent_at</code> and <code>last_user_at</code>, <code>ref</code> (the ID
+(true in a claude worktree), <code>age_s</code>, <code>last_agent_s</code>, <code>last_user_s</code> and <code>updated_s</code> (STARTED,
+AGENT, USER and UPDATED in seconds; <code>null</code> when unknown), <code>started_at</code>, <code>last_agent_at</code>,
+<code>last_user_at</code> and <code>updated_at</code>, <code>ref</code> (the ID
 column), <code>attached</code> (<code>[{"pid": 64658, "where": "iTerm"}]</code>, sorted by pid; <code>[]</code> for nobody,
 <code>null</code> when unreadable), <code>last</code>, <code>cwd</code>, <code>managed</code>, <code>bg_id</code>, <code>agents</code> (background subagents
 running now; 0 for none) (and <code>account</code> with <code>[accounts]</code>), plus Claude's own <code>status</code> and
 <code>raw_state</code> words. MCP's <code>list_sessions</code> gives exactly the same rows without those two raw words,
 and every per-session MCP tool returns its session's row as <code>session</code>.</p>
-<p>The picker shows the same STARTED, AGENT and USER columns. On a narrow terminal REPO is cut
-first (then NAME); only then does USER go, then AGENT. Its card for a session gives all three as local times, with the age after each
-(<code>started  2026-12-13 09:30 (3h)</code>).</p>
+<p>The picker shows NAME, STATE, ACCOUNT (with two or more accounts), REPO, WHERE, UPDATED and
+USER. The list takes about two thirds of the width and the preview a third (below the list when
+a side preview would be under 40 columns). NAME and REPO show their whole text while the row
+fits; on a narrower list REPO and NAME are cut together (the one furthest over first) down to 22
+and 28 characters, then USER goes, and only then are REPO, WHERE and NAME cut further. UPDATED always stays. STARTED and AGENT are on the card,
+which gives every time as a local time with the age after it (<code>started  2026-12-13 09:30 (3h)</code>).</p>
+<p>The picker's <strong>WHERE</strong> reads "where it runs → where it is open", one column for the table's
+WHERE and ATTACHED:</p>
+<table>
+<thead>
+<tr>
+<th>WHERE</th>
+<th>Means</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>bg</code></td>
+<td>a cc background job, no terminal attached</td>
+</tr>
+<tr>
+<td><code>bg → iterm</code></td>
+<td>the same, attached from iTerm (<code>+</code> joins several: <code>bg → iterm+tmux:cc</code>)</td>
+</tr>
+<tr>
+<td><code>tmux</code></td>
+<td>cc's agents tmux server (<code>tmux → iterm</code> when a terminal is attached)</td>
+</tr>
+<tr>
+<td><code>iterm (ext)</code></td>
+<td>running in that app, outside cc (<code>? (ext)</code>: an app cc does not know)</td>
+</tr>
+<tr>
+<td><code>stopped·bg</code></td>
+<td>stopped; <code>resume</code> starts it in <code>bg</code> (or <code>stopped·tmux</code>)</td>
+</tr>
+<tr>
+<td><code>⊘</code> before it</td>
+<td>Remote Control is down: the phone cannot reach it (heal reconnects it)</td>
+</tr>
+<tr>
+<td><code>→ ?</code></td>
+<td>who is attached could not be read</td>
+</tr>
+</tbody>
+</table>
+<p><code>?</code> in the picker lists the same legend under the keys, and the card says it in words
+(<code>runs as a cc background job; open in iterm</code>).</p>
 <p>The picker's keys work like vim's modes, so every key is a plain character that reaches it in any
 terminal (no Option-as-Meta, no terminal settings). It opens in <strong>insert mode</strong>: typing searches,
 the arrows move and <strong>enter</strong> attaches (or resumes a stopped session). <strong>Esc</strong> switches to
@@ -1288,8 +1335,7 @@ fzf, q leaves and esc stays in normal mode.</p>
 use while searching can have one. When a SESSION is left out of a command, its picker binds only
 p, y, R, v and ? (plus j, k, i, / and q): enter does that command.</p>
 <p>The rows are abbreviated (<code>● idle</code>, <code>◐ busy</code>,
-<code>○ stop</code>; WHERE <code>bg</code>, <code>vscode</code>; <code>rc✗</code> when Remote Control is down; ATTACHED cut to 12
-characters, a dim <code>-</code> for nobody). The preview shows a live
+<code>○ stop</code>; WHERE as above). The preview shows a live
 background session's screen (as <code>ccs peek</code> renders it); any other session with a transcript shows
 its last turns as Claude Code draws them (your prompts after <code>❯</code>, the agent's replies after <code>⏺</code>,
 its tool calls dimmed after <code>⎿</code>), read from the transcript without asking claude; a session with
@@ -1501,7 +1547,7 @@ does not know, or a value of the wrong type, is an error rather than silently ig
 <span class="k">[picker]</span><span class="w">                      </span><span class="c1"># the fzf picker (`ccs list`, or a SESSION left out)</span>
 <span class="n">height</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"90%"</span><span class="w">                </span><span class="c1"># fzf --height</span>
 <span class="n">preview</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span><span class="w">                </span><span class="c1"># the preview pane</span>
-<span class="n">preview_window</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"right,60%,border-left"</span><span class="w">   </span><span class="c1"># fzf --preview-window, e.g. "down,50%"</span>
+<span class="n">preview_window</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"right,33%,border-left,&lt;40(down,50%,border-top)"</span><span class="w">   </span><span class="c1"># fzf --preview-window</span>
 <span class="n">options</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">""</span><span class="w">                  </span><span class="c1"># more fzf options, shell-quoted; they come last, so they win</span>
 <span class="n">keys</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{}</span><span class="w">                     </span><span class="c1"># rebind a verb, e.g. { stop = "S", open = "" } ("" unbinds it);</span>
 <span class="w">                              </span><span class="c1"># one character: normal mode only; ctrl-x, f5…: both modes.</span>
