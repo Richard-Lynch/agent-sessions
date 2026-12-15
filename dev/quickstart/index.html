@@ -551,13 +551,13 @@ fresh branch, so two sessions in one repo never edit the same files. <code>ccs l
 repo's name. <code>--no-worktree</code> runs in the folder itself; <code>[new] worktree = "never"</code> in the config
 makes that the default. Worktrees stay when their session ends: <code>ccs doctor</code> lists them.</p>
 <p>Press <strong>Ctrl+Z</strong> to detach. The session keeps working, and you land on ccs's agents view:
-pick another session with <strong>enter</strong>, or press <strong>esc</strong> to get back to the shell.</p>
+pick another session with <strong>enter</strong>, or press <strong>esc</strong> twice to get back to the shell.</p>
 <div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>list
 </code></pre></div>
 <p>Lists every Claude Code session cc can see: its own background sessions, and also interactive ones
 running in VS Code, a plain terminal or an old tmux pane. On a terminal with fzf it is a picker:
-<strong>enter</strong> attaches (or resumes a stopped session), <strong>ctrl-x</strong> stops, <strong>?</strong> lists the keys for
-everything else (restart, heal, send, rename, fork, new, copy the phone link…), and the preview
+typing searches and <strong>enter</strong> attaches (or resumes a stopped session). <strong>Esc</strong> switches to normal
+mode, where single keys act, as in vim: <strong>x</strong> stops, <strong>?</strong> lists the keys for everything else (restart, heal, send, rename, fork, new, copy the phone link…), and the preview
 shows the session's screen. <code>ccs list --plain</code> prints the table instead. Commands that take a session open
 the same picker when you leave the session out: <code>ccs peek</code> on its own lets you choose one.</p>
 <div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>attach<span class="w"> </span>my-repo-0930
