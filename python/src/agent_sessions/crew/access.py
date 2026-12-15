@@ -314,8 +314,22 @@ def _request(
     with keepalive.crew_events_lock(ctx.paths):
         rows = _read(ctx)
         _reconcile_notices_locked(ctx, rows)
-        mailbox.check_sender_limits_locked(ctx, records, root, _notice(row))
-        _append(ctx, row)
+        notice = _notice(row)
+        mailbox.check_sender_limits_locked(ctx, root, notice)
+        # Reserve the throttle slot before the request is durable, so recovery never delivers a
+        # notice the throttle has not counted; give it back if the request is not written.
+        mailbox.record_send_locked(ctx, notice)
+        try:
+            _append(ctx, row)
+        except Exception:
+            # Release only when the request is visibly not durable; unreadable keeps the slot.
+            try:
+                durable = any(r.get("id") == row["id"] for r in _read(ctx))
+            except CcError:
+                durable = True
+            if not durable:
+                mailbox.release_send_locked(ctx, notice)
+            raise
     reconcile_notices(ctx)
     return {"id": row["id"], "status": "requested"}
 

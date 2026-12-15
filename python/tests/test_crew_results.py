@@ -6,6 +6,7 @@ import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import BinaryIO, Self
@@ -832,6 +833,62 @@ def test_wait_respects_since_for_activity_arriving_during_wait(
     response = asyncio.run(results.wait(ctx, who, request, progress))
     assert response["outcome"] == "satisfied"
     assert response["waited_s"] == 4
+
+
+def test_refused_send_to_a_stopped_child_does_not_move_the_wait_baseline(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """https://github.com/Richard-Lynch/agent-sessions/issues/112"""
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    parent = identity.Caller(ids[0], "session", "env")
+    child = identity.Caller(ids[2], "session", "env")
+    running = replace(live[2], kind="interactive", pid=1, status="idle")
+    stopped = replace(live[2], kind="transcript", pid=None)
+    live[2] = running
+    mailbox.send(ctx, parent, ids[2], "do it")
+    mailbox.send(ctx, child, ids[0], "done")
+    live[2] = stopped
+    with pytest.raises(CcError, match="is stopped"):
+        mailbox.send(ctx, parent, ids[2], "are you there")
+    baseline = results._wait_times(ctx, parent, [ids[2]], "")[ids[2]]
+    reply = next(m for m in mailbox._messages(ctx, ids[0]) if m["body"] == "done")
+    assert results._after(reply["at"], baseline)
+
+
+def test_a_historical_refusal_with_only_prose_still_keeps_the_wait_baseline(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Records written before the structured reason carry only `recipient stopped`."""
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    parent = identity.Caller(ids[0], "session", "env")
+    path = ctx.paths.state_dir / "crew" / "events.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    base = {"kind": "mail", "from": ids[0], "to": ids[2], "room": None}
+    events = [
+        {**base, "record_kind": "message", "id": "a", "at": "2026-01-01T00:00:00+00:00"},
+        {**base, "record_kind": "message", "id": "b", "at": "2026-01-01T00:00:05+00:00"},
+        {**base, "record_kind": "message", "id": "c", "at": "2026-01-01T00:00:09+00:00"},
+        {
+            **base,
+            "record_kind": "status",
+            "id": "b",
+            "status": "failed",
+            "detail": "recipient stopped",
+            "at": "2026-01-01T00:00:05+00:00",
+        },
+        {
+            **base,
+            "record_kind": "status",
+            "id": "c",
+            "status": "failed",
+            "detail": "refused",
+            "reason": "recipient_stopped",
+            "at": "2026-01-01T00:00:09+00:00",
+        },
+    ]
+    path.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+    baseline = results._wait_times(ctx, parent, [ids[2]], "")[ids[2]]
+    assert baseline == datetime.fromisoformat("2026-01-01T00:00:00+00:00")
 
 
 def test_transcript_discovery_surfaces_unreadable_projects(
