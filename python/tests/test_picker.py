@@ -221,10 +221,17 @@ def test_where_reads_where_it_runs_then_where_it_is_open() -> None:
     assert _where(_row("VS Code (external)")) == "vscode (ext)"
     assert _where(_row("Unknown (external)")) == "? (ext)"
     assert _where(_row("—", live=False, backend="tmux")) == "stopped·tmux"
-    assert _where(_row(rc="down")) == f"bg {picker.RC_DOWN}"
+    assert _where(_row(rc="down")) == f"{picker.RC_DOWN} bg"
     assert _where(_row("—", live=False)) == ""  # a transcript cc never managed
     pieces = picker.where_pieces(_row(rc="down", attached=(iterm,)))
-    assert pieces == [("bg", "2"), (" → iterm", ""), (f" {picker.RC_DOWN}", "31")]
+    assert pieces == [(f"{picker.RC_DOWN} ", "31"), ("bg", "2"), (" → iterm", "")]
+    stopped_unread = _row("—", live=False, backend="tmux", attached=None)
+    assert _where(stopped_unread) == "stopped·tmux"  # no `→ ?` on a stopped row
+    # A narrow list cuts WHERE from the end: the leading ⊘ survives.
+    cut = picker._cut(
+        picker._drawn_pieces(picker.where_pieces(_row(rc="down", attached=(iterm,)))), 8
+    )
+    assert cut[0].startswith(picker.RC_DOWN)
 
 
 def test_the_card_and_the_help_explain_where_in_words() -> None:

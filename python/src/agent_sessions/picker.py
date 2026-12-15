@@ -85,7 +85,7 @@ LEGEND = (
     "  tmux          cc's tmux; tmux:s:w.p a legacy pane",
     "  iterm (ext)   runs in that app, outside cc",
     "  stopped·bg    stopped; resume starts it in bg",
-    f"  {RC_DOWN}             Remote Control down: the phone cannot reach it",
+    f"  {RC_DOWN} bg          Remote Control down: the phone cannot reach it",
     "UPDATED: its newest start, agent reply or message",
 )
 # Each card label and the `Row.as_dict` field it shows (the parity test checks every one).
@@ -285,17 +285,18 @@ def _runs_in(row: core.Row) -> Pieces:
 
 
 def where_pieces(row: core.Row) -> Pieces:
-    """The WHERE cell: where it runs, `→` where it is open, `⊘` for Remote Control down.
+    """The WHERE cell: `⊘` for Remote Control down, where it runs, `→` where it is open.
 
-    The terminals it is open in are ATTACHED's (`iterm+tmux:cc`); `→ ?` when they cannot be read.
+    The terminals it is open in are ATTACHED's (`iterm+tmux:cc`); `→ ?` when they cannot be read
+    (a live session's only). `⊘` leads, so a narrow list that cuts the cell never cuts it off.
     """
     pieces = _runs_in(row)
-    if row.attached is None or row.attached:
+    if row.session.live and (row.attached is None or row.attached):
         pieces.append((f"{ARROW}{core.attached_cell(row.attached)}", ""))
-    if row.rc == "down":  # the phone cannot reach it
-        pieces.append((f" {RC_DOWN}", "31"))
     if pieces[0][0] == "":  # runs nowhere known: no leading gap before the rest
         pieces = [(text.lstrip(), sgr) for text, sgr in pieces[1:]]
+    if row.rc == "down":  # the phone cannot reach it
+        pieces.insert(0, (f"{RC_DOWN} " if pieces else RC_DOWN, "31"))
     return pieces
 
 

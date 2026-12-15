@@ -239,8 +239,8 @@ and every per-session MCP tool returns its session's row as `session`.
 The picker shows NAME, STATE, ACCOUNT (with two or more accounts), REPO, WHERE, UPDATED and
 USER. The list takes about two thirds of the width and the preview a third (below the list when
 a side preview would be under 40 columns). NAME and REPO show their whole text while the row
-fits; on a narrower list REPO is cut to 22 characters, then NAME to 28, then USER goes, and only
-then are REPO, WHERE and NAME cut further. UPDATED always stays. STARTED and AGENT are on the card,
+fits; on a narrower list REPO and NAME are cut together (the one furthest over first) down to 22
+and 28 characters, then USER goes, and only then are REPO, WHERE and NAME cut further. UPDATED always stays. STARTED and AGENT are on the card,
 which gives every time as a local time with the age after it (`started  2026-12-13 09:30 (3h)`).
 
 The picker's **WHERE** reads "where it runs → where it is open", one column for the table's
@@ -253,7 +253,7 @@ WHERE and ATTACHED:
 | `tmux`           | cc's agents tmux server (`tmux → iterm` when a terminal is attached)     |
 | `iterm (ext)`    | running in that app, outside cc (`? (ext)`: an app cc does not know)    |
 | `stopped·bg`     | stopped; `resume` starts it in `bg` (or `stopped·tmux`)                  |
-| `⊘` after it     | Remote Control is down: the phone cannot reach it (heal reconnects it)   |
+| `⊘` before it    | Remote Control is down: the phone cannot reach it (heal reconnects it)   |
 | `→ ?`            | who is attached could not be read                                        |
 
 `?` in the picker lists the same legend under the keys, and the card says it in words
