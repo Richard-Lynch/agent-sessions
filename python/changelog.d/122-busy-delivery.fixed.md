@@ -1,1 +1,1 @@
-Crew mail typed into a busy recipient is marked delivered, not pending, once its id marker shows in the recipient's queued input or transcript, and it is never pasted twice.
+Crew mail typed into a busy recipient is marked delivered, not pending, once the whole notice shows up in the recipient's transcript, including after the busy turn ends. A notice seen only on the screen stays pending, and it is never pasted twice.
