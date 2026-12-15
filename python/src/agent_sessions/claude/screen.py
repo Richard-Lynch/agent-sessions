@@ -115,7 +115,8 @@ DEFAULT_COLOUR = "default"
 _FG_CODES = {name: code for code, name in {**FG_ANSI, **FG_AIXTERM}.items()}
 _BG_CODES = {name: code for code, name in {**BG_ANSI, **BG_AIXTERM}.items()}
 # A 6-hex colour that is one of the 256 palette entries goes out as `38;5;n`: what recordings use.
-_PALETTE = {colour: index for index, colour in reversed(list(enumerate(FG_BG_256)))}
+# Where a value repeats, the fixed cube (16-255) wins over the theme's 16 (`48;5;16` stays 16).
+_PALETTE = {colour: index for index, colour in enumerate(FG_BG_256)}
 _HEX_DIGITS = 6
 
 
@@ -225,8 +226,11 @@ class Screen:
         self._stream.feed(data)
 
     def rows(self) -> list[str]:
-        """Every row, right-trimmed, trailing blank rows dropped."""
-        rows = [row[: self.width].rstrip() for row in self._screen.display]
+        """Every row, right-trimmed, trailing blank rows dropped (cropped to `width` columns)."""
+        if self.width is None:
+            rows = [row.rstrip() for row in self._screen.display]
+        else:  # by cell, so a wide character counts as the two columns it takes
+            rows = [plain(self._cells(y)) for y in range(self.lines)]
         while rows and not rows[-1]:
             rows.pop()
         return rows
@@ -236,36 +240,36 @@ class Screen:
 
         A wide character is one cell of width 2 (pyte leaves an empty cell after it).
         """
-        count = len(self.rows())
+        return [self._cells(y) for y in range(len(self.rows()))]
+
+    def _cells(self, y: int) -> tuple[Cell, ...]:
+        """Row `y`'s cells up to `width` columns, trailing blanks dropped."""
         faint = self._screen.faint_cells
         columns = self.columns if self.width is None else min(self.width, self.columns)
-        out: list[tuple[Cell, ...]] = []
-        for y in range(count):
-            line = self._screen.buffer[y]
-            cells: list[Cell] = []
-            x = 0
-            while x < columns:
-                char = line[x]
-                wide = x + 1 < columns and char.data != "" and line[x + 1].data == ""
-                style = Style(
-                    fg=char.fg,
-                    bg=char.bg,
-                    bold=char.bold,
-                    faint=(y, x) in faint,
-                    italics=char.italics,
-                    underscore=char.underscore,
-                    strikethrough=char.strikethrough,
-                    reverse=char.reverse,
-                )
-                if char.data:
-                    cells.append(Cell(char.data, style, 2 if wide else 1))
-                x += 2 if wide else 1
-            # Trailing blanks go even when styled (the user prompt's grey band runs to the edge),
-            # as `rows()` right-trims: a pane narrower than the screen should not wrap a band.
-            while cells and cells[-1].text.isspace():
-                cells.pop()
-            out.append(tuple(cells))
-        return out
+        line = self._screen.buffer[y]
+        cells: list[Cell] = []
+        x = 0
+        while x < columns:
+            char = line[x]
+            wide = x + 1 < columns and char.data != "" and line[x + 1].data == ""
+            style = Style(
+                fg=char.fg,
+                bg=char.bg,
+                bold=char.bold,
+                faint=(y, x) in faint,
+                italics=char.italics,
+                underscore=char.underscore,
+                strikethrough=char.strikethrough,
+                reverse=char.reverse,
+            )
+            if char.data:
+                cells.append(Cell(char.data, style, 2 if wide else 1))
+            x += 2 if wide else 1
+        # Trailing blanks go even when styled (the user prompt's grey band runs to the edge),
+        # as `rows()` right-trims: a pane narrower than the screen should not wrap a band.
+        while cells and cells[-1].text.isspace():
+            cells.pop()
+        return tuple(cells)
 
     def faint(self) -> list[frozenset[int]]:
         """For each row of `rows()`, the columns that were drawn faint."""
@@ -290,10 +294,16 @@ def render(data: bytes, *, columns: int = DEFAULT_COLUMNS, lines: int = DEFAULT_
 _PARK_RE = re.compile(rb"\x1b\[(\d+);1H\x1b\[\d+;\d+H")
 _CUP_RE = re.compile(rb"\x1b\[\d+;(\d+)[Hf]")  # cursor position: its column
 _CHA_RE = re.compile(rb"\x1b\[(\d+)G")  # cursor to a column
+# Right-aligned text (`◐ medium · /effort`): back to column 1, then forward n columns.
+_CUF_RE = re.compile(rb"\r\x1b\[(\d+)C")
+_RULE_RUN_RE = re.compile(rb"(?:\xe2\x94\x80){8,}")  # a run of `─`, written as plain characters
+_RULE_CHAR_BYTES = 3  # `─` is 3 bytes of UTF-8
 # Rendered this much wider than the widest column the output moves to, so nothing wraps early.
 COLUMN_SLACK = 64
 # More than any terminal: a bigger number in the output is not a size.
 MAX_SIZE = 1000
+# Fewer lines than any real terminal: a park this short is not the terminal's size.
+MIN_LINES = 10
 _RULE_RE = re.compile(r"^─{8,}")
 
 
@@ -301,11 +311,14 @@ def logs_size(data: bytes) -> tuple[int, int]:
     """(columns, lines) to render a session's `claude logs` output at, read from the output.
 
     Lines are the last cursor park's row (else `DEFAULT_LINES`); columns are at least
-    `DEFAULT_COLUMNS` and `COLUMN_SLACK` past the widest column the cursor is moved to.
+    `DEFAULT_COLUMNS` and `COLUMN_SLACK` past the widest column the output reaches: a cursor
+    move (CUP, CHA, or CR then CUF) or a run of `─` rule characters.
     """
-    parks = [int(m[1]) for m in _PARK_RE.finditer(data) if 0 < int(m[1]) <= MAX_SIZE]
+    parks = [int(m[1]) for m in _PARK_RE.finditer(data) if MIN_LINES <= int(m[1]) <= MAX_SIZE]
     lines = parks[-1] if parks else DEFAULT_LINES
     moves = [int(m[1]) for regex in (_CUP_RE, _CHA_RE) for m in regex.finditer(data)]
+    moves.extend(int(m[1]) + 1 for m in _CUF_RE.finditer(data))
+    moves.extend(len(m[0]) // _RULE_CHAR_BYTES for m in _RULE_RUN_RE.finditer(data))
     widest = max((column for column in moves if column <= MAX_SIZE), default=0)
     return max(DEFAULT_COLUMNS, widest + COLUMN_SLACK), lines
 
@@ -315,10 +328,11 @@ def render_logs(data: bytes) -> Screen:
 
     Rendering at a wrong size garbles Claude Code's redraws (a status row half over a rule), so
     the screen is rendered wide enough for every cursor move, then cropped to the width of its
-    last full-width rule row (the terminal's real width), or left at `columns` without one.
+    widest rule row (the input box's rules span the terminal; a shorter divider in a reply or a
+    dialog does not decide), or left at `columns` without one.
     """
     columns, lines = logs_size(data)
     screen = render(data, columns=columns, lines=lines)
     rules = [len(row) for row in screen.rows() if _RULE_RE.match(row)]
-    screen.width = rules[-1] if rules else None
+    screen.width = max(rules) if rules else None
     return screen

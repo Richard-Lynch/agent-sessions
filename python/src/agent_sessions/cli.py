@@ -1143,7 +1143,8 @@ def peek_command(
     elif read is not None:
         typer.echo(json.dumps(result.result(*read), indent=2))
     elif _colour_wanted(flag=color) and result.rendered is not None:
-        styled = result.rendered.styled_rows()[-lines:] if lines > 0 else []
+        styled = result.rendered.styled_rows()
+        styled = styled[len(styled) - len(result.rows) :]  # the same rows as without colour
         # color=True: click strips escapes from output that is not a terminal, even when asked.
         typer.echo("\n".join(ansi(row) for row in styled), color=True)
     else:

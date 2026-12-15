@@ -725,6 +725,10 @@ def test_peek_colour_is_on_for_a_terminal_and_off_when_piped(
     assert "\x1b[" in coloured.output
     assert "\x1b[" not in runner.invoke(app, ["peek", "demo"]).output  # CliRunner: not a TTY
     assert "\x1b[" not in runner.invoke(app, ["peek", "demo", "--no-color"]).output
+    for n in ("0", "3"):  # the same rows with and without colour
+        plain = runner.invoke(app, ["peek", "demo", "-n", n]).output.splitlines()
+        coloured_rows = runner.invoke(app, ["peek", "demo", "-n", n, "--color"]).output
+        assert len(coloured_rows.splitlines()) == len(plain)
     # On a terminal: colour by default, unless NO_COLOR is set.
     monkeypatch.setattr(cli, "_stdout_is_tty", lambda: True)
     monkeypatch.delenv("NO_COLOR", raising=False)

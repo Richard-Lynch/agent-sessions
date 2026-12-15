@@ -84,6 +84,35 @@ def test_logs_size_reads_the_park_and_the_widest_column() -> None:
     assert screen.render_logs(b"\x1b[H\x1b[190Gend").rows()[0].endswith("end")
 
 
+def test_a_wide_terminal_is_rendered_whole() -> None:
+    # Right-aligned text is drawn after CR + CUF; a full-width rule is plain characters.
+    assert screen.logs_size(b"\r\x1b[180Cx")[0] >= 181
+    assert screen.logs_size(("─" * 200).encode())[0] >= 200
+    wide = screen.render_logs(("\x1b[2;1H" + "─" * 200 + "\r\n\r\x1b[190Cend").encode())
+    assert wide.width == 200
+    assert wide.rows()[-1].endswith("end")
+
+
+def test_a_short_park_is_not_the_terminals_size() -> None:
+    assert screen.logs_size(b"\x1b[3;1H\x1b[1;3H")[1] == 50
+
+
+def test_the_palettes_fixed_colours_keep_their_index() -> None:
+    row = screen.render(b"\x1b[48;5;16mX\x1b[0m\x1b[38;5;231mY", columns=10, lines=2)
+    assert screen.ansi(row.styled_rows()[0]) == "\x1b[0;48;5;16mX\x1b[0;38;5;231mY\x1b[0m"
+
+
+def test_the_widest_rule_decides_the_width() -> None:
+    data = ("─" * 40 + "\r\nreply\r\n" + "─" * 10 + "\r\n").encode()
+    assert screen.render_logs(data).width == 40
+
+
+def test_a_cropped_row_counts_wide_characters_as_two_columns() -> None:
+    rendered = screen.render_logs(("─" * 10 + "\r\n漢漢漢漢漢漢").encode())
+    assert rendered.rows()[1] == "漢漢漢漢漢"
+    assert [screen.plain(row) for row in rendered.styled_rows()] == rendered.rows()
+
+
 def test_render_logs_crops_to_the_last_rule() -> None:
     rule = "─" * 30
     rendered = screen.render_logs(f"{rule}\r\nshort\x1b[2;40Hfar".encode())
