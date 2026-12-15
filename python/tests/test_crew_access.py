@@ -7,6 +7,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 import time_machine
@@ -727,17 +728,18 @@ def test_cousin_can_request_access(ctx, fake_claude, monkeypatch):
     """R -> A -> caller and R -> B -> target: the target is outside the caller's lineage."""
     _, ids = setup_mail(ctx, fake_claude, monkeypatch)
     caller, target = ids[0], ids[1]
+    r, a, b = (str(uuid4()) for _ in range(3))
     for key, name, parent in (
-        ("R", "root", None),
-        ("A", "a", "R"),
-        ("B", "b", "R"),
-        (caller, "caller", "A"),
-        (target, "target", "B"),
+        (r, "root", None),
+        (a, "a", r),
+        (b, "b", r),
+        (caller, "caller", a),
+        (target, "target", b),
     ):
         sessions.update(ctx.paths, key, lambda _, n=name, p=parent: replace(record(p), name=n))
     who = identity.Caller(caller, "session", "env")
     key = str(access.request(ctx, who, "target", ["send"], "review", 30)["id"])
-    assert next(r for r in access.listing(ctx) if r["id"] == key)["team_root"] == "R"
+    assert next(row for row in access.listing(ctx) if row["id"] == key)["team_root"] == r
     with pytest.raises(CcError, match="unnecessary"):
         access.request(ctx, who, "a", ["send"], "review", 30)
 
