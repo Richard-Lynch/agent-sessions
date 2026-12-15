@@ -1372,7 +1372,9 @@ def _write_chunks(monkeypatch: pytest.MonkeyPatch, *, fail_after: int | None) ->
 
 
 def test_a_short_throttle_write_is_completed(ctx, monkeypatch):
-    rows = [{"id": str(n), "at": mailbox._now(), "to": "x", "body": "y" * 40} for n in range(3)]
+    rows: list[dict[str, object]] = [
+        {"id": str(n), "at": mailbox._now(), "to": "x", "body": "y" * 40} for n in range(3)
+    ]
     _write_chunks(monkeypatch, fail_after=None)
     mailbox._throttle_write(ctx, "cli", rows)
     monkeypatch.undo()
@@ -1380,11 +1382,15 @@ def test_a_short_throttle_write_is_completed(ctx, monkeypatch):
 
 
 def test_a_failed_throttle_write_keeps_the_previous_file(ctx, monkeypatch):
-    first = [{"id": "keep", "at": mailbox._now(), "to": "x", "body": "kept"}]
+    first: list[dict[str, object]] = [
+        {"id": "keep", "at": mailbox._now(), "to": "x", "body": "kept"}
+    ]
     mailbox._throttle_write(ctx, "cli", first)
     path = mailbox._throttle_path(ctx, "cli")
     before = path.read_bytes()
-    bigger = [{"id": str(n), "at": mailbox._now(), "to": "x", "body": "z" * 40} for n in range(5)]
+    bigger: list[dict[str, object]] = [
+        {"id": str(n), "at": mailbox._now(), "to": "x", "body": "z" * 40} for n in range(5)
+    ]
     _write_chunks(monkeypatch, fail_after=2)
     with pytest.raises(CcError, match="cannot write send throttle"):
         mailbox._throttle_write(ctx, "cli", bigger)
