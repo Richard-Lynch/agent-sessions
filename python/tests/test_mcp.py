@@ -673,6 +673,44 @@ def test_crew_send_identity_failure_audited(ctx, monkeypatch, failure):
     assert event["detail"] == error
 
 
+def test_crew_approve_identity_failure_audited_once(ctx, monkeypatch):
+    """https://github.com/Richard-Lynch/agent-sessions/issues/137"""
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "invalid")
+    approve = refused("crew_approve", request_id="abc")
+    events = [
+        json.loads(line)
+        for line in (ctx.paths.state_dir / "crew/events.jsonl").read_text().splitlines()
+    ]
+    assert [(e["kind"], e["actor"], e["decision"], e["reason"]) for e in events] == [
+        ("approval-refusal", "unknown", "approved", approve)
+    ]
+    deny = refused("crew_deny", request_id="abc")
+    assert deny == approve
+    assert len((ctx.paths.state_dir / "crew/events.jsonl").read_text().splitlines()) == 2
+
+
+@pytest.mark.parametrize("failure", ["invalid", "listing"])
+def test_crew_request_access_identity_failure_audited_once(ctx, monkeypatch, failure):
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "invalid" if failure == "invalid" else SID)
+    if failure == "listing":
+
+        def fail(*args, **kwargs):
+            msg = "listing unavailable"
+            raise CcError(msg)
+
+        monkeypatch.setattr(core, "read_sessions", fail)
+    error = refused("crew_request_access", team="x", scopes=["send"], reason="r")
+    events = [
+        json.loads(line)
+        for line in (ctx.paths.state_dir / "crew/events.jsonl").read_text().splitlines()
+    ]
+    assert [(e["event"], e["action"], e["actor"], e["reason"]) for e in events] == [
+        ("access-failure", "request", "unknown", error)
+    ]
+
+
 # --- parity with the table, the picker and `ccs list --json` (issue #59) ----------------------
 
 
