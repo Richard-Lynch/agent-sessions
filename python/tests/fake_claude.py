@@ -123,13 +123,14 @@ def _attach(root: Path, session_id: str) -> None:
 def _agents(root: Path, data_root: Path, argv: list[str]) -> None:
     base = "agents_all" if "--all" in argv else "agents"
     counter = data_root / f"{base}.calls"
-    with counter.open("a+") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        handle.seek(0)
-        n = int(handle.read() or "0") + 1
-        handle.seek(0)
-        handle.truncate()
-        handle.write(str(n))
+    fd = os.open(counter, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)  # held until the fd closes, after the write below
+        n = int(os.pread(fd, 32, 0).strip() or b"0") + 1
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, str(n).encode(), 0)
+    finally:
+        os.close(fd)
     # The n-th call answers from `<base>.<n>.json` when a test staged one (state changes
     # between reads, as after `--bg --resume`), else from `<base>.json`.
     data = data_root / f"{base}.{n}.json"
