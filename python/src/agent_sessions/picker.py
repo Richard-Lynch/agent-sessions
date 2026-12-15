@@ -61,8 +61,14 @@ INSERT_KEYS = ("i", "/")
 QUIT_KEY = "q"
 # Esc's first action: in normal mode (told by the prompt) fzf aborts, else this does nothing.
 ESC_LEAVES = f"transform([ \"$FZF_PROMPT\" = '{NORMAL_PROMPT}' ] && echo abort)"
-# In normal mode every other letter and digit does nothing, rather than type into the search.
-IDLE_KEYS = string.ascii_letters + string.digits
+# In normal mode every other printable key does nothing, rather than type into the search (all but
+# the characters an fzf key list cannot hold: `,:()+`).
+IDLE_KEYS = (
+    *string.ascii_letters,
+    *string.digits,
+    *(c for c in string.punctuation if c not in ",:()+"),
+    "space",
+)
 # fzf's action argument delimiters: the first pair the text holds neither of wraps it.
 _DELIMITERS = ("()", "[]", "{}", "<>", "~~", "!!", "@@", "##", "%%", "^^", "&&", "**", ";;", "||")
 # The card lines whose values make the preview's title, above a live screen.
@@ -803,9 +809,9 @@ def pick(
     with it, the picker answers a command's left-out session, enter does `action`, and only keys
     that act on no session work.
 
-    With `view` this is the agents view a detach (Ctrl+Z) lands on: esc goes back to the shell,
-    and the cursor starts on the session `view` names (a ref, id or name; "" for none): the one
-    just left.
+    With `view` this is the agents view a detach (Ctrl+Z) lands on: esc twice (or esc, q) goes
+    back to the shell, and the cursor starts on the session `view` names (a ref, id or name; ""
+    for none): the one just left.
 
     Raises:
         CcError: fzf itself failed (too old for these options, or a bad `[picker]` setting).

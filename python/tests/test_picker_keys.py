@@ -148,7 +148,9 @@ def test_the_picker_opens_in_insert_mode_and_esc_switches_to_normal_mode(
     bound = dict(b.split(":", 1) for b in bindings.binds)
     # Every single-character key acts in normal mode only: unbound on start, so it types.
     normal = set(bound["start"].removeprefix("unbind(").removesuffix(")").split(","))
-    assert set(string.ascii_letters + string.digits) | {"?", "/"} == normal
+    printable = {*string.ascii_letters, *string.digits, *string.punctuation, "space"}
+    assert printable - set(",:()+") == normal  # all but what an fzf key list cannot hold
+    assert bound["-"] == bound["space"] == "ignore"
     assert {"x", "r", "A", "j", "k", "q", "i", "0", "9"} <= normal
     # esc: in normal mode (told by the prompt) abort; else rebind them all and say so.
     assert bound["esc"] == (

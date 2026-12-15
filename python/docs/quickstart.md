@@ -48,7 +48,7 @@ repo's name. `--no-worktree` runs in the folder itself; `[new] worktree = "never
 makes that the default. Worktrees stay when their session ends: `ccs doctor` lists them.
 
 Press **Ctrl+Z** to detach. The session keeps working, and you land on ccs's agents view:
-pick another session with **enter**, or press **esc** to get back to the shell.
+pick another session with **enter**, or press **esc** twice to get back to the shell.
 
 ```bash
 ccs list
