@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import BinaryIO, Literal, TypedDict
+from typing import BinaryIO, Literal, NoReturn, TypedDict
 
 from agent_sessions import core, keepalive, registry, sessions
 from agent_sessions.claude.state import Session
@@ -23,6 +24,9 @@ MAX_REPLIES = 20
 MAX_EVENTS = 1000
 MAX_TIMEOUT = 1800
 PROGRESS_INTERVAL = 20.0
+MAX_STALLED = 4
+FINAL_GRACE = 1.0  # a read that starts at the deadline (the closing poll) may take this long
+_log = logging.getLogger(__name__)
 
 
 class ReplyPage(TypedDict):
@@ -409,16 +413,52 @@ def _recheck_wait_scope(
         _scope(ctx, records, who, target, "wait")
 
 
-async def _off_thread[T](read: Callable[[], T], tick: Callable[[], Awaitable[float]]) -> T:
-    """Run a blocking read in a thread while progress notices keep their schedule."""
+class _DeadlineError(Exception):
+    """The wait's deadline passed while a read was still running."""
+
+
+def _expire() -> NoReturn:
+    raise _DeadlineError
+
+
+_stalled = 0  # worker threads abandoned mid-read and not yet finished (event-loop thread only)
+
+
+def _reap(task: asyncio.Future[object]) -> None:
+    """Count a finished abandoned worker out, and log what it raised instead of dropping it."""
+    global _stalled  # ruff: ignore[global-statement] -- one process-wide count bounds all waits together
+    _stalled -= 1
+    if not task.cancelled() and (error := task.exception()) is not None:
+        _log.warning("abandoned crew_wait read failed: %s", error)
+
+
+async def _off_thread[T](
+    read: Callable[[], T], tick: Callable[[], Awaitable[float]], left: Callable[[], float]
+) -> T:
+    """Run a blocking read in a thread while progress notices and the deadline keep their schedule.
+
+    A thread cannot be killed, so a read that outlives the deadline (`_DeadlineError`) or the
+    caller (cancellation, a failing progress notice) is abandoned: it finishes on its own, its
+    outcome is logged, and at most MAX_STALLED such workers may exist before new reads refuse.
+    """
+    global _stalled  # ruff: ignore[global-statement] -- see _reap
+    if _stalled >= MAX_STALLED:
+        msg = "too many stalled crew reads; wait and retry"
+        raise CcError(msg)
+    grace = FINAL_GRACE if left() <= 0 else 0.0
     task = asyncio.ensure_future(asyncio.to_thread(read))
     try:
         while True:
-            done, _ = await asyncio.wait({task}, timeout=await tick())
+            budget = left() + grace
+            if budget <= 0:
+                _expire()
+            done, _ = await asyncio.wait({task}, timeout=min(await tick(), budget))
             if done:
                 return task.result()
     except BaseException:
-        task.cancel()
+        if not task.done():
+            _stalled += 1
+            task.add_done_callback(_reap)
         raise
 
 
@@ -585,21 +625,30 @@ async def wait(
             next_progress += PROGRESS_INTERVAL
         return max(0.0, next_progress - elapsed)
 
+    def left() -> float:
+        return timeout_s - (time.monotonic() - started)
+
     poller = _Poller(ctx, who, request)
-    await _off_thread(poller.setup, tick)
-    while True:
-        result, room_message = await _off_thread(poller.poll, tick)
-        elapsed = time.monotonic() - started
-        targets, satisfied = poller.targets, poller.satisfied
-        done = (
-            bool(satisfied) if mode == "any" else bool(targets) and len(satisfied) == len(targets)
-        )
-        if mode == "any" and until in ("message", "any") and room_message:
-            done = True
-        if done or elapsed >= timeout_s:
-            return {
-                "outcome": "satisfied" if done else "timeout",
-                "waited_s": elapsed,
-                "results": result,
-            }
-        await asyncio.sleep(min(2, timeout_s - elapsed, await tick()))
+    result: list[dict[str, object]] = []
+    try:
+        await _off_thread(poller.setup, tick, left)
+        while True:
+            result, room_message = await _off_thread(poller.poll, tick, left)
+            elapsed = time.monotonic() - started
+            targets, satisfied = poller.targets, poller.satisfied
+            done = (
+                bool(satisfied)
+                if mode == "any"
+                else bool(targets) and len(satisfied) == len(targets)
+            )
+            if mode == "any" and until in ("message", "any") and room_message:
+                done = True
+            if done or elapsed >= timeout_s:
+                return {
+                    "outcome": "satisfied" if done else "timeout",
+                    "waited_s": elapsed,
+                    "results": result,
+                }
+            await asyncio.sleep(min(2, timeout_s - elapsed, await tick()))
+    except _DeadlineError:
+        return {"outcome": "timeout", "waited_s": time.monotonic() - started, "results": result}

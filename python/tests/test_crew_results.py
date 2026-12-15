@@ -3,6 +3,7 @@
 import asyncio
 import json
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -848,33 +849,136 @@ def test_transcript_discovery_surfaces_unreadable_projects(
         results.replies(ctx, who, ids[1])
 
 
+class BlockedRead:
+    """Stub `_read_reply` whose second call (the first poll) blocks until released."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, fail: bool = False) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.calls = 0
+        self.fail = fail
+        self.original = results._read_reply
+        monkeypatch.setattr(results, "_read_reply", self)
+
+    def __call__(
+        self, ctx: core.Context, records: dict[str, sessions.Record], uuid: str, n: int
+    ) -> tuple[results.ReplyPage, int | None, bool, int | None, dict[str, object] | None]:
+        self.calls += 1
+        if self.calls == 2:  # setup read is the first
+            self.entered.set()
+            # The generous cap only guards against a hung test.
+            assert self.release.wait(30)
+            if self.fail:
+                msg = "boom"
+                raise RuntimeError(msg)
+        return self.original(ctx, records, uuid, n)
+
+
+def _blocked_wait(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch, status: str
+) -> tuple[identity.Caller, results.WaitRequest]:
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    live[1] = replace(live[1], kind="interactive", status=status)
+    monkeypatch.setattr(results, "PROGRESS_INTERVAL", 0.05)
+    request = results.WaitRequest("session", ids[1], "idle", "any", 5)
+    return identity.Caller(ids[0], "session", "env"), request
+
+
 def test_wait_progress_not_delayed_by_slow_read(
     ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
-    live[1] = replace(live[1], kind="interactive", status="busy")
-    who = identity.Caller(ids[0], "session", "env")
-    release = threading.Event()
+    who, request = _blocked_wait(ctx, fake_claude, monkeypatch, "idle")
+    blocked = BlockedRead(monkeypatch)
     notices: list[float] = []
-    original = results._read_reply
-    calls = [0]
-
-    def slow(
-        ctx: core.Context, records: dict[str, sessions.Record], uuid: str, n: int
-    ) -> tuple[results.ReplyPage, int | None, bool, int | None, dict[str, object] | None]:
-        calls[0] += 1
-        if calls[0] == 2:  # the first poll inside the loop, after the baseline read
-            # Blocks until progress arrives; the generous cap only guards against a hang.
-            assert release.wait(30)
-        return original(ctx, records, uuid, n)
 
     async def progress(current: float, total: float) -> None:
-        notices.append(current)
-        release.set()
+        # Only a notice sent while the worker is inside the blocked read counts.
+        if blocked.entered.is_set():
+            notices.append(current)
+            blocked.release.set()
 
-    monkeypatch.setattr(results, "PROGRESS_INTERVAL", 0.05)
-    monkeypatch.setattr(results, "_read_reply", slow)
-    request = results.WaitRequest("session", ids[1], "reply", "any", 1)
     response = asyncio.run(results.wait(ctx, who, request, progress))
     assert notices
+    assert response["outcome"] == "satisfied"
+
+
+def test_wait_deadline_fires_during_slow_read(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    who, request = _blocked_wait(ctx, fake_claude, monkeypatch, "busy")
+    blocked = BlockedRead(monkeypatch)
+    # The clock jumps past the deadline once the worker is stuck: no real long sleep.
+    monkeypatch.setattr(
+        results,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: time.monotonic() + (1000 if blocked.entered.is_set() else 0)
+        ),
+    )
+
+    async def progress(current: float, total: float) -> None:
+        pass
+
+    # Not asyncio.run: its shutdown would wait on the stuck worker before we could release it.
+    loop = asyncio.new_event_loop()
+    try:
+        response = loop.run_until_complete(results.wait(ctx, who, request, progress))
+    finally:
+        blocked.release.set()
+        loop.run_until_complete(loop.shutdown_default_executor())
+        loop.close()
     assert response["outcome"] == "timeout"
+    assert response["results"] == []
+
+
+def test_wait_cancel_abandons_worker_cleanly(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    who, request = _blocked_wait(ctx, fake_claude, monkeypatch, "busy")
+    blocked = BlockedRead(monkeypatch, fail=True)
+    monkeypatch.setattr(results, "_stalled", 0)
+
+    async def progress(current: float, total: float) -> None:
+        pass
+
+    reaped = asyncio.Event()
+    reap = results._reap
+
+    def noting_reap(task: asyncio.Future[object]) -> None:
+        reap(task)
+        reaped.set()
+
+    monkeypatch.setattr(results, "_reap", noting_reap)
+
+    async def scenario() -> None:
+        task = asyncio.ensure_future(results.wait(ctx, who, request, progress))
+        assert await asyncio.to_thread(blocked.entered.wait, 30)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert results._stalled == 1
+        blocked.release.set()
+        async with asyncio.timeout(30):
+            await reaped.wait()
+        assert results._stalled == 0
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(scenario())
+    assert "abandoned crew_wait read failed: boom" in caplog.text
+    assert blocked.calls == 2  # no further read started after the cancel
+
+
+def test_wait_refuses_when_too_many_reads_stalled(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    who, request = _blocked_wait(ctx, fake_claude, monkeypatch, "busy")
+    monkeypatch.setattr(results, "_stalled", results.MAX_STALLED)
+
+    async def progress(current: float, total: float) -> None:
+        pass
+
+    with pytest.raises(CcError, match="too many stalled"):
+        asyncio.run(results.wait(ctx, who, request, progress))
