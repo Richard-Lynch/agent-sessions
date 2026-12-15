@@ -312,8 +312,10 @@ def _request(
     with keepalive.crew_events_lock(ctx.paths):
         rows = _read(ctx)
         _reconcile_notices_locked(ctx, rows)
-        mailbox.check_sender_limits_locked(ctx, root, _notice(row))
+        notice = _notice(row)
+        mailbox.check_sender_limits_locked(ctx, root, notice)
         _append(ctx, row)
+        mailbox.record_send_locked(ctx, notice)
     reconcile_notices(ctx)
     return {"id": row["id"], "status": "requested"}
 

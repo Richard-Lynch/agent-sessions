@@ -642,6 +642,11 @@ def _throttle_record(
     _throttle_write(ctx, sender, kept)
 
 
+def record_send_locked(ctx: core.Context, message: dict[str, object]) -> None:
+    """Count an accepted send against its sender's throttle while holding the events lock."""
+    _throttle_record(ctx, str(message["from"]), message)
+
+
 def check_sender_limits_locked(ctx: core.Context, uuid: str, message: dict[str, object]) -> None:
     """Check sender limits while holding the events lock."""
     sender = str(message["from"])
