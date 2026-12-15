@@ -58,7 +58,7 @@ What differs on tmux:
 - **heal** is bg-only: `ccs restart SESSION` restarts a tmux session (a stop, then a resume in a
   new pane), and Remote Control reconnects.
 - `ccs list` shows BACKEND `tmux` and WHERE `tmux`. A stopped tmux session stays listed (from
-  `~/.local/state/cc/sessions.json`), resumable; its WHERE in the picker is `→tmux`.
+  `~/.local/state/cc/sessions.json`), resumable; its WHERE in the picker is `stopped·tmux`.
 
 **Move a session between them** without losing anything:
 
@@ -171,15 +171,16 @@ ccs list --all      # include stopped sessions
 ```
 
 The table shows NAME, STATE, RC, BACKEND, WHERE, ATTACHED, REPO, STARTED, AGENT,
-USER, ID and LAST.
+USER, UPDATED, ID and LAST.
 **STARTED** is how long ago the session started, **AGENT** how long ago the agent last replied
 with text (thinking and tool calls alone don't count), and **USER** how long ago a person last
 sent it a message: typed, queued while it worked, or sent with `ccs send`. Each is an age (`40s`,
 `12m`, `3h`, `2d`), or `-` when it is not known. AGENT and USER come from the session's transcript:
 on first sight its last 1 MiB, then whatever it adds. A transcript written before Claude Code
-recorded where a prompt came from (`promptSource`) shows USER `-`. `ccs list --json` and the MCP
-`list_sessions` tool carry the exact times as `started_at`, `last_agent_at` and `last_user_at`
-(ISO 8601, or null). **STATE** is cc's normalised state:
+recorded where a prompt came from (`promptSource`) shows USER `-`. **UPDATED** is the newest
+of the three: how long ago anything cc can date happened to it. `ccs list --json` and the MCP
+`list_sessions` tool carry the exact times as `started_at`, `last_agent_at`, `last_user_at` and
+`updated_at` (ISO 8601, or null). **STATE** is cc's normalised state:
 
 | STATE     | Means                                                                   |
 | --------- | ----------------------------------------------------------------------- |
@@ -225,8 +226,9 @@ or when the clients cannot be read, unless `--force`. Stopped sessions started m
 
 `ccs list --json` gives each session as one row with a field for every column the table and the
 picker show: `name`, `state`, `rc`, `backend`, `where`, `repo` (the REPO column), `worktree`
-(true in a claude worktree), `age_s`, `last_agent_s` and `last_user_s` (STARTED, AGENT and USER
-in seconds; `null` when unknown), `started_at`, `last_agent_at` and `last_user_at`, `ref` (the ID
+(true in a claude worktree), `age_s`, `last_agent_s`, `last_user_s` and `updated_s` (STARTED,
+AGENT, USER and UPDATED in seconds; `null` when unknown), `started_at`, `last_agent_at`,
+`last_user_at` and `updated_at`, `ref` (the ID
 column), `attached` (`[{"pid": 64658, "where": "iTerm"}]`, sorted by pid; `[]` for nobody,
 `null` when unreadable), `last`, `cwd`, `managed`, `bg_id`, `agents` (background subagents
 running now; 0 for none) (and `account` with `[accounts]`), plus Claude's own `status` and
@@ -234,9 +236,28 @@ running now; 0 for none) (and `account` with `[accounts]`), plus Claude's own `s
 and every per-session MCP tool returns its session's row as `session`.
 
 
-The picker shows the same STARTED, AGENT and USER columns. On a narrow terminal REPO is cut
-first (then NAME); only then does USER go, then AGENT. Its card for a session gives all three as local times, with the age after each
-(`started  2026-12-13 09:30 (3h)`).
+The picker shows NAME, STATE, ACCOUNT (with two or more accounts), REPO, WHERE, UPDATED and
+USER. The list takes about two thirds of the width and the preview a third (below the list when
+a side preview would be under 40 columns). NAME and REPO show their whole text while the row
+fits; on a narrower list REPO is cut to 22 characters, then NAME to 28, then USER goes, and only
+then are REPO, WHERE and NAME cut further. UPDATED always stays. STARTED and AGENT are on the card,
+which gives every time as a local time with the age after it (`started  2026-12-13 09:30 (3h)`).
+
+The picker's **WHERE** reads "where it runs → where it is open", one column for the table's
+WHERE and ATTACHED:
+
+| WHERE            | Means                                                                    |
+| ---------------- | ------------------------------------------------------------------------ |
+| `bg`             | a cc background job, no terminal attached                                |
+| `bg → iterm`     | the same, attached from iTerm (`+` joins several: `bg → iterm+tmux:cc`)  |
+| `tmux`           | cc's agents tmux server (`tmux → iterm` when a terminal is attached)     |
+| `iterm (ext)`    | running in that app, outside cc (`? (ext)`: an app cc does not know)    |
+| `stopped·bg`     | stopped; `resume` starts it in `bg` (or `stopped·tmux`)                  |
+| `⊘` after it     | Remote Control is down: the phone cannot reach it (heal reconnects it)   |
+| `→ ?`            | who is attached could not be read                                        |
+
+`?` in the picker lists the same legend under the keys, and the card says it in words
+(`runs as a cc background job; open in iterm`).
 
 In the picker, **enter** attaches (or resumes a stopped session), and every other session verb
 has a key, so most session work happens without leaving it. **?** shows them all in the preview
@@ -273,8 +294,7 @@ SESSION is left out of a command, its picker binds only alt-p, alt-y, f5, ctrl-/
 does that command.
 
 The rows are abbreviated (`● idle`, `◐ busy`,
-`○ stop`; WHERE `bg`, `vscode`; `rc✗` when Remote Control is down; ATTACHED cut to 12
-characters, a dim `-` for nobody). The preview shows a live
+`○ stop`; WHERE as above). The preview shows a live
 background session's screen (as `ccs peek` renders it) and, for any other session, what it is and
 what enter would do. fzf runs with cc's own options and `[picker]` only: `FZF_DEFAULT_OPTS` and
 the other `FZF_*` defaults in your shell are ignored.
@@ -434,7 +454,7 @@ show_stopped_days = 14        # hide stopped sessions started more than this man
 [picker]                      # the fzf picker (`ccs list`, or a SESSION left out)
 height = "90%"                # fzf --height
 preview = true                # the preview pane
-preview_window = "right,60%,border-left"   # fzf --preview-window, e.g. "down,50%"
+preview_window = "right,33%,border-left,<40(down,50%,border-top)"   # fzf --preview-window
 options = ""                  # more fzf options, shell-quoted; they come last, so they win
 keys = {}                     # rebind a verb, e.g. { stop = "alt-s", open = "" } ("" unbinds it);
                               # verbs: stop restart heal peek send rename fork adopt new copy open

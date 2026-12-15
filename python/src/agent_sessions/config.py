@@ -101,7 +101,9 @@ class PickerConfig:
 
     height: str = "90%"  # fzf --height
     preview: bool = True
-    preview_window: str = "right,60%,border-left"  # fzf --preview-window
+    # fzf --preview-window: about 2/3 list, 1/3 preview; below the list when a side preview would
+    # be under 40 columns (a terminal narrower than about 125).
+    preview_window: str = "right,33%,border-left,<40(down,50%,border-top)"
     options: str = ""  # more fzf options, shell-quoted, after cc's own (so they win)
     keys: tuple[tuple[str, str], ...] = ()  # (verb, key) rebindings over PICKER_KEYS
 
