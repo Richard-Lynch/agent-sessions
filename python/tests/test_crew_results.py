@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ from typer.testing import CliRunner
 
 from agent_sessions import cli, core, mcp_server, sessions
 from agent_sessions.crew import identity, mailbox, results
-from agent_sessions.errors import CcError
+from agent_sessions.errors import CcError, SourceUnreadableError
 from tests.conftest import FakeClaude
 from tests.test_crew import record
 from tests.test_crew_mailbox import setup_mail
@@ -829,3 +830,49 @@ def test_wait_respects_since_for_activity_arriving_during_wait(
     response = asyncio.run(results.wait(ctx, who, request, progress))
     assert response["outcome"] == "satisfied"
     assert response["waited_s"] == 4
+
+
+def test_transcript_discovery_surfaces_unreadable_projects(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = identity.Caller(ids[0], "session", "env")
+    assert not ctx.paths.projects_dir.exists()
+    assert results.replies(ctx, who, ids[1])["replies"] == []
+
+    def denied(*_: object) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(identity.os, "scandir", denied)
+    with pytest.raises(SourceUnreadableError, match="cannot read transcripts"):
+        results.replies(ctx, who, ids[1])
+
+
+def test_wait_progress_not_delayed_by_slow_read(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    live[1] = replace(live[1], kind="interactive", status="busy")
+    who = identity.Caller(ids[0], "session", "env")
+    release = threading.Event()
+    notices: list[float] = []
+    original = results._read_reply
+    calls = [0]
+
+    def slow(*args: object) -> object:
+        calls[0] += 1
+        if calls[0] == 2:  # the first poll inside the loop, after the baseline read
+            # Blocks until progress arrives; the generous cap only guards against a hang.
+            assert release.wait(30)
+        return original(*args)  # ty: ignore[invalid-argument-type]
+
+    async def progress(current: float, total: float) -> None:
+        notices.append(current)
+        release.set()
+
+    monkeypatch.setattr(results, "PROGRESS_INTERVAL", 0.05)
+    monkeypatch.setattr(results, "_read_reply", slow)
+    request = results.WaitRequest("session", ids[1], "reply", "any", 1)
+    response = asyncio.run(results.wait(ctx, who, request, progress))
+    assert notices
+    assert response["outcome"] == "timeout"

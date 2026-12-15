@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from typing import BinaryIO, Literal, TypedDict
 
 from agent_sessions import core, keepalive, registry, sessions
+from agent_sessions.claude.state import Session
 from agent_sessions.crew import access, identity, lineage, mailbox, rooms
 from agent_sessions.errors import CcError
 
@@ -21,6 +22,7 @@ MAX_REPLY = 16 * 1024
 MAX_REPLIES = 20
 MAX_EVENTS = 1000
 MAX_TIMEOUT = 1800
+PROGRESS_INTERVAL = 20.0
 
 
 class ReplyPage(TypedDict):
@@ -407,133 +409,188 @@ def _recheck_wait_scope(
         _scope(ctx, records, who, target, "wait")
 
 
+async def _off_thread[T](read: Callable[[], T], tick: Callable[[], Awaitable[float]]) -> T:
+    """Run a blocking read in a thread while progress notices keep their schedule."""
+    task = asyncio.ensure_future(asyncio.to_thread(read))
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=await tick())
+            if done:
+                return task.result()
+    except BaseException:
+        task.cancel()
+        raise
+
+
+class _Poller:
+    """The blocking reads behind one `crew_wait`; each method runs in a worker thread."""
+
+    def __init__(self, ctx: core.Context, who: identity.Caller, request: WaitRequest) -> None:
+        self.ctx = ctx
+        self.who = who
+        self.request = request
+        self.targets: list[str] = []
+        self.times: dict[str, datetime] = {}
+        self.room_since: datetime | None = None
+        self.baseline: dict[str, int | None] = {}
+        self.old_mail: set[str] = set()
+        self.satisfied: set[str] = set()
+
+    def setup(self) -> None:
+        ctx, who, request = self.ctx, self.who, self.request
+        records = sessions.read(ctx.paths)
+        self.targets = _wait_targets(ctx, who, request, records)
+        if not self.targets and request.kind != "room":
+            msg = "team has no descendants; choose a session with children"
+            raise CcError(msg)
+        self.times = _wait_times(ctx, who, self.targets, request.since)
+        if request.kind == "room" and request.since:
+            self.room_since = _wait_times(ctx, who, [""], request.since)[""]
+        self.baseline = {t: _read_reply(ctx, records, t, 1)[1] for t in self.targets}
+        if who.uuid:
+            self.old_mail = {str(m["id"]) for m in mailbox.read_messages(ctx, who.uuid)}
+
+    def _current(self, records: dict[str, sessions.Record]) -> dict[str, Session]:
+        rows, _, _ = registry.by_conversation(core.read_sessions(self.ctx, include_all=True))
+        accounts = self.ctx.config.accounts
+        home = accounts.home.name if accounts else ""
+        return {
+            s.session_id: s
+            for s in rows
+            if s.session_id in records
+            and (not home or records[s.session_id].owner(home) == s.account)
+        }
+
+    def _is_new(self, message: dict[str, object], sender: str) -> bool:
+        if sender in self.times:
+            return _after(message.get("at"), self.times[sender])
+        return str(message["id"]) not in self.old_mail
+
+    def _room_message(self, mail: list[dict[str, object]]) -> bool:
+        request = self.request
+        if request.kind != "room":
+            return False
+        return any(
+            m.get("room") == request.ref
+            and m.get("from") != self.who.uuid
+            and (
+                _after(m.get("at"), self.room_since)
+                if self.room_since is not None
+                else self._is_new(m, str(m.get("from")))
+            )
+            for m in mail
+        )
+
+    def _row(
+        self,
+        target: str,
+        records: dict[str, sessions.Record],
+        current: dict[str, Session],
+        mail: list[dict[str, object]],
+    ) -> dict[str, object]:
+        ctx, who, request = self.ctx, self.who, self.request
+        times = self.times
+        row = current.get(target)
+        state = str(core.effective_state(row, records.get(target)).state) if row else "stopped"
+        page, marker, complete, closed_marker, closed_reply = _read_reply(ctx, records, target, 1)
+        last = page["replies"]
+        previous = self.baseline[target]
+        closed_new = closed_marker is not None and (
+            closed_reply is not None and _after(closed_reply.get("at"), times[target])
+            if target in times
+            else previous is None or closed_marker > previous
+        )
+        reply_new = marker is not None and (
+            bool(last) and _after(last[-1].get("at"), times[target])
+            if target in times
+            else marker != previous
+        )
+        new = [
+            str(m["id"])
+            for m in mail
+            if m.get("from") == target
+            and self._is_new(m, target)
+            and (request.kind != "room" or m.get("room") == request.ref)
+        ]
+        ended = state in ("idle", "stopped", "dead")
+        until = request.until
+        if (
+            (until in ("idle", "any") and ended)
+            or (
+                until in ("reply", "any")
+                and (closed_new or (reply_new and complete and ended and last))
+            )
+            or (until in ("message", "any") and new)
+        ):
+            self.satisfied.add(target)
+        hidden = (
+            request.kind == "room"
+            and who.uuid
+            and not lineage.in_lineage(records, who.uuid, target)
+        )
+        return {
+            "session": target,
+            "name": records[target].name,
+            "state": state,
+            "last_reply": None
+            if hidden
+            else (
+                last[-1]
+                if last and complete and ended
+                else closed_reply
+                if closed_new
+                else (last[-1] if last else None)
+            ),
+            "new_messages": new,
+        }
+
+    def poll(self) -> tuple[list[dict[str, object]], bool]:
+        ctx, who, request = self.ctx, self.who, self.request
+        records = sessions.read(ctx.paths)
+        _recheck_wait_scope(ctx, records, who, self.targets if request.kind != "room" else [])
+        if request.kind == "room":
+            self.targets = _wait_targets(ctx, who, request, records)
+            added = _refresh_baseline(ctx, records, self.targets, self.baseline, self.satisfied)
+            self.times.update(_wait_times(ctx, who, added, request.since))
+        current = self._current(records)
+        mail = mailbox.read_messages(ctx, who.uuid) if who.uuid else []
+        room_message = self._room_message(mail)
+        return [self._row(t, records, current, mail) for t in self.targets], room_message
+
+
 async def wait(
     ctx: core.Context,
     who: identity.Caller,
     request: WaitRequest,
     progress: Callable[[float, float], Awaitable[None]],
 ) -> dict[str, object]:
-    kind, ref, until, mode, timeout_s = (
-        request.kind,
-        request.ref,
-        request.until,
-        request.mode,
-        request.timeout_s,
-    )
+    until, mode, timeout_s = request.until, request.mode, request.timeout_s
     if (
-        kind not in ("session", "team", "room")
+        request.kind not in ("session", "team", "room")
         or until not in ("idle", "reply", "message", "any")
         or mode not in ("any", "all")
         or not 1 <= timeout_s <= MAX_TIMEOUT
     ):
         msg = "invalid wait options; check kind, until, mode and timeout_s"
         raise CcError(msg)
-    records = sessions.read(ctx.paths)
-    targets = _wait_targets(ctx, who, request, records)
-    if not targets and kind != "room":
-        msg = "team has no descendants; choose a session with children"
-        raise CcError(msg)
-    times = _wait_times(ctx, who, targets, request.since)
-    room_since = (
-        _wait_times(ctx, who, [""], request.since)[""] if kind == "room" and request.since else None
-    )
-    baseline = {target: _read_reply(ctx, records, target, 1)[1] for target in targets}
-    old_mail = {str(m["id"]) for m in mailbox.read_messages(ctx, who.uuid)} if who.uuid else set()
     started = time.monotonic()
-    next_progress = 20.0
-    satisfied: set[str] = set()
-    while True:
-        records = sessions.read(ctx.paths)
-        _recheck_wait_scope(ctx, records, who, targets if kind != "room" else [])
-        if kind == "room":
-            targets = _wait_targets(ctx, who, request, records)
-            added = _refresh_baseline(ctx, records, targets, baseline, satisfied)
-            times.update(_wait_times(ctx, who, added, request.since))
-        rows, _, _ = registry.by_conversation(core.read_sessions(ctx, include_all=True))
-        home = ctx.config.accounts.home.name if ctx.config.accounts else ""
-        current = {
-            s.session_id: s
-            for s in rows
-            if s.session_id in records
-            and (not home or records[s.session_id].owner(home) == s.account)
-        }
-        mail = mailbox.read_messages(ctx, who.uuid) if who.uuid else []
-        room_message = kind == "room" and any(
-            m.get("room") == ref
-            and m.get("from") != who.uuid
-            and (
-                _after(m.get("at"), room_since)
-                if room_since is not None
-                else _after(m.get("at"), times[str(m.get("from"))])
-                if str(m.get("from")) in times
-                else str(m["id"]) not in old_mail
-            )
-            for m in mail
-        )
-        result: list[dict[str, object]] = []
-        for target in targets:
-            row = current.get(target)
-            state = str(core.effective_state(row, records.get(target)).state) if row else "stopped"
-            page, marker, complete, closed_marker, closed_reply = _read_reply(
-                ctx, records, target, 1
-            )
-            last = page["replies"]
-            previous = baseline[target]
-            closed_new = closed_marker is not None and (
-                closed_reply is not None and _after(closed_reply.get("at"), times[target])
-                if target in times
-                else previous is None or closed_marker > previous
-            )
-            reply_new = marker is not None and (
-                bool(last) and _after(last[-1].get("at"), times[target])
-                if target in times
-                else marker != previous
-            )
-            new = [
-                str(m["id"])
-                for m in mail
-                if m.get("from") == target
-                and (
-                    _after(m.get("at"), times[target])
-                    if target in times
-                    else str(m["id"]) not in old_mail
-                )
-                and (kind != "room" or m.get("room") == ref)
-            ]
-            if (
-                (until in ("idle", "any") and state in ("idle", "stopped", "dead"))
-                or (
-                    until in ("reply", "any")
-                    and (
-                        closed_new
-                        or (
-                            reply_new and complete and state in ("idle", "stopped", "dead") and last
-                        )
-                    )
-                )
-                or (until in ("message", "any") and new)
-            ):
-                satisfied.add(target)
-            result.append(
-                {
-                    "session": target,
-                    "name": records[target].name,
-                    "state": state,
-                    "last_reply": None
-                    if kind == "room"
-                    and who.uuid
-                    and not lineage.in_lineage(records, who.uuid, target)
-                    else (
-                        last[-1]
-                        if last and complete and state in ("idle", "stopped", "dead")
-                        else closed_reply
-                        if closed_new
-                        else (last[-1] if last else None)
-                    ),
-                    "new_messages": new,
-                }
-            )
+    next_progress = PROGRESS_INTERVAL
+
+    async def tick() -> float:
+        # Send any due progress notice; return the seconds until the next one is due.
+        nonlocal next_progress
         elapsed = time.monotonic() - started
+        if elapsed >= next_progress:
+            await progress(elapsed, float(timeout_s))
+            next_progress += PROGRESS_INTERVAL
+        return max(0.0, next_progress - elapsed)
+
+    poller = _Poller(ctx, who, request)
+    await _off_thread(poller.setup, tick)
+    while True:
+        result, room_message = await _off_thread(poller.poll, tick)
+        elapsed = time.monotonic() - started
+        targets, satisfied = poller.targets, poller.satisfied
         done = (
             bool(satisfied) if mode == "any" else bool(targets) and len(satisfied) == len(targets)
         )
@@ -545,7 +602,4 @@ async def wait(
                 "waited_s": elapsed,
                 "results": result,
             }
-        if elapsed >= next_progress:
-            await progress(elapsed, float(timeout_s))
-            next_progress += 20
-        await asyncio.sleep(min(2, timeout_s - elapsed, max(0, next_progress - elapsed)))
+        await asyncio.sleep(min(2, timeout_s - elapsed, await tick()))
