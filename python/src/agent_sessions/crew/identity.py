@@ -13,7 +13,7 @@ from uuid import UUID
 from agent_sessions import core, keepalive, sessions
 from agent_sessions.claude.process import ambient_env
 from agent_sessions.claude.state import Session
-from agent_sessions.errors import CcError
+from agent_sessions.errors import CcError, SourceUnreadableError
 
 
 @dataclass(frozen=True)
@@ -110,6 +110,30 @@ def caller(ctx: core.Context | None = None) -> Caller:
     return Caller(env, "session" if env else "unknown", "env")
 
 
+def _transcripts(projects: Path, uuid: str) -> list[Path]:
+    """Find `<project>/<uuid>.jsonl`; only a missing directory counts as empty."""
+    try:
+        with os.scandir(projects) as entries:
+            names = sorted(entry.name for entry in entries)
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        msg = f"cannot read transcripts: {error}; repair permissions"
+        raise SourceUnreadableError(msg) from error
+    found = []
+    for name in names:
+        path = projects / name / f"{uuid}.jsonl"
+        try:
+            path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as error:
+            msg = f"cannot read transcripts: {error}; repair permissions"
+            raise SourceUnreadableError(msg) from error
+        found.append(path)
+    return found
+
+
 def transcript(ctx: core.Context, record: sessions.Record, uuid: str) -> Path | None:
     """Locate the unique transcript for a managed session account."""
     account = ctx.account(record.account)
@@ -117,11 +141,7 @@ def transcript(ctx: core.Context, record: sessions.Record, uuid: str) -> Path | 
         msg = "session account is unavailable; repair account configuration"
         raise CcError(msg)
     projects = ctx.lister(account).projects_dir if account else ctx.paths.projects_dir
-    try:
-        paths = list(projects.glob(f"*/{uuid}.jsonl"))
-    except OSError as error:
-        msg = f"cannot read transcripts: {error}; repair permissions"
-        raise CcError(msg) from error
+    paths = _transcripts(projects, uuid)
     if len(paths) > 1:
         msg = "multiple transcripts for session; resolve the duplicate"
         raise CcError(msg)

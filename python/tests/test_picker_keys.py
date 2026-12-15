@@ -87,10 +87,26 @@ def write_config(text: str) -> None:
     config_path(Path.home()).write_text(text)
 
 
+def by_key(binds: tuple[str, ...] | list[str]) -> dict[str, str]:
+    """Each `KEY:ACTION` by key, as fzf reads it: `::ignore` binds the colon."""
+    bound: dict[str, str] = {}
+    for bind in binds:
+        key, _, action = (":", ":", bind[2:]) if bind.startswith("::") else bind.partition(":")
+        bound[key] = action
+    return bound
+
+
+def fzf_key_list(text: str) -> set[str]:
+    """The keys in an `unbind(...)` list, as fzf reads it: `,,,` (or a `,,` at an end) is `,`."""
+    keys = {key for key in text.split(",") if key}
+    if text == "," or text.startswith(",,") or text.endswith(",,") or ",,," in text:
+        keys.add(",")
+    return keys
+
+
 def binds(argv: list[str]) -> dict[str, str]:
     """Each `--bind=KEY:ACTION` fzf was given, by key."""
-    pairs = (a.removeprefix("--bind=").partition(":") for a in argv if a.startswith("--bind="))
-    return {k: action for k, _, action in pairs}
+    return by_key([a.removeprefix("--bind=") for a in argv if a.startswith("--bind=")])
 
 
 def fzf_argv(fake_claude: FakeClaude) -> list[str]:
@@ -145,22 +161,28 @@ def test_the_picker_opens_in_insert_mode_and_esc_switches_to_normal_mode(
     bindings = picker.keys(
         PickerConfig(), "ccs", tmp_path / "s.json", action=None, view=False, accounts=2
     )
-    bound = dict(b.split(":", 1) for b in bindings.binds)
-    # Every single-character key acts in normal mode only: unbound on start, so it types.
-    normal = set(bound["start"].removeprefix("unbind(").removesuffix(")").split(","))
+    bound = by_key(bindings.binds)
+    # Every printable key acts in normal mode only: unbound on start, so it types. ( and ) are
+    # in a [...] list of their own, as a ) would end the (...) one.
+    lists = re.fullmatch(r"unbind\((.*)\)\+unbind\[(.*)\]", bound["start"])
+    assert lists
+    assert lists[2] == "(,)"
+    normal = fzf_key_list(lists[1]) | fzf_key_list(lists[2])
     printable = {*string.ascii_letters, *string.digits, *string.punctuation, "space"}
-    assert printable - set(",:()+") == normal  # all but what an fzf key list cannot hold
-    assert bound["-"] == bound["space"] == "ignore"
+    assert normal == printable
+    # fzf's bind-syntax characters do nothing in normal mode too, rather than type.
+    assert all(bound[key] == "ignore" for key in (*",:()+-", "space"))
     assert {"x", "r", "A", "j", "k", "q", "i", "0", "9"} <= normal
+    rebind = bound["start"].replace("unbind", "rebind")
     # esc: in normal mode (told by the prompt) abort; else rebind them all and say so.
     assert bound["esc"] == (
         "transform([ \"$FZF_PROMPT\" = '[N] > ' ] && echo abort)"
-        f"+rebind({','.join(sorted(normal))})+change-prompt([N] > )"
+        f"+{rebind}+change-prompt([N] > )"
         "+change-header(enter attach · x stop · ? keys · / search · q quit)"
     )
     for back in ("i", "/"):
         assert bound[back] == (
-            f"unbind({','.join(sorted(normal))})+change-prompt(> )"
+            f"{bound['start']}+change-prompt(> )"
             "+change-header(type to search · enter attach · esc keys)"
         )
     assert (bound["j"], bound["k"], bound["q"]) == ("down", "up", "abort")
@@ -174,7 +196,7 @@ def test_the_picker_opens_in_insert_mode_and_esc_switches_to_normal_mode(
 def test_the_agents_view_opens_in_normal_mode(tmp_path: Path) -> None:
     settings = PickerConfig()
     bindings = picker.keys(settings, "ccs", tmp_path / "s", action=None, view=True, accounts=0)
-    bound = dict(b.split(":", 1) for b in bindings.binds)
+    bound = by_key(bindings.binds)
     # No start bind: fzf starts with every key bound, so single keys act at once.
     assert "start" not in bound
     assert (bound["x"].split("(")[0], bound["q"], bound["j"]) == ("execute", "abort", "down")
@@ -199,7 +221,7 @@ def test_the_agents_view_opens_in_normal_mode(tmp_path: Path) -> None:
 def test_a_key_that_is_not_one_character_works_in_both_modes(tmp_path: Path) -> None:
     settings = PickerConfig(keys=(("stop", "ctrl-x"), ("reload", "f5")))
     bindings = picker.keys(settings, "ccs", tmp_path / "s", action=None, view=False, accounts=0)
-    bound = dict(b.split(":", 1) for b in bindings.binds)
+    bound = by_key(bindings.binds)
     assert "_key stop" in bound["ctrl-x"]
     assert "ctrl-x" not in bound["start"]
     assert "f5" not in bound["start"]
