@@ -15,6 +15,10 @@ Placeholder and suggested-prompt text is drawn FAINT; typed text is not, which i
 tell `❯ run it again` (a suggestion) from text the user half-typed. A turn in progress shows a
 spinner line `✢ Making a perception check… (3s · ↓ 12 tokens)`; a permission prompt replaces the
 prompt line with `Do you want to …?`, numbered options and `Esc to cancel`.
+
+`blocks` (below `parse_view`, which does not use it) groups a screen's rows into Claude Code's
+elements (banner, notices, prompts, replies, tool calls and their output, todo lists, the
+permission prompt, the input box, the status line, hints) for the picker's preview pane.
 """
 
 import re
@@ -132,3 +136,139 @@ def contains(rows: list[str], text: str) -> bool:
     needle = " ".join(text.split())
     haystack = " ".join(" ".join(rows).split())
     return bool(needle) and needle in haystack
+
+
+# --- elements, for the preview pane (`display.pane`); `parse_view` above does not use them -------
+
+BANNER = "banner"
+NOTICE = "notice"
+USER = "user"
+ASSISTANT = "assistant"
+TOOL_CALL = "tool call"
+TOOL_OUTPUT = "tool output"
+TODO = "todo list"  # a tool's output that is a checklist (`☐ write tests`, `☒ read spec`)
+SPINNER = "spinner"
+DONE = "done"
+PERMISSION_BLOCK = "permission"
+INPUT_BOX = "input box"
+STATUS = "status"
+HINT = "hint"
+BLANK = "blank"
+OTHER = "other"
+
+_BANNER_RE = re.compile(r"[▐▝][▛▜▝]|Claude Code v\d")
+_NOTICE_RE = re.compile(r"^\s*[⚠▎]\s|/remote-control is active")
+_USER_RE = re.compile(rf"^{PROMPT_MARK}[  ]\S")
+_REPLY_RE = re.compile(r"^⏺\s")
+_TOOL_CALL_RE = re.compile(r"^⏺\s+(?:[A-Z][\w.:-]*\(|Running \d+\b|Update Todos\s*$)")
+_TOOL_OUTPUT_RE = re.compile(r"^\s+⎿")
+_DONE_RE = re.compile(r"^✻\s+\S+ for\s")
+_PLAIN_RULE_RE = re.compile(r"^─{8,}\s*$")
+_ASKED_RE = re.compile(r"^\s*Do you want to\b")
+_CANCEL_RE = re.compile(r"^\s*Esc to cancel\b")
+_TODO_RE = re.compile(r"^\s*(?:⎿\s+)?[☐☒☑◻◼✔]\s")
+# A row whose text starts this far right is a hint drawn above the input box (`◐ medium · /effort`).
+HINT_COLUMN = 40
+_BOX_RULES = 2  # the input box is between the last two rules
+
+
+@dataclass(frozen=True)
+class Block:
+    """Rows `start` to `stop` (exclusive) of a screen are one element of Claude Code's layout."""
+
+    kind: str
+    start: int
+    stop: int
+
+
+def _permission_span(rows: list[str]) -> range | None:
+    """A permission prompt's rows: from the rule above its question through `Esc to cancel`."""
+    asked = next((i for i, row in enumerate(rows) if _ASKED_RE.match(row)), None)
+    if asked is None or not any(_OPTION_RE.match(row) for row in rows[asked:]):
+        return None
+    start = next((i for i in range(asked, -1, -1) if _PLAIN_RULE_RE.match(rows[i])), asked)
+    stop = next((i + 1 for i in range(asked, len(rows)) if _CANCEL_RE.match(rows[i])), len(rows))
+    return range(start, stop)
+
+
+def _box_span(rows: list[str]) -> range | None:
+    """The input box: its two rules and the rows between them."""
+    separators = [i for i, row in enumerate(rows) if _SEPARATOR_RE.match(row)]
+    if _input_region(rows) is None or len(separators) < _BOX_RULES:
+        return None
+    return range(separators[-_BOX_RULES], separators[-1] + 1)
+
+
+# Each row kind and the pattern that starts it, tried in this order (a tool call is a reply too).
+_ROW_KINDS = (
+    (BANNER, _BANNER_RE),
+    (NOTICE, _NOTICE_RE),
+    (USER, _USER_RE),
+    (TOOL_CALL, _TOOL_CALL_RE),
+    (ASSISTANT, _REPLY_RE),
+    (TOOL_OUTPUT, _TOOL_OUTPUT_RE),
+    (DONE, _DONE_RE),
+    (SPINNER, _BUSY_RE),
+)
+
+
+def _row_kind(row: str) -> str:
+    """What one row outside the permission prompt and the input box starts."""
+    if not row.strip():
+        return BLANK
+    kind = next((kind for kind, pattern in _ROW_KINDS if pattern.search(row)), OTHER)
+    if kind == OTHER and len(row) - len(row.lstrip()) >= HINT_COLUMN:
+        return HINT
+    return kind
+
+
+# The kinds whose indented rows below them, up to a blank row, belong to them.
+_CONTINUED = frozenset({USER, ASSISTANT, TOOL_CALL, TOOL_OUTPUT})
+# Runs of these are one block.
+_RUNS = frozenset({BANNER, BLANK})
+
+
+def _continues(kind: str, row: str) -> bool:
+    """Does `row` belong to the block of `kind` above it?"""
+    following = _row_kind(row)
+    if kind in _RUNS:
+        return following == kind
+    if kind not in _CONTINUED or not row.startswith(" "):
+        return False
+    # A tool's output (` ⎿`) after its call starts a block of its own.
+    return following == OTHER or (following == TOOL_OUTPUT and kind == TOOL_OUTPUT)
+
+
+def blocks(rows: list[str]) -> list[Block]:
+    """The screen's rows grouped into elements; every row is in exactly one block, in order.
+
+    The permission prompt and the input box are found first (the rows below the box are the
+    status line); then each other row is classified, and indented rows continue the user's
+    prompt, a reply, a tool call or its output above them.
+    """
+    spans: dict[int, tuple[str, int]] = {}
+    permission = _permission_span(rows)
+    if permission is not None:
+        spans[permission.start] = (PERMISSION_BLOCK, permission.stop)
+    box = _box_span(rows) if permission is None else None
+    if box is not None:
+        spans[box.start] = (INPUT_BOX, box.stop)
+        if box.stop < len(rows):
+            spans[box.stop] = (STATUS, len(rows))
+    out: list[Block] = []
+    i = 0
+    while i < len(rows):
+        if i in spans:
+            kind, stop = spans[i]
+            out.append(Block(kind, i, stop))
+            i = stop
+            continue
+        kind = _row_kind(rows[i])
+        stop = i + 1
+        while stop < len(rows) and stop not in spans and _continues(kind, rows[stop]):
+            stop += 1
+        if kind == TOOL_OUTPUT and any(_TODO_RE.match(row) for row in rows[i:stop]):
+            kind = TODO
+        out.append(Block(kind, i, stop))
+        i = stop
+    return out

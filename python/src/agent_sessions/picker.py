@@ -1162,22 +1162,22 @@ def preview(
 ) -> list[str]:
     """A live background session's screen in the preview pane (else its card).
 
-    The screen is `ccs peek`'s render, its blank rows dropped, each row wrapped to `columns`
-    cells, and its bottom rows kept so that it fills `rows` under a one-line title.
+    The screen is `ccs peek`'s render drawn by `display.pane` (Claude Code's boilerplate left
+    out, a permission prompt on top, its colours kept, wrapped to `columns`) under a one-line
+    title, its bottom rows filling `rows`.
     """
     card_lines = _card_lines(card_field, ref)
     try:
         peeked = core.peek(ctx, ref, lines=1000)
     except core.CcError:
         return card_preview(card_field, ref, columns, colours)
-    # pyte's cells hold only drawn characters; `printable` also covers a tmux pane's capture.
-    screen = [printable(line).rstrip() for line in peeked.rows]
-    while screen and not screen[0]:
-        screen.pop(0)
-    while screen and not screen[-1]:
-        screen.pop()
-    fitted = [part for line in screen for part in display.wrap(line, columns, words=False)]
-    return [_title(card_lines, columns, colours), "", *fitted[-max(rows - 2, 1) :]]
+    room = max(rows - 2, 1)
+    if peeked.rendered is not None:
+        shown = display.pane(peeked.rendered, columns=columns, lines=room)
+    else:  # a Peek made without its screen: its rows, wrapped
+        plain = [printable(line).rstrip() for line in peeked.rows]
+        shown = [part for line in plain if line for part in display.wrap(line, columns)][-room:]
+    return [_title(card_lines, columns, colours), "", *shown]
 
 
 def _projects_dir(ctx: core.Context, account: str) -> Path:

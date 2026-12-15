@@ -14,8 +14,8 @@ import pytest
 from typer.testing import CliRunner
 
 from agent_sessions import cli, core, picker, registry
-from agent_sessions.claude import display
-from agent_sessions.claude.state import State
+from agent_sessions.claude import display, view
+from agent_sessions.claude.state import Session, State
 from agent_sessions.config import PickerConfig, config_path, parse_config
 from agent_sessions.errors import ConfigError
 from tests.conftest import FIXTURES, FakeClaude, fixture_json, screen_fixture
@@ -406,6 +406,30 @@ def test_a_live_screen_fits_a_narrow_pane(ctx: core.Context, fake_claude: FakeCl
     shown = picker.preview(ctx, ID, card, rows=6, columns=40)
     assert len(shown) <= 6
     assert all(display.width(line) <= 40 for line in shown)
+
+
+def test_a_live_screen_is_drawn_without_claude_codes_boilerplate(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.logs(ID, screen_fixture("real_permission").read_bytes().decode())
+    card = picker.CARD_SEP.join(["demo", "state    waiting"])
+    shown = [ANSI.sub("", line) for line in picker.preview(ctx, ID, card, rows=30, columns=60)]
+    assert shown[2] == display.WAITING  # under the title and a blank row
+    assert not any("Claude Code v" in line for line in shown)
+
+
+def test_a_peek_without_its_screen_shows_its_rows(
+    ctx: core.Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = Session("background", ID, "", "demo", "/", 1, "idle", None, None)
+
+    def peek(*_args: object, **_kwargs: object) -> core.Peek:
+        return core.Peek(session, ("", "first", "a long row " * 5), "", view.parse_view(["x"]))
+
+    monkeypatch.setattr(core, "peek", peek)
+    shown = picker.preview(ctx, ID, "demo", rows=10, columns=20)
+    assert shown[2:] == ["first", "a long row a long", "row a long row a", "long row a long row"]
 
 
 SID = "00000000-0000-4000-8000-0000000000bb"

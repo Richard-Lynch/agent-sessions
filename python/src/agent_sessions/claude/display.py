@@ -8,12 +8,17 @@ row's continuation under its text) and only the bottom rows that fit are kept.
 person's prompts after `❯`, the agent's replies after `⏺` with a small markdown-lite styler
 (headings and `**bold**` bold, code fences dim and indented, `+`/`-` lines in a fence green and
 red), and each reply's tool calls in one dim `⎿` row.
+
+`pane` draws a live session's screen: its rows grouped into Claude Code's elements
+(`view.blocks`), the boilerplate around the conversation left out or reduced, the permission
+prompt pinned on top, and the screen's own colours kept.
 """
 
 import re
 import unicodedata
 from collections.abc import Sequence
 
+from agent_sessions.claude import screen, view
 from agent_sessions.claude.terminal_text import printable
 from agent_sessions.claude.transcripts import ASSISTANT, Turn
 
@@ -193,3 +198,188 @@ def conversation(
             out.append("")
         out.extend(rows)
     return out[-lines:] if lines > 0 else []
+
+
+# --- a live screen, for the preview pane ----------------------------------------------------------
+
+# A tool's output longer than this shows its first rows and how many more there were.
+TOOL_OUTPUT_ROWS = 6
+WAITING = "▲ waiting for permission"
+_MARKED_RE = re.compile(r"^\s*[❯⏺✻✶✢✳✽·!>]\s")
+_RULE_CHARS = frozenset("─╌")
+_DROPPED = frozenset({view.BANNER, view.NOTICE, view.HINT})
+
+
+def _is_rule(text: str) -> bool:
+    """A row drawn as a horizontal rule (`────`, `╌╌╌╌`, or `──── name ─`)."""
+    stripped = text.strip()
+    return len(stripped) >= MIN_COLUMNS and stripped[:MIN_COLUMNS] in {"─" * 8, "╌" * 8}
+
+
+def _plain_cells(text: str, style: screen.Style = screen.DEFAULT_STYLE) -> tuple[screen.Cell, ...]:
+    return tuple(screen.Cell(ch, style, cell_width(ch)) for ch in text)
+
+
+DIM_STYLE = screen.Style(faint=True)
+ALERT_STYLE = screen.Style(fg="red", bold=True)
+
+
+def _rule(row: tuple[screen.Cell, ...], columns: int) -> tuple[screen.Cell, ...]:
+    """A rule row redrawn across the pane, in its own glyph and colour."""
+    first = next((cell for cell in row if cell.text in _RULE_CHARS), None)
+    if first is None:
+        return row
+    return tuple(screen.Cell(first.text, first.style) for _ in range(columns))
+
+
+def _restyled(row: tuple[screen.Cell, ...], style: screen.Style) -> tuple[screen.Cell, ...]:
+    return tuple(screen.Cell(cell.text, style, cell.width) for cell in row)
+
+
+def _printable_cells(row: tuple[screen.Cell, ...]) -> tuple[screen.Cell, ...]:
+    """A row's cells with any control character taken out (pyte cells hold none, but be sure)."""
+    out = []
+    for cell in row:
+        text = printable(cell.text).replace("\n", "")
+        if text:
+            out.append(screen.Cell(text, cell.style, cell.width))
+    return tuple(out)
+
+
+def _wrap_cells(row: tuple[screen.Cell, ...], columns: int) -> list[tuple[screen.Cell, ...]]:
+    """A styled row hard-wrapped at `columns` cells, continuing under its own indent (max 6)."""
+    text = screen.plain(row)
+    lead = len(text) - len(text.lstrip(" "))
+    if _MARKED_RE.match(text):  # `❯ prompt`, `⏺ reply`: continue under the text, not the mark
+        lead += 2
+    indent = min(lead, MAX_HANGING_INDENT, columns // 2)
+    pad = _plain_cells(" " * indent)
+    out: list[tuple[screen.Cell, ...]] = []
+    current: list[screen.Cell] = []
+    used = 0
+    for cell in row:
+        if used + cell.width > columns and current:
+            # Break after the last space past the indent, else at the cell.
+            space = max((i for i, c in enumerate(current) if c.text == " "), default=-1)
+            floor = indent if out else lead
+            if space > floor and cell.text != " ":
+                carried = current[space + 1 :]
+                out.append(tuple(current[:space]))
+            else:
+                carried = []
+                out.append(tuple(current))
+            if cell.text == " " and not carried:
+                current, used = list(pad), indent
+                continue
+            current = [*pad, *carried]
+            used = indent + sum(c.width for c in carried)
+            if used + cell.width > columns:  # a wide character after a long carried word
+                out.append(tuple(current))
+                current, used = list(pad), indent
+        current.append(cell)
+        used += cell.width
+    out.append(tuple(current))
+    return out
+
+
+def _crop_cells(row: tuple[screen.Cell, ...], columns: int) -> tuple[screen.Cell, ...]:
+    """A single-line row (the status line) cut to `columns`, ending in `…` when cut."""
+    if sum(cell.width for cell in row) <= columns:
+        return row
+    kept: list[screen.Cell] = []
+    used = 0
+    for cell in row:
+        if used + cell.width > columns - 1:
+            break
+        kept.append(cell)
+        used += cell.width
+    style = kept[-1].style if kept else screen.DEFAULT_STYLE
+    return (*kept, screen.Cell(ELLIPSIS, style))
+
+
+def _draw(row: tuple[screen.Cell, ...], *, colour: bool) -> str:
+    return screen.ansi(row) if colour else screen.plain(row)
+
+
+def pane(rendered: screen.Screen, *, columns: int, lines: int, colour: bool = True) -> list[str]:
+    """A live session's screen fitted to the preview pane, Claude Code's chrome trimmed.
+
+    The welcome banner, notices, the hints above the input box and an empty input box are left
+    out; typed input keeps its box, the status line one dimmed row. A tool's output over
+    `TOOL_OUTPUT_ROWS` rows is folded. A waiting permission prompt comes first, under a bold red
+    `▲ waiting for permission`. Runs of blank rows become one; every row is wrapped (rules are
+    redrawn) to `columns`, and the bottom rows are kept so that at most `lines` rows show.
+    """
+    if lines <= 0:
+        return []
+    columns = max(columns, MIN_COLUMNS)
+    rows = rendered.rows()
+    styled = rendered.styled_rows()
+    input_empty = view.parse_view(rows, rendered.faint()).input_empty
+    pinned: list[tuple[screen.Cell, ...]] = []
+    body: list[tuple[screen.Cell, ...]] = []
+    for block in view.blocks(rows):
+        if block.kind in _DROPPED or (block.kind == view.INPUT_BOX and input_empty):
+            continue
+        texts = rows[block.start : block.stop]
+        cells = [_printable_cells(row) for row in styled[block.start : block.stop]]
+        if block.kind == view.PERMISSION_BLOCK:
+            pinned.extend(_permission(texts, cells, columns))
+        else:
+            body.extend(_element(block.kind, texts, cells, columns))
+    fitted_pin = _fit(pinned, columns)
+    fitted_body = _fit(body, columns)
+    if fitted_pin and fitted_body:
+        fitted_pin.append(())  # a blank row between the pinned prompt and the screen
+    room = max(lines - len(fitted_pin), 0)
+    shown = fitted_pin[:lines] + (fitted_body[-room:] if room else [])
+    return [_draw(row, colour=colour) for row in shown]
+
+
+Cells = tuple[screen.Cell, ...]
+
+
+def _permission(texts: list[str], cells: list[Cells], columns: int) -> list[Cells]:
+    """The permission prompt under its red banner: its question red, its rules redrawn."""
+    out = [_plain_cells(WAITING, ALERT_STYLE)]
+    for text, row in zip(texts, cells, strict=True):
+        if _is_rule(text):
+            out.append(_rule(row, columns))
+        elif text.strip().startswith("Do you want to"):
+            out.append(_restyled(row, ALERT_STYLE))
+        else:
+            out.append(row)
+    return out
+
+
+def _element(kind: str, texts: list[str], cells: list[Cells], columns: int) -> list[Cells]:
+    """One element of the screen as the pane shows it.
+
+    The status line is one dimmed row, a typed input box keeps its rules (redrawn at the pane's
+    width), a tool's long output is folded; anything else shows as it is.
+    """
+    if kind == view.STATUS:
+        first = next((row for row in cells if row), ())
+        return [_crop_cells(_restyled(first, DIM_STYLE), columns)]
+    if kind == view.INPUT_BOX:
+        return [
+            _rule(row, columns) if _is_rule(text) else row
+            for text, row in zip(texts, cells, strict=True)
+        ]
+    if kind == view.TOOL_OUTPUT and len(cells) > TOOL_OUTPUT_ROWS:
+        more = f"      {ELLIPSIS} +{len(cells) - TOOL_OUTPUT_ROWS + 1} lines"
+        return [*cells[: TOOL_OUTPUT_ROWS - 1], _plain_cells(more, DIM_STYLE)]
+    return cells
+
+
+def _fit(rows: list[tuple[screen.Cell, ...]], columns: int) -> list[tuple[screen.Cell, ...]]:
+    """Blank runs collapsed to one, blank rows trimmed at both ends, every row wrapped."""
+    out: list[tuple[screen.Cell, ...]] = []
+    for row in rows:
+        blank = not screen.plain(row).strip()
+        if blank and (not out or not screen.plain(out[-1]).strip()):
+            continue
+        out.extend(_wrap_cells(row, columns) if not blank else [()])
+    while out and not screen.plain(out[-1]).strip():
+        out.pop()
+    return out

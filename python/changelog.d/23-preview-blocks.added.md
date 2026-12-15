@@ -1,0 +1,1 @@
+The picker's preview of a live session shows its conversation in Claude Code's own colours, without the boilerplate around it (banner, notices, hints, an empty input box; the status line as one dimmed row), with long tool output folded and a waiting permission prompt pinned on top in red.

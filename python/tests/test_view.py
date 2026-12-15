@@ -129,3 +129,58 @@ def test_rendering_at_the_sessions_own_size_reads_the_same_view(name: str) -> No
     assert view.parse_view(fitted.rows(), fitted.faint()) == view.parse_view(
         fixed.rows(), fixed.faint()
     )
+
+
+# --- elements, for the preview pane ---------------------------------------------------------------
+
+
+def elements(name: str) -> list[tuple[str, int, int]]:
+    """(kind, first row, last row) of every block that is not blank."""
+    rows = screen.render_logs(screen_fixture(name).read_bytes()).rows()
+    found = view.blocks(rows)
+    assert [r for b in found for r in range(b.start, b.stop)] == list(range(len(rows)))
+    return [(b.kind, b.start, b.stop - 1) for b in found if b.kind != view.BLANK]
+
+
+def test_blocks_of_a_finished_turn() -> None:
+    assert elements("real_done") == [
+        (view.BANNER, 1, 3),
+        (view.NOTICE, 5, 5),
+        (view.USER, 7, 7),
+        (view.TOOL_CALL, 9, 9),
+        (view.TOOL_OUTPUT, 10, 11),
+        (view.DONE, 13, 13),
+        (view.HINT, 35, 35),
+        (view.INPUT_BOX, 36, 38),
+        (view.STATUS, 39, 39),
+    ]
+
+
+def test_blocks_of_a_permission_prompt_and_a_running_tool() -> None:
+    assert (view.PERMISSION_BLOCK, 11, 23) in elements("real_permission")
+    running = elements("real_midturn_bash")
+    assert (view.TOOL_CALL, 9, 9) in running
+    assert (view.SPINNER, 34, 34) in running
+    assert (view.ASSISTANT, 11, 11) in elements("real_suggestion")
+
+
+def test_a_todo_list_and_a_long_reply_are_blocks_of_their_own() -> None:
+    rows = [
+        "⏺ Update Todos",
+        "  ⎿  ☒ Read the spec",
+        "     ☐ Write the tests",
+        "",
+        "⏺ Here is the plan,",
+        "  over two rows.",
+        "",
+        "plain text",
+    ]
+    kinds = [(b.kind, b.start, b.stop) for b in view.blocks(rows)]
+    assert kinds == [
+        (view.TOOL_CALL, 0, 1),
+        (view.TODO, 1, 3),
+        (view.BLANK, 3, 4),
+        (view.ASSISTANT, 4, 6),
+        (view.BLANK, 6, 7),
+        (view.OTHER, 7, 8),
+    ]
