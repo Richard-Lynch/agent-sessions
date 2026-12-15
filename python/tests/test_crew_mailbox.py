@@ -1219,23 +1219,26 @@ def _queue_screen(text: str) -> list[str]:
     ]
 
 
-def test_unconfirmed_notice_seen_queued_on_the_screen_is_delivered_once(
+def test_unconfirmed_notice_shown_only_on_the_screen_stays_pending_with_one_paste(
     ctx, fake_claude, monkeypatch
 ):
-    """https://github.com/Richard-Lynch/agent-sessions/issues/122"""
+    """https://github.com/Richard-Lynch/agent-sessions/issues/122
+
+    The screen is never delivery evidence: a draft, a quote or echoed output can look queued.
+    """
     _, ids = setup_mail(ctx, fake_claude, monkeypatch)
     typed = _unconfirmed(monkeypatch)
     monkeypatch.setattr(
         core, "peek", lambda *args, **kwargs: SimpleNamespace(rows=_queue_screen(typed[0]))
     )
     result = mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "once")
-    assert result["status"] == "delivered"
+    assert result["status"] == "pending"
     mailbox.retry(ctx, time.time())
     assert len(typed) == 1
 
 
 def _rule() -> str:
-    return "\u2500" * 80
+    return "─" * 80
 
 
 @pytest.mark.parametrize(
@@ -1456,3 +1459,21 @@ def test_a_released_reservation_does_not_count_toward_the_rate_limit(ctx, fake_c
     with pytest.raises(CcError, match="cannot write"):
         mailbox.send(ctx, _cli_who(), ids[0], "first")
     assert mailbox.send(ctx, _cli_who(), ids[0], "second")["status"] in ("delivered", "pending")
+
+
+def test_a_failed_refusal_status_keeps_the_reservation(ctx, fake_claude, monkeypatch):
+    _, ids, _ = _stopped_child(ctx, fake_claude, monkeypatch)
+    who = identity.Caller(ids[0], "session", "env")
+    original = mailbox._write
+
+    def fail_refusal(ctx_, uuid, record_, **kwargs):
+        if record_.get("reason") == mailbox.REASON_RECIPIENT_STOPPED:
+            msg = "cannot write crew mailbox"
+            raise CcError(msg)
+        original(ctx_, uuid, record_, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(mailbox, "_write", fail_refusal)
+        mailbox.send(ctx, who, ids[2], "hello")
+    with pytest.raises(CcError, match="duplicate"):
+        mailbox.send(ctx, who, ids[2], "hello")

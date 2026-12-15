@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import time
 import unicodedata
 from collections import Counter
@@ -17,7 +16,6 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from agent_sessions import core, keepalive, registry, sessions
-from agent_sessions.claude import view
 from agent_sessions.claude.state import State
 from agent_sessions.crew import access, identity, lineage, rooms
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
@@ -276,62 +274,6 @@ def _notice(message: dict[str, object]) -> str:
     return header + first[: min(200, NOTICE_LIMIT - len(header) - len(suffix))] + suffix
 
 
-_QUEUED_LABEL = re.compile(r"\s*\(queued\b[^)]*\)\s*$", re.IGNORECASE)
-_QUEUE_BLOCK_ROWS = 30
-
-
-def _queue_entries(rows: list[str], marker: str) -> list[str]:
-    """The queued messages Claude Code shows directly above the input box, label removed.
-
-    Queued messages are rendered as `<text>  (queued, ...)` in the block of rows that ends on the
-    separator opening the input region, so only that block counts: never the input region itself
-    (a draft), nor output higher up the screen. An entry runs from the row that opens with the
-    notice marker to the row carrying the label. Without a recognised input region between two
-    separators the screen is no evidence, and the result is empty.
-    """
-    region = view.input_region(rows)
-    if region is None:
-        return []
-    top = region.start - 1
-    if top < 1 or not view.is_separator(rows[top]):
-        return []
-    block: list[str] = []
-    for row in reversed(rows[max(0, top - _QUEUE_BLOCK_ROWS) : top]):
-        if not row.strip() or view.is_separator(row):
-            break
-        block.append(row)
-    block.reverse()
-    entries: list[str] = []
-    current: list[str] = []
-    for row in block:
-        if row.strip().startswith(marker):
-            current = []
-        label = _QUEUED_LABEL.search(row)
-        if label:
-            current.append(row[: label.start()])
-            entries.append(" ".join(" ".join(current).split()))
-            current = []
-        else:
-            current.append(row)
-    # Queued messages are the last rows above the input box: anything after the last label means
-    # the block is not a queue, so the screen is no evidence.
-    return entries if not current else []
-
-
-def _queued_on_screen(ctx: core.Context, uuid: str, message: dict[str, object]) -> bool:
-    """Is the notice one of the recipient's queued messages (`<text>  (queued, ...)`)?
-
-    Only the queue block above the input box counts, and the whole entry must be the notice, so a
-    draft, a quote, echoed output or a label inside a message body never confirm delivery.
-    """
-    try:
-        rows = list(core.peek(ctx, uuid).rows)
-    except CcError:
-        return False
-    notice = " ".join(_notice(message).split())
-    return notice in _queue_entries(rows, _marker(message))
-
-
 def _deliver(ctx: core.Context, uuid: str, message: dict[str, object]) -> tuple[str, str]:
     # Record intent before the gate: a crash after typing must never cause another paste.
     attempt = _now()
@@ -340,13 +282,12 @@ def _deliver(ctx: core.Context, uuid: str, message: dict[str, object]) -> tuple[
     try:
         core.send_message(ctx, uuid, core.SendRequest(text=_notice(message)))
     except NotConfirmedError as error:
-        # Typed once but unconfirmed (typically a busy recipient): look for the marker before
-        # calling it pending. Never paste again either way.
+        # Typed once but unconfirmed (typically a busy recipient): look for the exact notice in
+        # the transcript before calling it pending. The screen is never evidence (a draft, a
+        # quote or echoed output can look like a queued notice). Never paste again either way.
         # https://github.com/Richard-Lynch/agent-sessions/issues/122
         try:
-            seen = _queued_on_screen(ctx, uuid, message) or _observed(
-                ctx, uuid, {**message, "attempt_at": attempt}
-            )
+            seen = _observed(ctx, uuid, {**message, "attempt_at": attempt})
         except CcError:
             seen = False
         if seen:
@@ -844,8 +785,6 @@ def _finish_delivery(
     refused = stopped and on_stopped == "refuse"
     if refused:
         status, detail = "failed", "recipient stopped"
-        with keepalive.crew_events_lock(ctx.paths):
-            _throttle_record(ctx, str(message["from"]), message, refused=True)
     elif stopped and on_stopped == "queue":
         status, detail = "pending", "recipient stopped"
     elif stopped:
@@ -872,6 +811,9 @@ def _finish_delivery(
                         "reason": REASON_RECIPIENT_STOPPED,
                     },
                 )
+                # Release the slot only once the terminal refusal is durable, so a failed or
+                # interrupted write leaves the recoverable mail counted.
+                _throttle_record(ctx, str(message["from"]), message, refused=True)
             else:
                 _status(ctx, uuid, key, status, detail)
     except (CcError, OSError) as error:

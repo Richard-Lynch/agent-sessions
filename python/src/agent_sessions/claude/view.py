@@ -132,14 +132,3 @@ def contains(rows: list[str], text: str) -> bool:
     needle = " ".join(text.split())
     haystack = " ".join(" ".join(rows).split())
     return bool(needle) and needle in haystack
-
-
-def input_region(rows: list[str]) -> range | None:
-    """The row range of the input region (between the last two separators), or None."""
-    found = _input_region(rows)
-    return found[1] if found else None
-
-
-def is_separator(row: str) -> bool:
-    """Is this row a rule line (`────` or `──── name ─`)?"""
-    return bool(_SEPARATOR_RE.match(row))
