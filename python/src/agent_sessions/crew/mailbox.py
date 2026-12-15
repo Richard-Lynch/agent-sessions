@@ -276,34 +276,60 @@ def _notice(message: dict[str, object]) -> str:
     return header + first[: min(200, NOTICE_LIMIT - len(header) - len(suffix))] + suffix
 
 
-_QUEUED_SUFFIX = re.compile(r"\(queued\b", re.IGNORECASE)
-_QUEUE_ROW_SPAN = 6
+_QUEUED_LABEL = re.compile(r"\s*\(queued\b[^)]*\)\s*$", re.IGNORECASE)
+_QUEUE_BLOCK_ROWS = 30
+
+
+def _queue_entries(rows: list[str], marker: str) -> list[str]:
+    """The queued messages Claude Code shows directly above the input box, label removed.
+
+    Queued messages are rendered as `<text>  (queued, ...)` in the block of rows that ends on the
+    separator opening the input region, so only that block counts: never the input region itself
+    (a draft), nor output higher up the screen. An entry runs from the row that opens with the
+    notice marker to the row carrying the label. Without a recognised input region between two
+    separators the screen is no evidence, and the result is empty.
+    """
+    region = view.input_region(rows)
+    if region is None:
+        return []
+    top = region.start - 1
+    if top < 1 or not view.is_separator(rows[top]):
+        return []
+    block: list[str] = []
+    for row in reversed(rows[max(0, top - _QUEUE_BLOCK_ROWS) : top]):
+        if not row.strip() or view.is_separator(row):
+            break
+        block.append(row)
+    block.reverse()
+    entries: list[str] = []
+    current: list[str] = []
+    for row in block:
+        if row.strip().startswith(marker):
+            current = []
+        label = _QUEUED_LABEL.search(row)
+        if label:
+            current.append(row[: label.start()])
+            entries.append(" ".join(" ".join(current).split()))
+            current = []
+        else:
+            current.append(row)
+    # Queued messages are the last rows above the input box: anything after the last label means
+    # the block is not a queue, so the screen is no evidence.
+    return entries if not current else []
 
 
 def _queued_on_screen(ctx: core.Context, uuid: str, message: dict[str, object]) -> bool:
-    """Is the notice shown in the recipient's queue region (`<text>  (queued, ...)`)?
+    """Is the notice one of the recipient's queued messages (`<text>  (queued, ...)`)?
 
-    The notice must open a row of its own and be followed by the queue label, so a draft in the
-    input box, quoted text and echoed output never count.
+    Only the queue block above the input box counts, and the whole entry must be the notice, so a
+    draft, a quote, echoed output or a label inside a message body never confirm delivery.
     """
     try:
         rows = list(core.peek(ctx, uuid).rows)
     except CcError:
         return False
-    if not view.parse_view(rows).recognised:
-        return False
-    marker = _marker(message)
-    for index, row in enumerate(rows):
-        if not row.strip().startswith(marker):
-            continue
-        block = [row]
-        for following in rows[index + 1 : index + _QUEUE_ROW_SPAN]:
-            if not following.strip() or following.lstrip().startswith("\u2500"):
-                break
-            block.append(following)
-        if _QUEUED_SUFFIX.search(" ".join(block)):
-            return True
-    return False
+    notice = " ".join(_notice(message).split())
+    return notice in _queue_entries(rows, _marker(message))
 
 
 def _deliver(ctx: core.Context, uuid: str, message: dict[str, object]) -> tuple[str, str]:
@@ -693,6 +719,14 @@ def record_send_locked(ctx: core.Context, message: dict[str, object]) -> None:
     _throttle_record(ctx, str(message["from"]), message)
 
 
+def _mailbox_has(ctx: core.Context, uuid: str, key: str) -> bool:
+    """Is message `key` in the recipient's mailbox? Unreadable counts as present (keep the slot)."""
+    try:
+        return any(r.get("id") == key and r.get("kind") == "message" for r in _read(ctx, uuid))
+    except CcError:
+        return True
+
+
 def release_send_locked(ctx: core.Context, message: dict[str, object]) -> None:
     """Give back a reservation whose message was never made durable, ignoring a failed release."""
     with suppress(CcError):
@@ -710,7 +744,8 @@ def check_sender_limits_locked(ctx: core.Context, uuid: str, message: dict[str, 
         old.get("to") == uuid and old.get("body") == message["body"] and not old.get("refused")
         for old in recent
     )
-    if duplicate or len(recent) >= ctx.config.crew.max_sends_per_minute:
+    counted = [old for old in recent if not old.get("refused")]
+    if duplicate or len(counted) >= ctx.config.crew.max_sends_per_minute:
         detail = (
             "duplicate message within 60 seconds" if duplicate else "[crew] max_sends_per_minute"
         )
@@ -752,7 +787,10 @@ def _store(
         try:
             _write(ctx, uuid, message)
         except Exception:
-            release_send_locked(ctx, message)
+            # Give the slot back only when we can see nothing became durable; if the record was
+            # appended and a later step (the audit) failed, or we cannot tell, keep it.
+            if not _mailbox_has(ctx, uuid, key):
+                release_send_locked(ctx, message)
             raise
         try:
             _status(ctx, uuid, key, "stored")
@@ -977,7 +1015,8 @@ def _check_room_throttle(ctx: core.Context, who: identity.Caller, name: str, tex
     recent = _throttle_recent(ctx, sender)
     recent.extend(_recent_room_history(ctx, sender))
     unique = {str(old.get("room_msg_id") or old["id"]): old for old in recent}
-    if len(unique) >= ctx.config.crew.max_sends_per_minute or any(
+    counted = [old for old in unique.values() if not old.get("refused")]
+    if len(counted) >= ctx.config.crew.max_sends_per_minute or any(
         old.get("room") == name and old.get("body") == text for old in unique.values()
     ):
         msg = "room send throttled; wait before retrying"

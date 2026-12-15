@@ -1238,7 +1238,9 @@ def _rule() -> str:
     return "\u2500" * 80
 
 
-@pytest.mark.parametrize("shape", ["draft", "quote", "echo", "wrapped-elsewhere"])
+@pytest.mark.parametrize(
+    "shape", ["draft", "draft-continuation", "quote", "echo", "echo-above-output", "label-in-body"]
+)
 def test_notice_text_that_is_not_in_the_queue_never_confirms_delivery(
     ctx, fake_claude, monkeypatch, shape
 ):
@@ -1253,8 +1255,26 @@ def test_notice_text_that_is_not_in_the_queue_never_confirms_delivery(
                 body = ["\u23fa working\u2026 (3s)", _rule(), f"\u276f {notice}", _rule()]
             case "quote":
                 body = [f"> {notice}  (queued earlier)", _rule(), "\u276f", _rule()]
+            case "draft-continuation":
+                body = [
+                    "\u23fa working\u2026 (3s)",
+                    _rule(),
+                    "\u276f first line",
+                    f"{notice}  (queued, sends when the turn ends)",
+                    _rule(),
+                ]
             case "echo":
                 body = [f"\u23fa the notice said {notice}", _rule(), "\u276f", _rule()]
+            case "echo-above-output":
+                body = [
+                    f"{notice}  (queued, sends when the turn ends)",
+                    "\u23fa more output",
+                    _rule(),
+                    "\u276f",
+                    _rule(),
+                ]
+            case "label-in-body":
+                body = [f"{notice[:-1]} (queued, x) tail]", _rule(), "\u276f", _rule()]
             case _:
                 body = [f"  {notice}", "", "(queued, later)", _rule(), "\u276f", _rule()]
         return SimpleNamespace(rows=body)
@@ -1397,3 +1417,42 @@ def test_a_failed_throttle_write_keeps_the_previous_file(ctx, monkeypatch):
     monkeypatch.undo()
     assert path.read_bytes() == before
     assert [p.name for p in path.parent.iterdir()] == [path.name]
+
+
+def test_an_audit_failure_after_the_message_is_appended_keeps_the_reservation(
+    ctx, fake_claude, monkeypatch
+):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+
+    def fail(*args, **kwargs):
+        msg = "audit unavailable"
+        raise OSError(msg)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(mailbox, "_audit", fail)
+        with pytest.raises(CcError):
+            mailbox.send(ctx, _cli_who(), ids[0], "hello")
+    with pytest.raises(CcError, match="duplicate"):
+        mailbox.send(ctx, _cli_who(), ids[0], "hello")
+
+
+def test_a_released_reservation_does_not_count_toward_the_rate_limit(ctx, fake_claude, monkeypatch):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    ctx = replace(
+        ctx,
+        config=replace(ctx.config, crew=config.parse_config("[crew]\nmax_sends_per_minute=1").crew),
+    )
+    original = mailbox._write
+    calls = []
+
+    def fail_once(ctx_, uuid, record_, **kwargs):
+        if record_.get("kind") == "message" and not calls:
+            calls.append(1)
+            msg = "cannot write crew mailbox"
+            raise CcError(msg)
+        original(ctx_, uuid, record_, **kwargs)
+
+    monkeypatch.setattr(mailbox, "_write", fail_once)
+    with pytest.raises(CcError, match="cannot write"):
+        mailbox.send(ctx, _cli_who(), ids[0], "first")
+    assert mailbox.send(ctx, _cli_who(), ids[0], "second")["status"] in ("delivered", "pending")

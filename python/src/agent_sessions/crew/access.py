@@ -322,7 +322,13 @@ def _request(
         try:
             _append(ctx, row)
         except Exception:
-            mailbox.release_send_locked(ctx, notice)
+            # Release only when the request is visibly not durable; unreadable keeps the slot.
+            try:
+                durable = any(r.get("id") == row["id"] for r in _read(ctx))
+            except CcError:
+                durable = True
+            if not durable:
+                mailbox.release_send_locked(ctx, notice)
             raise
     reconcile_notices(ctx)
     return {"id": row["id"], "status": "requested"}
