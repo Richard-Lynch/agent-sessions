@@ -1336,7 +1336,9 @@ fzf, q leaves and esc stays in normal mode.</p>
 use while searching can have one. When a SESSION is left out of a command, its picker binds only
 p, y, R, v and ? (plus j, k, i, / and q): enter does that command.</p>
 <p>The rows are abbreviated (<code>● idle</code>, <code>◐ busy</code>,
-<code>○ stop</code>; WHERE as above). The preview shows a live
+<code>○ stop</code>; WHERE as above). With several accounts, each account's name is drawn in its own colour
+(<code>[picker.account_colors]</code>, below), in the picker, on the preview's account line and in
+<code>ccs list --plain</code> on a terminal (not when piped, nor with <code>NO_COLOR</code> set). The preview shows a live
 background session's screen (as <code>ccs peek</code> renders it); any other session with a transcript shows
 its last turns as Claude Code draws them (your prompts after <code>❯</code>, the agent's replies after <code>⏺</code>,
 its tool calls dimmed after <code>⎿</code>), read from the transcript without asking claude; a session with
@@ -1557,6 +1559,13 @@ does not know, or a value of the wrong type, is an error rather than silently ig
 <span class="w">                              </span><span class="c1"># all reload keep move help preview. An unknown verb, a key bound</span>
 <span class="w">                              </span><span class="c1"># twice, or enter, esc, j, k, i, /, q or 0…9 (the picker's own) is a</span>
 <span class="w">                              </span><span class="c1"># config error</span>
+
+<span class="k">[picker.account_colors]</span><span class="w">       </span><span class="c1"># with [accounts]: each account's colour in the ACCOUNT column (the</span>
+<span class="n">sub1</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"cyan"</span><span class="w">                 </span><span class="c1"># picker and `ccs list --plain`) and on the preview's account line.</span>
+<span class="n">sub2</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"#ff8700"</span><span class="w">              </span><span class="c1"># A name (black red green yellow blue magenta cyan white, or</span>
+<span class="w">                              </span><span class="c1"># bright-&lt;name&gt;) or #rrggbb. An account left out takes cyan, magenta,</span>
+<span class="w">                              </span><span class="c1"># blue, bright-cyan, bright-magenta, bright-blue by its place in</span>
+<span class="w">                              </span><span class="c1"># [accounts]. An unknown colour or account is a config error</span>
 
 <span class="k">[attach]</span>
 <span class="n">view</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span><span class="w">                   </span><span class="c1"># Ctrl+Z from a session ccs attached lands on the agents view</span>
