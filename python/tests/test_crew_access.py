@@ -723,6 +723,25 @@ def test_request_naming_a_member_resolves_to_the_team_root(ctx, fake_claude, mon
     assert access.allowed(ctx, records, who, child, "send")
 
 
+def test_cousin_can_request_access(ctx, fake_claude, monkeypatch):
+    """R -> A -> caller and R -> B -> target: the target is outside the caller's lineage."""
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    caller, target = ids[0], ids[1]
+    for key, name, parent in (
+        ("R", "root", None),
+        ("A", "a", "R"),
+        ("B", "b", "R"),
+        (caller, "caller", "A"),
+        (target, "target", "B"),
+    ):
+        sessions.update(ctx.paths, key, lambda _, n=name, p=parent: replace(record(p), name=n))
+    who = identity.Caller(caller, "session", "env")
+    key = str(access.request(ctx, who, "target", ["send"], "review", 30)["id"])
+    assert next(r for r in access.listing(ctx) if r["id"] == key)["team_root"] == "R"
+    with pytest.raises(CcError, match="unnecessary"):
+        access.request(ctx, who, "a", ["send"], "review", 30)
+
+
 def test_team_root_stops_at_an_independent_member():
     def member(parent, *, independent=False):
         crew = sessions.Crew(parent, "session", 1, independent, "2026-01-01", "work")

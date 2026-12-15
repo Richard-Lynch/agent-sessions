@@ -58,7 +58,8 @@ def _guarded[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
         try:
             token = _caller.set(
                 None
-                if fn.__name__ in {"crew_spawn", "crew_send", "crew_approve", "crew_deny"}
+                if fn.__name__
+                in {"crew_spawn", "crew_send", "crew_approve", "crew_deny", "crew_request_access"}
                 else identity.caller()
             )
             try:
