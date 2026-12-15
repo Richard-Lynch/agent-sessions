@@ -3870,6 +3870,9 @@ class Peek:
     rows: tuple[str, ...]
     raw: str
     view: view.View
+    # The rendered screen itself (its cells' colours): what `ccs peek --color` and the picker's
+    # preview draw. Not part of any JSON shape.
+    rendered: screen.Screen | None = field(default=None, repr=False, compare=False)
 
     @property
     def phone_link(self) -> str | None:
@@ -3918,10 +3921,10 @@ def peek(ctx: Context, ref: str, *, lines: int = 40) -> Peek:
     if not session.background:
         return _peek_pane(ctx, session, lines)
     raw = ctx.claude_for(session.account).logs(session.id)
-    rendered = screen.render(raw.encode("utf-8", errors="replace"))
+    rendered = screen.render_logs(raw.encode("utf-8", errors="replace"))
     rows = rendered.rows()
     parsed = view.parse_view(rows, rendered.faint())
-    return Peek(session=session, rows=tuple(rows[-lines:]), raw=raw, view=parsed)
+    return Peek(session=session, rows=tuple(rows[-lines:]), raw=raw, view=parsed, rendered=rendered)
 
 
 def _stopped_tmux(ctx: Context, ref: str) -> Session | None:
@@ -3953,7 +3956,7 @@ def _peek_pane(ctx: Context, session: Session, lines: int) -> Peek:
     rendered, raw = _pane_view(ctx, _pane_of(ctx, session), lines)
     rows = rendered.rows()
     parsed = view.parse_view(rows, rendered.faint())
-    return Peek(session=session, rows=tuple(rows[-lines:]), raw=raw, view=parsed)
+    return Peek(session=session, rows=tuple(rows[-lines:]), raw=raw, view=parsed, rendered=rendered)
 
 
 def keepalive_entry(ctx: Context, session: Session) -> Keepalive | None:

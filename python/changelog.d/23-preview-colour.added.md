@@ -1,0 +1,1 @@
+`ccs peek` shows the session's own colours on a terminal (`--color`/`--no-color`, off when piped or with `NO_COLOR`), and renders a background session at its terminal's real size, so its status and rule rows no longer come out garbled; the picker's preview of a live session benefits too.

@@ -106,3 +106,26 @@ def test_a_bare_prompt_without_separators_is_still_found() -> None:
     assert seen.input_text == "typed here"
     busy = view.parse_view(["\u2736 Thinking\u2026 (2s \u00b7 \u2193 1 tokens)", "> "])
     assert busy.kind == view.BUSY
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "real_done",
+        "real_idle",
+        "real_midturn",
+        "real_midturn_bash",
+        "real_permission",
+        "real_permission_moved",
+        "real_shell",
+        "real_suggestion",
+        "real_typed",
+    ],
+)
+def test_rendering_at_the_sessions_own_size_reads_the_same_view(name: str) -> None:
+    data = screen_fixture(name).read_bytes()
+    fitted = screen.render_logs(data)
+    fixed = screen.render(data, columns=120, lines=40)
+    assert view.parse_view(fitted.rows(), fitted.faint()) == view.parse_view(
+        fixed.rows(), fixed.faint()
+    )
