@@ -359,7 +359,11 @@ held longer than that reaches the view. When ccs hands the terminal over
 there leaves a suspended `claude` job (`fg` resumes it), as with plain claude.
 
 `peek` options: `-n`, `--lines` (rows from the bottom, default 40), `--raw` (the bytes
-`claude logs` printed, or the pane's captured screen on tmux), `--json`. `attach` takes `--nest`
+`claude logs` printed, or the pane's captured screen on tmux), `--json`, `--color`/`--no-color`
+(the screen's own colours; by default on when stdout is a terminal and `NO_COLOR` is unset; `--raw`
+and `--json` are always plain). A background session's screen is rendered at the size its terminal
+really has (read from Claude Code's own cursor moves), so its status and rule rows come out whole.
+`attach` takes `--nest`
 for a tmux session from inside another tmux server.
 
 `send` attaches privately, waits for a prompt it recognises, requires the input box to be
