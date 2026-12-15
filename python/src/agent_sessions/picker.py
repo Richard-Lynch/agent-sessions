@@ -5,18 +5,19 @@ session's ref (the key a pick returns) and the preview card. fzf runs with cc's 
 `[picker]` only: `FZF_DEFAULT_OPTS` and friends are removed from its environment, so the picker
 looks the same whatever the shell sets.
 
-The keys are modal, like vim. The picker opens in insert mode: typing filters the list. Esc
-switches to normal mode, where single characters act (fzf `unbind`/`rebind`s them, and the prompt
-and header change): j and k move, i or / go back to insert mode, q (or esc, on fzf 0.46+) leaves.
-Every session verb has a key (`config.PICKER_KEYS`, rebound in `[picker] keys`); a key of one
-character is a normal mode key, any other works in both modes. Verbs that start a session and
-attach to it (fork, adopt, new) end the picker, like enter: fzf `become`s a printf of the key and
-the ref, so the output reads as `--expect`'s would. The others run in fzf (`ccs _key VERB REF`)
-and leave you in the picker; those that change the listing then reload it (`ccs _lines STATE`),
-and `a` and the digits change what is listed. STATE is a small JSON file the picker writes, so a
-reload lists the same thing again. On fzf 0.71+ every reload tracks the
-session under the cursor by its ref (`--id-nth=2`, `track-current`), so the cursor stays on it
-even when rows above it come or go; an older fzf keeps the cursor's row number instead.
+The keys are modal, like vim. The picker opens in insert mode (the agents view in normal mode, so
+one q or esc leaves): typing filters the list. Esc switches to normal mode, where single
+characters act (fzf `unbind`/`rebind`s them, and the prompt and header change): j and k move,
+i or / go back to insert mode, q (or esc, on fzf 0.46+) leaves. Every session verb has a key
+(`config.PICKER_KEYS`, rebound in `[picker] keys`); a key of one character is a normal mode key,
+any other works in both modes. Verbs that start a session and attach to it (fork, adopt, new) end
+the picker, like enter: fzf `become`s a printf of the key and the ref, so the output reads as
+`--expect`'s would. The others run in fzf (`ccs _key VERB REF`) and leave you in the picker; those
+that change the listing then reload it (`ccs _lines STATE`), and `a` and the digits change what is
+listed. STATE is a small JSON file the picker writes, so a reload lists the same thing again. On
+fzf 0.71+ every reload tracks the session under the cursor by its ref (`--id-nth=2`,
+`track-current`), so the cursor stays on it even when rows above it come or go; an older fzf keeps
+the cursor's row number instead.
 """
 
 import json
@@ -588,9 +589,10 @@ class Keys:
 
     binds: tuple[str, ...]
     verbs: dict[str, str]  # key → verb, for the keys that end the picker
-    help: tuple[str, ...]  # one line per key, for the help pane
-    header: str  # insert mode's, which the picker opens in
+    help: tuple[str, ...]  # one line per key, for the help pane; the opening mode's first
+    header: str  # the opening mode's: insert mode's, or normal mode's (the agents view)
     normal_header: str
+    prompt: str = INSERT_PROMPT  # the opening mode's; esc's transform tells the mode by it
 
 
 def keys(
@@ -600,7 +602,8 @@ def keys(
 
     `ccs` is the shell command for this ccs, `state` the scope file a reload reads, and
     `accounts` how many accounts 1… choose between (none below two). Esc in normal mode leaves,
-    as q does: that needs fzf 0.46+ (`esc_stays` makes an older fzf's bindings).
+    as q does: that needs fzf 0.46+ (`esc_stays` makes an older fzf's bindings). The agents view
+    opens in normal mode, where you act or leave rather than search: one q or esc leaves it.
     """
     bound = {verb: key for verb, key in settings.key_map().items() if key}
     if action is not None:
@@ -628,31 +631,34 @@ def keys(
     )
     # fzf runs the transform first: in normal mode it says abort, else nothing.
     to_normal = f"{ESC_LEAVES}+{to_normal}"
-    binds.extend(
-        [f"start:unbind({normal})", f"esc:{to_normal}", *(f"{k}:{to_insert}" for k in INSERT_KEYS)]
-    )
+    if not view:  # fzf starts with every key bound: insert mode unbinds normal mode's
+        binds.append(f"start:unbind({normal})")
+    binds.extend([f"esc:{to_normal}", *(f"{k}:{to_insert}" for k in INSERT_KEYS)])
 
     enter = action or "attach (a stopped session: resume it)"
     both = {verb: key for verb, key in bound.items() if not normal_only(key)}
-    help_lines = [
+    insert_help = [
         f'insert mode: typing searches (prompt "{INSERT_PROMPT.strip()}")',
         f"{'enter':<11} {enter}",
         *(f"{show_key(key):<11} {DESCRIPTIONS[verb]}" for verb, key in both.items()),
         f"{'esc':<11} normal mode",
+    ]
+    normal_help = [
         f'normal mode: single keys act (prompt "{NORMAL_PROMPT.strip()}")',
         f"{'j / k':<11} down / up",
         f"{'enter':<11} {enter}",
         *(f"{show_key(key):<11} {DESCRIPTIONS[verb]}" for verb, key in bound.items()),
         *([f"{'1…9':<11} only account 1, 2… (0: every account)"] if digits else []),
-        f"{'i or /':<11} back to insert mode (search)",
+        f"{'i or /':<11} {'insert mode' if view else 'back to insert mode'} (search)",
         f"{'q or esc':<11} {leave}",
     ]
     return Keys(
         binds=tuple(binds),
         verbs={key: verb for verb, key in bound.items() if verb in EXIT_VERBS},
-        help=tuple(help_lines),
-        header=header,
+        help=tuple(normal_help + insert_help if view else insert_help + normal_help),
+        header=normal_header if view else header,
         normal_header=normal_header,
+        prompt=NORMAL_PROMPT if view else INSERT_PROMPT,
     )
 
 
@@ -735,6 +741,7 @@ def fzf_argv(
     preview: str | None,
     header: str,
     binds: tuple[str, ...] = (),
+    prompt: str = INSERT_PROMPT,
 ) -> list[str]:
     """The arguments to fzf: cc's look first, then `[picker]` (its `options` last, so they win)."""
     argv = [
@@ -750,7 +757,7 @@ def fzf_argv(
         f"--height={settings.height}",
         "--border=rounded",
         "--info=inline-right",
-        f"--prompt={INSERT_PROMPT}",
+        f"--prompt={prompt}",
         "--pointer=▶",  # not ▌: fzf 0.5x+ draws its gutter with that
         "--no-scrollbar",
         "--color=header:dim,info:dim,prompt:cyan,pointer:cyan,hl:yellow,hl+:yellow",
@@ -814,9 +821,9 @@ def pick(
     with it, the picker answers a command's left-out session, enter does `action`, and only keys
     that act on no session work.
 
-    With `view` this is the agents view a detach (Ctrl+Z) lands on: esc twice (or esc, q) goes
-    back to the shell, and the cursor starts on the session `view` names (a ref, id or name; ""
-    for none): the one just left.
+    With `view` this is the agents view a detach (Ctrl+Z) lands on: it opens in normal mode, so
+    one q or esc (q only, before fzf 0.46) goes back to the shell, and the cursor starts on the
+    session `view` names (a ref, id or name; "" for none): the one just left.
 
     Raises:
         CcError: fzf itself failed (too old for these options, or a bad `[picker]` setting).
@@ -846,6 +853,7 @@ def pick(
             settings,
             preview=f"{ccs} _preview --state {quoted} -- {{2}} {{3}} {{4}}",
             header=bindings.header,
+            prompt=bindings.prompt,
             binds=tracked(bindings.binds) if track else bindings.binds,
         )
         if track:  # a row's identity is its ref, so a tracked reload finds the session again
