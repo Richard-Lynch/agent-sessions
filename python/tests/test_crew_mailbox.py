@@ -1179,7 +1179,7 @@ def test_corrupt_third_party_mailbox_does_not_block_a_send(ctx, fake_claude, mon
     assert throttle.parent.stat().st_mode & 0o777 == 0o700
 
 
-def test_refused_stopped_send_can_be_repeated_and_throttle_skips_a_corrupt_line(
+def test_refused_stopped_send_can_be_repeated_and_a_corrupt_throttle_refuses(
     ctx, fake_claude, monkeypatch
 ):
     _, ids, _ = _stopped_child(ctx, fake_claude, monkeypatch)
@@ -1188,8 +1188,10 @@ def test_refused_stopped_send_can_be_repeated_and_throttle_skips_a_corrupt_line(
         with pytest.raises(CcError, match="is stopped"):
             mailbox.send(ctx, who, ids[2], "hello")
     path = mailbox._throttle_path(ctx, ids[0])
-    path.write_text(path.read_text() + "garbage\n")
     assert len(mailbox._throttle_recent(ctx, ids[0])) == 2
+    path.write_text(path.read_text() + "garbage\n")
+    with pytest.raises(SourceUnreadableError):
+        mailbox._throttle_recent(ctx, ids[0])
 
 
 def _unconfirmed(monkeypatch: pytest.MonkeyPatch) -> list[str]:

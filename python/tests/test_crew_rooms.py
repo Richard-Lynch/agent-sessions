@@ -390,11 +390,15 @@ def test_empty_room_with_invalid_timestamp_is_unreadable(ctx, fake_claude, monke
         rooms.empty_old(ctx)
 
 
-def test_room_send_reports_unreadable_mail_timestamp(ctx, fake_claude, monkeypatch):
+def test_room_send_reports_unreadable_throttle_timestamp(ctx, fake_claude, monkeypatch):
+    """The sender's own throttle file replaced the all-mailboxes scan:
+    https://github.com/Richard-Lynch/agent-sessions/issues/107"""
     _, ids = setup_mail(ctx, fake_claude, monkeypatch)
     who = identity.Caller(ids[0], "session", "env")
     rooms.join(ctx, who, "review")
-    monkeypatch.setattr(mailbox, "_messages", lambda *args: [{"from": ids[0], "at": "invalid"}])
+    path = mailbox._throttle_path(ctx, ids[0])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"id": "x", "at": "invalid"}\n')
     with pytest.raises(CcError, match="cannot read crew mailbox timestamp"):
         mailbox.send(ctx, who, "room:review", "hello")
 

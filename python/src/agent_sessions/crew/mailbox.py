@@ -575,7 +575,7 @@ def _throttle_window() -> datetime:
 
 
 def _throttle_recent(ctx: core.Context, sender: str) -> list[dict[str, object]]:
-    """The sender's sends in the last minute; unreadable lines of its own file are skipped."""
+    """The sender's sends in the last minute; an unreadable line refuses the send."""
     try:
         content = _throttle_path(ctx, sender).read_bytes()
     except FileNotFoundError:
@@ -593,8 +593,9 @@ def _throttle_recent(ctx: core.Context, sender: str) -> list[dict[str, object]]:
                 released.add(row["release"])
             elif isinstance(row, dict) and datetime.fromisoformat(str(row["at"])) > window:
                 sends[str(row["id"])] = row
-        except (ValueError, KeyError, TypeError):
-            continue
+        except (ValueError, KeyError, TypeError) as error:
+            msg = f"cannot read crew mailbox timestamp in the send throttle for {sender}: {error}"
+            raise SourceUnreadableError(msg) from error
     return [{**row, "refused": row["id"] in released} for row in sends.values()]
 
 
