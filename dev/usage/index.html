@@ -1204,7 +1204,8 @@ the arrows move and <strong>enter</strong> attaches (or resumes a stopped sessio
 <strong>normal mode</strong> (the prompt turns to <code>[N] &gt;</code>): typing no longer searches, and single keys act on
 the selected session. <strong>i</strong> or <strong>/</strong> goes back to insert mode; <strong>q</strong>, or esc again, leaves. <strong>?</strong>
 shows every key in the preview pane (press it again for the session); the header shows the
-current mode's main keys (<code>enter attach · x stop · ? keys · / search · q quit</code>).</p>
+current mode's main keys (<code>enter attach · x stop · ? keys · / search · q quit</code>). The agents view
+(below) opens in normal mode instead.</p>
 <table>
 <thead>
 <tr>
@@ -1354,9 +1355,10 @@ ccs<span class="w"> </span>rename<span class="w"> </span>SESSION<span class="w">
 <p><strong>The agents view.</strong> When ccs attached you (<code>ccs attach</code>, <code>ccs</code>, <code>ccs new</code>, <code>ccs resume</code>, or
 enter in the picker), Claude's <strong>Ctrl+Z</strong> detach doesn't drop you at the shell: it lands on ccs's
 own view of every session, with the cursor on the one you just left. There, <strong>enter</strong> attaches
-the selected session (resuming a stopped one), every picker key above works, and <strong>esc</strong> twice
-(or esc, then q) goes back to the shell. The session you left keeps running, Remote Control included. ccs runs <code>claude attach</code> as a
-child to make this work. With <code>[attach] view = false</code>, or without fzf, ccs hands the terminal to
+the selected session (resuming a stopped one), and every picker key above works. The view opens
+in normal mode (prompt <code>[N] &gt;</code>), so single keys act at once and one <strong>q</strong> or <strong>esc</strong> goes back to
+the shell (q only, with an fzf older than 0.46); <strong>i</strong> or <strong>/</strong> searches. The session you left
+keeps running, Remote Control included. ccs runs <code>claude attach</code> as a child to make this work. With <code>[attach] view = false</code>, or without fzf, ccs hands the terminal to
 <code>claude attach</code> and Ctrl+Z returns to the shell, as before. Claude's own agents view (<code>←</code> in a
 session) is unchanged.</p>
 <p><strong>Ways out of an attached bg session.</strong> None of them stops the session; each lands on ccs's agents
