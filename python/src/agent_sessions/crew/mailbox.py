@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 import unicodedata
 from collections import Counter
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -233,6 +235,11 @@ def resolve(ctx: core.Context, records: dict[str, sessions.Record], ref: str) ->
     return found.session_id
 
 
+# The structured reason on a status record for a send refused because the recipient is stopped;
+# `crew_wait` matches it (not the prose detail): https://github.com/Richard-Lynch/agent-sessions/issues/112
+REASON_RECIPIENT_STOPPED = "recipient_stopped"
+
+
 def _marker(message: dict[str, object]) -> str:
     """The id marker every notice for this message starts with, however its body is shown."""
     key = str(message.get("room_msg_id") or message["id"])[:8]
@@ -269,13 +276,34 @@ def _notice(message: dict[str, object]) -> str:
     return header + first[: min(200, NOTICE_LIMIT - len(header) - len(suffix))] + suffix
 
 
+_QUEUED_SUFFIX = re.compile(r"\(queued\b", re.IGNORECASE)
+_QUEUE_ROW_SPAN = 6
+
+
 def _queued_on_screen(ctx: core.Context, uuid: str, message: dict[str, object]) -> bool:
-    """Is the notice's marker on the recipient's screen, e.g. as queued input behind a turn?"""
+    """Is the notice shown in the recipient's queue region (`<text>  (queued, ...)`)?
+
+    The notice must open a row of its own and be followed by the queue label, so a draft in the
+    input box, quoted text and echoed output never count.
+    """
     try:
         rows = list(core.peek(ctx, uuid).rows)
     except CcError:
         return False
-    return view.contains(rows, _marker(message))
+    if not view.parse_view(rows).recognised:
+        return False
+    marker = _marker(message)
+    for index, row in enumerate(rows):
+        if not row.strip().startswith(marker):
+            continue
+        block = [row]
+        for following in rows[index + 1 : index + _QUEUE_ROW_SPAN]:
+            if not following.strip() or following.lstrip().startswith("\u2500"):
+                break
+            block.append(following)
+        if _QUEUED_SUFFIX.search(" ".join(block)):
+            return True
+    return False
 
 
 def _deliver(ctx: core.Context, uuid: str, message: dict[str, object]) -> tuple[str, str]:
@@ -345,8 +373,9 @@ def _observed(ctx: core.Context, uuid: str, message: dict[str, object]) -> bool:
                             else []
                         )
                     )
+                    notice = " ".join(_notice(message).split())
                     if timestamp >= attempt and any(
-                        isinstance(text, str) and _marker(message) in text for text in texts
+                        isinstance(text, str) and " ".join(text.split()) == notice for text in texts
                     ):
                         return True
                 except (ValueError, TypeError):
@@ -599,6 +628,17 @@ def _throttle_recent(ctx: core.Context, sender: str) -> list[dict[str, object]]:
     return [{**row, "refused": row["id"] in released} for row in sends.values()]
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    """Write every byte of `data`, however the kernel splits it; a stalled write is an error."""
+    remaining = memoryview(data)
+    while remaining:
+        written = os.write(fd, remaining)
+        if written <= 0:
+            msg = "short write"
+            raise OSError(msg)
+        remaining = remaining[written:]
+
+
 def _throttle_write(ctx: core.Context, sender: str, rows: list[dict[str, object]]) -> None:
     """Replace the sender's throttle file atomically with owner-only permissions."""
     path = _throttle_path(ctx, sender)
@@ -609,9 +649,14 @@ def _throttle_write(ctx: core.Context, sender: str, rows: list[dict[str, object]
         fd = os.open(temp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
         try:
             os.fchmod(fd, 0o600)
-            os.write(fd, "".join(json.dumps(row) + "\n" for row in rows).encode())
-        finally:
+            _write_all(fd, "".join(json.dumps(row) + "\n" for row in rows).encode())
+        except BaseException:
+            # Keep the previous throttle file: never publish a partial replacement.
             os.close(fd)
+            with suppress(OSError):
+                temp.unlink()
+            raise
+        os.close(fd)
         temp.replace(path)
     except OSError as error:
         msg = f"cannot write send throttle: {error}; repair permissions and retry"
@@ -644,8 +689,14 @@ def _throttle_record(
 
 
 def record_send_locked(ctx: core.Context, message: dict[str, object]) -> None:
-    """Count an accepted send against its sender's throttle while holding the events lock."""
+    """Reserve a send's throttle slot while holding the events lock, before it becomes durable."""
     _throttle_record(ctx, str(message["from"]), message)
+
+
+def release_send_locked(ctx: core.Context, message: dict[str, object]) -> None:
+    """Give back a reservation whose message was never made durable, ignoring a failed release."""
+    with suppress(CcError):
+        _throttle_record(ctx, str(message["from"]), message, refused=True)
 
 
 def check_sender_limits_locked(ctx: core.Context, uuid: str, message: dict[str, object]) -> None:
@@ -694,8 +745,15 @@ def _store(
             _write(ctx, uuid, message)
             _status(ctx, uuid, key, "failed", detail)
             raise
-        _write(ctx, uuid, message)
+        # Reserve the sender's throttle slot first: a crash or failure after the message is
+        # durable can then never leave recoverable mail the throttle has not counted. A reservation
+        # with no message (a crash in between) only over-counts, which is the safe side.
         _throttle_record(ctx, str(message["from"]), message)
+        try:
+            _write(ctx, uuid, message)
+        except Exception:
+            release_send_locked(ctx, message)
+            raise
         try:
             _status(ctx, uuid, key, "stored")
         except (CcError, OSError) as error:
@@ -745,7 +803,8 @@ def _finish_delivery(
     ctx: core.Context, uuid: str, message: dict[str, object], on_stopped: str, *, stopped: bool
 ) -> tuple[str, str]:
     key = str(message["id"])
-    if stopped and on_stopped == "refuse":
+    refused = stopped and on_stopped == "refuse"
+    if refused:
         status, detail = "failed", "recipient stopped"
         with keepalive.crew_events_lock(ctx.paths):
             _throttle_record(ctx, str(message["from"]), message, refused=True)
@@ -762,7 +821,21 @@ def _finish_delivery(
         status, detail = _deliver(ctx, uuid, message)
     try:
         with keepalive.crew_events_lock(ctx.paths):
-            _status(ctx, uuid, key, status, detail)
+            if refused:
+                _write(
+                    ctx,
+                    uuid,
+                    {
+                        "kind": "status",
+                        "id": key,
+                        "at": _now(),
+                        "status": status,
+                        "detail": detail,
+                        "reason": REASON_RECIPIENT_STOPPED,
+                    },
+                )
+            else:
+                _status(ctx, uuid, key, status, detail)
     except (CcError, OSError) as error:
         return (
             "stored",

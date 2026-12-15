@@ -314,8 +314,14 @@ def _request(
         _reconcile_notices_locked(ctx, rows)
         notice = _notice(row)
         mailbox.check_sender_limits_locked(ctx, root, notice)
-        _append(ctx, row)
+        # Reserve the throttle slot before the request is durable, so recovery never delivers a
+        # notice the throttle has not counted; give it back if the request is not written.
         mailbox.record_send_locked(ctx, notice)
+        try:
+            _append(ctx, row)
+        except Exception:
+            mailbox.release_send_locked(ctx, notice)
+            raise
     reconcile_notices(ctx)
     return {"id": row["id"], "status": "requested"}
 

@@ -2,6 +2,7 @@
 
 import json
 import multiprocessing
+import os
 import threading
 import time
 from collections.abc import Generator
@@ -1206,6 +1207,18 @@ def _unconfirmed(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return typed
 
 
+def _queue_screen(text: str) -> list[str]:
+    rule = "\u2500" * 80
+    return [
+        "\u23fa Running 1 shell command\u2026",
+        "\u2736 Thinking\u2026 (14s \u00b7 \u2193 120 tokens)",
+        f"  {text}  (queued, sends when the turn ends)",
+        rule,
+        "\u276f",
+        rule,
+    ]
+
+
 def test_unconfirmed_notice_seen_queued_on_the_screen_is_delivered_once(
     ctx, fake_claude, monkeypatch
 ):
@@ -1213,14 +1226,67 @@ def test_unconfirmed_notice_seen_queued_on_the_screen_is_delivered_once(
     _, ids = setup_mail(ctx, fake_claude, monkeypatch)
     typed = _unconfirmed(monkeypatch)
     monkeypatch.setattr(
-        core,
-        "peek",
-        lambda *args, **kwargs: SimpleNamespace(rows=(f"queued: {typed[0][:30]}", "> ")),
+        core, "peek", lambda *args, **kwargs: SimpleNamespace(rows=_queue_screen(typed[0]))
     )
     result = mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "once")
     assert result["status"] == "delivered"
     mailbox.retry(ctx, time.time())
     assert len(typed) == 1
+
+
+def _rule() -> str:
+    return "\u2500" * 80
+
+
+@pytest.mark.parametrize("shape", ["draft", "quote", "echo", "wrapped-elsewhere"])
+def test_notice_text_that_is_not_in_the_queue_never_confirms_delivery(
+    ctx, fake_claude, monkeypatch, shape
+):
+    """A draft, a quote or echoed output carrying the notice is not proof it was submitted."""
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    typed = _unconfirmed(monkeypatch)
+
+    def rows(*args, **kwargs):
+        notice = typed[0]
+        match shape:
+            case "draft":
+                body = ["\u23fa working\u2026 (3s)", _rule(), f"\u276f {notice}", _rule()]
+            case "quote":
+                body = [f"> {notice}  (queued earlier)", _rule(), "\u276f", _rule()]
+            case "echo":
+                body = [f"\u23fa the notice said {notice}", _rule(), "\u276f", _rule()]
+            case _:
+                body = [f"  {notice}", "", "(queued, later)", _rule(), "\u276f", _rule()]
+        return SimpleNamespace(rows=body)
+
+    monkeypatch.setattr(core, "peek", rows)
+    result = mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "once")
+    assert result["status"] == "pending"
+    mailbox.retry(ctx, time.time())
+    assert len(typed) == 1  # never pasted again
+
+
+@pytest.mark.parametrize("shape", ["quoted", "prefixed", "other-id"])
+def test_transcript_rows_that_are_not_the_notice_never_confirm_delivery(
+    ctx, fake_claude, monkeypatch, shape
+):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    typed = _unconfirmed(monkeypatch)
+    result = mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "later")
+    assert result["status"] == "pending"
+    notice = typed[0]
+    text = {
+        "quoted": f"please look at this: {notice}",
+        "prefixed": f"{notice} and then some more words",
+        "other-id": notice.replace("[crew mail ", "[crew mail 0", 1),
+    }[shape]
+    path = ctx.paths.projects_dir / "project" / f"{ids[0]}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    row = {"type": "user", "timestamp": mailbox._now(), "message": {"content": text}}
+    path.write_text(json.dumps(row) + "\n")
+    mailbox.retry(ctx, time.time())
+    assert len(typed) == 1
+    assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "pending"
 
 
 def test_unconfirmed_notice_is_delivered_when_the_busy_turn_ends(ctx, fake_claude, monkeypatch):
@@ -1235,3 +1301,93 @@ def test_unconfirmed_notice_is_delivered_when_the_busy_turn_ends(ctx, fake_claud
     mailbox.retry(ctx, time.time())
     assert len(typed) == 1
     assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "delivered"
+
+
+def _cli_who() -> identity.Caller:
+    return identity.Caller(None, "cli", "env")
+
+
+def test_a_throttle_write_failure_leaves_no_recoverable_mail(ctx, fake_claude, monkeypatch):
+    """The throttle slot is reserved before the message is durable."""
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+
+    def fail(*args, **kwargs):
+        msg = "disk full"
+        raise CcError(msg)
+
+    monkeypatch.setattr(mailbox, "_throttle_write", fail)
+    with pytest.raises(CcError, match="disk full"):
+        mailbox.send(ctx, _cli_who(), ids[0], "hello")
+    assert mailbox.read_messages(ctx, ids[0]) == []
+
+
+def test_a_crash_after_the_message_write_cannot_escape_the_throttle(ctx, fake_claude, monkeypatch):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+
+    class Crash(BaseException):
+        pass
+
+    def crash(*args, **kwargs):
+        raise Crash
+
+    with monkeypatch.context() as patched:
+        patched.setattr(mailbox, "_write", crash)
+        with pytest.raises(Crash):
+            mailbox.send(ctx, _cli_who(), ids[0], "hello")
+    # The reservation survived the crash, so the identical send is a duplicate, not a free pass.
+    with pytest.raises(CcError, match="duplicate"):
+        mailbox.send(ctx, _cli_who(), ids[0], "hello")
+
+
+def test_a_failed_message_write_gives_the_throttle_slot_back(ctx, fake_claude, monkeypatch):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    original = mailbox._write
+    calls = []
+
+    def fail_message(ctx_, uuid, record_, **kwargs):
+        if record_.get("kind") == "message" and not calls:
+            calls.append(1)
+            msg = "cannot write crew mailbox"
+            raise CcError(msg)
+        original(ctx_, uuid, record_, **kwargs)
+
+    monkeypatch.setattr(mailbox, "_write", fail_message)
+    with pytest.raises(CcError, match="cannot write"):
+        mailbox.send(ctx, _cli_who(), ids[0], "hello")
+    assert mailbox.send(ctx, _cli_who(), ids[0], "hello")["status"] in ("delivered", "pending")
+
+
+def _write_chunks(monkeypatch: pytest.MonkeyPatch, *, fail_after: int | None) -> None:
+    real = os.write
+    state = {"calls": 0}
+
+    def short(fd, data):
+        state["calls"] += 1
+        if fail_after is not None and state["calls"] > fail_after:
+            msg = "no space left on device"
+            raise OSError(28, msg)
+        return real(fd, bytes(data)[:7])
+
+    monkeypatch.setattr(os, "write", short)
+
+
+def test_a_short_throttle_write_is_completed(ctx, monkeypatch):
+    rows = [{"id": str(n), "at": mailbox._now(), "to": "x", "body": "y" * 40} for n in range(3)]
+    _write_chunks(monkeypatch, fail_after=None)
+    mailbox._throttle_write(ctx, "cli", rows)
+    monkeypatch.undo()
+    assert [r["id"] for r in mailbox._throttle_recent(ctx, "cli")] == ["0", "1", "2"]
+
+
+def test_a_failed_throttle_write_keeps_the_previous_file(ctx, monkeypatch):
+    first = [{"id": "keep", "at": mailbox._now(), "to": "x", "body": "kept"}]
+    mailbox._throttle_write(ctx, "cli", first)
+    path = mailbox._throttle_path(ctx, "cli")
+    before = path.read_bytes()
+    bigger = [{"id": str(n), "at": mailbox._now(), "to": "x", "body": "z" * 40} for n in range(5)]
+    _write_chunks(monkeypatch, fail_after=2)
+    with pytest.raises(CcError, match="cannot write send throttle"):
+        mailbox._throttle_write(ctx, "cli", bigger)
+    monkeypatch.undo()
+    assert path.read_bytes() == before
+    assert [p.name for p in path.parent.iterdir()] == [path.name]

@@ -701,3 +701,34 @@ def test_team_wait_checks_all_targets_before_reading_transcripts(ctx, fake_claud
     request = results.WaitRequest("team", ids[2], "reply", "all", 1)
     with pytest.raises(CcError, match="lineage"):
         asyncio.run(results.wait(ctx, who, request, progress))
+
+
+def test_access_request_reserves_its_throttle_slot_before_it_is_durable(
+    ctx, fake_claude, monkeypatch
+):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    sessions.update(ctx.paths, ids[1], lambda _: replace(record(), name="team", crew=None))
+    who = identity.Caller(ids[0], "session", "env")
+
+    def fail(*args, **kwargs):
+        msg = "disk full"
+        raise CcError(msg)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(mailbox, "_throttle_write", fail)
+        with pytest.raises(CcError, match="disk full"):
+            access.request(ctx, who, ids[1], ["send"], "review", 1)
+    assert access.listing(ctx) == []
+
+    class Crash(BaseException):
+        pass
+
+    def crash(*args, **kwargs):
+        raise Crash
+
+    with monkeypatch.context() as patched:
+        patched.setattr(access, "_append", crash)
+        with pytest.raises(Crash):
+            access.request(ctx, who, ids[1], ["send"], "review", 1)
+    with pytest.raises(CcError, match="duplicate"):
+        access.request(ctx, who, ids[1], ["send"], "review", 1)

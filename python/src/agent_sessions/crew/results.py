@@ -342,7 +342,11 @@ def _wait_times(
         for event in events
         if event.get("record_kind") == "status"
         and event.get("status") == "failed"
-        and event.get("detail") == "recipient stopped"
+        and (
+            event.get("reason") == mailbox.REASON_RECIPIENT_STOPPED
+            # Records written before the structured reason carry only the prose detail.
+            or (event.get("reason") is None and event.get("detail") == "recipient stopped")
+        )
     }
     for event in events:
         for target in targets:
