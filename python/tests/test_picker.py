@@ -5,6 +5,7 @@ import re
 import shlex
 import subprocess
 import time
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -12,10 +13,11 @@ import pytest
 from typer.testing import CliRunner
 
 from agent_sessions import cli, core, picker
+from agent_sessions.claude import display
 from agent_sessions.claude.state import State
 from agent_sessions.config import PickerConfig, config_path, parse_config
 from agent_sessions.errors import ConfigError
-from tests.conftest import FakeClaude, fixture_json, screen_fixture
+from tests.conftest import FIXTURES, FakeClaude, fixture_json, screen_fixture
 from tests.test_core_list import NOW, write_messages
 
 runner = CliRunner()
@@ -282,6 +284,119 @@ def test_preview_shows_a_live_sessions_screen(ctx: core.Context, fake_claude: Fa
     assert shown[2].strip()  # blank rows at the top of the screen are dropped
 
 
+def test_a_live_screen_fits_a_narrow_pane(ctx: core.Context, fake_claude: FakeClaude) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.logs(ID, screen_fixture("real_done").read_bytes().decode())
+    card = picker.CARD_SEP.join(["a-rather-long-session-name", "state    idle", "where    bg"])
+    shown = picker.preview(ctx, ID, card, rows=6, columns=40)
+    assert len(shown) <= 6
+    assert all(display.width(line) <= 40 for line in shown)
+
+
+SID = "00000000-0000-4000-8000-0000000000bb"
+TAIL = FIXTURES / "transcript_tail.jsonl"
+
+
+def conversation_card(cwd: str = "/nowhere") -> str:
+    return picker.CARD_SEP.join(
+        ["demo", "state    stopped", f"folder   {cwd}", "", "enter: resume it, then attach"]
+    )
+
+
+def put_transcript(projects: Path, folder: str = "-some-project") -> None:
+    (projects / folder).mkdir(parents=True, exist_ok=True)
+    (projects / folder / f"{SID}.jsonl").write_bytes(TAIL.read_bytes())
+
+
+def test_a_row_without_a_screen_shows_its_conversation(ctx: core.Context) -> None:
+    put_transcript(ctx.paths.projects_dir)
+    shows = picker.CARD_SEP.join([picker.CONVERSATION, "", SID])
+    shown = picker.conversation_preview(ctx, conversation_card(), shows, rows=30, columns=50)
+    assert ANSI.sub("", shown[0]) == "demo  stopped"
+    assert ANSI.sub("", shown[1]) == "enter: resume it, then attach"
+    plain = [ANSI.sub("", line) for line in shown]
+    assert f"{display.PROMPT_MARK} and now?" in plain
+    assert plain[-1] == "      -removed"
+    assert all(display.width(line) <= 50 for line in shown)
+    assert len(shown) <= 30
+
+
+def test_the_preview_command_shows_a_conversation(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    put_transcript(ctx.paths.projects_dir)
+    calls = len(fake_claude.argvs())
+    shows = picker.CARD_SEP.join([picker.CONVERSATION, "", SID])
+    result = runner.invoke(
+        cli.app,
+        ["_preview", "--", SID, conversation_card(), shows],
+        env={"FZF_PREVIEW_COLUMNS": "40", "FZF_PREVIEW_LINES": "12"},
+    )
+    assert result.exit_code == 0, result.output
+    lines = [ANSI.sub("", line) for line in result.output.splitlines()]
+    assert lines[0] == "demo  stopped"
+    assert lines[-1] == "      -removed"
+    assert len(lines) <= 12
+    assert len(fake_claude.argvs()) == calls  # no claude call: the transcript is on disk
+
+
+def test_the_conversation_is_looked_up_in_the_rows_account(
+    ctx: core.Context, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    other = tmp_path / "other-projects"
+    put_transcript(other)
+    monkeypatch.setattr(picker, "_projects_dir", lambda _ctx, account: other if account else Path())
+    shows = picker.CARD_SEP.join([picker.CONVERSATION, "work", SID])
+    shown = picker.conversation_preview(ctx, conversation_card(), shows, rows=30, columns=50)
+    assert f"{display.PROMPT_MARK} and now?" in [ANSI.sub("", line) for line in shown]
+
+
+def test_a_removed_account_looks_in_the_default_projects_folder(
+    ctx: core.Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def gone(_self: core.Context, name: str) -> None:
+        msg = f"no account {name}"
+        raise core.CcError(msg)
+
+    monkeypatch.setattr(core.Context, "account", gone)
+    put_transcript(ctx.paths.projects_dir)
+    shows = picker.CARD_SEP.join([picker.CONVERSATION, "removed", SID])
+    shown = picker.conversation_preview(ctx, conversation_card(), shows, rows=30, columns=50)
+    assert f"{display.PROMPT_MARK} and now?" in [ANSI.sub("", line) for line in shown]
+
+
+def test_a_conversation_falls_back_to_the_card(ctx: core.Context) -> None:
+    card = conversation_card()
+    missing = picker.CARD_SEP.join([picker.CONVERSATION, "", SID])
+    expected = picker.card_preview(card, SID, 50)
+    assert picker.conversation_preview(ctx, card, missing, rows=30, columns=50) == expected
+    put_transcript(ctx.paths.projects_dir)
+    odd = picker.CARD_SEP.join([picker.CONVERSATION, "", "../../etc/passwd"])
+    assert picker.conversation_preview(ctx, card, odd, rows=30, columns=50) == expected
+
+
+def test_what_each_row_previews(ctx: core.Context, fake_claude: FakeClaude) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    listing = core.list_sessions(ctx)
+    by_ref = {row.session.ref: row for row in listing.rows}
+    fields = [line.split("\t") for line in picker.lines(listing)[1:]]
+    shown = [field[3] for field in fields]
+    for field in fields:
+        row, shows = by_ref[field[1]], field[3]
+        if picker.live_here(row):
+            assert shows == picker.SCREEN
+        else:  # a live session cc does not run (VS Code, iTerm): its conversation
+            assert shows == picker.CARD_SEP.join(
+                [picker.CONVERSATION, row.session.account, row.session.session_id]
+            )
+    assert picker.SCREEN in shown
+    stopped = listing.rows[0]
+    gone = replace(stopped, session=replace(stopped.session, pid=None, kind="transcript"))
+    assert picker.preview_kind(gone).split(picker.CARD_SEP)[0] == picker.CONVERSATION
+    anonymous = replace(gone, session=replace(gone.session, session_id=""))
+    assert picker.preview_kind(anonymous) == picker.CARD
+
+
 def test_preview_falls_back_to_the_card(ctx: core.Context, fake_claude: FakeClaude) -> None:
     fake_claude.agents([])
     card = picker.CARD_SEP.join(["gone", "state    stopped"])
@@ -298,6 +413,12 @@ def test_preview_command(fake_claude: FakeClaude) -> None:
     card = runner.invoke(cli.app, ["_preview", "--", "-odd", f"gone{picker.CARD_SEP}y", "card"])
     assert card.output == "gone\ny\n"
     assert len(fake_claude.argvs()) == calls
+    # Wrapped to the pane fzf reports.
+    long_card = f"gone{picker.CARD_SEP}it runs in iterm, outside cc: attach there"
+    narrow = runner.invoke(
+        cli.app, ["_preview", "--", "x", long_card, "card"], env={"FZF_PREVIEW_COLUMNS": "20"}
+    )
+    assert narrow.output == "gone\nit runs in iterm,\n  outside cc: attach\n  there\n"
 
 
 # --- a session argument left out ------------------------------------------------------------------

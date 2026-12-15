@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from agent_sessions.claude import transcripts
+from tests.conftest import FIXTURES
 
 SID = "00000000-0000-4000-8000-0000000000aa"
 
@@ -497,3 +498,57 @@ def test_a_file_replaced_under_the_same_path_is_read_afresh(tmp_path: Path) -> N
     again = transcripts.lookup(projects, cache, {SID: "/p"})[SID]
     assert again.inode != first.inode
     assert (again.last_agent_at, again.last_user_at) == (stamp(3), "")  # nothing kept
+
+
+# --- the conversation, for the preview -----------------------------------------------------------
+
+TAIL = FIXTURES / "transcript_tail.jsonl"
+
+
+def test_the_conversation_is_the_peoples_prompts_and_the_agents_replies() -> None:
+    turns = transcripts.conversation(TAIL)
+    assert [t.role for t in turns] == ["user", "assistant", "user", "assistant"]
+    assert turns[0].text == "check the **repo** status"
+    # Thinking is left out; two text records of one reply merge; its tool call follows it.
+    assert turns[1].text == "Looking at the repo.\n\nFirst the status."
+    assert turns[1].tools == ("Bash(git status)",)
+    assert turns[2] == transcripts.Turn("user", "and now?")
+    assert turns[3].text.startswith("## Done")
+
+
+def test_a_reply_after_a_tool_call_is_a_turn_of_its_own() -> None:
+    def assistant(*content: dict[str, object]) -> bytes:
+        return json.dumps({"type": "assistant", "message": {"content": list(content)}}).encode()
+
+    long_arg = "x" * 100
+    chunk = b"\n".join(
+        [
+            assistant({"type": "tool_use", "name": "Read", "input": {"file_path": "a.py"}}),
+            assistant({"type": "text", "text": "Read it."}),
+            assistant({"type": "tool_use", "name": "Bash", "input": {"command": long_arg}}),
+            assistant({"type": "tool_use", "name": "Glob", "input": {"limit": 3}}),
+            assistant({"type": "text", "text": "Done."}),
+        ]
+    )
+    turns = transcripts.conversation_turns(chunk)
+    assert turns[0] == transcripts.Turn("assistant", "", ("Read(a.py)",))
+    assert turns[1].text == "Read it."
+    assert turns[1].tools[0] == f"Bash({'x' * 59}…)"
+    assert turns[1].tools[1] == "Glob()"
+    assert turns[2] == transcripts.Turn("assistant", "Done.")
+
+
+def test_the_conversation_reads_the_tail_and_further_back_only_when_needed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(transcripts, "CONVERSATION_BYTES", 1024)
+    monkeypatch.setattr(transcripts, "CONVERSATION_MAX_BYTES", 4096)
+    prompt = record(type="user", promptSource="typed", message={"content": "an old prompt"})
+    noise = record(type="system", content="y" * 900)
+    path = tmp_path / "t.jsonl"
+    path.write_text("\n".join([prompt, *[noise] * 2, prompt, *[noise] * 20]) + "\n")
+    # Its prompts are more than 4 KiB back: none are found, and the cut first line is dropped.
+    assert transcripts.conversation(path) == []
+    path.write_text("\n".join([prompt, noise, prompt, *[noise] * 2]) + "\n")
+    assert [t.text for t in transcripts.conversation(path)] == ["an old prompt"] * 2
+    assert transcripts.conversation(tmp_path / "missing.jsonl") == []
