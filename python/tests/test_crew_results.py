@@ -2,6 +2,9 @@
 
 import asyncio
 import json
+import threading
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +17,7 @@ from typer.testing import CliRunner
 
 from agent_sessions import cli, core, mcp_server, sessions
 from agent_sessions.crew import identity, mailbox, results
-from agent_sessions.errors import CcError
+from agent_sessions.errors import CcError, SourceUnreadableError
 from tests.conftest import FakeClaude
 from tests.test_crew import record
 from tests.test_crew_mailbox import setup_mail
@@ -829,3 +832,270 @@ def test_wait_respects_since_for_activity_arriving_during_wait(
     response = asyncio.run(results.wait(ctx, who, request, progress))
     assert response["outcome"] == "satisfied"
     assert response["waited_s"] == 4
+
+
+def test_transcript_discovery_surfaces_unreadable_projects(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = identity.Caller(ids[0], "session", "env")
+    assert not ctx.paths.projects_dir.exists()
+    assert results.replies(ctx, who, ids[1])["replies"] == []
+
+    def denied(*_: object) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(identity.os, "scandir", denied)
+    with pytest.raises(SourceUnreadableError, match="cannot read transcripts"):
+        results.replies(ctx, who, ids[1])
+
+
+class Workers:
+    """Every read thread a test starts, so cleanup can release and join them all."""
+
+    def __init__(self) -> None:
+        self.releases: list[threading.Event] = []
+        self.finished: list[threading.Event] = []
+
+
+@pytest.fixture
+def workers(monkeypatch: pytest.MonkeyPatch) -> Iterator[Workers]:
+    tracked = Workers()
+    spawn = results._spawn
+
+    def recording[T](read: Callable[[], T], key: str) -> Future[T]:
+        pending = spawn(read, key)
+        done = threading.Event()
+        pending.add_done_callback(lambda _: done.set())
+        tracked.finished.append(done)
+        return pending
+
+    monkeypatch.setattr(results, "_spawn", recording)
+    yield tracked
+    # Runs before monkeypatch is undone: no worker outlives its test.
+    for release in tracked.releases:
+        release.set()
+    for done in tracked.finished:
+        assert done.wait(30)
+
+
+class BlockedRead:
+    """Stub `_read_reply` whose call number `block_on` blocks until released."""
+
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, workers: Workers, *, block_on: int = 2
+    ) -> None:
+        self.block_on = block_on
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        workers.releases.append(self.release)
+        self.calls = 0
+        self.fail = False
+        self.original = results._read_reply
+        monkeypatch.setattr(results, "_read_reply", self)
+
+    def __call__(
+        self, ctx: core.Context, records: dict[str, sessions.Record], uuid: str, n: int
+    ) -> tuple[results.ReplyPage, int | None, bool, int | None, dict[str, object] | None]:
+        self.calls += 1
+        if self.calls == self.block_on:  # the setup read is the first
+            self.entered.set()
+            # The generous cap only guards against a hung test.
+            assert self.release.wait(30)
+            if self.fail:
+                msg = "boom"
+                raise RuntimeError(msg)
+        return self.original(ctx, records, uuid, n)
+
+
+def _blocked_wait(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch, status: str
+) -> tuple[identity.Caller, results.WaitRequest]:
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    live[1] = replace(live[1], kind="interactive", status=status)
+    # A zero interval makes every loop turn due: no real timer decides when a notice fires.
+    monkeypatch.setattr(results, "PROGRESS_INTERVAL", 0.0)
+    request = results.WaitRequest("session", ids[1], "idle", "any", 5)
+    return identity.Caller(ids[0], "session", "env"), request
+
+
+def _clock(monkeypatch: pytest.MonkeyPatch, jumped: threading.Event) -> None:
+    """An injected clock: 0 until `jumped` is set, then far past any deadline."""
+    monkeypatch.setattr(
+        results, "time", SimpleNamespace(monotonic=lambda: 1000.0 if jumped.is_set() else 0.0)
+    )
+
+
+async def _no_progress(current: float, total: float) -> None:
+    pass
+
+
+async def _tick() -> float:
+    return 0.0
+
+
+def test_wait_progress_not_delayed_by_slow_read(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    workers: Workers,
+) -> None:
+    who, request = _blocked_wait(ctx, fake_claude, monkeypatch, "idle")
+    blocked = BlockedRead(monkeypatch, workers)
+    _clock(monkeypatch, threading.Event())
+    notices: list[float] = []
+
+    async def progress(current: float, total: float) -> None:
+        # Only a notice sent while the worker is inside the blocked read counts.
+        if blocked.entered.is_set():
+            notices.append(current)
+            blocked.release.set()
+
+    response = asyncio.run(results.wait(ctx, who, request, progress))
+    assert notices
+    assert response["outcome"] == "satisfied"
+
+
+def test_wait_deadline_fires_during_slow_read_without_stale_rows(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    workers: Workers,
+) -> None:
+    who, request = _blocked_wait(ctx, fake_claude, monkeypatch, "busy")
+    # The first poll completes with a row; the second stalls. Its scope recheck never finished,
+    # so the first poll's rows must not come back with the timeout.
+    blocked = BlockedRead(monkeypatch, workers, block_on=3)
+    sleep = asyncio.sleep
+
+    async def quick(seconds: float) -> None:
+        await sleep(0)
+
+    monkeypatch.setattr(results.asyncio, "sleep", quick)
+    _clock(monkeypatch, blocked.entered)
+    response = asyncio.run(results.wait(ctx, who, request, _no_progress))
+    assert blocked.calls == 3
+    assert response["outcome"] == "timeout"
+    assert response["results"] == []
+
+
+def test_off_thread_error_finished_while_deadline_is_detected(workers: Workers) -> None:
+    go = threading.Event()
+    calls = [0]
+
+    def read() -> None:
+        assert go.wait(30)
+        msg = "outside your lineage"
+        raise CcError(msg)
+
+    def left() -> float:
+        calls[0] += 1
+        if calls[0] == 1:  # the grace probe, before the read starts
+            return 100.0
+        # The read is not done at the first check; it finishes before expiry is reported.
+        go.set()
+        assert workers.finished[-1].wait(30)
+        return -1000.0
+
+    with pytest.raises(CcError, match="outside your lineage"):
+        asyncio.run(results._off_thread(read, _tick, left, "k"))
+
+
+def test_off_thread_cancel_after_failure_still_logs(
+    workers: Workers, caplog: pytest.LogCaptureFixture
+) -> None:
+    def read() -> None:
+        msg = "late failure"
+        raise RuntimeError(msg)
+
+    async def tick() -> float:
+        assert await asyncio.to_thread(workers.finished[-1].wait, 30)
+        raise asyncio.CancelledError
+
+    with caplog.at_level("WARNING"), pytest.raises(asyncio.CancelledError):
+        asyncio.run(results._off_thread(read, tick, lambda: 100.0, "k"))
+    assert "abandoned crew_wait read failed: late failure" in caplog.text
+
+
+def test_wait_cancel_abandons_worker_cleanly(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    workers: Workers,
+) -> None:
+    who, request = _blocked_wait(ctx, fake_claude, monkeypatch, "busy")
+    blocked = BlockedRead(monkeypatch, workers)
+    blocked.fail = True
+    _clock(monkeypatch, threading.Event())
+    monkeypatch.setattr(results, "_in_flight", {})
+    logged = threading.Event()
+    log_failure = results._log_failure
+
+    def noting[T](done: Future[T]) -> None:
+        log_failure(done)
+        logged.set()
+
+    monkeypatch.setattr(results, "_log_failure", noting)
+
+    async def scenario() -> None:
+        task = asyncio.ensure_future(results.wait(ctx, who, request, _no_progress))
+        assert await asyncio.to_thread(blocked.entered.wait, 30)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert results._in_flight  # the stuck worker still holds its slot
+        blocked.release.set()
+        assert await asyncio.to_thread(logged.wait, 30)
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(scenario())
+    assert "abandoned crew_wait read failed: boom" in caplog.text
+    assert not results._in_flight  # freed when the worker really returned
+    assert blocked.calls == 2  # no further read started after the cancel
+
+
+def test_stuck_target_does_not_block_a_healthy_one(
+    monkeypatch: pytest.MonkeyPatch, workers: Workers
+) -> None:
+    monkeypatch.setattr(results, "_in_flight", {})
+    monkeypatch.setattr(results, "MAX_PER_KEY", 1)
+    entered = threading.Event()
+    release = threading.Event()
+    workers.releases.append(release)
+
+    def stuck() -> None:
+        entered.set()
+        assert release.wait(30)
+
+    async def cancel() -> float:
+        assert await asyncio.to_thread(entered.wait, 30)
+        raise asyncio.CancelledError
+
+    async def scenario() -> None:
+        with pytest.raises(asyncio.CancelledError):
+            await results._off_thread(stuck, cancel, lambda: 100.0, "session:a")
+        # The stuck target is full, but another target is unaffected.
+        assert await results._off_thread(lambda: 5, _tick, lambda: 100.0, "session:b") == 5
+        with pytest.raises(results._BusyError):
+            await results._off_thread(lambda: 6, _tick, lambda: 100.0, "session:a")
+        monkeypatch.setattr(results, "MAX_READS", 1)  # the global backstop
+        with pytest.raises(results._BusyError):
+            await results._off_thread(lambda: 7, _tick, lambda: 100.0, "session:b")
+
+    asyncio.run(scenario())
+
+
+def test_wait_refusal_validates_scope_first_then_audits(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    who, request = _blocked_wait(ctx, fake_claude, monkeypatch, "busy")
+    monkeypatch.setattr(results, "MAX_PER_KEY", 0)
+    with pytest.raises(CcError, match="too many crew reads in flight"):
+        asyncio.run(results.wait(ctx, who, request, _no_progress))
+    audit = (ctx.paths.state_dir / "crew" / "events.jsonl").read_text(encoding="utf-8")
+    assert "too many crew reads in flight" in audit
+    ids = request.ref
+    sessions.update(ctx.paths, ids, lambda _: replace(record(), name="other", crew=None))
+    with pytest.raises(CcError, match="lineage"):
+        asyncio.run(results.wait(ctx, who, request, _no_progress))
