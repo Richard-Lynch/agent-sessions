@@ -6,8 +6,11 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
 from collections.abc import Awaitable, Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import BinaryIO, Literal, NoReturn, TypedDict
@@ -24,7 +27,7 @@ MAX_REPLIES = 20
 MAX_EVENTS = 1000
 MAX_TIMEOUT = 1800
 PROGRESS_INTERVAL = 20.0
-MAX_STALLED = 4
+MAX_READS = 8  # concurrent blocking reads, abandoned ones included
 FINAL_GRACE = 1.0  # a read that starts at the deadline (the closing poll) may take this long
 _log = logging.getLogger(__name__)
 
@@ -421,47 +424,81 @@ def _expire() -> NoReturn:
     raise _DeadlineError
 
 
-_stalled = 0  # worker threads abandoned mid-read and not yet finished (event-loop thread only)
+# Blocking reads run on their own bounded executor, never the loop's default one. A slot is
+# reserved before a read is submitted and freed by the worker itself when it really returns, so a
+# stuck read keeps its slot but can neither exhaust the executor nor starve waits on healthy
+# sources: when every slot is taken a new wait fails fast with a retryable error.
+_READERS = ThreadPoolExecutor(max_workers=MAX_READS, thread_name_prefix="crew-read")
+_slots = threading.BoundedSemaphore(MAX_READS)
 
 
-def _reap[T](task: asyncio.Future[T]) -> None:
-    """Count a finished abandoned worker out, and log what it raised instead of dropping it."""
-    global _stalled  # ruff: ignore[global-statement] -- one process-wide count bounds all waits together
-    _stalled -= 1
-    if not task.cancelled() and (error := task.exception()) is not None:
+def _guarded[T](slots: threading.BoundedSemaphore, read: Callable[[], T]) -> Callable[[], T]:
+    def run() -> T:
+        try:
+            return read()
+        finally:
+            slots.release()
+
+    return run
+
+
+def _log_failure(done: Future[object]) -> None:
+    """Log what an abandoned read raised, so it is never silently dropped."""
+    if not done.cancelled() and (error := done.exception()) is not None:
         _log.warning("abandoned crew_wait read failed: %s", error)
+
+
+def _wake(loop: asyncio.AbstractEventLoop, woken: asyncio.Future[None]) -> Callable[..., None]:
+    def set_result() -> None:
+        if not woken.done():
+            woken.set_result(None)
+
+    def notify(_: Future[object]) -> None:
+        with suppress(RuntimeError):  # the loop is gone: nobody is waiting any more
+            loop.call_soon_threadsafe(set_result)
+
+    return notify
 
 
 async def _off_thread[T](
     read: Callable[[], T], tick: Callable[[], Awaitable[float]], left: Callable[[], float]
 ) -> T:
-    """Run a blocking read in a thread while progress notices and the deadline keep their schedule.
+    """Run a blocking read in a worker while progress notices and the deadline keep their schedule.
 
     A thread cannot be killed, so a read that outlives the deadline (`_DeadlineError`) or the
-    caller (cancellation, a failing progress notice) is abandoned: it finishes on its own, its
-    outcome is logged, and at most MAX_STALLED such workers may exist before new reads refuse.
+    caller (cancellation, a failing progress notice) is abandoned: it finishes on its own, frees
+    its slot, and its outcome is logged. A read that has finished always wins over the deadline,
+    so an authorization failure it raised is never hidden.
     """
-    global _stalled  # ruff: ignore[global-statement] -- see _reap
-    if _stalled >= MAX_STALLED:
-        msg = "too many stalled crew reads; wait and retry"
+    slots = _slots
+    if not slots.acquire(blocking=False):
+        msg = "too many crew reads in flight; retry shortly"
         raise CcError(msg)
+    try:
+        pending = _READERS.submit(_guarded(slots, read))
+    except BaseException:
+        slots.release()
+        raise
+    loop = asyncio.get_running_loop()
+    woken: asyncio.Future[None] = loop.create_future()
+    pending.add_done_callback(_wake(loop, woken))
     grace = FINAL_GRACE if left() <= 0 else 0.0
-    task = asyncio.ensure_future(asyncio.to_thread(read))
+    consumed = False
     try:
         while True:
             delay = await tick()
-            if task.done():  # a finished read always speaks, an authorization error included
-                return task.result()
+            if pending.done():
+                consumed = True
+                return pending.result()
             budget = left() + grace
             if budget <= 0:
                 _expire()
-            done, _ = await asyncio.wait({task}, timeout=min(delay, budget))
-            if done:
-                return task.result()
+            await asyncio.wait({woken}, timeout=min(delay, budget))
     except BaseException:
-        if not task.done():
-            _stalled += 1
-            task.add_done_callback(_reap)
+        if not pending.done():
+            pending.add_done_callback(_log_failure)
+        elif not consumed:
+            _log_failure(pending)
         raise
 
 
