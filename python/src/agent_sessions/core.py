@@ -19,7 +19,7 @@ import sys
 import time
 import uuid as uuids
 from collections import Counter
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -229,6 +229,10 @@ class Row:
     started_at: str = field(init=False)  # ISO 8601 (UTC) when it started, "" when unknown
     last_agent_s: int | None = field(init=False)  # seconds since `last_agent_at` (AGENT)
     last_user_s: int | None = field(init=False)  # seconds since `last_user_at` (USER)
+    # The newest of `started_at`, `last_agent_at` and `last_user_at` (UPDATED): its last change
+    # cc can date. "" when none is known.
+    updated_at: str = field(init=False)
+    updated_s: int | None = field(init=False)  # seconds since `updated_at` (UPDATED)
     # The STATE every surface shows: Claude's, except idle with subagents running is busy. The
     # send gate reads `session.state` instead, so such a session still takes queued input.
     state: State = field(init=False)
@@ -251,6 +255,10 @@ class Row:
             user_s = seconds_since(self.last_user_at, self.now)
         object.__setattr__(self, "last_agent_s", agent_s)
         object.__setattr__(self, "last_user_s", user_s)
+        updated = newest(self.started_at, self.last_agent_at, self.last_user_at)
+        object.__setattr__(self, "updated_at", updated)
+        updated_s = None if self.now is None else seconds_since(updated, self.now)
+        object.__setattr__(self, "updated_s", updated_s)
 
     def as_dict(self, *, raw: bool = True) -> dict[str, object]:
         """The row as JSON. `raw=False` leaves out Claude's own `status` and `state` words.
@@ -288,6 +296,8 @@ class Row:
         data["last_agent_s"] = self.last_agent_s
         data["last_user_at"] = self.last_user_at or None
         data["last_user_s"] = self.last_user_s
+        data["updated_at"] = self.updated_at or None
+        data["updated_s"] = self.updated_s
         return data
 
 
@@ -330,15 +340,25 @@ def iso_from_ms(epoch_ms: int) -> str:
     return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def seconds_since(iso: str, now: float) -> int | None:
-    """Whole seconds from `iso` to `now` (never negative); None for "" or a time not understood."""
+def _moment(iso: str) -> datetime | None:
+    """`iso` as an aware time (UTC when it names no zone); None for "" or a time not understood."""
     try:
         moment = datetime.fromisoformat(iso)
     except ValueError:
         return None
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=UTC)
-    return max(0, int(now - moment.timestamp()))
+    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment
+
+
+def newest(*isos: str) -> str:
+    """The latest of `isos` (ISO 8601), as written; "" when none is understood."""
+    dated = [(moment, iso) for iso in isos if (moment := _moment(iso)) is not None]
+    return max(dated)[1] if dated else ""
+
+
+def seconds_since(iso: str, now: float) -> int | None:
+    """Whole seconds from `iso` to `now` (never negative); None for "" or a time not understood."""
+    moment = _moment(iso)
+    return None if moment is None else max(0, int(now - moment.timestamp()))
 
 
 def ago(seconds: int | None) -> str:
@@ -383,6 +403,7 @@ COLUMNS: tuple[Column, ...] = (
     Column("STARTED", "age_s", lambda row: ago(row.age_s)),
     Column("AGENT", "last_agent_s", lambda row: ago(row.last_agent_s)),
     Column("USER", "last_user_s", lambda row: ago(row.last_user_s)),
+    Column("UPDATED", "updated_s", lambda row: ago(row.updated_s)),
     Column("ID", "ref", lambda row: row.session.ref),
     Column("LAST", "last", lambda row: row.last[:40]),
 )
@@ -763,10 +784,19 @@ def aged(listing: Listing, now: float | None) -> Listing:
     return replace(listing, rows=tuple(replace(row, now=now) for row in listing.rows))
 
 
-def format_plain(listing: Listing, now: float | None = None) -> str:
+def _padded(cell: str, width: int, sgr: str) -> str:
+    """`cell` padded to `width`, drawn in the SGR colour `sgr` ("" for none)."""
+    shown = f"\x1b[{sgr}m{cell}\x1b[0m" if sgr and cell else cell
+    return shown + " " * (width - len(cell))
+
+
+def format_plain(
+    listing: Listing, now: float | None = None, colours: Mapping[str, str] | None = None
+) -> str:
     """The `--plain` table, followed by one line per source that is not `ok`.
 
-    The ages are as of the listing's read, or of `now` when given.
+    The ages are as of the listing's read, or of `now` when given. With `colours` (account →
+    SGR, for a terminal) each ACCOUNT cell is drawn in its account's colour.
     """
     listing = aged(listing, now)
     shown = columns(TABLE_KEYS, account=listing.account_column)
@@ -775,10 +805,16 @@ def format_plain(listing: Listing, now: float | None = None) -> str:
     lines: list[str] = []
     if table:
         widths = [max(len(cells[i]) for cells in (header, *table)) for i in range(len(header))]
-        lines.extend(
-            "  ".join(cell.ljust(widths[i]) for i, cell in enumerate(cells)).rstrip()
-            for cells in (header, *table)
-        )
+        lines.append("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(header)).rstrip())
+        tints = colours or {}
+        for row, cells in zip(listing.rows, table, strict=True):
+            sgr = tints.get(row.session.account, "")
+            lines.append(
+                "  ".join(
+                    _padded(cell, widths[i], sgr if c.key == ACCOUNT_KEY else "")
+                    for i, (c, cell) in enumerate(zip(shown, cells, strict=True))
+                ).rstrip()
+            )
     elif all(status == "ok" for status in listing.sources.values()):
         lines.append("no sessions")
     lines.extend(f"({name}) {status}" for name, status in listing.sources.items() if status != "ok")

@@ -58,7 +58,7 @@ What differs on tmux:
 - **heal** is bg-only: `ccs restart SESSION` restarts a tmux session (a stop, then a resume in a
   new pane), and Remote Control reconnects.
 - `ccs list` shows BACKEND `tmux` and WHERE `tmux`. A stopped tmux session stays listed (from
-  `~/.local/state/cc/sessions.json`), resumable; its WHERE in the picker is `→tmux`.
+  `~/.local/state/cc/sessions.json`), resumable; its WHERE in the picker is `stopped·tmux`.
 
 **Move a session between them** without losing anything:
 
@@ -171,15 +171,16 @@ ccs list --all      # include stopped sessions
 ```
 
 The table shows NAME, STATE, RC, BACKEND, WHERE, ATTACHED, REPO, STARTED, AGENT,
-USER, ID and LAST.
+USER, UPDATED, ID and LAST.
 **STARTED** is how long ago the session started, **AGENT** how long ago the agent last replied
 with text (thinking and tool calls alone don't count), and **USER** how long ago a person last
 sent it a message: typed, queued while it worked, or sent with `ccs send`. Each is an age (`40s`,
 `12m`, `3h`, `2d`), or `-` when it is not known. AGENT and USER come from the session's transcript:
 on first sight its last 1 MiB, then whatever it adds. A transcript written before Claude Code
-recorded where a prompt came from (`promptSource`) shows USER `-`. `ccs list --json` and the MCP
-`list_sessions` tool carry the exact times as `started_at`, `last_agent_at` and `last_user_at`
-(ISO 8601, or null). **STATE** is cc's normalised state:
+recorded where a prompt came from (`promptSource`) shows USER `-`. **UPDATED** is the newest
+of the three: how long ago anything cc can date happened to it. `ccs list --json` and the MCP
+`list_sessions` tool carry the exact times as `started_at`, `last_agent_at`, `last_user_at` and
+`updated_at` (ISO 8601, or null). **STATE** is cc's normalised state:
 
 | STATE     | Means                                                                   |
 | --------- | ----------------------------------------------------------------------- |
@@ -225,8 +226,9 @@ or when the clients cannot be read, unless `--force`. Stopped sessions started m
 
 `ccs list --json` gives each session as one row with a field for every column the table and the
 picker show: `name`, `state`, `rc`, `backend`, `where`, `repo` (the REPO column), `worktree`
-(true in a claude worktree), `age_s`, `last_agent_s` and `last_user_s` (STARTED, AGENT and USER
-in seconds; `null` when unknown), `started_at`, `last_agent_at` and `last_user_at`, `ref` (the ID
+(true in a claude worktree), `age_s`, `last_agent_s`, `last_user_s` and `updated_s` (STARTED,
+AGENT, USER and UPDATED in seconds; `null` when unknown), `started_at`, `last_agent_at`,
+`last_user_at` and `updated_at`, `ref` (the ID
 column), `attached` (`[{"pid": 64658, "where": "iTerm"}]`, sorted by pid; `[]` for nobody,
 `null` when unreadable), `last`, `cwd`, `managed`, `bg_id`, `agents` (background subagents
 running now; 0 for none) (and `account` with `[accounts]`), plus Claude's own `status` and
@@ -234,9 +236,28 @@ running now; 0 for none) (and `account` with `[accounts]`), plus Claude's own `s
 and every per-session MCP tool returns its session's row as `session`.
 
 
-The picker shows the same STARTED, AGENT and USER columns. On a narrow terminal REPO is cut
-first (then NAME); only then does USER go, then AGENT. Its card for a session gives all three as local times, with the age after each
-(`started  2026-12-13 09:30 (3h)`).
+The picker shows NAME, STATE, ACCOUNT (with two or more accounts), REPO, WHERE, UPDATED and
+USER. The list takes about two thirds of the width and the preview a third (below the list when
+a side preview would be under 40 columns). NAME and REPO show their whole text while the row
+fits; on a narrower list REPO and NAME are cut together (the one furthest over first) down to 22
+and 28 characters, then USER goes, and only then are REPO, WHERE and NAME cut further. UPDATED always stays. STARTED and AGENT are on the card,
+which gives every time as a local time with the age after it (`started  2026-12-13 09:30 (3h)`).
+
+The picker's **WHERE** reads "where it runs → where it is open", one column for the table's
+WHERE and ATTACHED:
+
+| WHERE            | Means                                                                    |
+| ---------------- | ------------------------------------------------------------------------ |
+| `bg`             | a cc background job, no terminal attached                                |
+| `bg → iterm`     | the same, attached from iTerm (`+` joins several: `bg → iterm+tmux:cc`)  |
+| `tmux`           | cc's agents tmux server (`tmux → iterm` when a terminal is attached)     |
+| `iterm (ext)`    | running in that app, outside cc (`? (ext)`: an app cc does not know)    |
+| `stopped·bg`     | stopped; `resume` starts it in `bg` (or `stopped·tmux`)                  |
+| `⊘` before it    | Remote Control is down: the phone cannot reach it (heal reconnects it)   |
+| `→ ?`            | who is attached could not be read                                        |
+
+`?` in the picker lists the same legend under the keys, and the card says it in words
+(`runs as a cc background job; open in iterm`).
 
 The picker's keys work like vim's modes, so every key is a plain character that reaches it in any
 terminal (no Option-as-Meta, no terminal settings). It opens in **insert mode**: typing searches,
@@ -244,7 +265,8 @@ the arrows move and **enter** attaches (or resumes a stopped session). **Esc** s
 **normal mode** (the prompt turns to `[N] >`): typing no longer searches, and single keys act on
 the selected session. **i** or **/** goes back to insert mode; **q**, or esc again, leaves. **?**
 shows every key in the preview pane (press it again for the session); the header shows the
-current mode's main keys (`enter attach · x stop · ? keys · / search · q quit`).
+current mode's main keys (`enter attach · x stop · ? keys · / search · q quit`). The agents view
+(below) opens in normal mode instead.
 
 | Normal mode | Does                                                                                     | Then               |
 | ----------- | ---------------------------------------------------------------------------------------- | ------------------ |
@@ -283,8 +305,9 @@ use while searching can have one. When a SESSION is left out of a command, its p
 p, y, R, v and ? (plus j, k, i, / and q): enter does that command.
 
 The rows are abbreviated (`● idle`, `◐ busy`,
-`○ stop`; WHERE `bg`, `vscode`; `rc✗` when Remote Control is down; ATTACHED cut to 12
-characters, a dim `-` for nobody). The preview shows a live
+`○ stop`; WHERE as above). With several accounts, each account's name is drawn in its own colour
+(`[picker.account_colors]`, below), in the picker, on the preview's account line and in
+`ccs list --plain` on a terminal (not when piped, nor with `NO_COLOR` set). The preview shows a live
 background session's screen (as `ccs peek` renders it); any other session with a transcript shows
 its last turns as Claude Code draws them (your prompts after `❯`, the agent's replies after `⏺`,
 its tool calls dimmed after `⎿`), read from the transcript without asking claude; a session with
@@ -308,9 +331,10 @@ ccs rename SESSION NEW
 **The agents view.** When ccs attached you (`ccs attach`, `ccs`, `ccs new`, `ccs resume`, or
 enter in the picker), Claude's **Ctrl+Z** detach doesn't drop you at the shell: it lands on ccs's
 own view of every session, with the cursor on the one you just left. There, **enter** attaches
-the selected session (resuming a stopped one), every picker key above works, and **esc** twice
-(or esc, then q) goes back to the shell. The session you left keeps running, Remote Control included. ccs runs `claude attach` as a
-child to make this work. With `[attach] view = false`, or without fzf, ccs hands the terminal to
+the selected session (resuming a stopped one), and every picker key above works. The view opens
+in normal mode (prompt `[N] >`), so single keys act at once and one **q** or **esc** goes back to
+the shell (q only, with an fzf older than 0.46); **i** or **/** searches. The session you left
+keeps running, Remote Control included. ccs runs `claude attach` as a child to make this work. With `[attach] view = false`, or without fzf, ccs hands the terminal to
 `claude attach` and Ctrl+Z returns to the shell, as before. Claude's own agents view (`←` in a
 session) is unchanged.
 
@@ -447,7 +471,7 @@ show_stopped_days = 14        # hide stopped sessions started more than this man
 [picker]                      # the fzf picker (`ccs list`, or a SESSION left out)
 height = "90%"                # fzf --height
 preview = true                # the preview pane
-preview_window = "right,60%,border-left"   # fzf --preview-window, e.g. "down,50%"
+preview_window = "right,33%,border-left,<40(down,50%,border-top)"   # fzf --preview-window
 options = ""                  # more fzf options, shell-quoted; they come last, so they win
 keys = {}                     # rebind a verb, e.g. { stop = "S", open = "" } ("" unbinds it);
                               # one character: normal mode only; ctrl-x, f5…: both modes.
@@ -455,6 +479,13 @@ keys = {}                     # rebind a verb, e.g. { stop = "S", open = "" } ("
                               # all reload keep move help preview. An unknown verb, a key bound
                               # twice, or enter, esc, j, k, i, /, q or 0…9 (the picker's own) is a
                               # config error
+
+[picker.account_colors]       # with [accounts]: each account's colour in the ACCOUNT column (the
+sub1 = "cyan"                 # picker and `ccs list --plain`) and on the preview's account line.
+sub2 = "#ff8700"              # A name (black red green yellow blue magenta cyan white, or
+                              # bright-<name>) or #rrggbb. An account left out takes cyan, magenta,
+                              # blue, bright-cyan, bright-magenta, bright-blue by its place in
+                              # [accounts]. An unknown colour or account is a config error
 
 [attach]
 view = true                   # Ctrl+Z from a session ccs attached lands on the agents view

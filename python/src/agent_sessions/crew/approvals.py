@@ -7,6 +7,7 @@ import os
 import shlex
 import sys
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -236,18 +237,27 @@ def parent_requests(ctx: core.Context, who: identity.Caller) -> list[dict[str, o
 
 
 def parent_decide(
-    ctx: core.Context, who: identity.Caller, ref: str, status: str, reason: str = ""
+    ctx: core.Context,
+    who: identity.Caller | Callable[[], identity.Caller],
+    ref: str,
+    status: str,
+    reason: str = "",
 ) -> dict[str, object]:
-    """Decide a direct child's request only within the parent's permission ceiling."""
+    """Decide a direct child's request only within the parent's permission ceiling.
+
+    `who` may be a resolver: a failure to identify the caller is then audited as a refusal too.
+    """
+    caller: identity.Caller | None = None
     try:
-        return _parent_decide(ctx, who, ref, status, reason)
+        caller = who() if callable(who) else who
+        return _parent_decide(ctx, caller, ref, status, reason)
     except CcError as error:
         identity.write_audit(
             ctx,
             {
                 "kind": "approval-refusal",
                 "at": sessions.now_iso(),
-                "actor": who.uuid or who.origin,
+                "actor": (caller.uuid or caller.origin) if caller else core.caller_label(None),
                 "request": ref,
                 "decision": status,
                 "reason": str(error),

@@ -63,7 +63,23 @@ def test_bindings_file_that_cannot_be_read_is_loud(paths: Paths) -> None:
         keepalive.read_bindings(paths)
     malformed = '{"k": {"id": 3}, "ok": {"id": "0a0a0a0a", "session_id": "s"}}'
     keepalive.bindings_file(paths).write_text(malformed)
-    assert set(keepalive.read_bindings(paths)) == {"ok"}  # a malformed entry is dropped
+    with pytest.raises(CcError, match="malformed binding for 'k'"):
+        keepalive.read_bindings(paths)
+    for bad in ('{"k": "x"}', '{"k": null}', '{"k": {"id": "a"}}'):
+        keepalive.bindings_file(paths).write_text(bad)
+        with pytest.raises(CcError, match="malformed binding"):
+            keepalive.read_bindings(paths)
+
+
+def test_bindings_io_errors_are_cc_errors(paths: Paths) -> None:
+    """A directory where the file should be (or any non-missing OSError) is a CcError."""
+    keepalive.bindings_file(paths).mkdir(parents=True)
+    with pytest.raises(CcError, match="cannot read"):
+        keepalive.read_bindings(paths)
+    keepalive.bindings_file(paths).rmdir()
+    keepalive.bindings_file(paths).with_suffix(".tmp").mkdir()
+    with pytest.raises(CcError, match="cannot write"):
+        keepalive.write_bindings(paths, {})
 
 
 def test_find_entry_by_key_then_name() -> None:

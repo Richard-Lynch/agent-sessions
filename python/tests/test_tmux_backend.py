@@ -189,7 +189,7 @@ def test_stop_then_resume_in_a_new_pane_with_the_same_conversation(
     listing = core.list_sessions(ctx, include_all=True)
     row = next(r for r in listing.rows if r.session.session_id == UUID)
     assert (row.session.state.value, row.backend, row.managed) == ("stopped", "tmux", True)
-    assert "→tmux" in next(line for line in picker.lines(listing) if f"\t{UUID}\t" in line)
+    assert "stopped·tmux" in next(line for line in picker.lines(listing) if f"\t{UUID}\t" in line)
     resumable = core.completion_candidates(core.CompletionKind.RESUMABLE, "", load=lambda: ctx)
     assert any(value == "t1" for value, _ in resumable)
     result = core.resume_session(ctx, "t1", detach=True, pacing=PACE)
