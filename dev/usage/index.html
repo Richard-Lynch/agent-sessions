@@ -1407,7 +1407,11 @@ held longer than that reaches the view. When ccs hands the terminal over
 (<code>[attach] view = false</code>, no fzf), the shell gets these instead: a Ctrl+Z in Claude's agents view
 there leaves a suspended <code>claude</code> job (<code>fg</code> resumes it), as with plain claude.</p>
 <p><code>peek</code> options: <code>-n</code>, <code>--lines</code> (rows from the bottom, default 40), <code>--raw</code> (the bytes
-<code>claude logs</code> printed, or the pane's captured screen on tmux), <code>--json</code>. <code>attach</code> takes <code>--nest</code>
+<code>claude logs</code> printed, or the pane's captured screen on tmux), <code>--json</code>, <code>--color</code>/<code>--no-color</code>
+(the screen's own colours; by default on when stdout is a terminal and <code>NO_COLOR</code> is unset; <code>--raw</code>
+and <code>--json</code> are always plain). A background session's screen is rendered at the size its terminal
+really has (read from Claude Code's own cursor moves), so its status and rule rows come out whole.
+<code>attach</code> takes <code>--nest</code>
 for a tmux session from inside another tmux server.</p>
 <p><code>send</code> attaches privately, waits for a prompt it recognises, requires the input box to be
 <strong>empty</strong> (it never clears what someone else typed), types the text as a bracketed paste, presses
