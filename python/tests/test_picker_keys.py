@@ -2,6 +2,7 @@
 
 import io
 import re
+import string
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -11,7 +12,13 @@ import pytest
 from typer.testing import CliRunner
 
 from agent_sessions import cli, core, keepalive, picker, picker_keys
-from agent_sessions.config import PICKER_KEYS, PickerConfig, config_path, parse_config
+from agent_sessions.config import (
+    PICKER_KEYS,
+    RESERVED_KEYS,
+    PickerConfig,
+    config_path,
+    parse_config,
+)
 from agent_sessions.errors import ConfigError
 from tests.conftest import FakeClaude, fixture_json
 
@@ -112,20 +119,83 @@ def test_ccs_list_binds_every_verb(
     runner.invoke(cli.app, ["list"])
     argv = fzf_argv(fake_claude)
     bound = binds(argv)
-    for verb in ("stop", "restart", "heal", "send", "rename", "keep"):
+    for verb in ("stop", "restart", "heal", "send", "rename", "keep", "move"):
         action = bound[PICKER_KEYS[verb]]
         assert re.fullmatch(
             rf"execute\(.* _key {verb} -- \{{2\}}\)\+reload\(.* _lines .*\)", action
         )
     for verb in ("peek", "copy", "open"):
         assert re.fullmatch(rf"execute\(.* _key {verb} -- \{{2\}}\)", bound[PICKER_KEYS[verb]])
-    assert re.fullmatch(r"reload\(.* _lines \S+\)", bound["f5"])
-    assert re.fullmatch(r"reload\(.* _lines \S+ --all\)", bound["alt-a"])
+    assert re.fullmatch(r"reload\(.* _lines \S+\)", bound["R"])
+    assert re.fullmatch(r"reload\(.* _lines \S+ --all\)", bound["a"])
     assert re.fullmatch(r"execute-silent\(.* _help \S+\)\+refresh-preview", bound["?"])
-    assert bound["ctrl-/"] == "toggle-preview"
-    assert "--expect=ctrl-alt-f,ctrl-alt-a,alt-n" in argv
-    assert "--header=enter attach · ^X stop · ? keys" in argv
-    assert "alt-1" not in bound  # one account: nothing to choose between
+    assert bound["v"] == "toggle-preview"
+    # fork, adopt and new end the picker, printing their key as --expect would.
+    for key in ("f", "A", "n"):
+        assert bound[key] == f"become(printf '%s\\n\\t%s\\n' {key} {{2}})"
+    assert not any(a.startswith("--expect") for a in argv)
+    assert "--header=type to search · enter attach · esc keys" in argv
+    assert "--prompt=> " in argv
+    assert bound["1"] == "ignore"  # one account: nothing to choose between
+
+
+def test_the_picker_opens_in_insert_mode_and_esc_switches_to_normal_mode(
+    tmp_path: Path,
+) -> None:
+    bindings = picker.keys(
+        PickerConfig(), "ccs", tmp_path / "s.json", action=None, view=False, accounts=2
+    )
+    bound = dict(b.split(":", 1) for b in bindings.binds)
+    # Every single-character key acts in normal mode only: unbound on start, so it types.
+    normal = set(bound["start"].removeprefix("unbind(").removesuffix(")").split(","))
+    assert set(string.ascii_letters + string.digits) | {"?", "/"} == normal
+    assert {"x", "r", "A", "j", "k", "q", "i", "0", "9"} <= normal
+    # esc: in normal mode (told by the prompt) abort; else rebind them all and say so.
+    assert bound["esc"] == (
+        "transform([ \"$FZF_PROMPT\" = '[N] > ' ] && echo abort)"
+        f"+rebind({','.join(sorted(normal))})+change-prompt([N] > )"
+        "+change-header(enter attach · x stop · ? keys · / search · q quit)"
+    )
+    for back in ("i", "/"):
+        assert bound[back] == (
+            f"unbind({','.join(sorted(normal))})+change-prompt(> )"
+            "+change-header(type to search · enter attach · esc keys)"
+        )
+    assert (bound["j"], bound["k"], bound["q"]) == ("down", "up", "abort")
+    assert bound["b"] == "ignore"  # a letter no key uses types nothing in normal mode
+    assert all(bound[str(n)].startswith("reload(") for n in range(10))  # two accounts
+
+
+def test_a_key_that_is_not_one_character_works_in_both_modes(tmp_path: Path) -> None:
+    settings = PickerConfig(keys=(("stop", "ctrl-x"), ("reload", "f5")))
+    bindings = picker.keys(settings, "ccs", tmp_path / "s", action=None, view=False, accounts=0)
+    bound = dict(b.split(":", 1) for b in bindings.binds)
+    assert "_key stop" in bound["ctrl-x"]
+    assert "ctrl-x" not in bound["start"]
+    assert "f5" not in bound["start"]
+    assert "x" in bound["start"]  # x is free now: it does nothing in normal mode
+    assert bound["x"] == "ignore"
+    insert = bindings.help[: bindings.help.index(f"{'esc':<11} normal mode")]
+    assert f"{'^X':<11} stop (asks first)" in insert
+
+
+def test_an_fzf_older_than_046_leaves_normal_mode_with_q_only(
+    fake_claude: FakeClaude, tty: None, execs: list[list[str]]
+) -> None:
+    del tty, execs
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.tools.fzf_version("0.45.0\n")
+    runner.invoke(cli.app, ["list"])
+    bound = binds(fzf_argv(fake_claude))
+    assert bound["esc"].startswith("rebind(")
+    assert "transform" not in bound["esc"]
+    fake_claude.tools.fzf_version("0.46.0\n")
+    runner.invoke(cli.app, ["list"])
+    assert binds(fzf_argv(fake_claude))["esc"].startswith("transform(")
+    old = picker.esc_stays(
+        picker.keys(PickerConfig(), "ccs", Path("s"), action=None, view=True, accounts=0)
+    )
+    assert old.help[-1] == f"{'q':<11} back to the shell"
 
 
 def test_on_fzf_071_a_reload_keeps_the_cursor_on_its_session(
@@ -142,12 +212,13 @@ def test_on_fzf_071_a_reload_keeps_the_cursor_on_its_session(
     for verb in ("stop", "restart", "heal", "send", "rename", "keep"):
         assert bound[PICKER_KEYS[verb]].startswith("track-current+execute("), verb
         assert f"_key {verb} -- {{2}})+reload(" in bound[PICKER_KEYS[verb]]
-    for reloading in ("f5", "alt-a"):
+    for reloading in ("R", "a"):
         assert bound[reloading].startswith("track-current+reload("), reloading
     for verb in ("peek", "copy", "open"):  # nothing is reloaded: nothing to track
         assert bound[PICKER_KEYS[verb]].startswith("execute(")
     assert bound["?"].startswith("execute-silent(")
-    assert bound["ctrl-/"] == "toggle-preview"
+    assert bound["v"] == "toggle-preview"
+    assert not bound["esc"].startswith("track-current")
 
 
 def test_an_older_or_unreadable_fzf_reloads_untracked(
@@ -170,7 +241,7 @@ def test_choosing_an_account_tracks_too(tmp_path: Path) -> None:
     bound = {
         k: action for k, _, action in (b.partition(":") for b in picker.tracked(bindings.binds))
     }
-    assert all(bound[f"alt-{n}"].startswith("track-current+reload(") for n in range(10))
+    assert all(bound[str(n)].startswith("track-current+reload(") for n in range(10))
 
 
 def test_a_left_out_session_binds_only_what_acts_on_no_session(
@@ -180,65 +251,99 @@ def test_a_left_out_session_binds_only_what_acts_on_no_session(
     fake_claude.agents(fixture_json("agents_live.json"))
     runner.invoke(cli.app, ["stop"])
     argv = fzf_argv(fake_claude)
-    assert set(binds(argv)) == {"alt-p", "alt-y", "f5", "?", "ctrl-/"}
+    acting = {k for k, action in binds(argv).items() if action != "ignore"}
+    assert acting == {"p", "y", "R", "?", "v", "j", "k", "q", "i", "/", "start", "esc"}
     assert not any(a.startswith("--expect") for a in argv)
-    assert "--header=enter stop it · ? keys" in argv
+    assert "--header=type to search · enter stop it · esc keys" in argv
+    assert binds(argv)["esc"].endswith(
+        "change-header(enter stop it · ? keys · / search · q cancel)"
+    )
 
 
-def test_the_help_lists_every_key(tmp_path: Path) -> None:
+def test_the_help_lists_every_key_by_mode(tmp_path: Path) -> None:
     bindings = picker.keys(
         PickerConfig(), "ccs", tmp_path / "s.json", action=None, view=True, accounts=2
     )
-    shown = "\n".join(bindings.help)
-    for verb, bound in PICKER_KEYS.items():
-        assert f"{picker.show_key(bound):<11} {picker.DESCRIPTIONS[verb]}" in shown
-    assert "alt-1…" in shown
-    assert bindings.help[-1] == f"{'esc':<11} back to the shell"
-    assert {f"alt-{n}" for n in range(10)} <= {b.partition(":")[0] for b in bindings.binds}
+    assert bindings.help == (
+        'insert mode: typing searches (prompt ">")',
+        f"{'enter':<11} attach (a stopped session: resume it)",
+        f"{'esc':<11} normal mode",
+        'normal mode: single keys act (prompt "[N] >")',
+        f"{'j / k':<11} down / up",
+        f"{'enter':<11} attach (a stopped session: resume it)",
+        *(f"{key:<11} {picker.DESCRIPTIONS[verb]}" for verb, key in PICKER_KEYS.items()),
+        f"{'1…9':<11} only account 1, 2… (0: every account)",
+        f"{'i or /':<11} back to insert mode (search)",
+        f"{'q or esc':<11} back to the shell",
+    )
 
 
-def test_without_a_preview_the_header_lists_every_key(tmp_path: Path) -> None:
+def test_the_default_keys_are_single_characters_that_need_no_terminal_setting() -> None:
+    # alt-* needs Option-as-Meta on macOS; a single character reaches fzf in any terminal.
+    assert all(len(key) == 1 for key in PICKER_KEYS.values())
+    assert len(set(PICKER_KEYS.values())) == len(PICKER_KEYS)
+    assert not set(PICKER_KEYS.values()) & RESERVED_KEYS
+
+
+def test_without_a_preview_the_normal_header_lists_every_key(tmp_path: Path) -> None:
     settings = PickerConfig(preview=False)
-    header = picker.keys(settings, "ccs", tmp_path / "s", action=None, view=False, accounts=0)
-    assert header.header.startswith("enter attach · ^X stop · ^R restart · alt-h heal")
-    assert "? help" in header.header
+    keys = picker.keys(settings, "ccs", tmp_path / "s", action=None, view=False, accounts=0)
+    assert keys.normal_header.startswith("enter attach · x stop · j/k move · r restart · h heal")
+    assert "? help" in keys.normal_header
+    assert keys.normal_header.endswith("/ search · q quit")
+    assert keys.header == "type to search · enter attach · esc keys"
 
 
 def test_keys_can_be_rebound_or_unbound(
     fake_claude: FakeClaude, tty: None, execs: list[list[str]]
 ) -> None:
     del tty, execs
-    write_config('[picker]\nkeys = { stop = "alt-s", open = "", new = "ctrl-t" }\n')
+    write_config('[picker]\nkeys = { stop = "S", open = "", new = "ctrl-t" }\n')
     fake_claude.agents(fixture_json("agents_live.json"))
     runner.invoke(cli.app, ["list"])
     argv = fzf_argv(fake_claude)
     bound = binds(argv)
-    assert "_key stop" in bound["alt-s"]
-    assert "ctrl-x" not in bound
+    assert "_key stop" in bound["S"]
+    assert bound["x"] == "ignore"
     assert not any("_key open" in action for action in bound.values())
-    assert "--expect=ctrl-alt-f,ctrl-alt-a,ctrl-t" in argv
-    assert "--header=enter attach · alt-s stop · ? keys" in argv
+    assert bound["ctrl-t"].startswith("become(printf ")
+    assert "ctrl-t" not in bound["start"]  # works in insert mode too
+    assert bound["esc"].endswith(
+        "change-header(enter attach · S stop · ? keys · / search · q quit)"
+    )
 
 
 def test_picker_keys_are_checked() -> None:
     assert parse_config('[picker]\nkeys = { stop = "alt-s" }\n').picker.key_map()["stop"] == "alt-s"
     with pytest.raises(ConfigError, match=r"unknown verb picker\.keys\.explode"):
         parse_config('[picker]\nkeys = { explode = "alt-x" }\n')
-    with pytest.raises(ConfigError, match="'ctrl-r' is bound to both stop and restart"):
-        parse_config('[picker]\nkeys = { stop = "ctrl-r" }\n')
-    with pytest.raises(ConfigError, match="is the picker's own key"):
-        parse_config('[picker]\nkeys = { stop = "enter" }\n')
-    with pytest.raises(ConfigError, match="is the picker's own key"):
-        parse_config('[picker]\nkeys = { stop = "ESC" }\n')
-    with pytest.raises(ConfigError, match="'ctrl-r' is bound to both stop and restart"):
-        parse_config('[picker]\nkeys = { stop = "CTRL-R" }\n')
+    with pytest.raises(ConfigError, match="'r' is bound to both stop and restart"):
+        parse_config('[picker]\nkeys = { stop = "r" }\n')
+    for own in ("enter", "ESC", "j", "k", "i", "/", "q", "0", "9"):
+        with pytest.raises(ConfigError, match="is the picker's own key"):
+            parse_config(f'[picker]\nkeys = {{ stop = "{own}" }}\n')
+    with pytest.raises(ConfigError, match="'CTRL-R' is bound to both stop and restart"):
+        parse_config('[picker]\nkeys = { stop = "ctrl-r", restart = "CTRL-R" }\n')
     with pytest.raises(ConfigError, match="is not an fzf key"):
         parse_config('[picker]\nkeys = { stop = "ctrl-x:abort" }\n')
     with pytest.raises(ConfigError, match=r"picker\.keys\.stop must be str"):
         parse_config("[picker]\nkeys = { stop = 1 }\n")
+    # Case counts for one character: J and Q are free, a is not A.
+    upper = parse_config('[picker]\nkeys = { stop = "J", all = "Q" }\n').picker.key_map()
+    assert (upper["stop"], upper["all"], upper["adopt"]) == ("J", "Q", "A")
     # Swapping two keys is fine: neither is bound twice.
-    swapped = parse_config('[picker]\nkeys = { stop = "ctrl-r", restart = "ctrl-x" }\n').picker
-    assert swapped.key_map()["restart"] == "ctrl-x"
+    swapped = parse_config('[picker]\nkeys = { stop = "r", restart = "x" }\n').picker
+    assert swapped.key_map()["restart"] == "x"
+
+
+def test_fzf_output_is_a_row_or_a_key_then_a_row() -> None:
+    assert picker.picked_key_and_ref(f"demo  idle\t{ID}\tcard\n") == ("enter", ID)
+    assert picker.picked_key_and_ref(f"\ndemo  idle\t{ID}\tcard\n") == ("enter", ID)
+    assert picker.picked_key_and_ref(f"f\n\t{ID}\n") == ("f", ID)  # what become prints
+    assert picker.picked_key_and_ref("f\n\t\n") == (
+        "f",
+        "",
+    )  # an empty list: nothing picked
 
 
 # --- the keys that keep the picker open (`ccs _key`) ----------------------------------------------
@@ -438,7 +543,7 @@ def test_lines_for_a_left_out_session_keep_its_filter(
     assert all("enter: stop it" in row for row in rows)
 
 
-def test_alt_digits_choose_an_account(tmp_path: Path) -> None:
+def test_digits_choose_an_account(tmp_path: Path) -> None:
     state = tmp_path / "scope.json"
     picker.Scope(accounts=("home", "work")).save(state)
     assert picker.rescope(state, account=2).account == "work"
@@ -484,14 +589,14 @@ def test_fork_new_and_adopt_end_the_picker_and_start_a_session(
     )
     monkeypatch.setattr(core, "new_session", lambda _ctx, request: stop_here("new", request.dir))
     fake_claude.agents(fixture_json("agents_live.json"))
-    fake_claude.tools.fzf_picks("ctrl-alt-f", f"demo  idle\t{ID}\tdemo")
+    fake_claude.tools.fzf_picks("f", f"demo  idle\t{ID}\tdemo")
     assert runner.invoke(cli.app, ["list"]).exit_code == 1
     assert calls == [("resume", (ID, False, core.NewRequest()))]
-    fake_claude.tools.fzf_picks("alt-n", f"demo  idle\t{ID}\tdemo")
+    fake_claude.tools.fzf_picks("n", f"demo  idle\t{ID}\tdemo")
     runner.invoke(cli.app, ["list"])
     assert calls[-1] == ("new", "/home/user/project")
     # adopt asks first; no is no.
-    fake_claude.tools.fzf_picks("ctrl-alt-a", f"editor-one  idle\t{EDITOR_UUID}\teditor-one")
+    fake_claude.tools.fzf_picks("A", f"editor-one  idle\t{EDITOR_UUID}\teditor-one")
     adopted = runner.invoke(cli.app, ["list"], input="n\n")
     assert "it will be STOPPED (SIGTERM)" in adopted.output, adopted.output
     assert len(calls) == 2

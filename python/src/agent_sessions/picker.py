@@ -5,11 +5,16 @@ session's ref (the key a pick returns) and the preview card. fzf runs with cc's 
 `[picker]` only: `FZF_DEFAULT_OPTS` and friends are removed from its environment, so the picker
 looks the same whatever the shell sets.
 
-Every session verb has a key (`config.PICKER_KEYS`, rebound in `[picker] keys`). Verbs that start
-a session and attach to it (fork, adopt, new) end the picker, like enter. The others run in fzf
-(`ccs _key VERB REF`) and leave you in the picker; those that change the listing then reload it
-(`ccs _lines STATE`), and alt-a and alt-1… change what is listed. STATE is a small JSON file the
-picker writes, so a reload lists the same thing again. On fzf 0.71+ every reload tracks the
+The keys are modal, like vim. The picker opens in insert mode: typing filters the list. Esc
+switches to normal mode, where single characters act (fzf `unbind`/`rebind`s them, and the prompt
+and header change): j and k move, i or / go back to insert mode, q (or esc, on fzf 0.46+) leaves.
+Every session verb has a key (`config.PICKER_KEYS`, rebound in `[picker] keys`); a key of one
+character is a normal mode key, any other works in both modes. Verbs that start a session and
+attach to it (fork, adopt, new) end the picker, like enter: fzf `become`s a printf of the key and
+the ref, so the output reads as `--expect`'s would. The others run in fzf (`ccs _key VERB REF`)
+and leave you in the picker; those that change the listing then reload it (`ccs _lines STATE`),
+and `a` and the digits change what is listed. STATE is a small JSON file the picker writes, so a
+reload lists the same thing again. On fzf 0.71+ every reload tracks the
 session under the cursor by its ref (`--id-nth=2`, `track-current`), so the cursor stays on it
 even when rows above it come or go; an older fzf keeps the cursor's row number instead.
 """
@@ -18,6 +23,7 @@ import json
 import os
 import re
 import shlex
+import string
 import subprocess
 import sys
 import tempfile
@@ -44,6 +50,21 @@ FZF_NOTHING_PICKED = frozenset({1, 130})
 FZF_MINIMUM = "0.42"  # --info=inline-right
 # --id-nth: from this fzf on, a reload keeps the cursor on the same session (field 2, its ref).
 FZF_TRACKS = (0, 71)
+# `transform` and `$FZF_PROMPT`: from this fzf on, esc in normal mode leaves (else only q does).
+FZF_ESC_LEAVES = (0, 46)
+# The prompt says the mode; esc's transform tells normal mode by it.
+INSERT_PROMPT = "> "
+NORMAL_PROMPT = "[N] > "
+# Normal mode's own keys (`config.MODE_KEYS`): moving, back to insert mode, and leaving.
+MOTIONS = {"j": "down", "k": "up"}
+INSERT_KEYS = ("i", "/")
+QUIT_KEY = "q"
+# Esc's first action: in normal mode (told by the prompt) fzf aborts, else this does nothing.
+ESC_LEAVES = f"transform([ \"$FZF_PROMPT\" = '{NORMAL_PROMPT}' ] && echo abort)"
+# In normal mode every other letter and digit does nothing, rather than type into the search.
+IDLE_KEYS = string.ascii_letters + string.digits
+# fzf's action argument delimiters: the first pair the text holds neither of wraps it.
+_DELIMITERS = ("()", "[]", "{}", "<>", "~~", "!!", "@@", "##", "%%", "^^", "&&", "**", ";;", "||")
 # The card lines whose values make the preview's title, above a live screen.
 TITLE_LABELS = ("state ", "where ", "backend ", "attached ", "account ")
 # The picker's columns (`core.COLUMNS` keys), in its order.
@@ -113,7 +134,7 @@ _STATES: dict[State, tuple[str, str, str]] = {
 }
 
 
-# Verbs that end the picker (fzf --expect): ccs starts a session, then attaches to it.
+# Verbs that end the picker (fzf `become`): ccs starts a session, then attaches to it.
 EXIT_VERBS = ("fork", "adopt", "new")
 # Verbs run inside fzf that change the listing: it is reloaded after them.
 CHANGE_VERBS = ("stop", "restart", "heal", "send", "rename", "keep", "move")
@@ -161,7 +182,7 @@ class Scope:
     action: str | None = None  # what enter does in a left-out session's picker
     help: bool = False
     help_lines: tuple[str, ...] = ()
-    accounts: tuple[str, ...] = ()  # alt-1, alt-2… show only these accounts' sessions
+    accounts: tuple[str, ...] = ()  # 1, 2… (normal mode) show only these accounts' sessions
     caller: identity.Caller | None = None
 
     def save(self, path: Path) -> None:
@@ -545,15 +566,20 @@ def show_key(key: str) -> str:
     return f"^{rest.upper()}" if rest != key and len(rest) == 1 else key
 
 
+def normal_only(key: str) -> bool:
+    """A key of one character acts in normal mode only: in insert mode it types."""
+    return len(key) == 1
+
+
 @dataclass(frozen=True)
 class Keys:
-    """The picker's key bindings for one mode: fzf's `--bind`s and `--expect` keys, and the help."""
+    """The picker's key bindings, both modes': fzf's `--bind`s, the help and each mode's header."""
 
     binds: tuple[str, ...]
-    expect: tuple[str, ...]
-    verbs: dict[str, str]  # key → verb, for what fzf returns
+    verbs: dict[str, str]  # key → verb, for the keys that end the picker
     help: tuple[str, ...]  # one line per key, for the help pane
-    header: str
+    header: str  # insert mode's, which the picker opens in
+    normal_header: str
 
 
 def keys(
@@ -562,38 +588,106 @@ def keys(
     """Every binding for `ccs list` (or the agents view, `view`), or (`action`) a left-out session.
 
     `ccs` is the shell command for this ccs, `state` the scope file a reload reads, and
-    `accounts` how many accounts alt-1… choose between (none below two).
+    `accounts` how many accounts 1… choose between (none below two). Esc in normal mode leaves,
+    as q does: that needs fzf 0.46+ (`esc_stays` makes an older fzf's bindings).
     """
     bound = {verb: key for verb, key in settings.key_map().items() if key}
     if action is not None:
         bound = {verb: key for verb, key in bound.items() if verb in SAFE_VERBS}
-    enter = action or "attach (a stopped session: resume it)"
-    help_lines = [f"{'enter':<11} {enter}"]
-    help_lines.extend(f"{show_key(key):<11} {DESCRIPTIONS[verb]}" for verb, key in bound.items())
-    verbs = {key: verb for verb, key in bound.items() if verb in EXIT_VERBS}
-    binds = [_bind(verb, key, ccs, state) for verb, key in bound.items() if verb not in EXIT_VERBS]
-    if action is None and accounts > 1:
+    binds = [
+        _exit_bind(key) if verb in EXIT_VERBS else _bind(verb, key, ccs, state)
+        for verb, key in bound.items()
+    ]
+    binds.extend(f"{key}:{motion}" for key, motion in MOTIONS.items())
+    binds.append(f"{QUIT_KEY}:abort")
+    digits = action is None and accounts > 1
+    if digits:
         relist = f"{ccs} {shlex.join(['_lines', str(state)])}"
-        binds.extend(f"alt-{n}:reload({relist} --account {n})" for n in range(10))
-        help_lines.append(f"{'alt-1…':<11} only account 1, 2… (alt-0: every account)")
-    help_lines.append(f"{'esc':<11} {'back to the shell' if view else 'cancel'}")
+        binds.extend(f"{n}:reload({relist} --account {n})" for n in range(10))
+    acting = {b.partition(":")[0] for b in binds if normal_only(b.partition(":")[0])}
+    acting.update(INSERT_KEYS)
+    binds.extend(f"{key}:ignore" for key in IDLE_KEYS if key not in acting)
+    normal = ",".join(sorted({*acting, *IDLE_KEYS}))
+    leave = "back to the shell" if view else "cancel" if action else "quit"
+    header = f"type to search · enter {action or 'attach'} · esc keys"
+    normal_header = _normal_header(bound, action, leave, help_pane=settings.preview)
+    to_insert = f"unbind({normal})+change-prompt({INSERT_PROMPT})+{_arg('change-header', header)}"
+    to_normal = (
+        f"rebind({normal})+change-prompt({NORMAL_PROMPT})+{_arg('change-header', normal_header)}"
+    )
+    # fzf runs the transform first: in normal mode it says abort, else nothing.
+    to_normal = f"{ESC_LEAVES}+{to_normal}"
+    binds.extend(
+        [f"start:unbind({normal})", f"esc:{to_normal}", *(f"{k}:{to_insert}" for k in INSERT_KEYS)]
+    )
+
+    enter = action or "attach (a stopped session: resume it)"
+    both = {verb: key for verb, key in bound.items() if not normal_only(key)}
+    help_lines = [
+        f'insert mode: typing searches (prompt "{INSERT_PROMPT.strip()}")',
+        f"{'enter':<11} {enter}",
+        *(f"{show_key(key):<11} {DESCRIPTIONS[verb]}" for verb, key in both.items()),
+        f"{'esc':<11} normal mode",
+        f'normal mode: single keys act (prompt "{NORMAL_PROMPT.strip()}")',
+        f"{'j / k':<11} down / up",
+        f"{'enter':<11} {enter}",
+        *(f"{show_key(key):<11} {DESCRIPTIONS[verb]}" for verb, key in bound.items()),
+        *([f"{'1…9':<11} only account 1, 2… (0: every account)"] if digits else []),
+        f"{'i or /':<11} back to insert mode (search)",
+        f"{'q or esc':<11} {leave}",
+    ]
+    return Keys(
+        binds=tuple(binds),
+        verbs={key: verb for verb, key in bound.items() if verb in EXIT_VERBS},
+        help=tuple(help_lines),
+        header=header,
+        normal_header=normal_header,
+    )
+
+
+def _normal_header(
+    bound: dict[str, str], action: str | None, leave: str, *, help_pane: bool
+) -> str:
+    """Normal mode's header: enter, stop, the help key and leaving; every key without a preview."""
     short = [f"enter {action or 'attach'}"]
     if "stop" in bound:
         short.append(f"{show_key(bound['stop'])} stop")
-    if view:
-        short.append("esc shell")
-    if "help" in bound and settings.preview:
+    if "help" in bound and help_pane:
         # The header shares the list's side with the preview: the rest is behind the help key.
         short.append(f"{show_key(bound['help'])} keys")
     else:  # no pane to show the help in: every key in the header, which has the whole width
+        short.append("j/k move")
         short.extend(f"{show_key(key)} {verb}" for verb, key in bound.items() if verb != "stop")
-    return Keys(
-        binds=tuple(binds),
-        expect=tuple(verbs),
-        verbs=verbs,
-        help=tuple(help_lines),
-        header=" · ".join(short),
+    short.extend(["/ search", f"{QUIT_KEY} {leave.removeprefix('back to the ')}"])
+    return " · ".join(short)
+
+
+def esc_stays(bindings: Keys) -> Keys:
+    """`bindings` for an fzf older than 0.46 (no `transform`): esc in normal mode stays there."""
+    return replace(
+        bindings,
+        binds=tuple(b.replace(f"{ESC_LEAVES}+", "", 1) for b in bindings.binds),
+        help=tuple(
+            line.replace(f"{'q or esc':<11}", f"{QUIT_KEY:<11}", 1) for line in bindings.help
+        ),
     )
+
+
+def _arg(action: str, text: str) -> str:
+    """`action(text)`, between the first pair of fzf's delimiters that `text` holds neither of."""
+    for pair in _DELIMITERS:
+        if pair[0] not in text and pair[1] not in text:
+            return f"{action}{pair[0]}{text}{pair[1]}"
+    msg = f"no fzf delimiter fits {text!r}"
+    raise ValueError(msg)
+
+
+def _exit_bind(key: str) -> str:
+    """The `--bind` for a key that ends the picker: fzf prints the key, then a row with the ref.
+
+    That is what `--expect` prints, but `--expect` keys cannot be unbound in insert mode.
+    """
+    return f"{key}:become(printf '%s\\n\\t%s\\n' {shlex.quote(key)} {{2}})"
 
 
 def _bind(verb: str, key: str, ccs: str, state: Path) -> str:
@@ -629,7 +723,6 @@ def fzf_argv(
     *,
     preview: str | None,
     header: str,
-    keys: tuple[str, ...],
     binds: tuple[str, ...] = (),
 ) -> list[str]:
     """The arguments to fzf: cc's look first, then `[picker]` (its `options` last, so they win)."""
@@ -646,14 +739,12 @@ def fzf_argv(
         f"--height={settings.height}",
         "--border=rounded",
         "--info=inline-right",
-        "--prompt=> ",
+        f"--prompt={INSERT_PROMPT}",
         "--pointer=▶",  # not ▌: fzf 0.5x+ draws its gutter with that
         "--no-scrollbar",
         "--color=header:dim,info:dim,prompt:cyan,pointer:cyan,hl:yellow,hl+:yellow",
         *(f"--bind={bind}" for bind in binds),
     ]
-    if keys:
-        argv.append(f"--expect={','.join(keys)}")
     if preview is not None and settings.preview:
         argv.extend([f"--preview={preview}", f"--preview-window={settings.preview_window}"])
     argv.extend(shlex.split(settings.options))
@@ -722,7 +813,8 @@ def pick(
     if not listing.rows:
         return None
     action = scope.action
-    track = fzf_version(fzf) >= FZF_TRACKS
+    version = fzf_version(fzf)
+    track = version >= FZF_TRACKS
     width = list_width(settings, terminal_columns())
     with tempfile.TemporaryDirectory(prefix="ccs-picker-") as folder:
         state = Path(folder) / "scope.json"
@@ -734,6 +826,8 @@ def pick(
             view=view is not None,
             accounts=len(scope.accounts),
         )
+        if version < FZF_ESC_LEAVES:
+            bindings = esc_stays(bindings)
         replace(scope, help_lines=bindings.help, caller=None).save(state)
         quoted = shlex.quote(str(state))
         argv = fzf_argv(
@@ -741,7 +835,6 @@ def pick(
             settings,
             preview=f"{ccs} _preview --state {quoted} -- {{2}} {{3}} {{4}}",
             header=bindings.header,
-            keys=bindings.expect,
             binds=tracked(bindings.binds) if track else bindings.binds,
         )
         if track:  # a row's identity is its ref, so a tracked reload finds the session again
@@ -767,13 +860,20 @@ def pick(
         detail = " ".join(done.stderr.split()[:40]) or "no message"
         msg = f"fzf failed (exit {done.returncode}; cc needs fzf {FZF_MINIMUM}+): {detail}"
         raise core.CcError(msg)
-    # With --expect, fzf prints the key pressed (empty for enter) on a line of its own first.
-    expecting = bool(bindings.expect)
-    key, _, chosen = done.stdout.partition("\n") if expecting else ("", "", done.stdout)
-    _, _, after = chosen.strip("\n").partition("\t")
-    ref = after.partition("\t")[0]
-    key = key.strip() or "enter"
+    key, ref = picked_key_and_ref(done.stdout)
     return Pick(key=key, ref=ref, verb=bindings.verbs.get(key, "attach")) if ref else None
+
+
+def picked_key_and_ref(output: str) -> tuple[str, str]:
+    """The key and the session's ref from fzf's output: a row (enter), or a key line then a row.
+
+    A key that ends the picker prints its name on a line of its own first (`_exit_bind`), as
+    `--expect` would; a row always holds a tab, a key line never does.
+    """
+    first, _, rest = output.partition("\n")
+    key, chosen = ("enter", first) if "\t" in first else (first.strip() or "enter", rest)
+    _, _, after = chosen.strip("\n").partition("\t")
+    return key, after.partition("\t")[0]
 
 
 def toggle_help(state: Path) -> None:
@@ -783,7 +883,7 @@ def toggle_help(state: Path) -> None:
 
 
 def rescope(state: Path, *, toggle_all: bool = False, account: int | None = None) -> Scope:
-    """alt-a (`toggle_all`) and alt-1… (`account`, 0 for every account) change what is listed."""
+    """`a` (`toggle_all`) and 1… (`account`, 0 for every account) change what is listed."""
     scope = Scope.load(state)
     if toggle_all:
         scope = replace(scope, include_all=not scope.include_all)

@@ -220,7 +220,7 @@ def _attachable(row: core.Row) -> bool:
 
 
 def _scope(ctx: core.Context, *, include_all: bool = False, account: str = "") -> picker.Scope:
-    """What `ccs list` lists, and the accounts alt-1… choose between."""
+    """What `ccs list` lists, and the accounts 1… (normal mode) choose between."""
     names = tuple(a.name for a in ctx.config.accounts.accounts) if ctx.config.accounts else ()
     return picker.Scope(include_all=include_all, account=account, accounts=names)
 
@@ -1014,7 +1014,7 @@ def lines_command(
     toggle_all: Annotated[bool, typer.Option("--all")] = False,
     account: Annotated[int | None, typer.Option("--account")] = None,
 ) -> None:
-    """The picker's list again (fzf reloads it): alt-a and alt-1… change what it holds first."""
+    """The picker's list again (fzf reloads it): `a` and 1… change what it holds first."""
     scope = picker.rescope(state, toggle_all=toggle_all, account=account)
     try:
         ctx = core.Context.load()

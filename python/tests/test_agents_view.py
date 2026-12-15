@@ -74,7 +74,9 @@ def test_a_detach_lands_on_the_view_with_the_session_just_left_selected(
     assert attached == [[claude, "attach", ID]]
     assert execs == []  # ccs stayed, to show the view
     argv = fzf_argv(fake_claude)
-    assert "--header=enter attach · ^X stop · esc shell · ? keys" in argv
+    assert "--header=type to search · enter attach · esc keys" in argv
+    esc = next(a for a in argv if a.startswith("--bind=esc:"))
+    assert esc.endswith("change-header(enter attach · x stop · ? keys · / search · q shell)")
     # The parent sorts after the child before crew grouping; the cursor follows displayed order.
     refs = [line.split("\t")[1] for line in fake_claude.tools.fzf_input().splitlines()[1:]]
     assert f"--bind=load:pos({refs.index(ID) + 1})+unbind(load)" in argv
@@ -102,9 +104,10 @@ def test_the_view_binds_every_verb(
     assert result.exit_code == 0, result.output
     argv = fzf_argv(fake_claude)
     bound = {a.removeprefix("--bind=").partition(":")[0] for a in argv if a.startswith("--bind=")}
-    assert {"ctrl-x", "ctrl-r", "alt-h", "alt-p", "ctrl-s", "alt-e", "alt-y", "ctrl-o"} <= bound
-    assert {"alt-a", "f5", "alt-k", "?", "ctrl-/"} <= bound
-    assert "--expect=ctrl-alt-f,ctrl-alt-a,alt-n" in argv
+    assert {"x", "r", "h", "p", "s", "e", "y", "o", "a", "R", "K", "m", "?", "v"} <= bound
+    assert any(a.startswith("--bind=f:become(") for a in argv)  # fork, adopt, new end it
+    assert any(a.startswith("--bind=esc:transform(") for a in argv)  # esc esc: the shell
+    assert "q:abort" in {a.removeprefix("--bind=") for a in argv}
 
 
 def test_a_failed_new_in_the_view_is_reported_and_the_view_returns(
@@ -112,8 +115,8 @@ def test_a_failed_new_in_the_view_is_reported_and_the_view_returns(
 ) -> None:
     del tty
     fake_claude.agents(fixture_json("agents_live.json"))
-    # alt-n on a session whose folder is not recorded.
-    fake_claude.tools.fzf_picks("alt-n", "gone  stop\tdeadbeef\tgone\tcard")
+    # n on a session whose folder is not recorded.
+    fake_claude.tools.fzf_picks("n", "gone  stop\tdeadbeef\tgone\tcard")
     result = runner.invoke(cli.app, ["attach", "demo"])
     assert result.exit_code == 0, result.output
     assert "error: no session deadbeef" in result.output

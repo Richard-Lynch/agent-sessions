@@ -75,7 +75,7 @@ the folder's trust, tmux answering) is checked before anything stops, so a refus
 session running where it was. If ccs is interrupted mid-move the session is either still where it
 was, or stopped and recorded to resume on the new backend: `ccs resume SESSION` finishes it.
 Settings changed inside the session (`/model`, `/effort`) do not carry across a move; the launch
-options do. In the picker, **alt-m** moves the selected session to the other backend (it asks
+options do. In the picker, **m** (normal mode) moves the selected session to the other backend (it asks
 first); MCP has `move_session`.
 
 `[tmux] socket` (default `"agents"`) names the server; one server holds every account's sessions,
@@ -238,39 +238,49 @@ The picker shows the same STARTED, AGENT and USER columns. On a narrow terminal 
 first (then NAME); only then does USER go, then AGENT. Its card for a session gives all three as local times, with the age after each
 (`started  2026-12-13 09:30 (3h)`).
 
-In the picker, **enter** attaches (or resumes a stopped session), and every other session verb
-has a key, so most session work happens without leaving it. **?** shows them all in the preview
-pane (press it again for the session); the header keeps only `enter attach · ^X stop · ? keys`.
+The picker's keys work like vim's modes, so every key is a plain character that reaches it in any
+terminal (no Option-as-Meta, no terminal settings). It opens in **insert mode**: typing searches,
+the arrows move and **enter** attaches (or resumes a stopped session). **Esc** switches to
+**normal mode** (the prompt turns to `[N] >`): typing no longer searches, and single keys act on
+the selected session. **i** or **/** goes back to insert mode; **q**, or esc again, leaves. **?**
+shows every key in the preview pane (press it again for the session); the header shows the
+current mode's main keys (`enter attach · x stop · ? keys · / search · q quit`).
 
-| Key           | Does                                                                                        | Then               |
-| ------------- | ------------------------------------------------------------------------------------------- | ------------------ |
-| enter         | attach (a stopped session: resume it, then attach)                                          | attached           |
-| ctrl-x        | stop, after a y/N (a keepalive session is refused, as `ccs stop` refuses it)                | the list, reloaded |
-| ctrl-r        | restart (`claude respawn`), after a y/N                                                     | the list, reloaded |
-| alt-h         | heal: reconnect Remote Control                                                              | the list, reloaded |
-| ctrl-s        | send a message (asked for in the terminal)                                                  | the list, reloaded |
-| alt-e         | rename (the new name is asked for)                                                          | the list, reloaded |
-| alt-k         | keepalive on or off, for a keepalive session                                                | the list, reloaded |
-| alt-p         | peek: the whole screen in `less`                                                            | back in the picker |
-| alt-y         | copy the phone link (else the id) with pbcopy, wl-copy or xclip, and say what was copied    | back in the picker |
-| ctrl-o        | open the folder (`open`, or `xdg-open`), and say which                                      | back in the picker |
-| ctrl-alt-f    | fork: a copy (`resume --fork`)                                                              | attached to it     |
-| ctrl-alt-a    | adopt a session running outside cc, after a y/N                                             | attached to it     |
-| alt-n         | a new session in the same folder                                                            | attached to it     |
-| alt-a         | show or hide stopped sessions (`--all`)                                                     | the list, reloaded |
-| alt-1, alt-2… | only the first, second… account's sessions; alt-0 every account (with two or more accounts) | the list, reloaded |
-| f5            | reload (the list goes stale in a picker left open)                                          | the list, reloaded |
-| ctrl-/        | hide or show the preview                                                                    |                    |
-| ?             | these keys, in the preview                                                                  |                    |
+| Normal mode | Does                                                                                     | Then               |
+| ----------- | ---------------------------------------------------------------------------------------- | ------------------ |
+| j / k       | down / up (the arrows work in both modes)                                                |                    |
+| enter       | attach (a stopped session: resume it, then attach)                                       | attached           |
+| x           | stop, after a y/N (a keepalive session is refused, as `ccs stop` refuses it)             | the list, reloaded |
+| r           | restart (`claude respawn`), after a y/N                                                  | the list, reloaded |
+| h           | heal: reconnect Remote Control                                                           | the list, reloaded |
+| s           | send a message (asked for in the terminal)                                               | the list, reloaded |
+| e           | rename (the new name is asked for)                                                       | the list, reloaded |
+| K           | keepalive on or off, for a keepalive session                                             | the list, reloaded |
+| m           | move to the other backend (tmux ↔ bg), after a y/N                                       | the list, reloaded |
+| p           | peek: the whole screen in `less`                                                         | back in the picker |
+| y           | copy the phone link (else the id) with pbcopy, wl-copy or xclip, and say what was copied | back in the picker |
+| o           | open the folder (`open`, or `xdg-open`), and say which                                   | back in the picker |
+| f           | fork: a copy (`resume --fork`)                                                           | attached to it     |
+| A           | adopt a session running outside cc, after a y/N                                          | attached to it     |
+| n           | a new session in the same folder                                                         | attached to it     |
+| a           | show or hide stopped sessions (`--all`)                                                  | the list, reloaded |
+| 1, 2…       | only the first, second… account's sessions; 0 every account (with two or more accounts)  | the list, reloaded |
+| R           | reload (the list goes stale in a picker left open)                                       | the list, reloaded |
+| v           | hide or show the preview                                                                 |                    |
+| ?           | these keys, in the preview                                                               |                    |
+| i or /      | back to insert mode, to search                                                           |                    |
+| q or esc    | leave (the agents view: back to the shell)                                               |                    |
+
+Other letters do nothing in normal mode. Esc leaving normal mode needs fzf 0.46+; with an older
+fzf, q leaves and esc stays in normal mode.
 
 After a reload the cursor stays on the session it was on, even when rows above it came or went
 (fzf 0.71+, which can track a row by its session; an older fzf keeps the row number instead).
 
-The issue that asked for these suggested ctrl-h, ctrl-p, ctrl-e, ctrl-f, ctrl-a, ctrl-n, ctrl-y
-and ctrl-k; those are fzf's own (backspace, moving, editing the query), so the nearest free keys
-are used instead. Rebind any verb in `[picker] keys` (below), or unbind it with `""`. When a
-SESSION is left out of a command, its picker binds only alt-p, alt-y, f5, ctrl-/ and ?: enter
-does that command.
+Rebind any verb in `[picker] keys` (below), or unbind it with `""`. A key of one character (`S`,
+`!`) acts in normal mode only; any other key (`ctrl-x`, `f5`) acts in both modes, so a verb you
+use while searching can have one. When a SESSION is left out of a command, its picker binds only
+p, y, R, v and ? (plus j, k, i, / and q): enter does that command.
 
 The rows are abbreviated (`● idle`, `◐ busy`,
 `○ stop`; WHERE `bg`, `vscode`; `rc✗` when Remote Control is down; ATTACHED cut to 12
@@ -436,10 +446,12 @@ height = "90%"                # fzf --height
 preview = true                # the preview pane
 preview_window = "right,60%,border-left"   # fzf --preview-window, e.g. "down,50%"
 options = ""                  # more fzf options, shell-quoted; they come last, so they win
-keys = {}                     # rebind a verb, e.g. { stop = "alt-s", open = "" } ("" unbinds it);
+keys = {}                     # rebind a verb, e.g. { stop = "S", open = "" } ("" unbinds it);
+                              # one character: normal mode only; ctrl-x, f5…: both modes.
                               # verbs: stop restart heal peek send rename fork adopt new copy open
-                              # all reload keep help preview. An unknown verb, a key bound twice,
-                              # or enter, esc or alt-0…alt-9 (the picker's own) is a config error
+                              # all reload keep move help preview. An unknown verb, a key bound
+                              # twice, or enter, esc, j, k, i, /, q or 0…9 (the picker's own) is a
+                              # config error
 
 [attach]
 view = true                   # Ctrl+Z from a session ccs attached lands on the agents view
