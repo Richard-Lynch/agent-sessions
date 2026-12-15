@@ -1265,8 +1265,11 @@ does that command.</p>
 <p>The rows are abbreviated (<code>● idle</code>, <code>◐ busy</code>,
 <code>○ stop</code>; WHERE <code>bg</code>, <code>vscode</code>; <code>rc✗</code> when Remote Control is down; ATTACHED cut to 12
 characters, a dim <code>-</code> for nobody). The preview shows a live
-background session's screen (as <code>ccs peek</code> renders it) and, for any other session, what it is and
-what enter would do. fzf runs with cc's own options and <code>[picker]</code> only: <code>FZF_DEFAULT_OPTS</code> and
+background session's screen (as <code>ccs peek</code> renders it); any other session with a transcript shows
+its last turns as Claude Code draws them (your prompts after <code>❯</code>, the agent's replies after <code>⏺</code>,
+its tool calls dimmed after <code>⎿</code>), read from the transcript without asking claude; a session with
+neither shows what it is and what enter would do. Everything is wrapped to the pane's width. fzf
+runs with cc's own options and <code>[picker]</code> only: <code>FZF_DEFAULT_OPTS</code> and
 the other <code>FZF_*</code> defaults in your shell are ignored.</p>
 <p>If a source cannot be read (for example a tmux server that does not answer), <code>list</code> says so under
 the table and exits 2, rather than showing a silently short list.</p>
