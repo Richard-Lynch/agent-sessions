@@ -1,1 +1,0 @@
-The agents view (where a detach lands) opens the picker in normal mode, so single keys act at once and one q or esc goes back to the shell (q only, with an fzf older than 0.46); i or / searches. `ccs list` and `ccs` still open in insert mode (https://github.com/Richard-Lynch/agent-sessions/issues/149).

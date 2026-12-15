@@ -7,6 +7,32 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.37.0] - 2026-12-15
+
+### Added
+
+- The picker's preview shows a stopped, transcript or external session's last turns from its transcript (prompts, replies and tool calls, as Claude Code draws them), and wraps every preview, the card included, to the pane's width instead of running off its edge. (#146)
+- The picker's keys are modal, like vim: typing searches, esc switches to normal mode where single letters act (x stop, r restart, p peek, f fork, ? keys, q quit…), so every key works in any terminal without Option-as-Meta (https://github.com/Richard-Lynch/agent-sessions/issues/143). The old ctrl-/alt- defaults are gone; rebind any verb in [picker] keys (a non-single-character key works in both modes). A `[picker] keys` entry that binds a plain letter now clashes with a default or with the picker's own j, k, i, /, q and 0-9, and is a config error until changed. (#147)
+- The picker gives the list about two thirds of the width (the preview a third, below the list on a narrow terminal), shows NAME and REPO in full while they fit, replaces STARTED and AGENT with one UPDATED column (the newest start, reply or message; also `updated_at`/`updated_s` in `--json`, MCP and `--plain`), and merges WHERE and ATTACHED into one WHERE that reads "where it runs → where it is open" (`bg → iterm`, `iterm (ext)`, `stopped·bg`, `⊘` for Remote Control down), explained under `?` and on the card. (#148)
+- Each account has its own colour in the picker's ACCOUNT column, on the preview's account line and in `ccs list --plain` on a terminal (not when piped or with `NO_COLOR`), so sessions on different accounts stand apart (https://github.com/Richard-Lynch/agent-sessions/issues/145). Set them in `[picker.account_colors]` (`sub1 = "cyan"`, `sub2 = "#ff8700"`: a colour name, `bright-<name>` or `#rrggbb`); an account left out takes cyan, magenta, blue, then their bright forms, by its place in `[accounts]`. An unknown colour or account there is a config error. (#159)
+- `ccs peek` shows the session's own colours on a terminal (`--color`/`--no-color`, off when piped or with `NO_COLOR`), and renders a background session at its terminal's real size, so its status and rule rows no longer come out garbled; the picker's preview of a live session benefits too. (#163)
+- The picker's preview of a live session shows its conversation in Claude Code's own colours, without the boilerplate around it (banner, notices, hints, an empty input box; the status line as one dimmed row), with long tool output folded and a waiting permission prompt pinned on top in red. (#167)
+
+### Changed
+
+- The agents view (where a detach lands) opens the picker in normal mode, so single keys act at once and one q or esc goes back to the shell (q only, with an fzf older than 0.46); i or / searches. `ccs list` and `ccs` still open in insert mode (https://github.com/Richard-Lynch/agent-sessions/issues/149). (#158)
+
+### Fixed
+
+- A keepalive binding file that cannot be read or written (a permission or I/O error, not just a missing file) is now a `CcError` and goes through lifecycle auditing, and a malformed binding record makes the file unreadable instead of being silently dropped, so the guard that keeps a cascade or MCP stop off a keepalive session fails closed (https://github.com/Richard-Lynch/agent-sessions/issues/90). The test helper's call counter is now updated atomically under its lock. (#152)
+- `crew_request_access` now resolves any named team member to the team root, so the request records the root and the `[access requested]` notice goes to it (https://github.com/Richard-Lynch/agent-sessions/issues/141). A caller-resolution failure on `crew_approve`/`crew_deny` is now audited as an approval refusal (https://github.com/Richard-Lynch/agent-sessions/issues/137). (#153)
+- A corrupt or unreadable crew mailbox no longer blocks sends between unrelated sessions: the send throttle now keeps a private, owner-only record per sender instead of reading every mailbox. (#154)
+- A crew_send refused because the recipient is stopped no longer moves crew_wait's baseline past an earlier reply. (#154)
+- Crew mail typed into a busy recipient is marked delivered, not pending, once the whole notice shows up in the recipient's transcript, including after the busy turn ends. A notice seen only on the screen stays pending, and it is never pasted twice. (#154)
+- The picker keeps its colours after a reload (any key that changes the list) and in the preview: `ccs _lines` and `ccs _preview` write to fzf through a pipe, and their colour codes were stripped there, so STATE lost its colour after the first reload and the preview's bold and dim never showed. (#159)
+- An unreadable transcripts directory (permission denied and the like) is now reported as an unreadable source instead of looking like no transcripts; only a missing directory counts as empty (https://github.com/Richard-Lynch/agent-sessions/issues/105). `crew_wait` runs its blocking reads in a thread, so a slow read no longer delays its progress notifications (https://github.com/Richard-Lynch/agent-sessions/issues/96). (#160)
+- The picker keeps a cell's colours when a narrow terminal cuts it: a cut WHERE keeps its red `⊘` and dim `bg`, and a cut crew member's NAME stays bold. In normal mode `,`, `:`, `(`, `)` and `+` now do nothing, like every other printable key, rather than type into the hidden search. (#165)
+
 ## [0.36.0] - 2026-12-14
 
 ### Added

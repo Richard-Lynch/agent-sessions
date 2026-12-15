@@ -3,6 +3,10 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.37.0 (2026-12-15)
+
+**A roomier picker.** `cc ls` now gives the session list two thirds of the screen, so long names and repos are no longer cut to ten characters. One UPDATED column says how long ago anything happened to a session, and WHERE now reads as "where it runs → where it is open" (`bg → iterm`), with a legend under `?`. A `[picker] preview_window` you set yourself is kept.
+
 ## 0.36.0 (2026-12-14)
 
 Crew approvals: Owners can answer child permission requests from the CLI. A parent can approve a direct child's request within its own permission ceiling, or deny it over MCP.

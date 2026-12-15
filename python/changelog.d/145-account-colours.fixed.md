@@ -1,1 +1,0 @@
-The picker keeps its colours after a reload (any key that changes the list) and in the preview: `ccs _lines` and `ccs _preview` write to fzf through a pipe, and their colour codes were stripped there, so STATE lost its colour after the first reload and the preview's bold and dim never showed.

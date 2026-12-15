@@ -1,1 +1,0 @@
-`crew_request_access` now resolves any named team member to the team root, so the request records the root and the `[access requested]` notice goes to it (https://github.com/Richard-Lynch/agent-sessions/issues/141). A caller-resolution failure on `crew_approve`/`crew_deny` is now audited as an approval refusal (https://github.com/Richard-Lynch/agent-sessions/issues/137).
