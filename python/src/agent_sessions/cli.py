@@ -939,6 +939,11 @@ def _pick_session(session: str | None, action: str, *, stopped: bool = False) ->
     return picked.ref
 
 
+def _to_fzf(text: str) -> None:
+    """Write `text` for fzf (`--ansi`): its colours kept, though stdout is a pipe, not a tty."""
+    typer.echo(text, color=True)
+
+
 @app.command("_preview", hidden=True)
 def preview_command(
     ref: Annotated[str, typer.Argument()],
@@ -959,18 +964,18 @@ def preview_command(
         colours = dict(scope.account_sgr)
     conversation = shows.startswith(picker.CONVERSATION + picker.CARD_SEP)
     if shows != picker.SCREEN and not conversation:  # no screen, no transcript: the card
-        typer.echo("\n".join(picker.card_preview(card, ref, columns, colours)))
+        _to_fzf("\n".join(picker.card_preview(card, ref, columns, colours)))
         return
     try:
         context = core.Context.load()
     except CcError:
-        typer.echo("\n".join(picker.card_preview(card, ref, columns, colours)))
+        _to_fzf("\n".join(picker.card_preview(card, ref, columns, colours)))
         return
     if conversation:  # no need to ask claude: the transcript is on disk
         shown = picker.conversation_preview(context, card, shows, rows, columns, colours)
     else:
         shown = picker.preview(context, ref, card, rows, columns, colours)
-    typer.echo("\n".join(shown))
+    _to_fzf("\n".join(shown))
 
 
 @app.command(
@@ -1039,7 +1044,7 @@ def lines_command(
     settings = ctx.config.picker
     width = picker.list_width(settings, picker.terminal_columns())
     colours = settings.account_sgr()
-    typer.echo("\n".join(picker.lines(listing, action=scope.action, width=width, colours=colours)))
+    _to_fzf("\n".join(picker.lines(listing, action=scope.action, width=width, colours=colours)))
 
 
 @app.command("_help", hidden=True)

@@ -89,7 +89,7 @@ def test_without_accounts_there_are_no_colours() -> None:
     [
         ('sub1 = "pink"', r"picker.account_colors.sub1 = 'pink' is not a colour \(one of: black"),
         ('sub1 = "#abc"', "is not a colour"),
-        ("sub1 = 3", "must be a string"),
+        ("sub1 = 3", "picker.account_colors.sub1 must be str, got int"),
         ('nobody = "red"', "'nobody' is not an account \\(accounts: sub1, sub2, sub3\\)"),
     ],
 )
@@ -145,9 +145,10 @@ def test_the_preview_reads_the_colours_from_the_scope(tmp_path: Path) -> None:
     assert picker.Scope.load(state).account_sgr == (("sub2", "35"),)
     state.write_text(json.dumps({"account_sgr": [["a", "1"], ["b"], "c", [1, 2]]}))
     assert picker.Scope.load(state).account_sgr == (("a", "1"),)
+    picker.Scope(account_sgr=(("sub2", "35"),)).save(state)
     field = picker.CARD_SEP.join(picker.card(_row("sub2")))
     argv = ["_preview", "--state", str(state), "ref", field, "card"]
-    shown = CliRunner().invoke(cli.app, argv)
+    shown = CliRunner().invoke(cli.app, argv)  # not a tty: the colours are kept for fzf anyway
     assert shown.exit_code == 0, shown.output
     assert "\x1b[35msub2\x1b[0m" in shown.output
 
