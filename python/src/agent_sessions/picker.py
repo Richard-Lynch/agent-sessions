@@ -67,14 +67,11 @@ INSERT_KEYS = ("i", "/")
 QUIT_KEY = "q"
 # Esc's first action: in normal mode (told by the prompt) fzf aborts, else this does nothing.
 ESC_LEAVES = f"transform([ \"$FZF_PROMPT\" = '{NORMAL_PROMPT}' ] && echo abort)"
-# In normal mode every other printable key does nothing, rather than type into the search (all but
-# the characters an fzf key list cannot hold: `,:()+`).
-IDLE_KEYS = (
-    *string.ascii_letters,
-    *string.digits,
-    *(c for c in string.punctuation if c not in ",:()+"),
-    "space",
-)
+# In normal mode every other printable key does nothing, rather than type into the search. fzf's
+# bind syntax takes `,:+` as keys (`,:ignore`, `unbind(+,,,-)`); `(` and `)` go in a key list of
+# their own (`_key_lists`), as a `)` would end `unbind(...)`.
+IDLE_KEYS = (*string.ascii_letters, *string.digits, *string.punctuation, "space")
+PARENS = frozenset("()")
 # fzf's action argument delimiters: the first pair the text holds neither of wraps it.
 _DELIMITERS = ("()", "[]", "{}", "<>", "~~", "!!", "@@", "##", "%%", "^^", "&&", "**", ";;", "||")
 # The card lines whose values make the preview's title, above a live screen.
@@ -153,6 +150,7 @@ _ALTERNATIVE = re.compile(r"<(\d+)\(([^)]*)\)")
 _SIZE = re.compile(r"\d+%?")
 
 _RESET = "\x1b[0m"
+_SGR = re.compile(r"\x1b\[([0-9;]*)m")  # an SGR code; its group, the parameters
 _DIM = "\x1b[2m"
 _BOLD = "\x1b[1m"
 # STATE: a glyph, a short word, a colour (SGR).
@@ -625,13 +623,47 @@ def _row_width(widths: list[int]) -> int:
     return sum(widths) + 2 * (len(widths) - 1)
 
 
+def _pieces_of(shown: str) -> Pieces:
+    """A drawn cell's pieces again: each run of text, with the SGR it is drawn in."""
+    pieces: Pieces = []
+    sgr, at = "", 0
+    for match in _SGR.finditer(shown):
+        if match.start() > at:
+            pieces.append((shown[at : match.start()], sgr))
+        sgr = "" if match.group(1) in {"", "0"} else match.group(1)
+        at = match.end()
+    if at < len(shown):
+        pieces.append((shown[at:], sgr))
+    return pieces
+
+
+def _cut_pieces(pieces: Pieces, width: int) -> Pieces:
+    """`pieces` cut to `width` characters, the last one `…` in the colour of what it stands for."""
+    out: Pieces = []
+    room = width - 1
+    for text, sgr in pieces:
+        if len(text) <= room:
+            out.append((text, sgr))
+            room -= len(text)
+            continue
+        out.append((text[:room] + "…", sgr))
+        break
+    return out
+
+
 def _cut(cell: tuple[str, str], width: int) -> tuple[str, str]:
-    """A cell cut to `width`, its drawing too (the plain text inside it, its codes kept)."""
+    """A cell cut to `width`, its drawing too: the plain text is cut, each piece keeps its colour.
+
+    A cell drawn as other text than its plain text (STATE's glyph) is drawn plain when cut.
+    """
     plain, shown = cell
     if len(plain) <= width:
         return cell
-    cut = _fit(plain, width)
-    return cut, shown.replace(plain, cut) if plain in shown else cut
+    pieces = _pieces_of(shown)
+    if "".join(text for text, _ in pieces) != plain:
+        cut = _fit(plain, width)
+        return cut, cut
+    return _drawn_pieces(_cut_pieces(pieces, width))
 
 
 def _fitted(
@@ -797,18 +829,17 @@ def keys(
     acting = {b.partition(":")[0] for b in binds if normal_only(b.partition(":")[0])}
     acting.update(INSERT_KEYS)
     binds.extend(f"{key}:ignore" for key in IDLE_KEYS if key not in acting)
-    normal = ",".join(sorted({*acting, *IDLE_KEYS}))
+    normal = sorted({*acting, *IDLE_KEYS})
     leave = "back to the shell" if view else "cancel" if action else "quit"
     header = f"type to search · enter {action or 'attach'} · esc keys"
     normal_header = _normal_header(bound, action, leave, help_pane=settings.preview)
-    to_insert = f"unbind({normal})+change-prompt({INSERT_PROMPT})+{_arg('change-header', header)}"
-    to_normal = (
-        f"rebind({normal})+change-prompt({NORMAL_PROMPT})+{_arg('change-header', normal_header)}"
-    )
+    unbind, rebind = _key_lists("unbind", normal), _key_lists("rebind", normal)
+    to_insert = f"{unbind}+change-prompt({INSERT_PROMPT})+{_arg('change-header', header)}"
+    to_normal = f"{rebind}+change-prompt({NORMAL_PROMPT})+{_arg('change-header', normal_header)}"
     # fzf runs the transform first: in normal mode it says abort, else nothing.
     to_normal = f"{ESC_LEAVES}+{to_normal}"
     if not view:  # fzf starts with every key bound: insert mode unbinds normal mode's
-        binds.append(f"start:unbind({normal})")
+        binds.append(f"start:{unbind}")
     binds.extend([f"esc:{to_normal}", *(f"{k}:{to_insert}" for k in INSERT_KEYS)])
 
     enter = action or "attach (a stopped session: resume it)"
@@ -873,6 +904,14 @@ def _arg(action: str, text: str) -> str:
             return f"{action}{pair[0]}{text}{pair[1]}"
     msg = f"no fzf delimiter fits {text!r}"
     raise ValueError(msg)
+
+
+def _key_lists(action: str, keys: list[str]) -> str:
+    """`unbind(a,b,…)` for `keys`, then `+unbind[(,)]` for any parenthesis among them."""
+    plain = [key for key in keys if key not in PARENS]
+    parens = [key for key in keys if key in PARENS]
+    out = f"{action}({','.join(plain)})"
+    return f"{out}+{action}[{','.join(parens)}]" if parens else out
 
 
 def _exit_bind(key: str) -> str:
