@@ -296,17 +296,28 @@ def test_the_help_lists_every_key_by_mode(tmp_path: Path) -> None:
     bindings = picker.keys(
         PickerConfig(), "ccs", tmp_path / "s.json", action=None, view=True, accounts=2
     )
+    # The agents view opens in normal mode, so its help lists normal mode first.
     assert bindings.help == (
-        'insert mode: typing searches (prompt ">")',
-        f"{'enter':<11} attach (a stopped session: resume it)",
-        f"{'esc':<11} normal mode",
         'normal mode: single keys act (prompt "[N] >")',
         f"{'j / k':<11} down / up",
         f"{'enter':<11} attach (a stopped session: resume it)",
         *(f"{key:<11} {picker.DESCRIPTIONS[verb]}" for verb, key in PICKER_KEYS.items()),
         f"{'1…9':<11} only account 1, 2… (0: every account)",
-        f"{'i or /':<11} back to insert mode (search)",
+        f"{'i or /':<11} insert mode (search)",
         f"{'q or esc':<11} back to the shell",
+        'insert mode: typing searches (prompt ">")',
+        f"{'enter':<11} attach (a stopped session: resume it)",
+        f"{'esc':<11} normal mode",
+    )
+    plain = picker.keys(
+        PickerConfig(), "ccs", tmp_path / "s.json", action=None, view=False, accounts=2
+    )
+    # `ccs list` opens in insert mode: insert mode first, and i or / go back to it.
+    assert plain.help[:3] == bindings.help[-3:]
+    assert plain.help[3:-2] == bindings.help[:-5]
+    assert plain.help[-2:] == (
+        f"{'i or /':<11} back to insert mode (search)",
+        f"{'q or esc':<11} quit",
     )
 
 

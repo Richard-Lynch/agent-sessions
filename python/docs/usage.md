@@ -331,8 +331,8 @@ enter in the picker), Claude's **Ctrl+Z** detach doesn't drop you at the shell: 
 own view of every session, with the cursor on the one you just left. There, **enter** attaches
 the selected session (resuming a stopped one), and every picker key above works. The view opens
 in normal mode (prompt `[N] >`), so single keys act at once and one **q** or **esc** goes back to
-the shell (q only, with an fzf older than 0.46); **i** or **/** searches. The session you left keeps running, Remote Control included. ccs runs `claude attach` as a
-child to make this work. With `[attach] view = false`, or without fzf, ccs hands the terminal to
+the shell (q only, with an fzf older than 0.46); **i** or **/** searches. The session you left
+keeps running, Remote Control included. ccs runs `claude attach` as a child to make this work. With `[attach] view = false`, or without fzf, ccs hands the terminal to
 `claude attach` and Ctrl+Z returns to the shell, as before. Claude's own agents view (`←` in a
 session) is unchanged.
 
