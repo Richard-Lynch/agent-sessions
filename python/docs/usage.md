@@ -265,7 +265,8 @@ the arrows move and **enter** attaches (or resumes a stopped session). **Esc** s
 **normal mode** (the prompt turns to `[N] >`): typing no longer searches, and single keys act on
 the selected session. **i** or **/** goes back to insert mode; **q**, or esc again, leaves. **?**
 shows every key in the preview pane (press it again for the session); the header shows the
-current mode's main keys (`enter attach · x stop · ? keys · / search · q quit`).
+current mode's main keys (`enter attach · x stop · ? keys · / search · q quit`). The agents view
+(below) opens in normal mode instead.
 
 | Normal mode | Does                                                                                     | Then               |
 | ----------- | ---------------------------------------------------------------------------------------- | ------------------ |
@@ -304,7 +305,9 @@ use while searching can have one. When a SESSION is left out of a command, its p
 p, y, R, v and ? (plus j, k, i, / and q): enter does that command.
 
 The rows are abbreviated (`● idle`, `◐ busy`,
-`○ stop`; WHERE as above). The preview shows a live
+`○ stop`; WHERE as above). With several accounts, each account's name is drawn in its own colour
+(`[picker.account_colors]`, below), in the picker, on the preview's account line and in
+`ccs list --plain` on a terminal (not when piped, nor with `NO_COLOR` set). The preview shows a live
 background session's screen (as `ccs peek` renders it); any other session with a transcript shows
 its last turns as Claude Code draws them (your prompts after `❯`, the agent's replies after `⏺`,
 its tool calls dimmed after `⎿`), read from the transcript without asking claude; a session with
@@ -328,9 +331,10 @@ ccs rename SESSION NEW
 **The agents view.** When ccs attached you (`ccs attach`, `ccs`, `ccs new`, `ccs resume`, or
 enter in the picker), Claude's **Ctrl+Z** detach doesn't drop you at the shell: it lands on ccs's
 own view of every session, with the cursor on the one you just left. There, **enter** attaches
-the selected session (resuming a stopped one), every picker key above works, and **esc** twice
-(or esc, then q) goes back to the shell. The session you left keeps running, Remote Control included. ccs runs `claude attach` as a
-child to make this work. With `[attach] view = false`, or without fzf, ccs hands the terminal to
+the selected session (resuming a stopped one), and every picker key above works. The view opens
+in normal mode (prompt `[N] >`), so single keys act at once and one **q** or **esc** goes back to
+the shell (q only, with an fzf older than 0.46); **i** or **/** searches. The session you left
+keeps running, Remote Control included. ccs runs `claude attach` as a child to make this work. With `[attach] view = false`, or without fzf, ccs hands the terminal to
 `claude attach` and Ctrl+Z returns to the shell, as before. Claude's own agents view (`←` in a
 session) is unchanged.
 
@@ -479,6 +483,13 @@ keys = {}                     # rebind a verb, e.g. { stop = "S", open = "" } ("
                               # all reload keep move help preview. An unknown verb, a key bound
                               # twice, or enter, esc, j, k, i, /, q or 0…9 (the picker's own) is a
                               # config error
+
+[picker.account_colors]       # with [accounts]: each account's colour in the ACCOUNT column (the
+sub1 = "cyan"                 # picker and `ccs list --plain`) and on the preview's account line.
+sub2 = "#ff8700"              # A name (black red green yellow blue magenta cyan white, or
+                              # bright-<name>) or #rrggbb. An account left out takes cyan, magenta,
+                              # blue, bright-cyan, bright-magenta, bright-blue by its place in
+                              # [accounts]. An unknown colour or account is a config error
 
 [attach]
 view = true                   # Ctrl+Z from a session ccs attached lands on the agents view
