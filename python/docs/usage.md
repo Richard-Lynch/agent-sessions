@@ -285,8 +285,11 @@ p, y, R, v and ? (plus j, k, i, / and q): enter does that command.
 The rows are abbreviated (`● idle`, `◐ busy`,
 `○ stop`; WHERE `bg`, `vscode`; `rc✗` when Remote Control is down; ATTACHED cut to 12
 characters, a dim `-` for nobody). The preview shows a live
-background session's screen (as `ccs peek` renders it) and, for any other session, what it is and
-what enter would do. fzf runs with cc's own options and `[picker]` only: `FZF_DEFAULT_OPTS` and
+background session's screen (as `ccs peek` renders it); any other session with a transcript shows
+its last turns as Claude Code draws them (your prompts after `❯`, the agent's replies after `⏺`,
+its tool calls dimmed after `⎿`), read from the transcript without asking claude; a session with
+neither shows what it is and what enter would do. Everything is wrapped to the pane's width. fzf
+runs with cc's own options and `[picker]` only: `FZF_DEFAULT_OPTS` and
 the other `FZF_*` defaults in your shell are ignored.
 
 If a source cannot be read (for example a tmux server that does not answer), `list` says so under

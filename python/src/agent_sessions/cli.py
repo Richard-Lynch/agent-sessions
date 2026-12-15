@@ -941,23 +941,29 @@ def preview_command(
     shows: Annotated[str, typer.Argument()] = picker.SCREEN,
     *,
     rows: Annotated[int, typer.Option(envvar="FZF_PREVIEW_LINES")] = 40,
+    columns: Annotated[int, typer.Option(envvar="FZF_PREVIEW_COLUMNS")] = 80,
     state: Annotated[Path | None, typer.Option("--state")] = None,
 ) -> None:
-    """The picker's preview pane (fzf runs it): the keys, the session's screen, or its card."""
+    """The picker's preview pane (fzf runs it): the keys, a screen, a conversation or a card."""
     if state is not None:
         scope = picker.Scope.load(state)
         if scope.help:
             typer.echo("\n".join(scope.help_lines))
             return
-    if shows != picker.SCREEN:  # not a live background session: no need to ask claude
-        typer.echo("\n".join(card.split(picker.CARD_SEP)))
+    conversation = shows.startswith(picker.CONVERSATION + picker.CARD_SEP)
+    if shows != picker.SCREEN and not conversation:  # no screen, no transcript: the card
+        typer.echo("\n".join(picker.card_preview(card, ref, columns)))
         return
     try:
         context = core.Context.load()
     except CcError:
-        typer.echo("\n".join(card.split(picker.CARD_SEP)))
+        typer.echo("\n".join(picker.card_preview(card, ref, columns)))
         return
-    typer.echo("\n".join(picker.preview(context, ref, card, rows)))
+    if conversation:  # no need to ask claude: the transcript is on disk
+        shown = picker.conversation_preview(context, card, shows, rows, columns)
+    else:
+        shown = picker.preview(context, ref, card, rows, columns)
+    typer.echo("\n".join(shown))
 
 
 @app.command(
