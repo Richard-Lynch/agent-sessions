@@ -304,7 +304,9 @@ use while searching can have one. When a SESSION is left out of a command, its p
 p, y, R, v and ? (plus j, k, i, / and q): enter does that command.
 
 The rows are abbreviated (`● idle`, `◐ busy`,
-`○ stop`; WHERE as above). The preview shows a live
+`○ stop`; WHERE as above). With several accounts, each account's name is drawn in its own colour
+(`[picker.account_colors]`, below), in the picker, on the preview's account line and in
+`ccs list --plain` on a terminal (not when piped, nor with `NO_COLOR` set). The preview shows a live
 background session's screen (as `ccs peek` renders it); any other session with a transcript shows
 its last turns as Claude Code draws them (your prompts after `❯`, the agent's replies after `⏺`,
 its tool calls dimmed after `⎿`), read from the transcript without asking claude; a session with
@@ -475,6 +477,13 @@ keys = {}                     # rebind a verb, e.g. { stop = "S", open = "" } ("
                               # all reload keep move help preview. An unknown verb, a key bound
                               # twice, or enter, esc, j, k, i, /, q or 0…9 (the picker's own) is a
                               # config error
+
+[picker.account_colors]       # with [accounts]: each account's colour in the ACCOUNT column (the
+sub1 = "cyan"                 # picker and `ccs list --plain`) and on the preview's account line.
+sub2 = "#ff8700"              # A name (black red green yellow blue magenta cyan white, or
+                              # bright-<name>) or #rrggbb. An account left out takes cyan, magenta,
+                              # blue, bright-cyan, bright-magenta, bright-blue by its place in
+                              # [accounts]. An unknown colour or account is a config error
 
 [attach]
 view = true                   # Ctrl+Z from a session ccs attached lands on the agents view

@@ -19,7 +19,7 @@ import sys
 import time
 import uuid as uuids
 from collections import Counter
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -784,10 +784,19 @@ def aged(listing: Listing, now: float | None) -> Listing:
     return replace(listing, rows=tuple(replace(row, now=now) for row in listing.rows))
 
 
-def format_plain(listing: Listing, now: float | None = None) -> str:
+def _padded(cell: str, width: int, sgr: str) -> str:
+    """`cell` padded to `width`, drawn in the SGR colour `sgr` ("" for none)."""
+    shown = f"\x1b[{sgr}m{cell}\x1b[0m" if sgr and cell else cell
+    return shown + " " * (width - len(cell))
+
+
+def format_plain(
+    listing: Listing, now: float | None = None, colours: Mapping[str, str] | None = None
+) -> str:
     """The `--plain` table, followed by one line per source that is not `ok`.
 
-    The ages are as of the listing's read, or of `now` when given.
+    The ages are as of the listing's read, or of `now` when given. With `colours` (account →
+    SGR, for a terminal) each ACCOUNT cell is drawn in its account's colour.
     """
     listing = aged(listing, now)
     shown = columns(TABLE_KEYS, account=listing.account_column)
@@ -796,9 +805,14 @@ def format_plain(listing: Listing, now: float | None = None) -> str:
     lines: list[str] = []
     if table:
         widths = [max(len(cells[i]) for cells in (header, *table)) for i in range(len(header))]
+        lines.append("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(header)).rstrip())
+        tints = colours or {}
         lines.extend(
-            "  ".join(cell.ljust(widths[i]) for i, cell in enumerate(cells)).rstrip()
-            for cells in (header, *table)
+            "  ".join(
+                _padded(cell, widths[i], tints.get(cell, "") if c.key == ACCOUNT_KEY else "")
+                for i, (c, cell) in enumerate(zip(shown, cells, strict=True))
+            ).rstrip()
+            for cells in table
         )
     elif all(status == "ok" for status in listing.sources.values()):
         lines.append("no sessions")
