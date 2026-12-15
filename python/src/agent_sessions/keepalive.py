@@ -51,6 +51,9 @@ def read_bindings(paths: Paths) -> dict[str, Binding]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
+    except OSError as error:
+        msg = f"cannot read: {path} ({error}); repair it and retry"
+        raise CcError(msg) from error
     except ValueError as error:
         msg = f"cannot read: {path} is not JSON ({error})"
         raise CcError(msg) from error
@@ -59,26 +62,36 @@ def read_bindings(paths: Paths) -> dict[str, Binding]:
         raise CcError(msg)
     out: dict[str, Binding] = {}
     for key, raw in data.items():
-        if isinstance(raw, dict) and all(isinstance(raw.get(f), str) for f in ("id", "session_id")):
-            out[key] = Binding(
-                key=key,
-                id=str(raw["id"]),
-                session_id=str(raw["session_id"]),
-                name=str(raw.get("name", "")),
-                bound_at=str(raw.get("bound_at", "")),
-            )
+        # A malformed record is unreadable, never dropped: dropping it would make the guard that
+        # keeps a cascade or an MCP stop off a keepalive session fail open.
+        if not (
+            isinstance(raw, dict) and all(isinstance(raw.get(f), str) for f in ("id", "session_id"))
+        ):
+            msg = f"cannot read: {path} has a malformed binding for {key!r}"
+            raise CcError(msg)
+        out[key] = Binding(
+            key=key,
+            id=str(raw["id"]),
+            session_id=str(raw["session_id"]),
+            name=str(raw.get("name", "")),
+            bound_at=str(raw.get("bound_at", "")),
+        )
     return out
 
 
 def write_bindings(paths: Paths, bindings: dict[str, Binding]) -> None:
     path = bindings_file(paths)
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         key: {k: v for k, v in asdict(b).items() if k != "key"} for key, b in bindings.items()
     }
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    except OSError as error:
+        msg = f"cannot write: {path} ({error}); repair it and retry"
+        raise CcError(msg) from error
 
 
 @contextmanager

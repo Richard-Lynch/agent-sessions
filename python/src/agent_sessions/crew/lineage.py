@@ -58,6 +58,21 @@ def team_of(records: dict[str, Record], uuid: str) -> list[str]:
     return [uuid, *descendants_of(records, uuid)] if _managed(records, uuid) else []
 
 
+def team_root_of(records: dict[str, Record], uuid: str) -> str:
+    """The root of `uuid`'s team: the top ancestor reached without crossing an independent child."""
+    root = uuid
+    seen = {uuid}
+    while True:
+        record = records.get(root)
+        if record is None or record.conflict or record.crew is None or record.crew.independent:
+            return root
+        parent = parent_of(records, root)
+        if parent is None or parent in seen:
+            return root
+        seen.add(parent)
+        root = parent
+
+
 def in_lineage(records: dict[str, Record], caller: str, target: str) -> bool:
     if not _managed(records, caller) or not _managed(records, target):
         return False
