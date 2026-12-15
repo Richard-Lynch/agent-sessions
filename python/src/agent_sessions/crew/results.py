@@ -9,7 +9,7 @@ import re
 import threading
 import time
 from collections.abc import Awaitable, Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -27,7 +27,8 @@ MAX_REPLIES = 20
 MAX_EVENTS = 1000
 MAX_TIMEOUT = 1800
 PROGRESS_INTERVAL = 20.0
-MAX_READS = 8  # concurrent blocking reads, abandoned ones included
+MAX_PER_KEY = 2  # blocking reads in flight per wait target, abandoned ones included
+MAX_READS = 32  # the same, process-wide
 FINAL_GRACE = 1.0  # a read that starts at the deadline (the closing poll) may take this long
 _log = logging.getLogger(__name__)
 
@@ -424,22 +425,49 @@ def _expire() -> NoReturn:
     raise _DeadlineError
 
 
-# Blocking reads run on their own bounded executor, never the loop's default one. A slot is
-# reserved before a read is submitted and freed by the worker itself when it really returns, so a
-# stuck read keeps its slot but can neither exhaust the executor nor starve waits on healthy
-# sources: when every slot is taken a new wait fails fast with a retryable error.
-_READERS = ThreadPoolExecutor(max_workers=MAX_READS, thread_name_prefix="crew-read")
-_slots = threading.BoundedSemaphore(MAX_READS)
+# Blocking reads run on daemon threads (a stuck one must not keep the process from exiting),
+# bounded per wait target so a stuck source can only block itself: each target may have
+# MAX_PER_KEY reads in flight, abandoned ones included, and MAX_READS is a global backstop.
+# A slot is reserved before the thread starts and freed by the worker when it really returns.
+_lock = threading.Lock()
+_in_flight: dict[str, int] = {}
 
 
-def _guarded[T](slots: threading.BoundedSemaphore, read: Callable[[], T]) -> Callable[[], T]:
-    def run() -> T:
+class _BusyError(CcError):
+    """Every read slot for this target (or the process) is taken: refused, retryable."""
+
+
+def _reserve(key: str) -> bool:
+    with _lock:
+        if _in_flight.get(key, 0) >= MAX_PER_KEY or sum(_in_flight.values()) >= MAX_READS:
+            return False
+        _in_flight[key] = _in_flight.get(key, 0) + 1
+        return True
+
+
+def _release(key: str) -> None:
+    with _lock:
+        _in_flight[key] -= 1
+        if not _in_flight[key]:
+            del _in_flight[key]
+
+
+def _spawn[T](read: Callable[[], T], key: str) -> Future[T]:
+    """Run `read` on a daemon thread; the slot is freed before the future completes."""
+    pending: Future[T] = Future()
+
+    def run() -> None:
         try:
-            return read()
-        finally:
-            slots.release()
+            value = read()
+        except BaseException as error:  # ruff: ignore[blind-except] handed to whoever awaits the future
+            _release(key)
+            pending.set_exception(error)
+        else:
+            _release(key)
+            pending.set_result(value)
 
-    return run
+    threading.Thread(target=run, name="crew-read", daemon=True).start()
+    return pending
 
 
 def _log_failure[T](done: Future[T]) -> None:
@@ -461,7 +489,7 @@ def _wake(loop: asyncio.AbstractEventLoop, woken: asyncio.Future[None]) -> Calla
 
 
 async def _off_thread[T](
-    read: Callable[[], T], tick: Callable[[], Awaitable[float]], left: Callable[[], float]
+    read: Callable[[], T], tick: Callable[[], Awaitable[float]], left: Callable[[], float], key: str
 ) -> T:
     """Run a blocking read in a worker while progress notices and the deadline keep their schedule.
 
@@ -470,14 +498,13 @@ async def _off_thread[T](
     its slot, and its outcome is logged. A read that has finished always wins over the deadline,
     so an authorization failure it raised is never hidden.
     """
-    slots = _slots
-    if not slots.acquire(blocking=False):
-        msg = "too many crew reads in flight; retry shortly"
-        raise CcError(msg)
+    if not _reserve(key):
+        msg = "too many crew reads in flight for this target; retry shortly"
+        raise _BusyError(msg)
     try:
-        pending = _READERS.submit(_guarded(slots, read))
+        pending = _spawn(read, key)
     except BaseException:
-        slots.release()
+        _release(key)
         raise
     loop = asyncio.get_running_loop()
     woken: asyncio.Future[None] = loop.create_future()
@@ -492,6 +519,9 @@ async def _off_thread[T](
                 return pending.result()
             budget = left() + grace
             if budget <= 0:
+                if pending.done():  # it finished while the deadline was being detected
+                    consumed = True
+                    return pending.result()
                 _expire()
             await asyncio.wait({woken}, timeout=min(delay, budget))
     except BaseException:
@@ -516,10 +546,15 @@ class _Poller:
         self.old_mail: set[str] = set()
         self.satisfied: set[str] = set()
 
+    def validate(self) -> dict[str, sessions.Record]:
+        """Check the caller and target scope; raises the same errors a wait would."""
+        records = sessions.read(self.ctx.paths)
+        self.targets = _wait_targets(self.ctx, self.who, self.request, records)
+        return records
+
     def setup(self) -> None:
         ctx, who, request = self.ctx, self.who, self.request
-        records = sessions.read(ctx.paths)
-        self.targets = _wait_targets(ctx, who, request, records)
+        records = self.validate()
         if not self.targets and request.kind != "room":
             msg = "team has no descendants; choose a session with children"
             raise CcError(msg)
@@ -638,6 +673,24 @@ class _Poller:
         return [self._row(t, records, current, mail) for t in self.targets], room_message
 
 
+async def _guarded_read[T](
+    poller: _Poller,
+    read: Callable[[], T],
+    schedule: tuple[Callable[[], Awaitable[float]], Callable[[], float], str],
+    *,
+    validate: bool,
+) -> T:
+    """`_off_thread`, but an overload refusal validates the caller first, then is audited."""
+    tick, left, key = schedule
+    try:
+        return await _off_thread(read, tick, left, key)
+    except _BusyError as busy:
+        if validate:  # the wait has not been authorized yet: scope errors win over "busy"
+            await asyncio.to_thread(poller.validate)
+        await asyncio.to_thread(mailbox.audit_refusal, poller.ctx, poller.who, key, str(busy))
+        raise
+
+
 async def wait(
     ctx: core.Context,
     who: identity.Caller,
@@ -669,10 +722,13 @@ async def wait(
         return timeout_s - (time.monotonic() - started)
 
     poller = _Poller(ctx, who, request)
+    key = f"{request.kind}:{request.ref or who.uuid or ''}"
     try:
-        await _off_thread(poller.setup, tick, left)
+        await _guarded_read(poller, poller.setup, (tick, left, key), validate=True)
         while True:
-            result, room_message = await _off_thread(poller.poll, tick, left)
+            result, room_message = await _guarded_read(
+                poller, poller.poll, (tick, left, key), validate=False
+            )
             elapsed = time.monotonic() - started
             targets, satisfied = poller.targets, poller.satisfied
             done = (
