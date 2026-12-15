@@ -807,13 +807,14 @@ def format_plain(
         widths = [max(len(cells[i]) for cells in (header, *table)) for i in range(len(header))]
         lines.append("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(header)).rstrip())
         tints = colours or {}
-        lines.extend(
-            "  ".join(
-                _padded(cell, widths[i], tints.get(cell, "") if c.key == ACCOUNT_KEY else "")
-                for i, (c, cell) in enumerate(zip(shown, cells, strict=True))
-            ).rstrip()
-            for cells in table
-        )
+        for row, cells in zip(listing.rows, table, strict=True):
+            sgr = tints.get(row.session.account, "")
+            lines.append(
+                "  ".join(
+                    _padded(cell, widths[i], sgr if c.key == ACCOUNT_KEY else "")
+                    for i, (c, cell) in enumerate(zip(shown, cells, strict=True))
+                ).rstrip()
+            )
     elif all(status == "ok" for status in listing.sources.values()):
         lines.append("no sessions")
     lines.extend(f"({name}) {status}" for name, status in listing.sources.items() if status != "ok")

@@ -1135,7 +1135,8 @@ def _title(card_lines: list[str], columns: int, colours: Mapping[str, str] | Non
     if not facts or room <= 1:
         return f"{_BOLD}{name}{_RESET}"
     cropped = display.crop(facts, room)
-    account = next((value for label, value in labelled if label == ACCOUNT_LABEL), "")
+    last_label, last_value = labelled[-1]
+    account = last_value if last_label == ACCOUNT_LABEL else ""  # only the last fact is tinted
     sgr = (colours or {}).get(account, "")
     if sgr and cropped.endswith(account):
         head = cropped.removesuffix(account)
