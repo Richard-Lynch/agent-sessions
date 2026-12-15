@@ -990,7 +990,7 @@ def test_wait_cancel_abandons_worker_cleanly(
     logged = threading.Event()
     log_failure = results._log_failure
 
-    def noting(done: Future[object]) -> None:
+    def noting[T](done: Future[T]) -> None:
         log_failure(done)
         logged.set()
 

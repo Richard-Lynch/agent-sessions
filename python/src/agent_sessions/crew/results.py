@@ -442,7 +442,7 @@ def _guarded[T](slots: threading.BoundedSemaphore, read: Callable[[], T]) -> Cal
     return run
 
 
-def _log_failure(done: Future[object]) -> None:
+def _log_failure[T](done: Future[T]) -> None:
     """Log what an abandoned read raised, so it is never silently dropped."""
     if not done.cancelled() and (error := done.exception()) is not None:
         _log.warning("abandoned crew_wait read failed: %s", error)
@@ -453,7 +453,7 @@ def _wake(loop: asyncio.AbstractEventLoop, woken: asyncio.Future[None]) -> Calla
         if not woken.done():
             woken.set_result(None)
 
-    def notify(_: Future[object]) -> None:
+    def notify[T](_: Future[T]) -> None:
         with suppress(RuntimeError):  # the loop is gone: nobody is waiting any more
             loop.call_soon_threadsafe(set_result)
 
