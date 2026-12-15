@@ -182,15 +182,15 @@ def test_one_ps_per_listing_and_none_without_a_live_background_session(
 
 
 def test_the_picker_shows_attached_after_where(ctx: core.Context, fake_claude: FakeClaude) -> None:
+    """One WHERE column: where it runs, then `→` the terminals it is open in (#144)."""
     with_clients(fake_claude, " 3002 /opt/homebrew/bin/claude attach 0a0a0a0a\n")
     header, *lines = picker.lines(core.list_sessions(ctx))
     titles = ANSI.sub("", header.split("\t")[0]).split()
-    assert titles[titles.index("WHERE") + 1] == "ATTACHED"
+    assert "ATTACHED" not in titles
     demo = next(line for line in lines if line.split("\t")[1] == "0a0a0a0a")
-    cells = ANSI.sub("", demo.split("\t")[0]).split()
-    assert cells[cells.index("bg") + 1] == "tmux:default"  # right after WHERE
+    assert "  bg → tmux:default  " in ANSI.sub("", demo.split("\t")[0])
     busy = next(line for line in lines if line.split("\t")[1] == "0b0b0b0b")
-    assert "\x1b[2m-\x1b[0m" in busy  # nobody: a dim dash
+    assert " → " not in ANSI.sub("", busy.split("\t")[0])  # nobody attached: no arrow
     long = core.Row(
         session=core.parse_agents(json.dumps([record("t1")]))[0],
         rc="ok",
@@ -198,7 +198,7 @@ def test_the_picker_shows_attached_after_where(ctx: core.Context, fake_claude: F
         attached=(registry.Client(1, "tmux:a-very-long-server-name"),),
     )
     _, drawn = picker.lines(core.Listing(rows=(long,)))
-    assert "  tmux:a-very…  " in ANSI.sub("", drawn.split("\t")[0])  # cut to 12
+    assert "  bg → tmux:a-very-long-server-name" in ANSI.sub("", drawn.split("\t")[0])
 
 
 def test_list_json_and_mcp_carry_the_same_attached(fake_claude: FakeClaude) -> None:
