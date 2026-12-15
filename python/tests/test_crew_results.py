@@ -859,12 +859,14 @@ def test_wait_progress_not_delayed_by_slow_read(
     original = results._read_reply
     calls = [0]
 
-    def slow(*args: object) -> object:
+    def slow(
+        ctx: core.Context, records: dict[str, sessions.Record], uuid: str, n: int
+    ) -> tuple[results.ReplyPage, int | None, bool, int | None, dict[str, object] | None]:
         calls[0] += 1
         if calls[0] == 2:  # the first poll inside the loop, after the baseline read
             # Blocks until progress arrives; the generous cap only guards against a hang.
             assert release.wait(30)
-        return original(*args)  # ty: ignore[invalid-argument-type]
+        return original(ctx, records, uuid, n)
 
     async def progress(current: float, total: float) -> None:
         notices.append(current)
