@@ -852,7 +852,10 @@ def test_transcript_discovery_surfaces_unreadable_projects(
 class BlockedRead:
     """Stub `_read_reply` whose second call (the first poll) blocks until released."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, fail: bool = False) -> None:
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, fail: bool = False, block_on: int = 2
+    ) -> None:
+        self.block_on = block_on
         self.entered = threading.Event()
         self.release = threading.Event()
         self.calls = 0
@@ -864,7 +867,7 @@ class BlockedRead:
         self, ctx: core.Context, records: dict[str, sessions.Record], uuid: str, n: int
     ) -> tuple[results.ReplyPage, int | None, bool, int | None, dict[str, object] | None]:
         self.calls += 1
-        if self.calls == 2:  # setup read is the first
+        if self.calls == self.block_on:  # the setup read is the first
             self.entered.set()
             # The generous cap only guards against a hung test.
             assert self.release.wait(30)
@@ -902,11 +905,19 @@ def test_wait_progress_not_delayed_by_slow_read(
     assert response["outcome"] == "satisfied"
 
 
-def test_wait_deadline_fires_during_slow_read(
+def test_wait_deadline_fires_during_slow_read_without_stale_rows(
     ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     who, request = _blocked_wait(ctx, fake_claude, monkeypatch, "busy")
-    blocked = BlockedRead(monkeypatch)
+    # The first poll completes with a row; the second stalls. Its scope recheck never finished,
+    # so the first poll's rows must not come back with the timeout.
+    blocked = BlockedRead(monkeypatch, block_on=3)
+    sleep = asyncio.sleep
+
+    async def quick(seconds: float) -> None:
+        await sleep(0)
+
+    monkeypatch.setattr(results.asyncio, "sleep", quick)
     # The clock jumps past the deadline once the worker is stuck: no real long sleep.
     monkeypatch.setattr(
         results,
@@ -927,8 +938,27 @@ def test_wait_deadline_fires_during_slow_read(
         blocked.release.set()
         loop.run_until_complete(loop.shutdown_default_executor())
         loop.close()
+    assert blocked.calls == 3
     assert response["outcome"] == "timeout"
     assert response["results"] == []
+
+
+def test_off_thread_finished_error_wins_over_deadline() -> None:
+    finished = threading.Event()
+
+    def read() -> None:
+        finished.set()
+        msg = "outside your lineage"
+        raise CcError(msg)
+
+    async def tick() -> float:
+        await asyncio.to_thread(finished.wait, 30)
+        await asyncio.sleep(0)  # let the loop see the worker's result
+        await asyncio.sleep(0)
+        return 0.0
+
+    with pytest.raises(CcError, match="outside your lineage"):
+        asyncio.run(results._off_thread(read, tick, lambda: -1000.0))
 
 
 def test_wait_cancel_abandons_worker_cleanly(

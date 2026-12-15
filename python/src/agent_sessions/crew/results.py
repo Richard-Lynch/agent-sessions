@@ -424,7 +424,7 @@ def _expire() -> NoReturn:
 _stalled = 0  # worker threads abandoned mid-read and not yet finished (event-loop thread only)
 
 
-def _reap(task: asyncio.Future[object]) -> None:
+def _reap[T](task: asyncio.Future[T]) -> None:
     """Count a finished abandoned worker out, and log what it raised instead of dropping it."""
     global _stalled  # ruff: ignore[global-statement] -- one process-wide count bounds all waits together
     _stalled -= 1
@@ -449,10 +449,13 @@ async def _off_thread[T](
     task = asyncio.ensure_future(asyncio.to_thread(read))
     try:
         while True:
+            delay = await tick()
+            if task.done():  # a finished read always speaks, an authorization error included
+                return task.result()
             budget = left() + grace
             if budget <= 0:
                 _expire()
-            done, _ = await asyncio.wait({task}, timeout=min(await tick(), budget))
+            done, _ = await asyncio.wait({task}, timeout=min(delay, budget))
             if done:
                 return task.result()
     except BaseException:
@@ -629,7 +632,6 @@ async def wait(
         return timeout_s - (time.monotonic() - started)
 
     poller = _Poller(ctx, who, request)
-    result: list[dict[str, object]] = []
     try:
         await _off_thread(poller.setup, tick, left)
         while True:
@@ -651,4 +653,5 @@ async def wait(
                 }
             await asyncio.sleep(min(2, timeout_s - elapsed, await tick()))
     except _DeadlineError:
-        return {"outcome": "timeout", "waited_s": time.monotonic() - started, "results": result}
+        # No rows: the poll that timed out never finished its scope recheck.
+        return {"outcome": "timeout", "waited_s": time.monotonic() - started, "results": []}
