@@ -169,8 +169,9 @@ _CANCEL_RE = re.compile(r"^\s*Esc to cancel\b")
 _TODO_RE = re.compile(r"^\s*(?:⎿\s+)?[☐☒☑◻◼✔]\s")
 # A row whose text starts this far right is a hint drawn above the input box (`◐ medium · /effort`).
 HINT_COLUMN = 40
-# A right-aligned hint is indented at least this much (prose continues under 2 to 6 spaces).
-HINT_INDENT = 10
+# A right-aligned hint is indented at least this much (prose continues under 2 to 6 spaces, and
+# Claude Code's hints start 30 or more columns in).
+HINT_INDENT = 20
 # It ends this close to the edge (Claude Code leaves 2 columns free; recorded 2026-12-15).
 HINT_MARGIN = 3
 _BOX_RULES = 2  # the input box is between the last two rules
@@ -187,8 +188,16 @@ class Block:
 
 def _permission_span(rows: list[str]) -> range | None:
     """A permission prompt's rows: from the rule above its question through `Esc to cancel`."""
-    asked = next((i for i, row in enumerate(rows) if _ASKED_RE.match(row)), None)
-    if asked is None or not any(_OPTION_RE.match(row) for row in rows[asked:]):
+    # The last question with options below it: a reply that says "Do you want to" is not one.
+    asked = next(
+        (
+            i
+            for i in range(len(rows) - 1, -1, -1)
+            if _ASKED_RE.match(rows[i]) and any(_OPTION_RE.match(r) for r in rows[i:])
+        ),
+        None,
+    )
+    if asked is None:
         return None
     start = next((i for i in range(asked, -1, -1) if _PLAIN_RULE_RE.match(rows[i])), asked)
     stop = next((i + 1 for i in range(asked, len(rows)) if _CANCEL_RE.match(rows[i])), len(rows))
@@ -248,6 +257,18 @@ def _continues(kind: str, row: str, following: str) -> bool:
     return following == OTHER or (following == TOOL_OUTPUT and kind == TOOL_OUTPUT)
 
 
+def _hints_above_the_box(kinds: list[str], box: range | None) -> list[str]:
+    """Only the hints between the conversation and the input box (or the screen's end) stay hints.
+
+    A right-aligned or far-indented row higher up is part of the conversation (a code line, a
+    centred heading), so it is `OTHER` there.
+    """
+    i = box.start if box is not None else len(kinds)
+    while i > 0 and kinds[i - 1] in {HINT, BLANK}:
+        i -= 1
+    return [OTHER if kind == HINT and n < i else kind for n, kind in enumerate(kinds)]
+
+
 def screen_edge(rows: list[str]) -> int | None:
     """The screen's width as its widest rule row shows it, else None."""
     rules = [len(row) for row in rows if _SEPARATOR_RE.match(row) or _PLAIN_RULE_RE.match(row)]
@@ -271,7 +292,7 @@ def blocks(rows: list[str]) -> list[Block]:
         if box.stop < len(rows):
             spans[box.stop] = (STATUS, len(rows))
     edge = screen_edge(rows)
-    kinds = [_row_kind(row, edge) for row in rows]
+    kinds = _hints_above_the_box([_row_kind(row, edge) for row in rows], box)
     out: list[Block] = []
     i = 0
     while i < len(rows):

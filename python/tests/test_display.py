@@ -204,3 +204,45 @@ def test_prose_claude_code_wrapped_is_rejoined_then_wrapped_at_the_pane() -> Non
 def test_every_pane_row_fits(text: str, columns: int) -> None:
     rows = display.pane(screen_of([text], 200), columns=columns, lines=50, colour=True)
     assert all(display.width(row) <= columns for row in rows)
+
+
+def test_code_tables_and_short_lines_are_not_joined() -> None:
+    rows = [
+        "⏺ Here is the code and a table, all of it laid out on wide rows:",
+        "  \x1b[33mdef\x1b[0m f(a, b, c):",  # highlighted code: starts in another colour
+        "  return a + b + c",
+        "  x = 1",  # would have fitted on the row above: not a soft wrap
+        "  ┌──────────┬──────────┐",
+        "  │ column one with a long cell that reaches the edge     │",
+        "  │ two      │",
+        "  └──────────┴──────────┘",
+        "─" * 66,
+    ]
+    shown = display.pane(screen_of(rows, 80), columns=60, lines=40, colour=False)
+    assert "  def f(a, b, c):" in shown
+    assert "  return a + b + c" in shown
+    assert "  x = 1" in shown
+    assert "  │ two      │" in shown
+    assert shown[-1] == "─" * 60  # a lone rule is redrawn, not wrapped
+
+
+def test_a_right_aligned_row_inside_a_reply_is_kept() -> None:
+    rows = [
+        "⏺ A reply with a far-indented line:",
+        "            indented code that runs right up to the edge",
+        "",
+        " " * 23 + "new task? /clear to save 1k tokens",  # ends 2 short of the edge
+        "─" * 59,
+        "❯ x",
+        "─" * 59,
+    ]
+    shown = display.pane(screen_of(rows), columns=60, lines=40, colour=False)
+    assert any("indented code" in row for row in shown)
+    assert not any("new task?" in row for row in shown)
+
+
+def test_a_permission_prompt_taller_than_the_pane_keeps_its_question() -> None:
+    rows = pane_of("real_permission", 60, 6, colour=False)
+    assert rows[0] == display.WAITING
+    assert rows[1].strip() == "Do you want to create hello.txt?"
+    assert len(rows) == 6

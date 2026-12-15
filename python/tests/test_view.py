@@ -164,6 +164,23 @@ def test_blocks_of_a_permission_prompt_and_a_running_tool() -> None:
     assert (view.ASSISTANT, 11, 11) in elements("real_suggestion")
 
 
+def test_the_permission_prompt_is_the_last_question_with_options() -> None:
+    rows = [
+        "⏺ Do you want to see the plan first?",
+        "",
+        "─" * 20,
+        " Do you want to create a.txt?",
+        " ❯ 1. Yes",
+        "   2. No",
+        " Esc to cancel",
+    ]
+    assert [(b.kind, b.start, b.stop) for b in view.blocks(rows)][-1] == (
+        view.PERMISSION_BLOCK,
+        2,
+        7,
+    )
+
+
 def test_a_todo_list_and_a_long_reply_are_blocks_of_their_own() -> None:
     rows = [
         "⏺ Update Todos",

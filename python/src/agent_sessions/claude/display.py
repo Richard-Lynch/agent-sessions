@@ -327,10 +327,15 @@ def pane(rendered: screen.Screen, *, columns: int, lines: int, colour: bool = Tr
             body.extend(_element(block.kind, texts, cells, columns, edge))
     fitted_pin = _fit(pinned, columns)
     fitted_body = _fit(body, columns)
-    if fitted_pin and fitted_body:
+    if len(fitted_pin) > lines:  # the banner, then from the question on (its options first)
+        asked = next(
+            (i for i, row in enumerate(fitted_pin) if "Do you want to" in screen.plain(row)), 1
+        )
+        fitted_pin = fitted_pin[:1] + fitted_pin[max(asked, 1) :][: lines - 1]
+    if fitted_pin and fitted_body and len(fitted_pin) < lines:
         fitted_pin.append(())  # a blank row between the pinned prompt and the screen
     room = max(lines - len(fitted_pin), 0)
-    shown = fitted_pin[:lines] + (fitted_body[-room:] if room else [])
+    shown = fitted_pin + (fitted_body[-room:] if room else [])
     return [_draw(row, colour=colour) for row in shown]
 
 
@@ -370,6 +375,10 @@ def _element(
     if kind == view.TOOL_OUTPUT and len(cells) > TOOL_OUTPUT_ROWS:
         more = f"      {ELLIPSIS} +{len(cells) - TOOL_OUTPUT_ROWS + 1} lines"
         return [*cells[: TOOL_OUTPUT_ROWS - 1], _plain_cells(more, DIM_STYLE)]
+    cells = [
+        _rule(row, columns) if _is_rule(text) else row
+        for text, row in zip(texts, cells, strict=True)
+    ]
     if kind in _PROSE and edge is not None:
         return _reflowed(cells, edge)
     return cells
@@ -377,12 +386,11 @@ def _element(
 
 # Prose Claude Code wrapped at its own width: rejoined before it is wrapped at the pane's.
 _PROSE = frozenset({view.USER, view.ASSISTANT, view.OTHER})
-# A row this close to the screen's edge was wrapped there by Claude Code, not ended by the text.
-SOFT_WRAP_SLACK = 16
 # A row starting like this (after its indent) is a mark or a list item: its text starts after it.
 _LEAD_RE = re.compile(r"^(?:[❯⏺※•*⎿✻✶✢✳✽·!>-]|\d+[.)])\s+")
 # A row starting like this begins something new (a list item, a heading, a table, a fence).
-_NEW_ITEM_RE = re.compile(r"^(?:[•*-]\s|\d+[.)]\s|#|\||```)")
+_NEW_ITEM_RE = re.compile(r"^(?:[•*-]\s|\d+[.)]\s|#|\||```|[│┌├└┬┼┴┐┘┤╭╰─])")
+_BOX_RE = re.compile(r"^[│┌├└┬┼┴┐┘┤╭╰─]")  # a table or box Claude Code drew: never prose
 
 
 def _text_indent(text: str) -> int:
@@ -395,8 +403,9 @@ def _text_indent(text: str) -> int:
 def _reflowed(cells: list[Cells], edge: int) -> list[Cells]:
     """Rows Claude Code soft-wrapped at `edge` joined back into one, so the pane can rewrap them.
 
-    A row is joined to the one above when that row reaches within `SOFT_WRAP_SLACK` of the edge
-    and this one continues under its text (same indent, not a new list item or heading).
+    A row is joined to the one above when it continues under that row's text (same indent, not a
+    new list item, heading or table row) and its first word could not have fitted on that row:
+    so Claude Code wrapped there, rather than the text ending (a short code line, a table row).
     """
     out: list[Cells] = []
     above = ""  # the screen row last added (to `out[-1]`, which may hold several)
@@ -405,12 +414,16 @@ def _reflowed(cells: list[Cells], edge: int) -> list[Cells]:
         text = screen.plain(row)
         stripped = text.lstrip(" ")
         start = len(text) - len(stripped)
+        first_word = stripped.split(" ", 1)[0]
         continues = (
             bool(out)
             and bool(stripped)
-            and len(above) >= edge - SOFT_WRAP_SLACK
+            and width(above) + 1 + width(first_word) > edge
             and start == indent
             and not _NEW_ITEM_RE.match(stripped)
+            and not _BOX_RE.match(above.lstrip(" "))
+            # Highlighted code after prose starts in another colour than the prose ended in.
+            and row[start].style.fg == out[-1][-1].style.fg
         )
         if continues:
             out[-1] = (*out[-1], screen.Cell(" ", screen.DEFAULT_STYLE), *row[start:])
