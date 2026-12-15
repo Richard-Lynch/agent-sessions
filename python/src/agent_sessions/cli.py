@@ -148,8 +148,8 @@ def _attach_here(
     The detach is Claude's Ctrl+Z for a bg session (or Ctrl+C twice from Claude's own agents view,
     or a Ctrl+Z there, which ccs turns from a suspend into a way out: issue #62), and tmux's
     prefix+d (or Ctrl+Z, issue #13 §6B) for a tmux one: each ends the child, quietly. In the
-    view, enter attaches the next session (resuming a stopped one) and esc twice leaves to the
-    shell.
+    view (it opens in normal mode), enter attaches the next session (resuming a stopped one) and
+    one q or esc leaves to the shell.
     Without fzf, or with `[attach] view = false`, ccs becomes the attach command as before. A
     `switch` (already inside cc's tmux) returns at once, so ccs runs it and is done: drawing the
     view would draw it in the pane just left.

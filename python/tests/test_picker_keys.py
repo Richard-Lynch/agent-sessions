@@ -166,6 +166,34 @@ def test_the_picker_opens_in_insert_mode_and_esc_switches_to_normal_mode(
     assert (bound["j"], bound["k"], bound["q"]) == ("down", "up", "abort")
     assert bound["b"] == "ignore"  # a letter no key uses types nothing in normal mode
     assert all(bound[str(n)].startswith("reload(") for n in range(10))  # two accounts
+    assert bindings.prompt == "> "
+    assert bindings.header == "type to search · enter attach · esc keys"
+    assert bindings.help[0].startswith("insert mode")
+
+
+def test_the_agents_view_opens_in_normal_mode(tmp_path: Path) -> None:
+    settings = PickerConfig()
+    bindings = picker.keys(settings, "ccs", tmp_path / "s", action=None, view=True, accounts=0)
+    bound = dict(b.split(":", 1) for b in bindings.binds)
+    # No start bind: fzf starts with every key bound, so single keys act at once.
+    assert "start" not in bound
+    assert (bound["x"].split("(")[0], bound["q"], bound["j"]) == ("execute", "abort", "down")
+    # The prompt says normal mode, so esc's transform aborts on the first esc.
+    assert bindings.prompt == "[N] > "
+    assert bound["esc"].startswith("transform([ \"$FZF_PROMPT\" = '[N] > ' ] && echo abort)+")
+    assert bindings.header == bindings.normal_header
+    assert bindings.header == "enter attach · x stop · ? keys · / search · q shell"
+    assert bound["i"].endswith("change-header(type to search · enter attach · esc keys)")
+    # The help starts with the mode the view opens in.
+    assert bindings.help[0].startswith("normal mode")
+    assert f"{'q or esc':<11} back to the shell" in bindings.help
+    assert f"{'i or /':<11} insert mode (search)" in bindings.help
+    assert bindings.help[-1] == f"{'esc':<11} normal mode"
+    argv = picker.fzf_argv(
+        "fzf", PickerConfig(), preview=None, header=bindings.header, prompt=bindings.prompt
+    )
+    assert "--prompt=[N] > " in argv
+    assert "--header=enter attach · x stop · ? keys · / search · q shell" in argv
 
 
 def test_a_key_that_is_not_one_character_works_in_both_modes(tmp_path: Path) -> None:
@@ -197,7 +225,9 @@ def test_an_fzf_older_than_046_leaves_normal_mode_with_q_only(
     old = picker.esc_stays(
         picker.keys(PickerConfig(), "ccs", Path("s"), action=None, view=True, accounts=0)
     )
-    assert old.help[-1] == f"{'q':<11} back to the shell"
+    assert f"{'q':<11} back to the shell" in old.help
+    assert not any(line.startswith("q or esc") for line in old.help)
+    assert old.prompt == "[N] > "  # still opens in normal mode: q leaves at once
 
 
 def test_on_fzf_071_a_reload_keeps_the_cursor_on_its_session(
@@ -266,17 +296,28 @@ def test_the_help_lists_every_key_by_mode(tmp_path: Path) -> None:
     bindings = picker.keys(
         PickerConfig(), "ccs", tmp_path / "s.json", action=None, view=True, accounts=2
     )
+    # The agents view opens in normal mode, so its help lists normal mode first.
     assert bindings.help == (
-        'insert mode: typing searches (prompt ">")',
-        f"{'enter':<11} attach (a stopped session: resume it)",
-        f"{'esc':<11} normal mode",
         'normal mode: single keys act (prompt "[N] >")',
         f"{'j / k':<11} down / up",
         f"{'enter':<11} attach (a stopped session: resume it)",
         *(f"{key:<11} {picker.DESCRIPTIONS[verb]}" for verb, key in PICKER_KEYS.items()),
         f"{'1…9':<11} only account 1, 2… (0: every account)",
-        f"{'i or /':<11} back to insert mode (search)",
+        f"{'i or /':<11} insert mode (search)",
         f"{'q or esc':<11} back to the shell",
+        'insert mode: typing searches (prompt ">")',
+        f"{'enter':<11} attach (a stopped session: resume it)",
+        f"{'esc':<11} normal mode",
+    )
+    plain = picker.keys(
+        PickerConfig(), "ccs", tmp_path / "s.json", action=None, view=False, accounts=2
+    )
+    # `ccs list` opens in insert mode: insert mode first, and i or / go back to it.
+    assert plain.help[:3] == bindings.help[-3:]
+    assert plain.help[3:-2] == bindings.help[:-5]
+    assert plain.help[-2:] == (
+        f"{'i or /':<11} back to insert mode (search)",
+        f"{'q or esc':<11} quit",
     )
 
 

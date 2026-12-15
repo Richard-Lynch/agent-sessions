@@ -74,7 +74,10 @@ def test_a_detach_lands_on_the_view_with_the_session_just_left_selected(
     assert attached == [[claude, "attach", ID]]
     assert execs == []  # ccs stayed, to show the view
     argv = fzf_argv(fake_claude)
-    assert "--header=type to search · enter attach · esc keys" in argv
+    # It opens in normal mode: one q or esc goes back to the shell.
+    assert "--header=enter attach · x stop · ? keys · / search · q shell" in argv
+    assert "--prompt=[N] > " in argv
+    assert not any(a.startswith("--bind=start:") for a in argv)
     esc = next(a for a in argv if a.startswith("--bind=esc:"))
     assert esc.endswith("change-header(enter attach · x stop · ? keys · / search · q shell)")
     # The parent sorts after the child before crew grouping; the cursor follows displayed order.
@@ -106,7 +109,7 @@ def test_the_view_binds_every_verb(
     bound = {a.removeprefix("--bind=").partition(":")[0] for a in argv if a.startswith("--bind=")}
     assert {"x", "r", "h", "p", "s", "e", "y", "o", "a", "R", "K", "m", "?", "v"} <= bound
     assert any(a.startswith("--bind=f:become(") for a in argv)  # fork, adopt, new end it
-    assert any(a.startswith("--bind=esc:transform(") for a in argv)  # esc esc: the shell
+    assert any(a.startswith("--bind=esc:transform(") for a in argv)  # esc: the shell
     assert "q:abort" in {a.removeprefix("--bind=") for a in argv}
 
 
