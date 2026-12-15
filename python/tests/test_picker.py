@@ -236,6 +236,43 @@ def test_where_reads_where_it_runs_then_where_it_is_open() -> None:
     assert cut[0].startswith(picker.RC_DOWN)
 
 
+def test_a_cut_cell_keeps_its_colours() -> None:
+    """The plain text is cut; each piece left keeps its SGR, and `…` takes the one it ends."""
+    iterm = registry.Client(1, "iTerm")
+    where = picker._drawn_pieces(picker.where_pieces(_row(rc="down", attached=(iterm,))))
+    assert picker._cut(where, 8) == (
+        f"{picker.RC_DOWN} bg → …",
+        f"\x1b[31m{picker.RC_DOWN} \x1b[0m\x1b[2mbg\x1b[0m → …",
+    )
+    assert picker._cut(where, 4) == (
+        f"{picker.RC_DOWN} b…",
+        f"\x1b[31m{picker.RC_DOWN} \x1b[0m\x1b[2mb…\x1b[0m",
+    )
+    # A crew member's NAME: its indent is plain, the name bold, cut or not.
+    assert picker._cut(("  abcdef", "  \x1b[1mabcdef\x1b[0m"), 6) == (
+        "  abc…",
+        "  \x1b[1mabc…\x1b[0m",
+    )
+    assert picker._cut(("x stop", "\x1b[2m○ stop\x1b[0m"), 4) == ("x s…", "x s…")  # not its text
+
+
+def test_the_narrowest_list_cuts_repo_where_and_name_to_6_8_and_10() -> None:
+    iterm = registry.Client(1, "iTerm")
+    row = _row(rc="down", attached=(iterm,))
+    session = replace(row.session, name=LONG_NAME, cwd=f"/home/user/{LONG_REPO}")
+    listing = core.Listing(rows=(replace(row, session=session),))
+    header, line = picker.lines(listing, now=NOW, width=20)
+    assert _titles(header) == ["NAME", "STATE", "REPO", "WHERE", "UPDATED"]  # USER left out
+    drawn = line.split("\t")[0]
+    name, _, repo, where, _ = re.split(r"\s{2,}", ANSI.sub("", drawn))
+    assert name == LONG_NAME[:9] + "…"
+    assert repo == LONG_REPO[:5] + "…"
+    assert where == f"{picker.RC_DOWN} bg → …"
+    # Cut, each keeps its colours: NAME bold, ⊘ red, bg dim.
+    assert f"\x1b[1m{LONG_NAME[:9]}…\x1b[0m" in drawn
+    assert f"\x1b[31m{picker.RC_DOWN} \x1b[0m\x1b[2mbg\x1b[0m → …" in drawn
+
+
 def test_the_card_and_the_help_explain_where_in_words() -> None:
     iterm = registry.Client(1, "iTerm")
     card = picker.card(_row(attached=(iterm,), rc="down"))
