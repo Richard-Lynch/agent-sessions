@@ -1,1 +1,0 @@
-The picker keeps a cell's colours when a narrow terminal cuts it: a cut WHERE keeps its red `⊘` and dim `bg`, and a cut crew member's NAME stays bold. In normal mode `,`, `:`, `(`, `)` and `+` now do nothing, like every other printable key, rather than type into the hidden search.

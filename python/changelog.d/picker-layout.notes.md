@@ -1,1 +1,0 @@
-**A roomier picker.** `cc ls` now gives the session list two thirds of the screen, so long names and repos are no longer cut to ten characters. One UPDATED column says how long ago anything happened to a session, and WHERE now reads as "where it runs → where it is open" (`bg → iterm`), with a legend under `?`. A `[picker] preview_window` you set yourself is kept.

@@ -1,1 +1,0 @@
-The picker's preview shows a stopped, transcript or external session's last turns from its transcript (prompts, replies and tool calls, as Claude Code draws them), and wraps every preview, the card included, to the pane's width instead of running off its edge.
