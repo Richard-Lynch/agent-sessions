@@ -205,7 +205,6 @@ def conversation(
 # A tool's output longer than this shows its first rows and how many more there were.
 TOOL_OUTPUT_ROWS = 6
 WAITING = "▲ waiting for permission"
-_MARKED_RE = re.compile(r"^\s*[❯⏺✻✶✢✳✽·!>]\s")
 _RULE_CHARS = frozenset("─╌")
 _DROPPED = frozenset({view.BANNER, view.NOTICE, view.HINT})
 
@@ -249,9 +248,7 @@ def _printable_cells(row: tuple[screen.Cell, ...]) -> tuple[screen.Cell, ...]:
 def _wrap_cells(row: tuple[screen.Cell, ...], columns: int) -> list[tuple[screen.Cell, ...]]:
     """A styled row hard-wrapped at `columns` cells, continuing under its own indent (max 6)."""
     text = screen.plain(row)
-    lead = len(text) - len(text.lstrip(" "))
-    if _MARKED_RE.match(text):  # `❯ prompt`, `⏺ reply`: continue under the text, not the mark
-        lead += 2
+    lead = _text_indent(text)  # `❯ prompt`, `⏺ reply`, `- item`: continue under the text
     indent = min(lead, MAX_HANGING_INDENT, columns // 2)
     pad = _plain_cells(" " * indent)
     out: list[tuple[screen.Cell, ...]] = []
@@ -318,6 +315,7 @@ def pane(rendered: screen.Screen, *, columns: int, lines: int, colour: bool = Tr
     input_empty = view.parse_view(rows, rendered.faint()).input_empty
     pinned: list[tuple[screen.Cell, ...]] = []
     body: list[tuple[screen.Cell, ...]] = []
+    edge = view.screen_edge(rows)
     for block in view.blocks(rows):
         if block.kind in _DROPPED or (block.kind == view.INPUT_BOX and input_empty):
             continue
@@ -326,7 +324,7 @@ def pane(rendered: screen.Screen, *, columns: int, lines: int, colour: bool = Tr
         if block.kind == view.PERMISSION_BLOCK:
             pinned.extend(_permission(texts, cells, columns))
         else:
-            body.extend(_element(block.kind, texts, cells, columns))
+            body.extend(_element(block.kind, texts, cells, columns, edge))
     fitted_pin = _fit(pinned, columns)
     fitted_body = _fit(body, columns)
     if fitted_pin and fitted_body:
@@ -352,11 +350,14 @@ def _permission(texts: list[str], cells: list[Cells], columns: int) -> list[Cell
     return out
 
 
-def _element(kind: str, texts: list[str], cells: list[Cells], columns: int) -> list[Cells]:
+def _element(
+    kind: str, texts: list[str], cells: list[Cells], columns: int, edge: int | None
+) -> list[Cells]:
     """One element of the screen as the pane shows it.
 
     The status line is one dimmed row, a typed input box keeps its rules (redrawn at the pane's
-    width), a tool's long output is folded; anything else shows as it is.
+    width), a tool's long output is folded, prose Claude Code wrapped at the screen's `edge` is
+    rejoined; anything else shows as it is.
     """
     if kind == view.STATUS:
         first = next((row for row in cells if row), ())
@@ -369,7 +370,55 @@ def _element(kind: str, texts: list[str], cells: list[Cells], columns: int) -> l
     if kind == view.TOOL_OUTPUT and len(cells) > TOOL_OUTPUT_ROWS:
         more = f"      {ELLIPSIS} +{len(cells) - TOOL_OUTPUT_ROWS + 1} lines"
         return [*cells[: TOOL_OUTPUT_ROWS - 1], _plain_cells(more, DIM_STYLE)]
+    if kind in _PROSE and edge is not None:
+        return _reflowed(cells, edge)
     return cells
+
+
+# Prose Claude Code wrapped at its own width: rejoined before it is wrapped at the pane's.
+_PROSE = frozenset({view.USER, view.ASSISTANT, view.OTHER})
+# A row this close to the screen's edge was wrapped there by Claude Code, not ended by the text.
+SOFT_WRAP_SLACK = 16
+# A row starting like this (after its indent) is a mark or a list item: its text starts after it.
+_LEAD_RE = re.compile(r"^(?:[❯⏺※•*⎿✻✶✢✳✽·!>-]|\d+[.)])\s+")
+# A row starting like this begins something new (a list item, a heading, a table, a fence).
+_NEW_ITEM_RE = re.compile(r"^(?:[•*-]\s|\d+[.)]\s|#|\||```)")
+
+
+def _text_indent(text: str) -> int:
+    """Where a row's text starts: past its indent and any mark or list bullet."""
+    stripped = text.lstrip(" ")
+    lead = _LEAD_RE.match(stripped)
+    return len(text) - len(stripped) + (lead.end() if lead else 0)
+
+
+def _reflowed(cells: list[Cells], edge: int) -> list[Cells]:
+    """Rows Claude Code soft-wrapped at `edge` joined back into one, so the pane can rewrap them.
+
+    A row is joined to the one above when that row reaches within `SOFT_WRAP_SLACK` of the edge
+    and this one continues under its text (same indent, not a new list item or heading).
+    """
+    out: list[Cells] = []
+    above = ""  # the screen row last added (to `out[-1]`, which may hold several)
+    indent = 0  # where the text of `out[-1]` starts
+    for row in cells:
+        text = screen.plain(row)
+        stripped = text.lstrip(" ")
+        start = len(text) - len(stripped)
+        continues = (
+            bool(out)
+            and bool(stripped)
+            and len(above) >= edge - SOFT_WRAP_SLACK
+            and start == indent
+            and not _NEW_ITEM_RE.match(stripped)
+        )
+        if continues:
+            out[-1] = (*out[-1], screen.Cell(" ", screen.DEFAULT_STYLE), *row[start:])
+        else:
+            out.append(row)
+            indent = _text_indent(text)
+        above = text
+    return out
 
 
 def _fit(rows: list[tuple[screen.Cell, ...]], columns: int) -> list[tuple[screen.Cell, ...]]:

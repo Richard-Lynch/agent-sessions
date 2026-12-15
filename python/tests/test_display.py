@@ -169,3 +169,38 @@ def test_the_pane_without_colour_and_in_a_few_rows() -> None:
     assert len(rows) == 5
     assert not any("\x1b" in row for row in rows)
     assert display.pane(screen.render(b"x"), columns=40, lines=0) == []
+
+
+def screen_of(rows: list[str], columns: int = 60) -> screen.Screen:
+    return screen.render("\r\n".join(rows).encode(), columns=columns, lines=len(rows) + 1)
+
+
+def test_prose_claude_code_wrapped_is_rejoined_then_wrapped_at_the_pane() -> None:
+    rule = "─" * 40
+    rows = [
+        "⏺ The first reply row runs right up to the edge of",
+        "  the screen and continues here.",
+        "  - a list item that also runs right up to the edge",
+        "    and continues under its text.",
+        "  - a second item, short.",
+        "                    new task? /clear to save 1k",
+        rule,
+        "❯ typed",
+        rule,
+    ]
+    shown = display.pane(screen_of(rows), columns=30, lines=40, colour=False)
+    assert shown[:3] == [
+        "⏺ The first reply row runs",
+        "  right up to the edge of the",
+        "  screen and continues here.",
+    ]
+    assert "    continues under its text." in shown  # a list item continues under its text
+    assert "  - a second item, short." in shown  # a new item is not joined to the one above
+    assert not any("new task?" in row for row in shown)  # a right-aligned hint
+    assert all(display.width(row) <= 30 for row in shown)
+
+
+@given(st.text(alphabet="ab 漢⏺❯-─x", max_size=150), st.integers(min_value=8, max_value=50))
+def test_every_pane_row_fits(text: str, columns: int) -> None:
+    rows = display.pane(screen_of([text], 200), columns=columns, lines=50, colour=True)
+    assert all(display.width(row) <= columns for row in rows)

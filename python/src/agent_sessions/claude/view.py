@@ -169,6 +169,10 @@ _CANCEL_RE = re.compile(r"^\s*Esc to cancel\b")
 _TODO_RE = re.compile(r"^\s*(?:⎿\s+)?[☐☒☑◻◼✔]\s")
 # A row whose text starts this far right is a hint drawn above the input box (`◐ medium · /effort`).
 HINT_COLUMN = 40
+# A right-aligned hint is indented at least this much (prose continues under 2 to 6 spaces).
+HINT_INDENT = 10
+# It ends this close to the edge (Claude Code leaves 2 columns free; recorded 2026-12-15).
+HINT_MARGIN = 3
 _BOX_RULES = 2  # the input box is between the last two rules
 
 
@@ -212,31 +216,42 @@ _ROW_KINDS = (
 )
 
 
-def _row_kind(row: str) -> str:
-    """What one row outside the permission prompt and the input box starts."""
+def _row_kind(row: str, edge: int | None) -> str:
+    """What one row outside the permission prompt and the input box starts.
+
+    A hint (`◐ medium · /effort`, `new task? /clear to save …`) is drawn right-aligned: indented
+    and ending at the screen's `edge` (its widest rule), or, without one, far to the right.
+    """
     if not row.strip():
         return BLANK
     kind = next((kind for kind, pattern in _ROW_KINDS if pattern.search(row)), OTHER)
-    if kind == OTHER and len(row) - len(row.lstrip()) >= HINT_COLUMN:
+    indent = len(row) - len(row.lstrip())
+    right_aligned = edge is not None and indent >= HINT_INDENT and len(row) >= edge - HINT_MARGIN
+    if kind == OTHER and (right_aligned or indent >= HINT_COLUMN):
         return HINT
     return kind
 
 
 # The kinds whose indented rows below them, up to a blank row, belong to them.
-_CONTINUED = frozenset({USER, ASSISTANT, TOOL_CALL, TOOL_OUTPUT})
+_CONTINUED = frozenset({USER, ASSISTANT, TOOL_CALL, TOOL_OUTPUT, OTHER})
 # Runs of these are one block.
 _RUNS = frozenset({BANNER, BLANK})
 
 
-def _continues(kind: str, row: str) -> bool:
-    """Does `row` belong to the block of `kind` above it?"""
-    following = _row_kind(row)
+def _continues(kind: str, row: str, following: str) -> bool:
+    """Does `row` (of kind `following`) belong to the block of `kind` above it?"""
     if kind in _RUNS:
         return following == kind
     if kind not in _CONTINUED or not row.startswith(" "):
         return False
     # A tool's output (` ⎿`) after its call starts a block of its own.
     return following == OTHER or (following == TOOL_OUTPUT and kind == TOOL_OUTPUT)
+
+
+def screen_edge(rows: list[str]) -> int | None:
+    """The screen's width as its widest rule row shows it, else None."""
+    rules = [len(row) for row in rows if _SEPARATOR_RE.match(row) or _PLAIN_RULE_RE.match(row)]
+    return max(rules, default=None)
 
 
 def blocks(rows: list[str]) -> list[Block]:
@@ -255,6 +270,8 @@ def blocks(rows: list[str]) -> list[Block]:
         spans[box.start] = (INPUT_BOX, box.stop)
         if box.stop < len(rows):
             spans[box.stop] = (STATUS, len(rows))
+    edge = screen_edge(rows)
+    kinds = [_row_kind(row, edge) for row in rows]
     out: list[Block] = []
     i = 0
     while i < len(rows):
@@ -263,9 +280,9 @@ def blocks(rows: list[str]) -> list[Block]:
             out.append(Block(kind, i, stop))
             i = stop
             continue
-        kind = _row_kind(rows[i])
+        kind = kinds[i]
         stop = i + 1
-        while stop < len(rows) and stop not in spans and _continues(kind, rows[stop]):
+        while stop < len(rows) and stop not in spans and _continues(kind, rows[stop], kinds[stop]):
             stop += 1
         if kind == TOOL_OUTPUT and any(_TODO_RE.match(row) for row in rows[i:stop]):
             kind = TODO
