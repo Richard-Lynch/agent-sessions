@@ -80,6 +80,36 @@ def key_id(key: str) -> str:
 
 # A key fzf can bind, and nothing that would break `--bind=KEY:ACTION`.
 PICKER_KEY = re.compile(r"\A[^\s,:()+]+\Z")
+# `[picker.account_colors]`: an ANSI colour name (its SGR foreground code), `bright-` one, or
+# `#rrggbb` (24-bit). Each account's ACCOUNT cell and card line are drawn in its colour.
+COLOUR_NAMES = {
+    name: code
+    for base, (dark, bright) in {
+        "black": (30, 90),
+        "red": (31, 91),
+        "green": (32, 92),
+        "yellow": (33, 93),
+        "blue": (34, 94),
+        "magenta": (35, 95),
+        "cyan": (36, 96),
+        "white": (37, 97),
+    }.items()
+    for name, code in ((base, dark), (f"bright-{base}", bright))
+}
+HEX_COLOUR = re.compile(r"\A#([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA-F]{2})\Z")
+# An account without a colour of its own takes the one at its place in `[accounts]` (cycling).
+# None is a STATE colour (busy yellow, idle green, dead red, stopped grey).
+ACCOUNT_PALETTE = ("cyan", "magenta", "blue", "bright-cyan", "bright-magenta", "bright-blue")
+
+
+def colour_sgr(colour: str) -> str:
+    """The SGR foreground for a colour name or `#rrggbb` (`36`, `38;2;255;0;0`); "" if neither."""
+    if colour in COLOUR_NAMES:
+        return str(COLOUR_NAMES[colour])
+    found = HEX_COLOUR.match(colour)
+    if found is None:
+        return ""
+    return "38;2;" + ";".join(str(int(part, 16)) for part in found.groups())
 
 
 @dataclass(frozen=True)
@@ -117,10 +147,17 @@ class PickerConfig:
     preview_window: str = "right,33%,border-left,<40(down,50%,border-top)"
     options: str = ""  # more fzf options, shell-quoted, after cc's own (so they win)
     keys: tuple[tuple[str, str], ...] = ()  # (verb, key) rebindings over PICKER_KEYS
+    # (account, colour) for every account in `[accounts]`: its `[picker.account_colors]` entry,
+    # else `ACCOUNT_PALETTE`'s colour at its place. Empty without `[accounts]`.
+    account_colors: tuple[tuple[str, str], ...] = ()
 
     def key_map(self) -> dict[str, str]:
         """Every verb's key, `keys` over the defaults; an unbound verb maps to ""."""
         return {**PICKER_KEYS, **dict(self.keys)}
+
+    def account_sgr(self) -> dict[str, str]:
+        """Each account's SGR foreground (`36`, `38;2;r;g;b`), for its ACCOUNT cell."""
+        return {name: colour_sgr(colour) for name, colour in self.account_colors}
 
 
 @dataclass(frozen=True)
@@ -578,6 +615,39 @@ def _picker_keys(raw: object) -> tuple[tuple[str, str], ...]:
     return tuple(keys)
 
 
+def _account_colors(raw: object, accounts: Accounts | None) -> tuple[tuple[str, str], ...]:
+    """`[picker.account_colors]` checked, then every account's colour (`PickerConfig`'s field).
+
+    A key must be an account and a value a colour; an account left out takes the palette's
+    colour at its place in `[accounts]`.
+    """
+    chosen: dict[str, str] = {}
+    for name, value in _table(raw, "picker.account_colors").items():
+        where = f"picker.account_colors.{name}"
+        if accounts is None:
+            msg = f"config: {where} needs [accounts]"
+            raise ConfigError(msg)
+        if accounts.account(name) is None:
+            known = ", ".join(a.name for a in accounts.accounts)
+            msg = f"config: {where}: {name!r} is not an account (accounts: {known})"
+            raise ConfigError(msg)
+        colour = _str_value(value, where)
+        if not colour_sgr(colour):
+            names = ", ".join(n for n in COLOUR_NAMES if not n.startswith("bright-"))
+            msg = (
+                f"config: {where} = {colour!r} is not a colour "
+                f"(one of: {names}; bright-<name>, e.g. bright-cyan; or #rrggbb)"
+            )
+            raise ConfigError(msg)
+        chosen[name] = colour
+    if accounts is None:
+        return ()
+    return tuple(
+        (a.name, chosen.get(a.name, ACCOUNT_PALETTE[i % len(ACCOUNT_PALETTE)]))
+        for i, a in enumerate(accounts.accounts)
+    )
+
+
 def parse_config(text: str, path: Path | None = None) -> Config:
     """Parse the file's text; `path` is only for messages."""
     try:
@@ -622,7 +692,8 @@ def parse_config(text: str, path: Path | None = None) -> Config:
     _check_keepalive_accounts(keepalives, accounts)
     picker_table = dict(_table(data.get("picker", {}), "picker"))
     keys = _picker_keys(picker_table.pop("keys", {}))
-    picker = replace(_fill(PickerConfig, picker_table, "picker"), keys=keys)
+    colors = _account_colors(picker_table.pop("account_colors", {}), accounts)
+    picker = replace(_fill(PickerConfig, picker_table, "picker"), keys=keys, account_colors=colors)
     crew = _fill(CrewConfig, _table(data.get("crew", {}), "crew"), "crew")
     _check_crew_timeout(crew)
     if crew.max_sends_per_minute < 1:

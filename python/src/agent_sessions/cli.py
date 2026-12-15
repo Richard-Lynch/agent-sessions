@@ -105,6 +105,11 @@ def _has_tty() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
+def _colour_out() -> bool:
+    """Whether stdout takes colour: a terminal, and no `NO_COLOR` (https://no-color.org)."""
+    return sys.stdout.isatty() and not core.clean_env().get("NO_COLOR")
+
+
 def _exec(argv: list[str]) -> None:
     """Replace this process with `argv` (tests swap this out)."""
     sys.stdout.flush()
@@ -934,6 +939,11 @@ def _pick_session(session: str | None, action: str, *, stopped: bool = False) ->
     return picked.ref
 
 
+def _to_fzf(text: str) -> None:
+    """Write `text` for fzf (`--ansi`): its colours kept, though stdout is a pipe, not a tty."""
+    typer.echo(text, color=True)
+
+
 @app.command("_preview", hidden=True)
 def preview_command(
     ref: Annotated[str, typer.Argument()],
@@ -945,25 +955,27 @@ def preview_command(
     state: Annotated[Path | None, typer.Option("--state")] = None,
 ) -> None:
     """The picker's preview pane (fzf runs it): the keys, a screen, a conversation or a card."""
+    colours: dict[str, str] = {}
     if state is not None:
         scope = picker.Scope.load(state)
         if scope.help:
             typer.echo("\n".join(scope.help_lines))
             return
+        colours = dict(scope.account_sgr)
     conversation = shows.startswith(picker.CONVERSATION + picker.CARD_SEP)
     if shows != picker.SCREEN and not conversation:  # no screen, no transcript: the card
-        typer.echo("\n".join(picker.card_preview(card, ref, columns)))
+        _to_fzf("\n".join(picker.card_preview(card, ref, columns, colours)))
         return
     try:
         context = core.Context.load()
     except CcError:
-        typer.echo("\n".join(picker.card_preview(card, ref, columns)))
+        _to_fzf("\n".join(picker.card_preview(card, ref, columns, colours)))
         return
     if conversation:  # no need to ask claude: the transcript is on disk
-        shown = picker.conversation_preview(context, card, shows, rows, columns)
+        shown = picker.conversation_preview(context, card, shows, rows, columns, colours)
     else:
-        shown = picker.preview(context, ref, card, rows, columns)
-    typer.echo("\n".join(shown))
+        shown = picker.preview(context, ref, card, rows, columns, colours)
+    _to_fzf("\n".join(shown))
 
 
 @app.command(
@@ -1029,8 +1041,10 @@ def lines_command(
     except CcError as error:
         typer.echo(f"error: {error}\t\t\t")  # in the header line's place, where fzf shows it
         return
-    width = picker.list_width(ctx.config.picker, picker.terminal_columns())
-    typer.echo("\n".join(picker.lines(listing, action=scope.action, width=width)))
+    settings = ctx.config.picker
+    width = picker.list_width(settings, picker.terminal_columns())
+    colours = settings.account_sgr()
+    _to_fzf("\n".join(picker.lines(listing, action=scope.action, width=width, colours=colours)))
 
 
 @app.command("_help", hidden=True)
@@ -1079,7 +1093,8 @@ def _list(
         )
         return
     else:
-        typer.echo(core.format_plain(listing))
+        colours = context.config.picker.account_sgr() if _colour_out() else None
+        typer.echo(core.format_plain(listing, colours=colours))
     if any(status != "ok" for status in listing.sources.values()):
         raise typer.Exit(EXIT_UNREADABLE)
 

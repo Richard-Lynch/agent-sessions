@@ -28,6 +28,7 @@ import string
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -78,6 +79,7 @@ IDLE_KEYS = (
 _DELIMITERS = ("()", "[]", "{}", "<>", "~~", "!!", "@@", "##", "%%", "^^", "&&", "**", ";;", "||")
 # The card lines whose values make the preview's title, above a live screen.
 TITLE_LABELS = ("state ", "where ", "backend ", "attached ", "account ")
+ACCOUNT_LABEL = "account"  # its value is drawn in the account's colour
 # The picker's columns (`core.COLUMNS` keys), in its order. WHERE is one column for where it
 # runs and where it is open (`bg → iterm`): ATTACHED's clients are drawn after its arrow. STARTED
 # and AGENT stay in `--json`, MCP, `--plain` and the card; UPDATED is the newest of them and USER.
@@ -216,6 +218,8 @@ class Scope:
     help_lines: tuple[str, ...] = ()
     accounts: tuple[str, ...] = ()  # 1, 2… (normal mode) show only these accounts' sessions
     caller: identity.Caller | None = None
+    # (account, SGR): its colour, so the preview tints the card's account without the config
+    account_sgr: tuple[tuple[str, str], ...] = ()
 
     def save(self, path: Path) -> None:
         path.write_text(json.dumps(asdict(self)), encoding="utf-8")
@@ -237,6 +241,7 @@ class Scope:
             help=data.get("help") is True,
             help_lines=_texts(data.get("help_lines")),
             accounts=_texts(data.get("accounts")),
+            account_sgr=_pairs(data.get("account_sgr")),
         )
 
 
@@ -246,6 +251,18 @@ def _text(value: object) -> str:
 
 def _texts(value: object) -> tuple[str, ...]:
     return tuple(v for v in value if isinstance(v, str)) if isinstance(value, list) else ()
+
+
+def _pairs(value: object) -> tuple[tuple[str, str], ...]:
+    """`[[a, b], …]` from JSON as (a, b) pairs of text; anything else left out."""
+    pairs: list[tuple[str, str]] = []
+    for pair in value if isinstance(value, list) else []:
+        match _texts(pair):
+            case (first, second):
+                pairs.append((first, second))
+            case _:
+                pass
+    return tuple(pairs)
 
 
 def pickable(row: core.Row, *, stopped: bool) -> bool:
@@ -361,12 +378,18 @@ def _drawn_pieces(pieces: Pieces) -> tuple[str, str]:
     return "".join(text for text, _ in pieces), "".join(_paint(t, sgr) for t, sgr in pieces)
 
 
-def _drawn(row: core.Row, column: core.Column, *, width: int | None) -> tuple[str, str]:
+def _drawn(
+    row: core.Row, column: core.Column, *, width: int | None, colours: Mapping[str, str]
+) -> tuple[str, str]:
     """(plain text, how it is drawn) for one picker column: the row's field, formatted.
 
     Without a `width` (not a terminal) NAME and REPO are cut to `WIDTHS`; with one, `_fitted`
-    cuts them only when the row does not fit.
+    cuts them only when the row does not fit. ACCOUNT is drawn in its account's colour
+    (`colours`, account → SGR).
     """
+    if column.key == core.ACCOUNT_KEY:
+        text = column.text(row)
+        return text, _paint(text, colours.get(row.session.account, ""))
     if column.key == "state":
         _, word, _ = _STATES[row.state]
         mark = "*" if row.escalation else ""
@@ -382,10 +405,12 @@ def _drawn(row: core.Row, column: core.Column, *, width: int | None) -> tuple[st
     return plain, plain
 
 
-def _cells(row: core.Row, *, account: bool, width: int | None) -> list[tuple[str, str]]:
+def _cells(
+    row: core.Row, *, account: bool, width: int | None, colours: Mapping[str, str]
+) -> list[tuple[str, str]]:
     """(plain text, how it is drawn) per column, so widths come from the plain text."""
     shown = core.columns(PICKER_KEYS, account=account)
-    return [_drawn(row, column, width=width) for column in shown]
+    return [_drawn(row, column, width=width, colours=colours) for column in shown]
 
 
 def _when(iso: str, seconds: int | None) -> str:
@@ -466,7 +491,11 @@ MAX_CREW_INDENT = 5
 
 
 def _crew_cells(
-    listing: core.Listing, *, account: bool, width: int | None = None
+    listing: core.Listing,
+    *,
+    account: bool,
+    width: int | None = None,
+    colours: Mapping[str, str] | None = None,
 ) -> tuple[list[core.Row], list[list[tuple[str, str]]]]:
     rows = list(listing.rows)
     by_id = {row.session.session_id: i for i, row in enumerate(rows) if row.managed}
@@ -495,7 +524,9 @@ def _crew_cells(
             ordered_indices.append(current)
             stack.extend(reversed(children.get(current, [])))
     ordered = [rows[i] for i in ordered_indices]
-    return ordered, _crew_indent(rows, ordered_indices, parents, account=account, width=width)
+    return ordered, _crew_indent(
+        rows, ordered_indices, parents, account=account, width=width, colours=colours or {}
+    )
 
 
 def _crew_indent(
@@ -505,10 +536,11 @@ def _crew_indent(
     *,
     account: bool,
     width: int | None,
+    colours: Mapping[str, str],
 ) -> list[list[tuple[str, str]]]:
     table = []
     for i in ordered_indices:
-        cells = _cells(rows[i], account=account, width=width)
+        cells = _cells(rows[i], account=account, width=width, colours=colours)
         depth = 0
         current = i
         visited = {i}
@@ -680,8 +712,12 @@ def lines(
     now: float | None = None,
     action: str | None = None,
     width: int | None = None,
+    colours: Mapping[str, str] | None = None,
 ) -> list[str]:
     """The column header, then one fzf line per row: drawn row, ref, card, and what to preview.
+
+    ACCOUNT is drawn in each account's colour from `colours` (account → SGR, as
+    `PickerConfig.account_sgr` gives it); an account not in it, or no `colours`, is uncoloured.
 
     The last field is `screen` for a live background session (the preview shows its screen),
     `conversation␟ACCOUNT␟ID` for any other with a conversation id (its transcript's last turns)
@@ -696,7 +732,7 @@ def lines(
     # STATE's cells start with a glyph: "x " makes its header as wide, and is not shown.
     every = core.columns(PICKER_KEYS, account=account)
     titles = [f"x {c.header}" if c.key == "state" else c.header for c in every]
-    ordered, table = _crew_cells(listing, account=account, width=width)
+    ordered, table = _crew_cells(listing, account=account, width=width, colours=colours)
     titles, table = _fitted([c.key for c in every], titles, table, width)
     widths = _widths(titles, table)
     header = "  ".join(
@@ -986,7 +1022,13 @@ def pick(
         )
         if version < FZF_ESC_LEAVES:
             bindings = esc_stays(bindings)
-        replace(scope, help_lines=bindings.help + LEGEND, caller=None).save(state)
+        colours = settings.account_sgr()
+        replace(
+            scope,
+            help_lines=bindings.help + LEGEND,
+            caller=None,
+            account_sgr=tuple(colours.items()),
+        ).save(state)
         quoted = shlex.quote(str(state))
         argv = fzf_argv(
             fzf,
@@ -1006,7 +1048,7 @@ def pick(
             env["CLAUDE_CODE_SESSION_ID"] = scope.caller.uuid
         done = subprocess.run(
             argv,
-            input="\n".join(lines(listing, action=action, width=width)),
+            input="\n".join(lines(listing, action=action, width=width, colours=colours)),
             capture_output=True,
             text=True,
             timeout=3600,
@@ -1068,23 +1110,55 @@ def _card_lines(card_field: str, ref: str) -> list[str]:
     return [printable(line) for line in (card_field.split(CARD_SEP) if card_field else [ref])]
 
 
-def card_preview(card_field: str, ref: str, columns: int) -> list[str]:
-    """The card, each line wrapped to the pane's `columns` (a value continues under itself)."""
-    return display.wrap_card(_card_lines(card_field, ref), columns)
+def card_preview(
+    card_field: str, ref: str, columns: int, colours: Mapping[str, str] | None = None
+) -> list[str]:
+    """The card, each line wrapped to the pane's `columns` (a value continues under itself).
+
+    Its `account` line's value is drawn in the account's colour (`colours`, account → SGR).
+    """
+    wrapped = display.wrap_card(_card_lines(card_field, ref), columns)
+    return [_tinted_account(line, colours or {}) for line in wrapped]
 
 
-def _title(card_lines: list[str], columns: int) -> str:
-    """The preview's one-line title: the name in bold, then the card's main facts dimmed."""
-    labelled = (line.split(maxsplit=1) for line in card_lines[1:] if line.startswith(TITLE_LABELS))
+def _tinted_account(line: str, colours: Mapping[str, str]) -> str:
+    """A card's `account  NAME` line with NAME in its colour; any other line as it is."""
+    label, _, value = line.partition(" ")
+    if label != ACCOUNT_LABEL or not value.strip():
+        return line
+    name = value.strip()
+    at = line.rfind(name)
+    return line[:at] + _paint(name, colours.get(name, "")) + line[at + len(name) :]
+
+
+def _title(card_lines: list[str], columns: int, colours: Mapping[str, str] | None = None) -> str:
+    """The preview's one-line title: the name in bold, then the card's main facts dimmed.
+
+    The account, the last fact, is drawn in its colour (`colours`) when it is shown whole.
+    """
+    labelled = [line.split(maxsplit=1) for line in card_lines[1:] if line.startswith(TITLE_LABELS)]
     facts = " · ".join(value for _, value in labelled)
     name = display.crop(card_lines[0], columns)
     room = columns - display.width(name) - 2
-    shown = f"  {_DIM}{display.crop(facts, room)}{_RESET}" if facts and room > 1 else ""
-    return f"{_BOLD}{name}{_RESET}{shown}"
+    if not facts or room <= 1:
+        return f"{_BOLD}{name}{_RESET}"
+    cropped = display.crop(facts, room)
+    last_label, last_value = labelled[-1]
+    account = last_value if last_label == ACCOUNT_LABEL else ""  # only the last fact is tinted
+    sgr = (colours or {}).get(account, "")
+    if sgr and cropped.endswith(account):
+        head = cropped.removesuffix(account)
+        return f"{_BOLD}{name}{_RESET}  {_DIM}{head}{_RESET}{_paint(account, sgr)}"
+    return f"{_BOLD}{name}{_RESET}  {_DIM}{cropped}{_RESET}"
 
 
 def preview(
-    ctx: core.Context, ref: str, card_field: str, rows: int, columns: int = 80
+    ctx: core.Context,
+    ref: str,
+    card_field: str,
+    rows: int,
+    columns: int = 80,
+    colours: Mapping[str, str] | None = None,
 ) -> list[str]:
     """A live background session's screen in the preview pane (else its card).
 
@@ -1095,7 +1169,7 @@ def preview(
     try:
         peeked = core.peek(ctx, ref, lines=1000)
     except core.CcError:
-        return card_preview(card_field, ref, columns)
+        return card_preview(card_field, ref, columns, colours)
     # pyte's cells hold only drawn characters; `printable` also covers a tmux pane's capture.
     screen = [printable(line).rstrip() for line in peeked.rows]
     while screen and not screen[0]:
@@ -1103,7 +1177,7 @@ def preview(
     while screen and not screen[-1]:
         screen.pop()
     fitted = [part for line in screen for part in display.wrap(line, columns, words=False)]
-    return [_title(card_lines, columns), "", *fitted[-max(rows - 2, 1) :]]
+    return [_title(card_lines, columns, colours), "", *fitted[-max(rows - 2, 1) :]]
 
 
 def _projects_dir(ctx: core.Context, account: str) -> Path:
@@ -1116,7 +1190,12 @@ def _projects_dir(ctx: core.Context, account: str) -> Path:
 
 
 def conversation_preview(
-    ctx: core.Context, card_field: str, shows: str, rows: int, columns: int = 80
+    ctx: core.Context,
+    card_field: str,
+    shows: str,
+    rows: int,
+    columns: int = 80,
+    colours: Mapping[str, str] | None = None,
 ) -> list[str]:
     """A session with no live screen: its transcript's last turns under the title and `enter:`.
 
@@ -1125,7 +1204,7 @@ def conversation_preview(
     """
     _, account, session_id = [*shows.split(CARD_SEP), "", ""][:3]
     card_lines = _card_lines(card_field, session_id)
-    fallback = card_preview(card_field, session_id, columns)
+    fallback = card_preview(card_field, session_id, columns, colours)
     if not UUID.match(session_id):
         return fallback
     projects = _projects_dir(ctx, account)
@@ -1134,7 +1213,7 @@ def conversation_preview(
     turns = transcripts.conversation(path) if path is not None else []
     if not turns:
         return fallback
-    head = [_title(card_lines, columns)]
+    head = [_title(card_lines, columns, colours)]
     enter = next((line for line in card_lines if line.startswith(("enter:", "it runs in"))), "")
     if enter:
         head.extend(f"{_DIM}{row}{_RESET}" for row in display.wrap(enter, columns, indent=2))
