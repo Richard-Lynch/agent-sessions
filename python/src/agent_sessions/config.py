@@ -44,29 +44,40 @@ ACCOUNT_NAME = re.compile(r"\A[a-z0-9][a-z0-9_-]*\Z")
 RESERVED_NAMES = frozenset({"default", "share", "shim_dir"})  # keys of [accounts] itself
 # A `cli_alias`: a command name safe to write as a file and to type, never `ccs` itself.
 CLI_ALIAS = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
-# The picker's verbs and their keys (`[picker] keys` rebinds them; "" unbinds one). Where the
-# issue's key is fzf's own (ctrl-p moves up, ctrl-h deletes), the nearest free one is used.
+# The picker's verbs and their keys (`[picker] keys` rebinds them; "" unbinds one). The picker is
+# modal, like vim: typing searches until esc, then a single character runs its verb. A key of one
+# character works only in that keys mode; any other (ctrl-x, f5…) works in both modes. Single
+# characters need no Option-as-Meta or other terminal setting, so every default works anywhere.
 PICKER_KEYS = {
-    "stop": "ctrl-x",
-    "restart": "ctrl-r",
-    "heal": "alt-h",
-    "peek": "alt-p",
-    "send": "ctrl-s",
-    "rename": "alt-e",
-    "fork": "ctrl-alt-f",
-    "adopt": "ctrl-alt-a",
-    "new": "alt-n",
-    "copy": "alt-y",
-    "open": "ctrl-o",
-    "all": "alt-a",
-    "reload": "f5",
-    "keep": "alt-k",
-    "move": "alt-m",
+    "stop": "x",
+    "restart": "r",
+    "heal": "h",
+    "peek": "p",
+    "send": "s",
+    "rename": "e",
+    "fork": "f",
+    "adopt": "A",
+    "new": "n",
+    "copy": "y",
+    "open": "o",
+    "all": "a",
+    "reload": "R",
+    "keep": "K",
+    "move": "m",
     "help": "?",
-    "preview": "ctrl-/",
+    "preview": "v",
 }
-# Keys the picker keeps for itself: enter picks, esc leaves, alt-0…alt-9 choose an account.
-RESERVED_KEYS = frozenset({"enter", "esc", *(f"alt-{n}" for n in range(10))})
+# Keys mode's own keys: j and k move, i and / go back to searching, q leaves, 0…9 pick an account.
+MODE_KEYS = frozenset({"j", "k", "i", "/", "q", *(str(n) for n in range(10))})
+# Keys the picker keeps for itself: enter picks and esc switches modes, then keys mode's own.
+RESERVED_KEYS = frozenset({"enter", "esc", *MODE_KEYS})
+
+
+def key_id(key: str) -> str:
+    """What makes two keys one: `A` and `a` are two keys, `CTRL-X` and `ctrl-x` one."""
+    return key if len(key) == 1 else key.lower()
+
+
 # A key fzf can bind, and nothing that would break `--bind=KEY:ACTION`.
 PICKER_KEY = re.compile(r"\A[^\s,:()+]+\Z")
 
@@ -549,19 +560,19 @@ def _picker_keys(raw: object) -> tuple[tuple[str, str], ...]:
             raise ConfigError(msg)
         key = _str_value(value, f"picker.keys.{verb}")
         if key and not PICKER_KEY.match(key):
-            msg = f"config: picker.keys.{verb} = {key!r} is not an fzf key (e.g. ctrl-x, alt-h, f5)"
+            msg = f"config: picker.keys.{verb} = {key!r} is not an fzf key (e.g. x, ctrl-x, f5)"
             raise ConfigError(msg)
-        if key.lower() in RESERVED_KEYS:
+        if key_id(key) in RESERVED_KEYS:
             msg = f"config: picker.keys.{verb} = {key!r} is the picker's own key"
             raise ConfigError(msg)
         keys.append((verb, key))
     bound: dict[str, str] = {}
     for verb, key in {**PICKER_KEYS, **dict(keys)}.items():
-        if key.lower() in bound:  # `CTRL-X` and `ctrl-x` are one key
-            msg = f"config: picker.keys: {key!r} is bound to both {bound[key.lower()]} and {verb}"
+        if key_id(key) in bound:  # `CTRL-X` and `ctrl-x` are one key; `A` and `a` are two
+            msg = f"config: picker.keys: {key!r} is bound to both {bound[key_id(key)]} and {verb}"
             raise ConfigError(msg)
         if key:
-            bound[key.lower()] = verb
+            bound[key_id(key)] = verb
     return tuple(keys)
 
 

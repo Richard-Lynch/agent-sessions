@@ -48,7 +48,7 @@ repo's name. `--no-worktree` runs in the folder itself; `[new] worktree = "never
 makes that the default. Worktrees stay when their session ends: `ccs doctor` lists them.
 
 Press **Ctrl+Z** to detach. The session keeps working, and you land on ccs's agents view:
-pick another session with **enter**, or press **esc** to get back to the shell.
+pick another session with **enter**, or press **esc** twice to get back to the shell.
 
 ```bash
 ccs list
@@ -56,8 +56,8 @@ ccs list
 
 Lists every Claude Code session cc can see: its own background sessions, and also interactive ones
 running in VS Code, a plain terminal or an old tmux pane. On a terminal with fzf it is a picker:
-**enter** attaches (or resumes a stopped session), **ctrl-x** stops, **?** lists the keys for
-everything else (restart, heal, send, rename, fork, new, copy the phone link…), and the preview
+typing searches and **enter** attaches (or resumes a stopped session). **Esc** switches to normal
+mode, where single keys act, as in vim: **x** stops, **?** lists the keys for everything else (restart, heal, send, rename, fork, new, copy the phone link…), and the preview
 shows the session's screen. `ccs list --plain` prints the table instead. Commands that take a session open
 the same picker when you leave the session out: `ccs peek` on its own lets you choose one.
 

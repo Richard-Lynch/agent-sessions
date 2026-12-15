@@ -434,7 +434,7 @@ def test_a_left_out_session_is_picked(fake_claude: FakeClaude, tty: None) -> Non
     assert result.output.strip().startswith("--")  # demo's status line
     argv = fzf_argv(fake_claude)
     assert not any(a.startswith("--expect") for a in argv)  # nothing that starts a session
-    assert "--header=enter show its screen · ? keys" in argv
+    assert "--header=type to search · enter show its screen · esc keys" in argv
     # Only live background sessions are offered.
     refs = [line.split("\t")[1] for line in fake_claude.tools.fzf_input().splitlines()[1:]]
     assert set(refs) == {"0a0a0a0a", "0b0b0b0b", "0c0c0c0c", "0d0d0d0d", "0e0e0e0e"}

@@ -614,9 +614,9 @@ def test_picker_attaches_on_enter(
     assert first.split("\t")[1] == "0c0c0c0c"
     argv = (fake_claude.tools.root / "fzf_argv.txt").read_text().splitlines()
     # fork, adopt and new end the picker; stop runs inside it, then the list reloads.
-    assert "--expect=ctrl-alt-f,ctrl-alt-a,alt-n" in argv
+    assert all(any(a.startswith(f"--bind={k}:become(") for a in argv) for k in ("f", "A", "n"))
     assert any(
-        a.startswith("--bind=ctrl-x:execute(") and " _key stop -- {2})+reload(" in a for a in argv
+        a.startswith("--bind=x:execute(") and " _key stop -- {2})+reload(" in a for a in argv
     )
     preview = next(a for a in argv if a.startswith("--preview="))
     assert " _preview --state " in preview

@@ -148,7 +148,8 @@ def _attach_here(
     The detach is Claude's Ctrl+Z for a bg session (or Ctrl+C twice from Claude's own agents view,
     or a Ctrl+Z there, which ccs turns from a suspend into a way out: issue #62), and tmux's
     prefix+d (or Ctrl+Z, issue #13 §6B) for a tmux one: each ends the child, quietly. In the
-    view, enter attaches the next session (resuming a stopped one) and esc leaves to the shell.
+    view, enter attaches the next session (resuming a stopped one) and esc twice leaves to the
+    shell.
     Without fzf, or with `[attach] view = false`, ccs becomes the attach command as before. A
     `switch` (already inside cc's tmux) returns at once, so ccs runs it and is done: drawing the
     view would draw it in the pane just left.
@@ -220,7 +221,7 @@ def _attachable(row: core.Row) -> bool:
 
 
 def _scope(ctx: core.Context, *, include_all: bool = False, account: str = "") -> picker.Scope:
-    """What `ccs list` lists, and the accounts alt-1… choose between."""
+    """What `ccs list` lists, and the accounts 1… (normal mode) choose between."""
     names = tuple(a.name for a in ctx.config.accounts.accounts) if ctx.config.accounts else ()
     return picker.Scope(include_all=include_all, account=account, accounts=names)
 
@@ -1020,7 +1021,7 @@ def lines_command(
     toggle_all: Annotated[bool, typer.Option("--all")] = False,
     account: Annotated[int | None, typer.Option("--account")] = None,
 ) -> None:
-    """The picker's list again (fzf reloads it): alt-a and alt-1… change what it holds first."""
+    """The picker's list again (fzf reloads it): `a` and 1… change what it holds first."""
     scope = picker.rescope(state, toggle_all=toggle_all, account=account)
     try:
         ctx = core.Context.load()
