@@ -134,6 +134,7 @@ def test_format_plain(ctx: core.Context, fake_claude: FakeClaude) -> None:
         "STARTED",
         "AGENT",
         "USER",
+        "UPDATED",
         "ID",
         "LAST",
     ]
@@ -148,11 +149,13 @@ def test_format_plain(ctx: core.Context, fake_claude: FakeClaude) -> None:
         "5h",
         "2m",
         "10m",
+        "2m",  # UPDATED: the newest of the three
         "0c0c0c0c",
     ]
     demo = next(line for line in lines if line.endswith("0a0a0a0a"))
     assert demo.split()[:2] == ["demo", "idle"]
-    assert demo.split()[-3:-1] == ["-", "-"]  # no transcript: unknown
+    assert demo.split()[-4:-2] == ["-", "-"]  # no transcript: unknown
+    assert demo.split()[-2] == demo.split()[-5]  # UPDATED: its start, the only time known
     assert len(lines) == 1 + 8
 
 

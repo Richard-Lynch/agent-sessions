@@ -687,7 +687,7 @@ def same_row(cli: dict[str, object], mcp: dict[str, object]) -> None:
     """Equal apart from Claude's raw words (CLI only) and the ages ticking on in between."""
     cli = {k: v for k, v in cli.items() if k not in core.RAW_CLAUDE_FIELDS}
     mcp = dict(mcp)
-    for key in ("age_s", "last_agent_s", "last_user_s"):
+    for key in ("age_s", "last_agent_s", "last_user_s", "updated_s"):
         ages = cli.pop(key), mcp.pop(key)
         if None in ages:
             assert ages == (None, None), key

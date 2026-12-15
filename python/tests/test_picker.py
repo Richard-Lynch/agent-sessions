@@ -1,6 +1,7 @@
 """The fzf picker: its rows, its own fzf options and `[picker]`, its preview, and picking a
 session argument left out on the command line."""
 
+import json
 import re
 import shlex
 import subprocess
@@ -12,13 +13,14 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from agent_sessions import cli, core, picker
+from agent_sessions import cli, core, picker, registry
 from agent_sessions.claude import display
 from agent_sessions.claude.state import State
 from agent_sessions.config import PickerConfig, config_path, parse_config
 from agent_sessions.errors import ConfigError
 from tests.conftest import FIXTURES, FakeClaude, fixture_json, screen_fixture
 from tests.test_core_list import NOW, write_messages
+from tests.test_core_new import record
 
 runner = CliRunner()
 ID = "0a0a0a0a"
@@ -83,60 +85,171 @@ def test_the_time_columns_and_what_a_narrow_terminal_drops(
     write_messages(ctx, "00000000-0000-4000-8000-00000000000c", "/home/user/widgets", 120, 600)
     listing = core.list_sessions(ctx, now=NOW)
     header, first, *_ = picker.lines(listing, now=NOW)
-    assert _titles(header)[-3:] == ["STARTED", "AGENT", "USER"]
-    assert ANSI.sub("", first.split("\t")[0]).split()[-3:] == ["5h", "2m", "10m"]
-    assert "\x1b[2m2m\x1b[0m" in first  # dimmed, like AGE was
+    titles = _titles(header)
+    assert titles[-2:] == ["UPDATED", "USER"]
+    assert not {"STARTED", "AGENT", "ATTACHED"} & set(titles)  # on the card, and in --json
+    # UPDATED is the newest of its start (5h), the agent's reply (2m) and the user's (10m).
+    assert ANSI.sub("", first.split("\t")[0]).split()[-2:] == ["2m", "10m"]
+    assert "\x1b[2m2m\x1b[0m" in first  # dimmed
     widest = max(len(ANSI.sub("", line.split("\t")[0])) for line in picker.lines(listing, now=NOW))
     assert _titles(picker.lines(listing, now=NOW, width=widest)[0])[-1] == "USER"
-    # One column short: REPO gives it up (`widgets` → `widge…`), and every time stays.
-    assert _titles(picker.lines(listing, now=NOW, width=widest - 1)[0])[-1] == "USER"
-    cut = widest - 1 - 4  # past what REPO and NAME can give: USER goes, AGENT still fits
-    assert _titles(picker.lines(listing, now=NOW, width=cut - 1)[0])[-2:] == ["STARTED", "AGENT"]
-    narrow = picker.lines(listing, now=NOW, width=widest - 14)
-    assert _titles(narrow[0])[-1] == "STARTED"  # USER, then AGENT, left out
-    assert ANSI.sub("", narrow[1].split("\t")[0]).split()[-1] == "5h"
-    assert _titles(picker.lines(listing, now=NOW, width=10)[0])[-1] == "STARTED"  # never more
+    # One column short: every NAME and REPO here is under 28 and 22, so USER goes first.
+    narrow = picker.lines(listing, now=NOW, width=widest - 1)
+    assert _titles(narrow[0])[-1] == "UPDATED"  # USER left out
+    assert ANSI.sub("", narrow[1].split("\t")[0]).split()[-1] == "2m"
+    assert _titles(picker.lines(listing, now=NOW, width=10)[0])[-1] == "UPDATED"  # never more
 
 
-def _long_row(fake_claude: FakeClaude) -> None:
+LONG_NAME = "agent-sessions-branch-hygiene-and-cleanup"  # 41 characters
+LONG_REPO = "a-very-long-repository-name-for-tests"  # 37
+
+
+def _long_row(fake_claude: FakeClaude, name: str = "agent-sessions-branch-hygien") -> None:
     long = {
         **fixture_json("agents_live.json")[0],
-        "name": "agent-sessions-branch-hygien",
-        "cwd": "/home/user/a-very-long-repository-name",
+        "name": name,
+        "cwd": f"/home/user/{LONG_REPO}",
     }
     fake_claude.agents([long])
 
 
-def test_repo_then_name_are_cut_before_a_time_is_dropped(
+def test_name_and_repo_take_the_spare_width(ctx: core.Context, fake_claude: FakeClaude) -> None:
+    """With room, NAME and REPO are never cut; without a width, they are cut to 28 and 22."""
+    _long_row(fake_claude, LONG_NAME)
+    listing = core.list_sessions(ctx, now=NOW)
+    drawn = ANSI.sub("", picker.lines(listing, now=NOW, width=200)[1].split("\t")[0])
+    assert LONG_NAME in drawn
+    assert LONG_REPO in drawn
+    unknown = ANSI.sub("", picker.lines(listing, now=NOW)[1].split("\t")[0])
+    assert LONG_NAME[: picker.NAME_WIDTH - 1] + "…" in unknown
+    assert LONG_REPO[: picker.REPO_WIDTH - 1] + "…" in unknown
+
+
+def test_repo_and_name_are_cut_before_user_is_dropped(
     ctx: core.Context, fake_claude: FakeClaude
 ) -> None:
-    _long_row(fake_claude)
+    _long_row(fake_claude, LONG_NAME)
     listing = core.list_sessions(ctx, now=NOW)
-    header, _ = picker.lines(listing, now=NOW)
+    header, _ = picker.lines(listing, now=NOW, width=500)
     widest = len(ANSI.sub("", header.split("\t")[0]))  # the header is as wide as the table
     cut_repo = picker.lines(listing, now=NOW, width=widest - 10)
     drawn = ANSI.sub("", cut_repo[1].split("\t")[0])
     assert _titles(cut_repo[0])[-1] == "USER"  # every time column kept
     assert len(drawn) <= widest - 10
-    assert "a-very-long" in drawn
-    assert "a-very-long-repository-name" not in drawn  # REPO was cut, with an ellipsis
-    assert "…" in drawn
-    assert "agent-sessions-branch-hygien" in drawn  # NAME is cut only after REPO
-    cut_name = ANSI.sub("", picker.lines(listing, now=NOW, width=widest - 25)[1].split("\t")[0])
-    assert "agent-sessions-branch-hygien" not in cut_name
-    assert cut_name.split()[-3:] == ["9h", "-", "-"]  # still every time
-    assert _titles(picker.lines(listing, now=NOW, width=widest - 48)[0])[-1] == "STARTED"
+    # REPO (15 over its 22, NAME 13 over its 28) gives way first, then they share the cut.
+    assert LONG_REPO[:30] + "…" in drawn
+    assert LONG_NAME[:36] + "…" in drawn
+    cut_both = picker.lines(listing, now=NOW, width=widest - 28)
+    shown = ANSI.sub("", cut_both[1].split("\t")[0])
+    assert (LONG_NAME[:27] + "…", LONG_REPO[:21] + "…") == (shown[:28], shown.split()[3])
+    assert _titles(cut_both[0])[-1] == "USER"  # still every time
+    # Past 22 and 28, USER goes before REPO, WHERE or NAME are cut any further.
+    dropped = picker.lines(listing, now=NOW, width=widest - 30)
+    assert _titles(dropped[0])[-1] == "UPDATED"
+    assert LONG_NAME[:27] + "…" in ANSI.sub("", dropped[1].split("\t")[0])
 
 
-def test_owner_sized_rows_keep_every_time_at_200_columns(
+@pytest.mark.parametrize(
+    ("columns", "listed", "cut"),
+    [
+        (120, 113, True),  # a side preview would be under 40 columns: it goes below the list
+        (200, 130, True),  # about 2/3 list, 1/3 preview
+        (300, 197, False),
+    ],
+)
+def test_the_default_layout_at_120_200_and_300_columns(
+    ctx: core.Context, fake_claude: FakeClaude, columns: int, listed: int, *, cut: bool
+) -> None:
+    """The default `[picker]`: the list's width, and long NAME and REPO cut only when it is."""
+    _long_row(fake_claude, LONG_NAME + "-" + LONG_NAME)  # 83 characters: NAME gives way first
+    listing = core.list_sessions(ctx, now=NOW)
+    width = picker.list_width(PickerConfig(), columns)
+    assert width == listed
+    header, row = picker.lines(listing, now=NOW, width=width)
+    drawn = ANSI.sub("", row.split("\t")[0])
+    assert len(drawn) <= listed
+    assert _titles(header) == ["NAME", "STATE", "REPO", "WHERE", "UPDATED", "USER"]
+    assert (LONG_NAME + "-" + LONG_NAME not in drawn) is cut
+    assert LONG_REPO in drawn  # the 83-character NAME is the one furthest over: it alone gives way
+    full = len(ANSI.sub("", header.split("\t")[0]))  # the header is as wide as the table
+    assert full == listed or not cut  # a cut NAME takes every column it can
+
+
+def test_owner_sized_rows_keep_every_column_at_120_columns(
     ctx: core.Context, fake_claude: FakeClaude
 ) -> None:
-    """The owner's rows: 28-column names and repos; a 200-column terminal, preview 60% right."""
+    """The owner's rows: 28-column names and repos; a 120-column terminal, the default layout."""
     _long_row(fake_claude)
     listing = core.list_sessions(ctx, now=NOW)
-    width = picker.list_width(PickerConfig(preview_window="right,60%,border-left"), 200)
-    header = picker.lines(listing, now=NOW, width=width)[0]
-    assert _titles(header)[-3:] == ["STARTED", "AGENT", "USER"]
+    width = picker.list_width(PickerConfig(), 120)
+    drawn = ANSI.sub("", picker.lines(listing, now=NOW, width=width)[1].split("\t")[0])
+    assert "agent-sessions-branch-hygien" in drawn
+    assert LONG_REPO in drawn
+
+
+def _row(
+    where: str = "background",
+    *,
+    live: bool = True,
+    rc: str = "ok",
+    backend: str = "",  # cc manages it: in sessions.json, with this backend
+    attached: tuple[registry.Client, ...] | None = (),
+) -> core.Row:
+    extra: dict[str, object] = {} if live else {"pid": None, "state": "stopped"}
+    session = core.parse_agents(json.dumps([record("t1", **extra)]))[0]
+    return core.Row(
+        session=session,
+        rc=rc,
+        where=where,
+        managed=bool(backend),
+        backend=backend,
+        attached=attached,
+    )
+
+
+def _where(row: core.Row) -> str:
+    return "".join(text for text, _ in picker.where_pieces(row))
+
+
+def test_where_reads_where_it_runs_then_where_it_is_open() -> None:
+    iterm = registry.Client(1, "iTerm")
+    tmux = registry.Client(2, "tmux:cc")
+    assert _where(_row()) == "bg"
+    assert _where(_row(attached=(iterm,))) == "bg → iterm"
+    assert _where(_row(attached=(iterm, tmux))) == "bg → iterm+tmux:cc"
+    assert _where(_row(attached=None)) == "bg → ?"  # the clients could not be read
+    assert _where(_row("tmux", attached=(iterm,))) == "tmux → iterm"
+    assert _where(_row("iTerm (external)")) == "iterm (ext)"
+    assert _where(_row("VS Code (external)")) == "vscode (ext)"
+    assert _where(_row("Unknown (external)")) == "? (ext)"
+    assert _where(_row("—", live=False, backend="tmux")) == "stopped·tmux"
+    assert _where(_row(rc="down")) == f"{picker.RC_DOWN} bg"
+    assert _where(_row("—", live=False)) == ""  # a transcript cc never managed
+    pieces = picker.where_pieces(_row(rc="down", attached=(iterm,)))
+    assert pieces == [(f"{picker.RC_DOWN} ", "31"), ("bg", "2"), (" → iterm", "")]
+    stopped_unread = _row("—", live=False, backend="tmux", attached=None)
+    assert _where(stopped_unread) == "stopped·tmux"  # no `→ ?` on a stopped row
+    # A narrow list cuts WHERE from the end: the leading ⊘ survives.
+    cut = picker._cut(
+        picker._drawn_pieces(picker.where_pieces(_row(rc="down", attached=(iterm,)))), 8
+    )
+    assert cut[0].startswith(picker.RC_DOWN)
+
+
+def test_the_card_and_the_help_explain_where_in_words() -> None:
+    iterm = registry.Client(1, "iTerm")
+    card = picker.card(_row(attached=(iterm,), rc="down"))
+    assert "         runs as a cc background job; open in iterm" in card
+    assert any(line.startswith(f"rc       down ({picker.RC_DOWN})") for line in card)
+    stopped = picker.card(_row(where="—", live=False, backend="bg"))
+    assert "         stopped: resume starts it in bg" in stopped
+    assert "         runs in iTerm, outside cc" in picker.card(_row("iTerm (external)"))
+    assert "         runs as a cc background job; no terminal attached" in picker.card(
+        _row(backend="bg")
+    )
+    legend = "\n".join(picker.LEGEND)
+    for value in ("bg → iterm", "iterm (ext)", "stopped·bg", picker.RC_DOWN, "UPDATED"):
+        assert value in legend
 
 
 def test_the_card_gives_the_times_as_local_times(
@@ -153,6 +266,7 @@ def test_the_card_gives_the_times_as_local_times(
     assert f"started  {started} (5h)" in card
     assert "agent    2023-11-15 03:41 (2m)" in card  # NOW is 2023-11-14 22:13:20 UTC
     assert "user     2023-11-15 03:33 (10m)" in card
+    assert "updated  2023-11-15 03:41 (2m)" in card  # the newest of the three
     other = picker.card(rows["0a0a0a0a"])
     assert "agent    -" in other
     assert "user     -" in other
@@ -233,7 +347,8 @@ def test_fzf_runs_with_its_own_options_not_the_shells(
     assert (fake_claude.tools.root / "fzf_env.txt").read_text() == "<unset>"
     argv = fzf_argv(fake_claude)
     assert "--height=90%" in argv
-    assert "--preview-window=right,60%,border-left" in argv
+    assert f"--preview-window={PickerConfig().preview_window}" in argv
+    assert PickerConfig().preview_window.startswith("right,33%,")
 
 
 def test_picker_section_changes_the_look(

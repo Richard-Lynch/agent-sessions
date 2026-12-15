@@ -77,23 +77,48 @@ IDLE_KEYS = (
 _DELIMITERS = ("()", "[]", "{}", "<>", "~~", "!!", "@@", "##", "%%", "^^", "&&", "**", ";;", "||")
 # The card lines whose values make the preview's title, above a live screen.
 TITLE_LABELS = ("state ", "where ", "backend ", "attached ", "account ")
-# The picker's columns (`core.COLUMNS` keys), in its order.
+# The picker's columns (`core.COLUMNS` keys), in its order. WHERE is one column for where it
+# runs and where it is open (`bg → iterm`): ATTACHED's clients are drawn after its arrow. STARTED
+# and AGENT stay in `--json`, MCP, `--plain` and the card; UPDATED is the newest of them and USER.
 PICKER_KEYS = (
     "name",
     "state",
     "account",
     "repo",
     "where",
-    "attached",
-    "age_s",
-    "last_agent_s",
+    "updated_s",
     "last_user_s",
 )
-# The time columns, dimmed. On a terminal too narrow for the row, `SHRINK_FIRST`'s columns are
-# cut, in turn, to their minimum (or their header's width); only then does USER go, then AGENT.
-TIME_KEYS = frozenset({"age_s", "last_agent_s", "last_user_s"})
-SHRINK_FIRST = (("repo", 6), ("attached", 8), ("name", 10))
-DROP_FIRST = ("last_user_s", "last_agent_s")
+# The time columns, dimmed. NAME and REPO take the text's whole width while the row fits. On a
+# terminal too narrow for it, `SHRINK_FIRST`'s columns are cut together (the one furthest over
+# its width first) down to that width, then `DROP_FIRST`'s are left out, then `SHRINK_LAST`'s
+# are cut, in turn, to theirs (never below a header's width). UPDATED always stays.
+TIME_KEYS = frozenset({"updated_s", "last_user_s"})
+NAME_WIDTH = 28
+REPO_WIDTH = 22
+SHRINK_FIRST = (("repo", REPO_WIDTH), ("name", NAME_WIDTH))
+DROP_FIRST = ("last_user_s",)
+SHRINK_LAST = (("repo", 6), ("where", 8), ("name", 10))
+# Without a known width (not a terminal), NAME and REPO are cut to these widths ("…" marks it).
+WIDTHS = {"name": NAME_WIDTH, "repo": REPO_WIDTH}
+# WHERE: where it runs, then (after ARROW) the terminals it is open in; a stopped session cc
+# manages reads `stopped·bg` (where `resume` starts it); RC_DOWN marks a Remote Control the
+# phone cannot reach. `LEGEND` says so in the help pane, and the card in words.
+ARROW = " → "
+STOPPED_AT = "stopped·"
+EXTERNAL = " (ext)"
+RC_DOWN = "⊘"
+LEGEND = (
+    "",
+    "WHERE: where it runs → where it is open",
+    "  bg            a cc background job, no terminal attached",
+    "  bg → iterm    attached from iTerm (+ joins several)",
+    "  tmux          cc's tmux; tmux:s:w.p a legacy pane",
+    "  iterm (ext)   runs in that app, outside cc",
+    "  stopped·bg    stopped; resume starts it in bg",
+    f"  {RC_DOWN} bg          Remote Control down: the phone cannot reach it",
+    "UPDATED: its newest start, agent reply or message",
+)
 # Each card label and the `Row.as_dict` field it shows (the parity test checks every one).
 CARD_FIELDS = {
     "state": "state",
@@ -108,13 +133,10 @@ CARD_FIELDS = {
     "started": "started_at",
     "agent": "last_agent_at",
     "user": "last_user_at",
+    "updated": "updated_at",
+    "rc": "rc",
     "last prompt": "last",
 }
-NAME_WIDTH = 28
-REPO_WIDTH = 22
-ATTACHED_WIDTH = 12  # the time columns stay on screen at common widths
-# The picker cuts these columns to a width ("…" marks the cut).
-WIDTHS = {"name": NAME_WIDTH, "repo": REPO_WIDTH, "attached": ATTACHED_WIDTH}
 # fzf's layout with cc's options, measured on fzf 0.74: its rounded border and padding take 4
 # columns; the list's pointer gutter 2 beside a side preview, 3 (with the right margin) without.
 FZF_FRAME = 4
@@ -130,7 +152,6 @@ _SIZE = re.compile(r"\d+%?")
 _RESET = "\x1b[0m"
 _DIM = "\x1b[2m"
 _BOLD = "\x1b[1m"
-_RED = "\x1b[31m"
 # STATE: a glyph, a short word, a colour (SGR).
 _STATES: dict[State, tuple[str, str, str]] = {
     State.WAITING: ("▲", "wait", "1;35"),
@@ -274,38 +295,96 @@ def _fit(text: str, width: int) -> str:
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
-def _where_cell(row: core.Row) -> tuple[str, str]:
-    where = short_where(row.where)
+def _paint(text: str, sgr: str) -> str:
+    """`text` drawn in an SGR colour (`2`, `1;35`…); as it is for "" or no text."""
+    return f"\x1b[{sgr}m{text}{_RESET}" if sgr and text else text
+
+
+# A cell's pieces: (text, SGR), joined without a separator. One place draws them, so a later
+# tint (an account's colour) can be applied to a whole cell or to one piece.
+Pieces = list[tuple[str, str]]
+
+
+def _runs_in(row: core.Row) -> Pieces:
+    """WHERE's first part: where it runs (`bg`, `tmux`, `iterm (ext)`), or `stopped·bg`."""
     if not row.session.live and row.managed and row.backend:  # where `resume` will start it
-        where = f"→{row.backend}"
-    dim = where in {"bg", "tmux"} or where.startswith("→")
-    shown = f"{_DIM}{where}{_RESET}" if dim else where
-    if row.rc == "down":  # Remote Control is down: the phone cannot reach it
-        where, shown = f"{where} rc✗".lstrip(), f"{shown} {_RED}rc✗{_RESET}".lstrip()
-    return where, shown
+        return [(f"{STOPPED_AT}{row.backend}", "2")]
+    where = short_where(row.where)
+    if row.where.endswith(" (external)"):
+        return [(f"{'?' if where == 'unknown' else where}{EXTERNAL}", "")]
+    return [(where, "2" if where in {"bg", "tmux"} else "")]
 
 
-def _drawn(row: core.Row, column: core.Column) -> tuple[str, str]:
-    """(plain text, how it is drawn) for one picker column: the row's field, formatted."""
+def where_pieces(row: core.Row) -> Pieces:
+    """The WHERE cell: `⊘` for Remote Control down, where it runs, `→` where it is open.
+
+    The terminals it is open in are ATTACHED's (`iterm+tmux:cc`); `→ ?` when they cannot be read
+    (a live session's only). `⊘` leads, so a narrow list that cuts the cell never cuts it off.
+    """
+    pieces = _runs_in(row)
+    if row.session.live and (row.attached is None or row.attached):
+        pieces.append((f"{ARROW}{core.attached_cell(row.attached)}", ""))
+    if pieces[0][0] == "":  # runs nowhere known: no leading gap before the rest
+        pieces = [(text.lstrip(), sgr) for text, sgr in pieces[1:]]
+    if row.rc == "down":  # the phone cannot reach it
+        pieces.insert(0, (f"{RC_DOWN} " if pieces else RC_DOWN, "31"))
+    return pieces
+
+
+def where_words(row: core.Row) -> str:
+    """The WHERE cell in words, for the card: `runs as a cc background job; open in iterm`."""
+    s = row.session
+    if not s.live:
+        if row.managed and row.backend:
+            return f"stopped: resume starts it in {row.backend}"
+        return ""
+    where = short_where(row.where)
+    if where == "bg":
+        runs = "runs as a cc background job"
+    elif where == "tmux":
+        runs = "runs in cc's tmux"
+    elif row.where.endswith(" (external)"):
+        runs = f"runs in {row.where.removesuffix(' (external)')}, outside cc"
+    elif where:
+        runs = f"runs in {where}"
+    else:
+        return ""
+    if row.attached is None:
+        return f"{runs}; who is attached cannot be read"
+    if row.attached:
+        return f"{runs}; open in {core.attached_cell(row.attached)}"
+    return f"{runs}; no terminal attached" if row.backend in {"bg", "tmux"} else runs
+
+
+def _drawn_pieces(pieces: Pieces) -> tuple[str, str]:
+    return "".join(text for text, _ in pieces), "".join(_paint(t, sgr) for t, sgr in pieces)
+
+
+def _drawn(row: core.Row, column: core.Column, *, width: int | None) -> tuple[str, str]:
+    """(plain text, how it is drawn) for one picker column: the row's field, formatted.
+
+    Without a `width` (not a terminal) NAME and REPO are cut to `WIDTHS`; with one, `_fitted`
+    cuts them only when the row does not fit.
+    """
     if column.key == "state":
         _, word, _ = _STATES[row.state]
-        return f"x {word}{'*' if row.escalation else ''}", short_state(row.state) + (
-            "*" if row.escalation else ""
-        )
+        mark = "*" if row.escalation else ""
+        return f"x {word}{mark}", short_state(row.state) + mark
     if column.key == "where":
-        return _where_cell(row)
+        return _drawn_pieces(where_pieces(row))
     text = column.text(row)
-    plain = _fit(text, WIDTHS.get(column.key, len(text)))
+    plain = _fit(text, WIDTHS[column.key]) if width is None and column.key in WIDTHS else text
     if column.key == "name":
-        return plain, f"{_BOLD}{plain}{_RESET}"
-    if column.key in TIME_KEYS or (column.key == "attached" and plain == core.NOBODY):
-        return plain, f"{_DIM}{plain}{_RESET}"
+        return plain, _paint(plain, "1")
+    if column.key in TIME_KEYS:
+        return plain, _paint(plain, "2")
     return plain, plain
 
 
-def _cells(row: core.Row, *, account: bool) -> list[tuple[str, str]]:
+def _cells(row: core.Row, *, account: bool, width: int | None) -> list[tuple[str, str]]:
     """(plain text, how it is drawn) per column, so widths come from the plain text."""
-    return [_drawn(row, column) for column in core.columns(PICKER_KEYS, account=account)]
+    shown = core.columns(PICKER_KEYS, account=account)
+    return [_drawn(row, column, width=width) for column in shown]
 
 
 def _when(iso: str, seconds: int | None) -> str:
@@ -324,6 +403,16 @@ def _attached_line(clients: tuple[Client, ...] | None) -> str:
     return ", ".join(f"{c.where} (pid {c.pid})" for c in clients) or "nobody"
 
 
+def _where_lines(row: core.Row) -> list[str]:
+    """The card's `where`, the WHERE cell in words under it, and `rc` when it is down."""
+    lines = [f"where    {row.where}"]
+    if words := where_words(row):  # an unlabelled line: the preview's title leaves it out
+        lines.append(f"         {words}")
+    if row.rc == "down":
+        lines.append(f"rc       down ({RC_DOWN}): the phone cannot reach it; heal reconnects it")
+    return lines
+
+
 def card(row: core.Row, action: str | None = None) -> list[str]:
     """The preview for a session whose screen cannot be shown: what it is and what enter does.
 
@@ -335,7 +424,7 @@ def card(row: core.Row, action: str | None = None) -> list[str]:
     lines = [
         f"{s.name or '(unnamed)'}",
         f"state    {row.state.value}",
-        f"where    {row.where}",
+        *_where_lines(row),
     ]
     if row.agents:
         lines.append(f"agents   {row.agents} running")
@@ -352,6 +441,7 @@ def card(row: core.Row, action: str | None = None) -> list[str]:
             f"started  {_when(row.started_at, row.age_s)}",
             f"agent    {_when(row.last_agent_at, row.last_agent_s)}",
             f"user     {_when(row.last_user_at, row.last_user_s)}",
+            f"updated  {_when(row.updated_at, row.updated_s)}",
         ]
     )
     if row.last:
@@ -375,7 +465,7 @@ MAX_CREW_INDENT = 5
 
 
 def _crew_cells(
-    listing: core.Listing, *, account: bool
+    listing: core.Listing, *, account: bool, width: int | None = None
 ) -> tuple[list[core.Row], list[list[tuple[str, str]]]]:
     rows = list(listing.rows)
     by_id = {row.session.session_id: i for i, row in enumerate(rows) if row.managed}
@@ -404,7 +494,7 @@ def _crew_cells(
             ordered_indices.append(current)
             stack.extend(reversed(children.get(current, [])))
     ordered = [rows[i] for i in ordered_indices]
-    return ordered, _crew_indent(rows, ordered_indices, parents, account=account)
+    return ordered, _crew_indent(rows, ordered_indices, parents, account=account, width=width)
 
 
 def _crew_indent(
@@ -413,10 +503,11 @@ def _crew_indent(
     parents: dict[int, int],
     *,
     account: bool,
+    width: int | None,
 ) -> list[list[tuple[str, str]]]:
     table = []
     for i in ordered_indices:
-        cells = _cells(rows[i], account=account)
+        cells = _cells(rows[i], account=account, width=width)
         depth = 0
         current = i
         visited = {i}
@@ -513,11 +604,65 @@ def _cut(cell: tuple[str, str], width: int) -> tuple[str, str]:
 def _fitted(
     keys: list[str], titles: list[str], table: list[list[tuple[str, str]]], width: int | None
 ) -> tuple[list[str], list[list[tuple[str, str]]]]:
-    """(titles, table) to draw in `width`: `SHRINK_FIRST` cut, then `DROP_FIRST` left out."""
+    """(titles, table) to draw in `width`.
+
+    `SHRINK_FIRST` cut together, then `DROP_FIRST` left out, then `SHRINK_LAST` cut in turn:
+    each only while the row is still wider than `width`.
+    """
     if width is None:
         return titles, table
+    table = _shared(keys, titles, table, width, dict(SHRINK_FIRST))
     widths = _widths(titles, table)
-    for key, smallest in SHRINK_FIRST:
+    for key in DROP_FIRST:
+        if _row_width(widths) <= width or key not in keys:
+            continue
+        i = keys.index(key)
+        keys, titles = keys[:i] + keys[i + 1 :], titles[:i] + titles[i + 1 :]
+        table = [cells[:i] + cells[i + 1 :] for cells in table]
+        widths = widths[:i] + widths[i + 1 :]
+    return titles, _shrunk(keys, titles, table, width, SHRINK_LAST)
+
+
+def _shared(
+    keys: list[str],
+    titles: list[str],
+    table: list[list[tuple[str, str]]],
+    width: int,
+    floors: dict[str, int],
+) -> list[list[tuple[str, str]]]:
+    """`table` with `floors`' columns cut together, while the row is over `width`.
+
+    Each step cuts the column furthest over its floor (or its header's width), so one long NAME
+    gives way before a fair REPO does; none goes below its floor.
+    """
+    widths = _widths(titles, table)
+    floor = {
+        keys.index(key): max(smallest, len(titles[keys.index(key)]))
+        for key, smallest in floors.items()
+        if key in keys
+    }
+    target = {i: widths[i] for i in floor}
+    for _ in range(max(0, _row_width(widths) - width)):
+        i = max(target, key=lambda i: target[i] - floor[i], default=None)
+        if i is None or target[i] <= floor[i]:
+            break
+        target[i] -= 1
+    for i, cut in target.items():
+        if cut < widths[i]:
+            table = [[*cells[:i], _cut(cells[i], cut), *cells[i + 1 :]] for cells in table]
+    return table
+
+
+def _shrunk(
+    keys: list[str],
+    titles: list[str],
+    table: list[list[tuple[str, str]]],
+    width: int,
+    steps: tuple[tuple[str, int], ...],
+) -> list[list[tuple[str, str]]]:
+    """`table` with each of `steps`' columns cut, in turn, to its width, while the row is over."""
+    widths = _widths(titles, table)
+    for key, smallest in steps:
         over = _row_width(widths) - width
         if over <= 0 or key not in keys:
             continue
@@ -526,14 +671,7 @@ def _fitted(
         if target < widths[i]:
             table = [[*cells[:i], _cut(cells[i], target), *cells[i + 1 :]] for cells in table]
             widths = _widths(titles, table)
-    for key in DROP_FIRST:
-        if _row_width(widths) <= width or key not in keys:
-            continue
-        i = keys.index(key)
-        keys, titles = keys[:i] + keys[i + 1 :], titles[:i] + titles[i + 1 :]
-        table = [cells[:i] + cells[i + 1 :] for cells in table]
-        widths = widths[:i] + widths[i + 1 :]
-    return titles, table
+    return table
 
 
 def lines(
@@ -546,16 +684,18 @@ def lines(
 
     The last field is `screen` for a live background session (the preview shows its screen),
     `conversation␟ACCOUNT␟ID` for any other with a conversation id (its transcript's last turns)
-    and `card` for the rest (the card); only a screen asks claude. When a row is
-    wider than `width`, REPO, then ATTACHED, then NAME are cut first; then USER is left out,
-    then AGENT. The ages are as of the listing's read, or of `now` when given.
+    and `card` for the rest (the card); only a screen asks claude. NAME and REPO take their
+    whole text when `width` holds the row; when it does not, they are cut (the longer first)
+    to 22 and 28, then USER is left out, then REPO, WHERE and NAME are cut further (`_fitted`).
+    Without a `width` NAME and REPO are cut to 28 and 22. The ages are as of the listing's
+    read, or of `now` when given.
     """
     listing = core.aged(listing, now)
     account = listing.account_column
     # STATE's cells start with a glyph: "x " makes its header as wide, and is not shown.
     every = core.columns(PICKER_KEYS, account=account)
     titles = [f"x {c.header}" if c.key == "state" else c.header for c in every]
-    ordered, table = _crew_cells(listing, account=account)
+    ordered, table = _crew_cells(listing, account=account, width=width)
     titles, table = _fitted([c.key for c in every], titles, table, width)
     widths = _widths(titles, table)
     header = "  ".join(
@@ -839,7 +979,7 @@ def pick(
         )
         if version < FZF_ESC_LEAVES:
             bindings = esc_stays(bindings)
-        replace(scope, help_lines=bindings.help, caller=None).save(state)
+        replace(scope, help_lines=bindings.help + LEGEND, caller=None).save(state)
         quoted = shlex.quote(str(state))
         argv = fzf_argv(
             fzf,
