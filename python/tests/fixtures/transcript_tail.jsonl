@@ -1,0 +1,21 @@
+{"type":"permission-mode","permissionMode":"default","sessionId":"00000000-0000-4000-8000-0000000000bb"}
+{"type":"user","isMeta":true,"message":{"role":"user","content":[{"type":"text","text":"Base directory for this skill: /somewhere"}]}}
+{"type":"user","promptSource":"typed","origin":{"kind":"human"},"message":{"role":"user","content":[{"type":"text","text":"check the **repo** status"},{"type":"image"}]}}
+not json, though it says "type":"user"
+[{"type":"user"}]
+{"type":"attachment","attachment":{"type":"todo","content":"\"type\":\"user\""}}
+{"type":"api-request","request":"{\"type\":\"user\",\"text\":\"not a turn\"}"}
+{"type":"assistant","message":{"id":"msg_1","role":"assistant","content":[{"type":"thinking","thinking":"hidden thoughts"}]}}
+{"type":"assistant","message":{"id":"msg_1","role":"assistant","content":[{"type":"text","text":"Looking at the repo."}]}}
+{"type":"assistant","message":{"id":"msg_1","role":"assistant","content":[{"type":"text","text":"First the status."}]}}
+{"type":"assistant","message":{"id":"msg_1","role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"git status","description":"Show status"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"On branch main"}]}}
+{"type":"assistant","message":{"id":"msg_1","role":"assistant","content":["not an item",{"type":"text","text":"  "},{"type":"tool_use","input":{}}]}}
+{"type":"assistant","message":{"id":"msg_x","role":"assistant","content":42}}
+{"type":"assistant","isApiErrorMessage":true,"message":{"content":[{"type":"text","text":"API Error: overloaded"}]}}
+{"type":"assistant","isSidechain":true,"message":{"id":"msg_s","role":"assistant","content":[{"type":"text","text":"a subagent's reply"}]}}
+{"type":"user","origin":{"kind":"task-notification"},"message":{"role":"user","content":"<task-notification>done</task-notification>"}}
+{"type":"user","message":{"role":"user","content":"<command-name>/clear</command-name>"}}
+{"type":"system","subtype":"turn_duration"}
+{"type":"user","promptSource":"typed","origin":{"kind":"human"},"message":{"role":"user","content":"and now?"}}
+{"type":"assistant","message":{"id":"msg_2","role":"assistant","content":[{"type":"text","text":"## Done\n\nAll **clean**.\n```diff\n+added\n-removed\n```"}]}}

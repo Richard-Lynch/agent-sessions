@@ -26,8 +26,9 @@ from datetime import datetime
 from pathlib import Path
 
 from agent_sessions import core
+from agent_sessions.claude import display, transcripts
 from agent_sessions.claude.process import clean_env
-from agent_sessions.claude.state import RECORD_KIND, TRANSCRIPT_KIND, State
+from agent_sessions.claude.state import RECORD_KIND, TRANSCRIPT_KIND, UUID, State
 from agent_sessions.config import PickerConfig
 from agent_sessions.crew import identity
 from agent_sessions.registry import NO_PLACEMENT, Client
@@ -39,6 +40,8 @@ CARD_SEP = "\x1f"
 # The last hidden field: what the preview shows for the row.
 SCREEN = "screen"
 CARD = "card"
+# `conversation␟ACCOUNT␟SESSION_ID`: a row with a transcript but no live screen shows its turns.
+CONVERSATION = "conversation"
 # fzf exits 1 when nothing matched and 130 when cancelled; anything else is fzf failing.
 FZF_NOTHING_PICKED = frozenset({1, 130})
 FZF_MINIMUM = "0.42"  # --info=inline-right
@@ -513,8 +516,9 @@ def lines(
 ) -> list[str]:
     """The column header, then one fzf line per row: drawn row, ref, card, and what to preview.
 
-    The last field is `screen` for a live background session (the preview shows its screen) and
-    `card` for any other (the preview shows the card without asking claude). When a row is
+    The last field is `screen` for a live background session (the preview shows its screen),
+    `conversation␟ACCOUNT␟ID` for any other with a conversation id (its transcript's last turns)
+    and `card` for the rest (the card); only a screen asks claude. When a row is
     wider than `width`, REPO, then ATTACHED, then NAME are cut first; then USER is left out,
     then AGENT. The ages are as of the listing's read, or of `now` when given.
     """
@@ -534,7 +538,7 @@ def lines(
         drawn = "  ".join(
             shown + " " * (widths[i] - len(plain)) for i, (plain, shown) in enumerate(cells)
         ).rstrip()
-        shows = SCREEN if live_here(row) else CARD
+        shows = preview_kind(row)
         out.append(f"{drawn}\t{row.session.ref}\t{CARD_SEP.join(card(row, action))}\t{shows}")
     return out
 
@@ -794,26 +798,89 @@ def rescope(state: Path, *, toggle_all: bool = False, account: int | None = None
     return scope
 
 
-def preview(ctx: core.Context, ref: str, card_field: str, rows: int) -> list[str]:
+def preview_kind(row: core.Row) -> str:
+    """The row's last field: what its preview shows (`lines`)."""
+    if live_here(row):
+        return SCREEN
+    s = row.session
+    if s.session_id and UUID.match(s.session_id):
+        return CARD_SEP.join([CONVERSATION, s.account, s.session_id])
+    return CARD
+
+
+def card_preview(card_field: str, ref: str, columns: int) -> list[str]:
+    """The card, each line wrapped to the pane's `columns` (a value continues under itself)."""
+    return display.wrap_card(card_field.split(CARD_SEP) if card_field else [ref], columns)
+
+
+def _title(card_lines: list[str], columns: int) -> str:
+    """The preview's one-line title: the name in bold, then the card's main facts dimmed."""
+    labelled = (line.split(maxsplit=1) for line in card_lines[1:] if line.startswith(TITLE_LABELS))
+    facts = " · ".join(value for _, value in labelled)
+    name = display.crop(card_lines[0], columns)
+    room = columns - display.width(name) - 2
+    shown = f"  {_DIM}{display.crop(facts, room)}{_RESET}" if facts and room > 1 else ""
+    return f"{_BOLD}{name}{_RESET}{shown}"
+
+
+def preview(
+    ctx: core.Context, ref: str, card_field: str, rows: int, columns: int = 80
+) -> list[str]:
     """A live background session's screen in the preview pane (else its card).
 
-    The screen is `ccs peek`'s render, its blank rows dropped and its bottom `rows` kept, under
-    a one-line title.
+    The screen is `ccs peek`'s render, its blank rows dropped, each row wrapped to `columns`
+    cells, and its bottom rows kept so that it fills `rows` under a one-line title.
     """
     card_lines = card_field.split(CARD_SEP) if card_field else [ref]
     try:
         peeked = core.peek(ctx, ref, lines=1000)
     except core.CcError:
-        return card_lines
+        return card_preview(card_field, ref, columns)
     screen = [line.rstrip() for line in peeked.rows]
     while screen and not screen[0]:
         screen.pop(0)
     while screen and not screen[-1]:
         screen.pop()
-    labelled = (line.split(maxsplit=1) for line in card_lines[1:] if line.startswith(TITLE_LABELS))
-    facts = " · ".join(value for _, value in labelled)
-    title = f"{_BOLD}{card_lines[0]}{_RESET}  {_DIM}{facts}{_RESET}"
-    return [title, "", *screen[-max(rows - 2, 1) :]]
+    fitted = [part for line in screen for part in display.wrap(line, columns, words=False)]
+    return [_title(card_lines, columns), "", *fitted[-max(rows - 2, 1) :]]
+
+
+def _projects_dir(ctx: core.Context, account: str) -> Path:
+    """Where the account's Claude keeps its transcripts (the default one's without accounts)."""
+    found = ctx.account(account) if account else None
+    return ctx.lister(found).projects_dir if found is not None else ctx.paths.projects_dir
+
+
+def conversation_preview(
+    ctx: core.Context, card_field: str, shows: str, rows: int, columns: int = 80
+) -> list[str]:
+    """A session with no live screen: its transcript's last turns under the title and `enter:`.
+
+    `shows` is the row's `conversation␟ACCOUNT␟ID` field. The card shows instead when the id is
+    not a conversation's, or its transcript is missing, unreadable or has no turns yet.
+    """
+    _, account, session_id = [*shows.split(CARD_SEP), "", ""][:3]
+    card_lines = card_field.split(CARD_SEP) if card_field else [session_id]
+    fallback = card_preview(card_field, session_id, columns)
+    if not UUID.match(session_id):
+        return fallback
+    projects = _projects_dir(ctx, account)
+    cwd = next((line.split(maxsplit=1)[1] for line in card_lines if _is_folder(line)), "")
+    path = transcripts.transcript_path(projects, session_id, cwd)
+    turns = transcripts.conversation(path) if path is not None else []
+    if not turns:
+        return fallback
+    head = [_title(card_lines, columns)]
+    enter = next((line for line in card_lines if line.startswith(("enter:", "it runs in"))), "")
+    if enter:
+        head.extend(f"{_DIM}{row}{_RESET}" for row in display.wrap(enter, columns, indent=2))
+    head.append("")
+    body = display.conversation(turns, columns=columns, lines=max(rows - len(head), 1))
+    return [*head, *body]
+
+
+def _is_folder(line: str) -> bool:
+    return line.startswith(("folder ", "worktree ")) and len(line.split(maxsplit=1)) > 1
 
 
 def _position(listing: core.Listing, current: str) -> int:
