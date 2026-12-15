@@ -8,6 +8,7 @@ from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import time_machine
@@ -1162,3 +1163,73 @@ def test_crew_send_refuse_to_a_stopped_target_is_unchanged(ctx, fake_claude, mon
     with pytest.raises(CcError, match=r'on_stopped="resume".*"queue"'):
         mailbox.send(ctx, who, ids[2], "hello")
     assert resumed == []
+
+
+def test_corrupt_third_party_mailbox_does_not_block_a_send(ctx, fake_claude, monkeypatch):
+    """https://github.com/Richard-Lynch/agent-sessions/issues/107"""
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    mailbox._path(ctx, ids[2]).parent.mkdir(parents=True, exist_ok=True)
+    mailbox._path(ctx, ids[2]).write_text("not json\n")
+    who = identity.Caller(None, "cli", "env")
+    mailbox.send(ctx, who, ids[0], "hello")
+    with pytest.raises(CcError, match="duplicate"):
+        mailbox.send(ctx, who, ids[0], "hello")
+    throttle = mailbox._throttle_path(ctx, "cli")
+    assert throttle.stat().st_mode & 0o777 == 0o600
+    assert throttle.parent.stat().st_mode & 0o777 == 0o700
+
+
+def test_refused_stopped_send_can_be_repeated_and_throttle_skips_a_corrupt_line(
+    ctx, fake_claude, monkeypatch
+):
+    _, ids, _ = _stopped_child(ctx, fake_claude, monkeypatch)
+    who = identity.Caller(ids[0], "session", "env")
+    for _ in range(2):
+        with pytest.raises(CcError, match="is stopped"):
+            mailbox.send(ctx, who, ids[2], "hello")
+    path = mailbox._throttle_path(ctx, ids[0])
+    path.write_text(path.read_text() + "garbage\n")
+    assert len(mailbox._throttle_recent(ctx, ids[0])) == 2
+
+
+def _unconfirmed(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    typed: list[str] = []
+
+    def uncertain(ctx, uuid, request):
+        typed.append(request.text)
+        msg = "could not confirm acceptance"
+        raise NotConfirmedError(msg)
+
+    monkeypatch.setattr(core, "send_message", uncertain)
+    return typed
+
+
+def test_unconfirmed_notice_seen_queued_on_the_screen_is_delivered_once(
+    ctx, fake_claude, monkeypatch
+):
+    """https://github.com/Richard-Lynch/agent-sessions/issues/122"""
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    typed = _unconfirmed(monkeypatch)
+    monkeypatch.setattr(
+        core,
+        "peek",
+        lambda *args, **kwargs: SimpleNamespace(rows=(f"queued: {typed[0][:30]}", "> ")),
+    )
+    result = mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "once")
+    assert result["status"] == "delivered"
+    mailbox.retry(ctx, time.time())
+    assert len(typed) == 1
+
+
+def test_unconfirmed_notice_is_delivered_when_the_busy_turn_ends(ctx, fake_claude, monkeypatch):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    typed = _unconfirmed(monkeypatch)
+    result = mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "later")
+    assert result["status"] == "pending"
+    path = ctx.paths.projects_dir / "project" / f"{ids[0]}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    row = {"type": "queue-operation", "timestamp": mailbox._now(), "content": typed[0]}
+    path.write_text(json.dumps(row) + "\n")
+    mailbox.retry(ctx, time.time())
+    assert len(typed) == 1
+    assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "delivered"

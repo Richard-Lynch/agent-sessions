@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -14,6 +15,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from agent_sessions import core, keepalive, registry, sessions
+from agent_sessions.claude import view
 from agent_sessions.claude.state import State
 from agent_sessions.crew import access, identity, lineage, rooms
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
@@ -231,6 +233,13 @@ def resolve(ctx: core.Context, records: dict[str, sessions.Record], ref: str) ->
     return found.session_id
 
 
+def _marker(message: dict[str, object]) -> str:
+    """The id marker every notice for this message starts with, however its body is shown."""
+    key = str(message.get("room_msg_id") or message["id"])[:8]
+    room = message.get("room")
+    return f"[room {room} {key} from" if room else f"[crew mail {key} from"
+
+
 def _notice(message: dict[str, object]) -> str:
     body = str(message["body"])
     key = str(message.get("room_msg_id") or message["id"])[:8]
@@ -260,13 +269,34 @@ def _notice(message: dict[str, object]) -> str:
     return header + first[: min(200, NOTICE_LIMIT - len(header) - len(suffix))] + suffix
 
 
+def _queued_on_screen(ctx: core.Context, uuid: str, message: dict[str, object]) -> bool:
+    """Is the notice's marker on the recipient's screen, e.g. as queued input behind a turn?"""
+    try:
+        rows = list(core.peek(ctx, uuid).rows)
+    except CcError:
+        return False
+    return view.contains(rows, _marker(message))
+
+
 def _deliver(ctx: core.Context, uuid: str, message: dict[str, object]) -> tuple[str, str]:
     # Record intent before the gate: a crash after typing must never cause another paste.
+    attempt = _now()
     with keepalive.crew_events_lock(ctx.paths):
         _status(ctx, uuid, str(message["id"]), "pending", "delivery attempt started")
     try:
         core.send_message(ctx, uuid, core.SendRequest(text=_notice(message)))
     except NotConfirmedError as error:
+        # Typed once but unconfirmed (typically a busy recipient): look for the marker before
+        # calling it pending. Never paste again either way.
+        # https://github.com/Richard-Lynch/agent-sessions/issues/122
+        try:
+            seen = _queued_on_screen(ctx, uuid, message) or _observed(
+                ctx, uuid, {**message, "attempt_at": attempt}
+            )
+        except CcError:
+            seen = False
+        if seen:
+            return "delivered", "observed after unconfirmed paste"
         return "pending", f"{error}; available in crew_inbox; do not resend"
     except CcError as error:
         return "pending", f"gate refused: {error}"
@@ -292,11 +322,16 @@ def _observed(ctx: core.Context, uuid: str, message: dict[str, object]) -> bool:
             for line in stream:
                 try:
                     row = json.loads(line)
-                    if not isinstance(row, dict) or row.get("type") != "user":
+                    if not isinstance(row, dict) or row.get("type") not in (
+                        "user",
+                        "queue-operation",
+                    ):
                         continue
                     timestamp = datetime.fromisoformat(str(row.get("timestamp")))
                     entry = row.get("message")
-                    content = entry.get("content") if isinstance(entry, dict) else None
+                    content = (
+                        entry.get("content") if isinstance(entry, dict) else row.get("content")
+                    )
                     texts = (
                         [content]
                         if isinstance(content, str)
@@ -311,7 +346,7 @@ def _observed(ctx: core.Context, uuid: str, message: dict[str, object]) -> bool:
                         )
                     )
                     if timestamp >= attempt and any(
-                        isinstance(text, str) and _notice(message) in text for text in texts
+                        isinstance(text, str) and _marker(message) in text for text in texts
                     ):
                         return True
                 except (ValueError, TypeError):
@@ -526,30 +561,96 @@ def store_access_notice(
         raise CcError(detail)
 
 
-def check_sender_limits_locked(
-    ctx: core.Context, records: dict[str, sessions.Record], uuid: str, message: dict[str, object]
+def _throttle_path(ctx: core.Context, sender: str) -> Path:
+    """The sender's private throttle file, independent of every recipient mailbox."""
+    try:
+        name = str(UUID(sender))
+    except ValueError:
+        name = hashlib.sha256(sender.encode()).hexdigest()
+    return ctx.paths.state_dir / "crew" / "throttle" / f"{name}.jsonl"
+
+
+def _throttle_window() -> datetime:
+    return datetime.now(tz=UTC) - timedelta(seconds=60)
+
+
+def _throttle_recent(ctx: core.Context, sender: str) -> list[dict[str, object]]:
+    """The sender's sends in the last minute; unreadable lines of its own file are skipped."""
+    try:
+        content = _throttle_path(ctx, sender).read_bytes()
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        msg = f"cannot read send throttle for {sender}: {error}; repair it"
+        raise SourceUnreadableError(msg) from error
+    sends: dict[str, dict[str, object]] = {}
+    released: set[str] = set()
+    window = _throttle_window()
+    for line in content.splitlines():
+        try:
+            row = json.loads(line)
+            if isinstance(row, dict) and isinstance(row.get("release"), str):
+                released.add(row["release"])
+            elif isinstance(row, dict) and datetime.fromisoformat(str(row["at"])) > window:
+                sends[str(row["id"])] = row
+        except (ValueError, KeyError, TypeError):
+            continue
+    return [{**row, "refused": row["id"] in released} for row in sends.values()]
+
+
+def _throttle_write(ctx: core.Context, sender: str, rows: list[dict[str, object]]) -> None:
+    """Replace the sender's throttle file atomically with owner-only permissions."""
+    path = _throttle_path(ctx, sender)
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.parent.chmod(0o700)
+        temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        fd = os.open(temp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, "".join(json.dumps(row) + "\n" for row in rows).encode())
+        finally:
+            os.close(fd)
+        temp.replace(path)
+    except OSError as error:
+        msg = f"cannot write send throttle: {error}; repair permissions and retry"
+        raise CcError(msg) from error
+
+
+def _throttle_record(
+    ctx: core.Context, sender: str, message: dict[str, object], *, refused: bool = False
 ) -> None:
+    """Remember an accepted send (or mark it refused) for the sender's throttle, under the lock."""
+    rows = _throttle_recent(ctx, sender)
+    if refused:
+        kept: list[dict[str, object]] = [
+            {k: v for k, v in r.items() if k != "refused"} for r in rows
+        ]
+        kept.extend({"release": str(r["id"])} for r in rows if r["refused"])
+        kept.append({"release": str(message["id"])})
+    else:
+        kept = [{k: v for k, v in r.items() if k != "refused"} for r in rows]
+        kept.extend({"release": str(r["id"])} for r in rows if r["refused"])
+        kept.append(
+            {
+                "id": str(message["id"]),
+                "at": message["at"],
+                "to": message.get("to"),
+                "body": message.get("body"),
+            }
+        )
+    _throttle_write(ctx, sender, kept)
+
+
+def check_sender_limits_locked(ctx: core.Context, uuid: str, message: dict[str, object]) -> None:
     """Check sender limits while holding the events lock."""
-    recent = []
-    for target in records:
-        for old in _messages(ctx, target):
-            try:
-                if old.get("from") == message["from"] and datetime.fromisoformat(
-                    str(old["at"])
-                ) > datetime.now(tz=UTC) - timedelta(seconds=60):
-                    recent.append(old)
-            except (ValueError, TypeError) as error:
-                msg = "cannot read crew mailbox timestamp"
-                raise SourceUnreadableError(msg) from error
-    recent.extend(_recent_room_history(ctx, str(message["from"])))
+    sender = str(message["from"])
+    recent = _throttle_recent(ctx, sender)
+    recent.extend(_recent_room_history(ctx, sender))
     unique = {str(old.get("room_msg_id") or old["id"]): old for old in recent}
     recent = list(unique.values())
     duplicate = any(
-        old.get("to") == uuid
-        and old.get("body") == message["body"]
-        and not (
-            old.get("delivery_status") == "failed" and old.get("detail") == "recipient stopped"
-        )
+        old.get("to") == uuid and old.get("body") == message["body"] and not old.get("refused")
         for old in recent
     )
     if duplicate or len(recent) >= ctx.config.crew.max_sends_per_minute:
@@ -578,7 +679,7 @@ def _store(
             msg = "outside your lineage; use the access-request tool crew_request_access"
             raise CcError(msg)
         try:
-            check_sender_limits_locked(ctx, records, uuid, message)
+            check_sender_limits_locked(ctx, uuid, message)
         except SourceUnreadableError:
             raise
         except CcError as error:
@@ -588,6 +689,7 @@ def _store(
             _status(ctx, uuid, key, "failed", detail)
             raise
         _write(ctx, uuid, message)
+        _throttle_record(ctx, str(message["from"]), message)
         try:
             _status(ctx, uuid, key, "stored")
         except (CcError, OSError) as error:
@@ -639,6 +741,8 @@ def _finish_delivery(
     key = str(message["id"])
     if stopped and on_stopped == "refuse":
         status, detail = "failed", "recipient stopped"
+        with keepalive.crew_events_lock(ctx.paths):
+            _throttle_record(ctx, str(message["from"]), message, refused=True)
     elif stopped and on_stopped == "queue":
         status, detail = "pending", "recipient stopped"
     elif stopped:
@@ -789,25 +893,10 @@ def _send(
     return {"results": results} if to == "team" else results[0]
 
 
-def _check_room_throttle(
-    ctx: core.Context,
-    records: dict[str, sessions.Record],
-    who: identity.Caller,
-    name: str,
-    text: str,
-) -> None:
-    recent = []
-    for target in records:
-        for old in _messages(ctx, target):
-            try:
-                if old.get("from") == who.uuid and datetime.fromisoformat(
-                    str(old["at"])
-                ) > datetime.now(tz=UTC) - timedelta(seconds=60):
-                    recent.append(old)
-            except (ValueError, TypeError) as error:
-                msg = "cannot read crew mailbox timestamp"
-                raise SourceUnreadableError(msg) from error
-    recent.extend(_recent_room_history(ctx, who.uuid or ""))
+def _check_room_throttle(ctx: core.Context, who: identity.Caller, name: str, text: str) -> None:
+    sender = who.uuid or ""
+    recent = _throttle_recent(ctx, sender)
+    recent.extend(_recent_room_history(ctx, sender))
     unique = {str(old.get("room_msg_id") or old["id"]): old for old in recent}
     if len(unique) >= ctx.config.crew.max_sends_per_minute or any(
         old.get("room") == name and old.get("body") == text for old in unique.values()
@@ -844,7 +933,7 @@ def _send_room(
         if any(target not in records or records[target].conflict for target in targets):
             msg = "room member is not managed or has conflicting accounts; repair membership"
             raise CcError(msg)
-        _check_room_throttle(ctx, records, who, name, text)
+        _check_room_throttle(ctx, who, name, text)
         history = rooms.history(ctx, name)
         del history
         base: dict[str, object] = {

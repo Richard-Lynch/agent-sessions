@@ -334,8 +334,17 @@ def _wait_times(
     if since:
         return dict.fromkeys(targets, _cursor_time(data, since))
     times: dict[str, datetime] = {}
-    for line in data.splitlines():
-        event = json.loads(line)
+    events = [json.loads(line) for line in data.splitlines()]
+    # A send refused because the recipient is stopped never reached it, so it is not a send to
+    # wait after: https://github.com/Richard-Lynch/agent-sessions/issues/112
+    refused = {
+        event.get("id")
+        for event in events
+        if event.get("record_kind") == "status"
+        and event.get("status") == "failed"
+        and event.get("detail") == "recipient stopped"
+    }
+    for event in events:
         for target in targets:
             spawn = (
                 event.get("kind") == "spawn"
@@ -350,6 +359,7 @@ def _wait_times(
                 and event.get("to") == target
                 and event.get("room") is None
                 and not event.get("rejection")
+                and event.get("id") not in refused
             )
             if spawn or sent:
                 at = _timestamp(event.get("at"))

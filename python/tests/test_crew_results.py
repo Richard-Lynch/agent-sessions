@@ -829,3 +829,23 @@ def test_wait_respects_since_for_activity_arriving_during_wait(
     response = asyncio.run(results.wait(ctx, who, request, progress))
     assert response["outcome"] == "satisfied"
     assert response["waited_s"] == 4
+
+
+def test_refused_send_to_a_stopped_child_does_not_move_the_wait_baseline(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """https://github.com/Richard-Lynch/agent-sessions/issues/112"""
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    parent = identity.Caller(ids[0], "session", "env")
+    child = identity.Caller(ids[2], "session", "env")
+    running = replace(live[2], kind="interactive", pid=1, status="idle")
+    stopped = replace(live[2], kind="transcript", pid=None)
+    live[2] = running
+    mailbox.send(ctx, parent, ids[2], "do it")
+    mailbox.send(ctx, child, ids[0], "done")
+    live[2] = stopped
+    with pytest.raises(CcError, match="is stopped"):
+        mailbox.send(ctx, parent, ids[2], "are you there")
+    baseline = results._wait_times(ctx, parent, [ids[2]], "")[ids[2]]
+    reply = next(m for m in mailbox._messages(ctx, ids[0]) if m["body"] == "done")
+    assert results._after(reply["at"], baseline)
