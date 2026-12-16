@@ -404,6 +404,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Attach, peek and message">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#sending-while-a-terminal-is-attached" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Sending while a terminal is attached
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -705,6 +722,23 @@
       </span>
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="Attach, peek and message">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#sending-while-a-terminal-is-attached" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Sending while a terminal is attached
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -1477,7 +1511,8 @@ for a tmux session from inside another tmux server.</p>
 <strong>empty</strong> (it never clears what someone else typed), types the text as a bracketed paste, presses
 Enter, confirms that the box emptied and the session went busy (or the text shows as queued), and
 detaches. It takes idle and busy sessions; waiting, shell-mode, stopped and unknown ones are
-refused with the reason, and so are keepalive sessions and sessions with another terminal attached.
+refused with the reason, and so are keepalive sessions and sessions with another terminal attached
+(see <a href="#sending-while-a-terminal-is-attached">Sending while a terminal is attached</a>).
 When <code>ps</code> cannot be read, ccs cannot tell whether a terminal is attached, and <code>send</code>, <code>restart</code>,
 <code>heal</code> and <code>move</code> refuse ("cannot tell whether a terminal is attached (…); --force overrides")
 rather than assume nobody is (exit 2).</p>
@@ -1502,12 +1537,45 @@ rather than assume nobody is (exit 2).</p>
 <td>Type it, do not submit.</td>
 </tr>
 <tr>
+<td><code>--while-attached</code></td>
+<td>Also when a terminal is attached, with care (below). <code>--no-while-attached</code>: refuse, whatever the config says.</td>
+</tr>
+<tr>
 <td><code>--force</code></td>
 <td>Also a keepalive session, or one with a terminal attached (or when that cannot be told).</td>
 </tr>
 </tbody>
 </table>
 <p>Exit status 3 means the text was typed but delivery could not be confirmed.</p>
+<h4 id="sending-while-a-terminal-is-attached">Sending while a terminal is attached</h4>
+<p>Every terminal attached to a session shares its one input box, so a send would land in the middle of
+what someone is typing. It is therefore refused, unless you opt in: per send with <code>--while-attached</code>
+(MCP: <code>while_attached</code>), or for every send that does not say, crew mail included, with
+<code>[send] while_attached = true</code>. ccs then:</p>
+<ol>
+<li>Claims the session, so that its status line can say so (below).</li>
+<li>Waits until the input box has not changed for 2 seconds, and gives up after 10.</li>
+<li>Stashes a draft with Claude's own Ctrl+S. If another draft is stashed already it refuses: Claude
+   keeps only one.</li>
+<li>Types the message and reads the box back, twice. It presses Enter only if the message stands there
+   alone; otherwise nothing is submitted, and the error says what is left in the box.</li>
+<li>Confirms the message, and that the draft is back: Claude restores it when a message is submitted.</li>
+</ol>
+<p>It also refuses at a permission prompt, in shell mode, while someone is scrolled back in tmux, and
+with <code>--no-enter</code>. A draft that was stashed before, with the box empty, lands in the box: Claude does
+that on every submit.</p>
+<p>Vim's mode stays as it was. The sender is told that a terminal was attached and to check the result,
+because one gap cannot be closed: a key pressed, or a prompt that comes up, in the instant between
+the last look and Enter. <code>--force</code> alone does none of this: it just types.</p>
+<p>The claim is the file <code>~/.local/state/cc/claims/&lt;session id&gt;</code>: its first line is when it expires (Unix
+seconds), its second what to show (<code>UNDER AGENT CONTROL</code>). A status line command can show it, with
+the <code>session_id</code> that Claude passes on stdin. Claude redraws an idle session's status line only with
+<a href="https://code.claude.com/docs/en/statusline"><code>refreshInterval</code></a> set, so use <code>"refreshInterval": 1</code>:</p>
+<div class="highlight"><pre><span></span><code><span class="nv">claim</span><span class="o">=</span>~/.local/state/cc/claims/<span class="k">$(</span>jq<span class="w"> </span>-r<span class="w"> </span>.session_id<span class="w"> </span><span class="o">&lt;&lt;&lt;</span><span class="s2">"</span><span class="nv">$input</span><span class="s2">"</span><span class="k">)</span>
+<span class="k">if</span><span class="w"> </span><span class="o">{</span><span class="w"> </span><span class="nb">read</span><span class="w"> </span>-r<span class="w"> </span><span class="k">until</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="nb">read</span><span class="w"> </span>-r<span class="w"> </span>what<span class="p">;</span><span class="w"> </span><span class="o">}</span><span class="w"> </span><span class="m">2</span>&gt;/dev/null<span class="w"> </span>&lt;<span class="s2">"</span><span class="nv">$claim</span><span class="s2">"</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="o">((</span><span class="k">until</span><span class="w"> </span>&gt;<span class="w"> </span><span class="k">$(</span>date<span class="w"> </span>+%s<span class="k">)</span><span class="o">))</span><span class="p">;</span><span class="w"> </span><span class="k">then</span>
+<span class="w">  </span><span class="nb">printf</span><span class="w"> </span><span class="s1">'\e[1;97;41m %s \e[0m'</span><span class="w"> </span><span class="s2">"</span><span class="nv">$what</span><span class="s2">"</span>
+<span class="k">fi</span>
+</code></pre></div>
 <p><code>rename</code> types <code>/rename NEW</code> through the same gate and is refused for keepalive sessions.</p>
 <h2 id="stop-resume-and-adopt">Stop, resume and adopt</h2>
 <div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>stop<span class="w"> </span>SESSION<span class="w">                    </span><span class="c1"># claude stop, then waits until it is gone; conversation kept</span>
@@ -1639,6 +1707,10 @@ does not know, or a value of the wrong type, is an error rather than silently ig
 <span class="k">[trust]</span>
 <span class="n">auto</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">false</span><span class="w">                  </span><span class="c1"># true: trust every folder without a trusted-dirs entry (see</span>
 <span class="w">                              </span><span class="c1"># "Workspace trust": a cloned repo's hooks then run unasked)</span>
+
+<span class="k">[send]</span>
+<span class="n">while_attached</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">false</span><span class="w">        </span><span class="c1"># true: a send that does not say goes ahead while a terminal is</span>
+<span class="w">                              </span><span class="c1"># attached (see "Sending while a terminal is attached")</span>
 
 <span class="k">[logs]</span>
 <span class="n">dir</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"~/.local/state/cc/logs"</span><span class="w">   </span><span class="c1"># per-session debug files and the supervisor's log</span>
