@@ -13,7 +13,7 @@ from agent_sessions import core, keepalive, sessions, supervise
 from agent_sessions.claude.debug_log import HEARTBEAT_STALE, TORN_DOWN, Bridge
 from agent_sessions.config import config_path
 from agent_sessions.crew import identity, mailbox
-from tests.conftest import FakeClaude, fixture_json
+from tests.conftest import FakeClaude, fixture_json, landing
 from tests.test_core_new import CONNECTED, FAST, ID, SID
 from tests.test_core_new import record as bg_record
 from tests.test_core_send import ps_fails
@@ -675,7 +675,7 @@ def test_crew_pass_delivers_pending(
         lambda *args, **kwargs: [replace(target, kind="interactive", status="idle")],
     )
     sent: list[str] = []
-    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: sent.append(request.text))
+    monkeypatch.setattr(core, "send_message", landing(sent))
     supervisor(ctx).tick()
     assert sent
     assert "queued" in sent[0]

@@ -233,6 +233,11 @@ def resolve(ctx: core.Context, records: dict[str, sessions.Record], ref: str) ->
     return found.session_id
 
 
+# How long a send waits for its notice to reach the recipient's transcript. Claude Code writes it as
+# the turn starts or the message is queued: within half a second in real use (2026-12-16).
+LANDING_WAIT = 3.0
+LANDING_POLL = 0.25
+
 # The structured reason on a status record for a send refused because the recipient is stopped;
 # `crew_wait` matches it (not the prose detail): https://github.com/Richard-Lynch/agent-sessions/issues/112
 REASON_RECIPIENT_STOPPED = "recipient_stopped"
@@ -274,28 +279,48 @@ def _notice(message: dict[str, object]) -> str:
     return header + first[: min(200, NOTICE_LIMIT - len(header) - len(suffix))] + suffix
 
 
-def _deliver(ctx: core.Context, uuid: str, message: dict[str, object]) -> tuple[str, str]:
+def _deliver(
+    ctx: core.Context, uuid: str, message: dict[str, object], *, wait: float | None = None
+) -> tuple[str, str]:
+    """Paste the notice once; "delivered" when the transcript shows it within `wait` seconds."""
     # Record intent before the gate: a crash after typing must never cause another paste.
     attempt = _now()
     with keepalive.crew_events_lock(ctx.paths):
         _status(ctx, uuid, str(message["id"]), "pending", "delivery attempt started")
+    unconfirmed = ""
     try:
         core.send_message(ctx, uuid, core.SendRequest(text=_notice(message)))
     except NotConfirmedError as error:
-        # Typed once but unconfirmed (typically a busy recipient): look for the exact notice in
-        # the transcript before calling it pending. The screen is never evidence (a draft, a
-        # quote or echoed output can look like a queued notice). Never paste again either way.
-        # https://github.com/Richard-Lynch/agent-sessions/issues/122
-        try:
-            seen = _observed(ctx, uuid, {**message, "attempt_at": attempt})
-        except CcError:
-            seen = False
-        if seen:
-            return "delivered", "observed after unconfirmed paste"
-        return "pending", f"{error}; available in crew_inbox; do not resend"
+        unconfirmed = str(error)
     except CcError as error:
         return "pending", f"gate refused: {error}"
-    return "delivered", ""
+    # The send gate judges by the screen, where a draft, a quote or echoed output can look like
+    # the notice: it says the paste went in, never that it was delivered. Only the exact notice in
+    # the transcript does. Never paste again either way: `retry` looks for it later.
+    # https://github.com/Richard-Lynch/agent-sessions/issues/122
+    # https://github.com/Richard-Lynch/agent-sessions/issues/169
+    if unconfirmed:  # the gate has already waited
+        wait = 0
+    elif wait is None:
+        wait = LANDING_WAIT
+    if _landed(ctx, uuid, {**message, "attempt_at": attempt}, wait):
+        return "delivered", "observed after unconfirmed paste" if unconfirmed else ""
+    reason = unconfirmed or "pasted, but not seen in the recipient's transcript yet"
+    return "pending", f"{reason}; available in crew_inbox; do not resend"
+
+
+def _landed(ctx: core.Context, uuid: str, message: dict[str, object], wait: float) -> bool:
+    """Whether the notice reaches the recipient's transcript within `wait` seconds."""
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            if _observed(ctx, uuid, message):
+                return True
+        except CcError:  # unreadable now: `retry` reports it
+            return False
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(LANDING_POLL)
 
 
 def _observed(ctx: core.Context, uuid: str, message: dict[str, object]) -> bool:
@@ -312,9 +337,12 @@ def _observed(ctx: core.Context, uuid: str, message: dict[str, object]) -> bool:
     except ValueError as error:
         msg = "cannot read crew mailbox attempt timestamp"
         raise SourceUnreadableError(msg) from error
+    key = str(message.get("room_msg_id") or message["id"])[:8]
     try:
         with path.open(encoding="utf-8") as stream:
             for line in stream:
+                if key not in line:  # every notice carries it: most rows need no parsing
+                    continue
                 try:
                     row = json.loads(line)
                     if not isinstance(row, dict) or row.get("type") not in (
@@ -1095,10 +1123,17 @@ def _retry_needed(ctx: core.Context, uuid: str, message: dict[str, object]) -> b
         return False
     if not message.get("attempt_at"):
         return True
-    if _observed(ctx, uuid, message):
-        with keepalive.crew_events_lock(ctx.paths):
-            _status(ctx, uuid, str(message["id"]), "delivered", "observed in transcript")
+    _settle(ctx, uuid, message)
     return False
+
+
+def _settle(ctx: core.Context, uuid: str, message: dict[str, object]) -> bool:
+    """Mark a pasted message delivered when its notice is in the transcript by now."""
+    if not message.get("attempt_at") or not _observed(ctx, uuid, message):
+        return False
+    with keepalive.crew_events_lock(ctx.paths):
+        _status(ctx, uuid, str(message["id"]), "delivered", "observed in transcript")
+    return True
 
 
 def _retry_recipient(
@@ -1116,6 +1151,8 @@ def _retry_recipient(
             msg = "cannot read crew mailbox timestamp"
             raise SourceUnreadableError(msg) from error
         if expired:
+            if _settle(ctx, uuid, message):  # it landed after the last pass
+                continue
             with keepalive.crew_events_lock(ctx.paths):
                 _status(ctx, uuid, str(message["id"]), "failed", "expired")
             continue
@@ -1130,7 +1167,8 @@ def _retry_recipient(
                 _status(ctx, uuid, str(message["id"]), "stored")
         target = current.get(uuid)
         if target and target.state in (State.IDLE, State.BUSY) and count < RETRY_LIMIT:
-            status, detail = _deliver(ctx, uuid, message)
+            # No wait: the next pass looks again, and one slow recipient must not hold up the rest.
+            status, detail = _deliver(ctx, uuid, message, wait=0)
             count += 1
         elif (target is None or target.state in (State.STOPPED, State.DEAD, State.FAILED)) and (
             message.get("delivery_status") in (None, "stored")
