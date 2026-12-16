@@ -9,10 +9,10 @@ The agents server (socket `agents`, cc's default) is stateful, kept in
 detached child, so its pid is the pane's pid, as `exec` makes it in tmux), and `list-panes` reports
 a pane dead or gone from whether that process still runs and the `exit-<pid>` file it left.
 `capture-pane` prints `$CCS_FAKE_CLAUDE_DIR/screens/<uuid>.txt` (`.after.txt` once Enter followed
-a paste, `.typing.txt` before it, `{text}` replaced by what was pasted); `paste-buffer` and
-`send-keys` append to `tmux_typed_<pane id>.txt`. `list-clients` prints `tmux_clients.txt` (a
-recorded output; none when missing) and fails as tmux does when `tmux_clients_fail.txt` holds an
-error.
+a paste, `.typing.txt` before it, `.stashed.txt` after Ctrl+S, `{text}` replaced by what was
+pasted); `paste-buffer` and `send-keys` append to `tmux_typed_<pane id>.txt`. `list-clients`
+prints `tmux_clients.txt` (a recorded output; none when missing) and fails as tmux does when
+`tmux_clients_fail.txt` holds an error.
 """
 
 import json
@@ -38,6 +38,7 @@ class Pane(TypedDict, total=False):
     status: int
     pasted: str
     entered: bool
+    stashed: bool
 
 
 class Session(TypedDict):
@@ -215,6 +216,8 @@ def _capture(socket_path: Path, root: Path, state: State, rest: list[str]) -> No
     typing = screens / f"{_uuid_of(pane)}.typing.txt"
     if pane.get("pasted") and not pane.get("entered") and typing.exists():
         shown = typing
+    elif pane.get("stashed") and not pane.get("entered"):
+        shown = screens / f"{_uuid_of(pane)}.stashed.txt"
     text = shown.read_text() if shown.exists() else ""
     sys.stdout.write(text.replace("{text}", str(pane.get("pasted", ""))))
 
@@ -239,6 +242,8 @@ def _send_keys(socket_path: Path, root: Path, state: State, rest: list[str]) -> 
     with (root / f"tmux_typed_{pane['id']}.txt").open("a") as typed:
         typed.write("\r" if rest[-1] == "Enter" else rest[-1])
     pane["entered"] = rest[-1] == "Enter"
+    if rest[-1] == "C-s":
+        pane["stashed"] = True
 
 
 def _list_clients(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:

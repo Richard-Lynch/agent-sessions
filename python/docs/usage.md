@@ -385,7 +385,8 @@ for a tmux session from inside another tmux server.
 **empty** (it never clears what someone else typed), types the text as a bracketed paste, presses
 Enter, confirms that the box emptied and the session went busy (or the text shows as queued), and
 detaches. It takes idle and busy sessions; waiting, shell-mode, stopped and unknown ones are
-refused with the reason, and so are keepalive sessions and sessions with another terminal attached.
+refused with the reason, and so are keepalive sessions and sessions with another terminal attached
+(see [Sending while a terminal is attached](#sending-while-a-terminal-is-attached)).
 When `ps` cannot be read, ccs cannot tell whether a terminal is attached, and `send`, `restart`,
 `heal` and `move` refuse ("cannot tell whether a terminal is attached (…); --force overrides")
 rather than assume nobody is (exit 2).
@@ -395,9 +396,41 @@ rather than assume nobody is (exit 2).
 | `--wait-idle SECS` | Wait up to SECS (max 600) for the session to go idle first.                              |
 | `--as LABEL`       | Prefix the text with `[LABEL]`.                                                          |
 | `--no-enter`       | Type it, do not submit.                                                                  |
+| `--while-attached` | Also when a terminal is attached, with care (below). `--no-while-attached`: refuse, whatever the config says. |
 | `--force`          | Also a keepalive session, or one with a terminal attached (or when that cannot be told). |
 
 Exit status 3 means the text was typed but delivery could not be confirmed.
+
+#### Sending while a terminal is attached
+
+Every terminal attached to a session shares its one input box, so a send would land in the middle of
+what someone is typing. It is therefore refused, unless you opt in: per send with `--while-attached`
+(MCP: `while_attached`), or for every send that does not say, crew mail included, with
+`[send] while_attached = true`. ccs then:
+
+1. Claims the session, so that its status line can say so (below).
+2. Waits until the input box has not changed for 2 seconds, and gives up after 10.
+3. Stashes a draft with Claude's own Ctrl+S. If another draft is stashed already it refuses: Claude
+   keeps only one.
+4. Types the message and reads the box back, twice. It presses Enter only if the message stands there
+   alone; otherwise nothing is submitted, and the error says what is left in the box.
+5. Confirms the message, and that the draft is back: Claude restores it when a message is submitted.
+
+Vim's mode stays as it was. The sender is told that a terminal was attached and to check the result,
+because one gap cannot be closed: a key pressed in the instant between the last look and Enter goes
+with the message. `--force` does none of this: it just types.
+
+The claim is the file `~/.local/state/cc/claims/<session id>`: its first line is when it expires (Unix
+seconds), its second what to show (`UNDER AGENT CONTROL`). A status line command can show it, with
+the `session_id` that Claude passes on stdin. Claude redraws an idle session's status line only with
+[`refreshInterval`](https://code.claude.com/docs/en/statusline) set, so use `"refreshInterval": 1`:
+
+```bash
+claim=~/.local/state/cc/claims/$(jq -r .session_id <<<"$input")
+if { read -r until && read -r what; } 2>/dev/null <"$claim" && ((until > $(date +%s))); then
+  printf '\e[1;97;41m %s \e[0m' "$what"
+fi
+```
 
 `rename` types `/rename NEW` through the same gate and is refused for keepalive sessions.
 
@@ -514,6 +547,10 @@ view = true                   # Ctrl+Z from a session ccs attached lands on the 
 [trust]
 auto = false                  # true: trust every folder without a trusted-dirs entry (see
                               # "Workspace trust": a cloned repo's hooks then run unasked)
+
+[send]
+while_attached = false        # true: a send that does not say goes ahead while a terminal is
+                              # attached (see "Sending while a terminal is attached")
 
 [logs]
 dir = "~/.local/state/cc/logs"   # per-session debug files and the supervisor's log

@@ -314,7 +314,11 @@ class Server:
             raise NotTypedError(str(error)) from error
         self.run("paste-buffer", "-p", "-r", "-d", "-b", buffer, "-t", pane)
         if enter:
-            self.run("send-keys", "-t", pane, "Enter")
+            self.keys(pane, "Enter")
+
+    def keys(self, pane: str, *names: str) -> None:
+        """Press keys by tmux's names (`Enter`, `C-s`)."""
+        self.run("send-keys", "-t", pane, *names)
 
     def select(self, pane: str) -> None:
         self.run("select-window", "-t", pane)

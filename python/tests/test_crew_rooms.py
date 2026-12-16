@@ -16,6 +16,7 @@ from agent_sessions import cli, core, sessions
 from agent_sessions.crew import identity, mailbox, results, rooms
 from agent_sessions.errors import CcError
 from agent_sessions.mcp_server import server
+from tests.conftest import pasted
 from tests.test_crew import record
 from tests.test_crew_mailbox import setup_mail
 from tests.test_mcp import call, refused
@@ -25,9 +26,7 @@ def test_rooms_fanout(ctx, fake_claude, monkeypatch):
     live, ids = setup_mail(ctx, fake_claude, monkeypatch)
     callers = [identity.Caller(key, "session", "env") for key in ids]
     notices = []
-    monkeypatch.setattr(
-        core, "send_message", lambda ctx, uuid, request: notices.append(request.text)
-    )
+    monkeypatch.setattr(core, "send_message", pasted(lambda _uuid, text: notices.append(text)))
     with pytest.raises(CcError):
         rooms.join(ctx, callers[0], "../bad")
     rooms.join(ctx, callers[0], "review", "topic")
@@ -199,7 +198,7 @@ def test_room_acceptance_and_single_throttle_charge(ctx, fake_claude, monkeypatc
     callers = [identity.Caller(key, "session", "env") for key in ids]
     notices = []
     monkeypatch.setattr(
-        core, "send_message", lambda ctx, uuid, request: notices.append((uuid, request.text))
+        core, "send_message", pasted(lambda uuid, text: notices.append((uuid, text)))
     )
     monkeypatch.setattr(core.Context, "load", lambda: ctx)
     for who in callers:
@@ -532,7 +531,7 @@ def test_broken_room_recipient_does_not_block_unrelated_retry(
     if partial:
         (ctx.paths.state_dir / "crew" / "rooms" / "review.complete").unlink()
     notices = []
-    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: notices.append(uuid))
+    monkeypatch.setattr(core, "send_message", pasted(lambda uuid, _text: notices.append(uuid)))
     live[2] = replace(live[2], kind="transcript", pid=None)
     mailbox.send(ctx, callers[0], ids[2], "queued message", "queue")
     live[2] = replace(live[2], kind="interactive", pid=123, status="idle")
@@ -652,7 +651,7 @@ def test_room_send_after_retry_does_not_duplicate(ctx, fake_claude, monkeypatch)
     for who in callers:
         rooms.join(ctx, who, "review")
     notices = []
-    monkeypatch.setattr(core, "send_message", lambda *args: notices.append(args))
+    monkeypatch.setattr(core, "send_message", pasted(lambda *args: notices.append(args)))
     original = mailbox.keepalive.crew_delivery_lock
     triggered = False
 

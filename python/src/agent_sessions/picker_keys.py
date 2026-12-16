@@ -120,6 +120,8 @@ def _send(ctx: core.Context, session: Session, term: Terminal) -> bool:
         return False
     result = core.send_message(ctx, session.ref, core.SendRequest(text=text))
     term.say(f"delivered to {_who(result.session)}: {result.confirmed_by}")
+    if result.notice:
+        term.say(f"note: {result.notice}")
     return True
 
 

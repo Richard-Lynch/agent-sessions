@@ -22,7 +22,7 @@ import pytest
 from hypothesis import settings
 
 from agent_sessions import config, core, supervise
-from agent_sessions.claude import attach_pty, trust
+from agent_sessions.claude import attach_pty, trust, view
 from agent_sessions.claude.process import ambient_env
 from agent_sessions.crew import mailbox
 
@@ -84,15 +84,28 @@ def land(ctx: core.Context, uuid: str, text: str, kind: str = "user") -> None:
         stream.write(json.dumps(row) + "\n")
 
 
-def landing(
-    sent: list[str] | None = None,
-) -> Callable[[core.Context, str, core.SendRequest], None]:
+Send = Callable[[core.Context, str, core.SendRequest], core.SendResult]
+
+
+def pasted(note: Callable[[str, str], object], notice: str = "") -> Send:
+    """A `core.send_message` that only calls `note(uuid, text)`."""
+
+    def send(_ctx: core.Context, uuid: str, request: core.SendRequest) -> core.SendResult:
+        note(uuid, request.text)
+        seen = view.parse_view([], [])
+        session = core.Session("background", uuid[:8], uuid, "", "", 1, "idle", None, None)
+        return core.SendResult(session, request.text, seen, seen, "queued", notice, notice)
+
+    return send
+
+
+def landing(sent: list[str] | None = None, notice: str = "") -> Send:
     """A `core.send_message` whose text reaches the recipient's transcript; noted in `sent`."""
 
-    def send(ctx: core.Context, uuid: str, request: core.SendRequest) -> None:
+    def send(ctx: core.Context, uuid: str, request: core.SendRequest) -> core.SendResult:
         if sent is not None:
             sent.append(request.text)
-        land(ctx, uuid, request.text)
+        return pasted(lambda uuid, text: land(ctx, uuid, text), notice)(ctx, uuid, request)
 
     return send
 
