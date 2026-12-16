@@ -154,6 +154,13 @@ def test_a_directory_only_path_completes_directories() -> None:
     assert ":MANIFEST:_files'" in text
 
 
+def test_an_option_after_the_command_is_the_commands() -> None:
+    """`-w`, `--account`… are options of ccs and of `new`: after `new`, the root lets go of them."""
+    root = rendered().split("_ccs_cmd() {\n")[1].split("\n}\n")[0]
+    assert "'(-)1: :->command'" in root
+    assert "'(-)*:: :->args'" in root
+
+
 def test_ccs_cc_and_each_alias_are_registered() -> None:
     lines = rendered().splitlines()
     assert "  compdef _ccs 'ccs' 'cc'" in lines

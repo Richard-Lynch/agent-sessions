@@ -190,7 +190,8 @@ def _group_function(
     ]
     # `ccs DIR` is `ccs new DIR`: the first word may be a directory as well as a command.
     dirs = "      _path_files -/ && ret=0\n" if top else ""
-    specs = [*_option_specs(group), "'1: :->command'", "'*:: :->args'"]
+    # `(-)`: once there is a command, an option is the command's, though the group has one so named.
+    specs = [*_option_specs(group), "'(-)1: :->command'", "'(-)*:: :->args'"]
     return (
         f"{_function_name(path)}() {{\n"
         '  local curcontext="$curcontext" state state_descr line ret=1\n'
