@@ -602,6 +602,15 @@ ccs keep launcher       # show whether the supervisor keeps it alive
 ccs keep launcher off   # pause supervision (on to resume it)
 ```
 
+**Changing an entry's `permission` or `agent`.** Claude Code keeps the flags a background session was
+started with, and a respawn reuses them, so an entry changed later does not reach a session that
+already runs. `ccs doctor` then says which flags differ and names the command: `ccs restart SESSION`.
+For such a session it stops it, has claude drop the saved job (`claude rm`, which keeps the
+conversation) and resumes the same conversation with the entry's flags; the other saved flags, the
+pin and the phone's Remote Control link stay. The supervisor never does this by itself. A session in
+a git worktree under `.claude/worktrees`, or one with no transcript yet, is only respawned, and
+doctor names `--fresh` instead: dropping its job could delete the worktree.
+
 `heal` respawns when the session is idle and unattached, otherwise types `/remote-control`. It
 reports healed only on a fresh heartbeat; otherwise it says "cannot verify" and exits 3. When `ps`
 cannot say whether a terminal is attached, `heal` refuses unless `--force`, which types

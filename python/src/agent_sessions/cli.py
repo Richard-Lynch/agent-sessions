@@ -893,7 +893,10 @@ def restart(
         typer.Option("--fresh", help="Stop, then a NEW session with the same name and options."),
     ] = False,
 ) -> None:
-    """`claude respawn <id>`: same conversation, current binary, Remote Control reconnects."""
+    """`claude respawn <id>`: same conversation, current binary, Remote Control reconnects.
+
+    A keepalive session also gets its entry's permission mode and agent when its saved ones differ.
+    """
     context, session = _pick_session(session, "restart it")
     with _reporting():
         result = core.restart_session(context, session, force=force, fresh=fresh)

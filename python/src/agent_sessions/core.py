@@ -3188,6 +3188,13 @@ def _resume_held(
     name = unique_name(target.name or default_name(work_dir), _live_names(ctx))
     pending = _pending_debug_file(ctx)
     request = NewRequest(options=record.argv) if record and record.argv else NewRequest()
+    entry = keepalive_entry(ctx, target)
+    if entry is not None:  # its own permission and agent win, as in every start of a keepalive
+        request = (
+            replace(request, permission=entry.permission, agent=entry.agent or None)
+            if request.options is None
+            else replace(request, options=_entry_options(entry, request.options, keep_agent=True))
+        )
     built = _new_argv(ctx, request, name, pending)
     notes.append(
         "resuming with its recorded options (no job saved them)"
@@ -3584,15 +3591,16 @@ def _keepalive_lines(
             )
             continue
         pinned = s.id in read.pins or s.session_id in read.pins
-        flags = read.jobs[s.id].respawn_flags if s.id in read.jobs else ()
-        wanted = ("--remote-control", *permission_args(entry.permission))
-        missing = [f for f in wanted if not any(flag.startswith(f) for flag in flags)]
+        job = read.jobs.get(s.id)
+        drift = entry_drift(entry, job.respawn_flags if job is not None else ())
         line = f"keepalive {entry.key}: {s.id} {s.state.value}, pinned={'yes' if pinned else 'NO'}"
         if paused:
             line += ", PAUSED"
-        if missing:
-            line += f", saved flags lack {' '.join(missing)}"
-        out.append((line, not pinned or bool(missing)))
+        if drift:
+            line += f", {drift}"
+            if job is not None and job.respawn_flags_valid:
+                line += f"; {_drift_fix(ctx, s, job)}"
+        out.append((line, not pinned or bool(drift)))
     out.append(_supervisor_line(ctx))
     return out
 
@@ -4634,6 +4642,9 @@ def restart_session(
 ) -> NewResult | Session:
     """`claude respawn <id>`, or with `fresh` a stop and a new session with the same name/options.
 
+    A keepalive session whose saved flags differ from its entry gets the entry's, in the same
+    conversation (`_apply_entry`): a respawn alone would reuse the old ones for ever.
+
     Refused while busy or attached unless `force`. On tmux a restart is a stop and a start of
     the same conversation in a new pane (issue #13 §4); `fresh` starts a new one there.
     """
@@ -4655,6 +4666,9 @@ def restart_session(
     account = ctx.account(session.account)
     with keepalive.session_lock(ctx.paths, session.session_id or session.id):
         if not fresh:
+            job = _jobs_of(ctx, account).jobs.get(session.id)
+            if entry is not None and job is not None and _entry_applies(ctx, entry, session, job):
+                return _apply_entry(ctx, session, entry, job, pacing)
             check_session_account(ctx, session)
             ctx.claude_for(account).respawn(session.id)
             return session
@@ -4669,6 +4683,92 @@ def restart_session(
         if entry is not None:
             keepalive.bind(ctx.paths, entry.key, result.session)
     return result
+
+
+def _drift_fix(ctx: Context, session: Session, job: jobs.JobState) -> str:
+    """The command that gives a drifted keepalive session its entry's flags."""
+    command = f"`ccs restart {shlex.quote(session.name or session.id)}"
+    if _flags_replaceable(ctx, session, job):
+        return f"{command}` applies the entry and keeps the conversation"
+    return f"{command} --fresh` applies the entry in a NEW conversation"
+
+
+def _flags_replaceable(ctx: Context, session: Session, job: jobs.JobState) -> bool:
+    """Can the saved job be dropped and the conversation resumed with other flags?
+
+    Not when claude would delete its worktree with it, nor with no transcript to resume from.
+    """
+    return not job.in_worktree and _has_transcript(ctx, session.session_id)
+
+
+def _entry_applies(ctx: Context, entry: Keepalive, session: Session, job: jobs.JobState) -> bool:
+    return (
+        job.respawn_flags_valid
+        and bool(entry_drift(entry, job.respawn_flags))
+        and _flags_replaceable(ctx, session, job)
+    )
+
+
+def _apply_entry(
+    ctx: Context, session: Session, entry: Keepalive, job: jobs.JobState, pacing: Pacing
+) -> NewResult:
+    """Restart a keepalive session with its entry's flags; the caller holds the uuid's lock.
+
+    Claude keeps a job's flags for its whole life: a resume that passes others starts a copy. So
+    the job is dropped (`claude rm`) and the conversation resumed with the full set of flags. It
+    keeps its uuid, and with it the short id, the pin and the Remote Control link.
+
+    What the start needs is checked before the stop, and the new flags are recorded first:
+    interrupted anywhere, the next resume (the supervisor's, or `ccs resume`) uses them.
+    """
+    uuid, who = session.session_id, session.name or session.ref
+    account = ctx.account(session.account)
+    record = _record_of(ctx, uuid, who)
+    work_dir = _work_dir(record.dir if record and record.dir else session.cwd, who)
+    check_session_account(ctx, session, work_dir)
+    ensure_trusted(work_dir, ctx.paths_for(account), approve_now=False, auto=ctx.config.trust.auto)
+    options = _entry_options(entry, launch_options(job.respawn_flags), keep_agent=True)
+    found = sessions.Record(
+        backend=sessions.BG,
+        dir=str(work_dir),
+        name=session.name,
+        since=sessions.now_iso(),
+        account=session.account,
+    )
+    sessions.update(ctx.paths, uuid, lambda r: replace(r or found, argv=options))
+    stop_held(ctx, uuid, account, pacing)
+    failed = _drop_job(ctx, uuid, account, job, pacing)
+    # With the job still there this is the bare resume: it runs again as it was.
+    try:
+        done = _resume_held(ctx, session, account, detach=True, trust=False, pacing=pacing)
+    except CcError as error:
+        msg = (
+            f"restarting {who} with its entry's flags failed: {error}; its conversation is kept, "
+            f"and `ccs resume {uuid}` (or the supervisor) starts it with them"
+        )
+        raise CcError(msg) from error
+    result = done if isinstance(done, NewResult) else _finish(ctx, done, pacing)
+    if failed:
+        msg = f"{who} runs again, but with its old flags: {failed}"
+        raise CcError(msg)
+    keepalive.bind(ctx.paths, entry.key, result.session)
+    return result
+
+
+def _drop_job(
+    ctx: Context, uuid: str, account: Account | None, job: jobs.JobState, pacing: Pacing
+) -> str:
+    """`claude rm` a stopped job, then wait until claude no longer lists it; what failed, or ""."""
+    try:
+        ctx.claude_for(account).remove(job.job_id)
+    except CcError as error:
+        return f"claude did not drop its saved job ({error})"
+    deadline = time.monotonic() + pacing.stop_wait
+    while observe(ctx, uuid, account).job is not None:
+        if time.monotonic() >= deadline:
+            return f"claude still lists its saved job {job.job_id} after `claude rm`"
+        pacing.sleep(pacing.poll)
+    return ""
 
 
 def _restart_pane(
@@ -4721,28 +4821,78 @@ def _replacement(ctx: Context, session: Session, entry: Keepalive | None) -> New
         return replace(keep, dir=directory, options=options)
     if options is None:  # nothing saved: the entry and the config decide, as for a new session
         return replace(keep, dir=entry.dir, permission=entry.permission, agent=entry.agent or None)
-    own = (*permission_args(entry.permission), *(("--agent", entry.agent) if entry.agent else ()))
-    return replace(keep, dir=entry.dir, options=(*_without_entry_flags(options), *own))
+    return replace(keep, dir=entry.dir, options=_entry_options(entry, options))
 
 
 # What a keepalive entry sets itself: dropped from a session's saved options before it is added.
-_ENTRY_VALUE_FLAGS = frozenset({"--permission-mode", "--agent"})
-_ENTRY_FLAGS = frozenset({"--dangerously-skip-permissions"})
+_PERMISSION_FLAGS = frozenset({"--permission-mode", "--dangerously-skip-permissions"})
+_AGENT_FLAGS = frozenset({"--agent"})
+_BARE_FLAGS = frozenset({"--dangerously-skip-permissions"})  # the others take a value
 
 
-def _without_entry_flags(options: tuple[str, ...]) -> tuple[str, ...]:
-    kept: list[str] = []
-    skip = False
-    for word in options:
-        if skip:
-            skip = False
+def _entry_options(
+    entry: Keepalive, options: tuple[str, ...], *, keep_agent: bool = False
+) -> tuple[str, ...]:
+    """`options` with the entry's own permission and agent in place of theirs.
+
+    `keep_agent`: an entry that names no agent leaves the session's alone.
+    """
+    agent = ("--agent", entry.agent) if entry.agent else ()
+    names = _PERMISSION_FLAGS if keep_agent and not agent else _PERMISSION_FLAGS | _AGENT_FLAGS
+    _, rest = _split_flags(options, names)
+    return (*rest, *permission_args(entry.permission), *agent)
+
+
+def _split_flags(
+    words: tuple[str, ...], names: frozenset[str]
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """(the `names` flags with their values, every other word); `--flag=value` becomes two words."""
+    taken: list[str] = []
+    rest: list[str] = []
+    value_next = False
+    for word in words:
+        name, equals, value = word.partition("=")
+        if value_next:
+            taken.append(word)
+            value_next = False
+        elif name in names:
+            taken.extend((name, value) if equals else (name,))
+            value_next = not equals and name not in _BARE_FLAGS
+        else:
+            rest.append(word)
+    return tuple(taken), tuple(rest)
+
+
+def entry_drift(entry: Keepalive, flags: tuple[str, ...]) -> str:
+    """How a session's saved flags differ from its keepalive entry; "" when they agree.
+
+    An entry that names no agent says nothing about the session's.
+    """
+    lacks: list[str] = []
+    differs: list[str] = []
+    if not any(flag.split("=", 1)[0] == "--remote-control" for flag in flags):
+        lacks.append("--remote-control")
+    pairs = [(_PERMISSION_FLAGS, permission_args(entry.permission))]
+    if entry.agent:
+        pairs.append((_AGENT_FLAGS, ("--agent", entry.agent)))
+    for names, wanted in pairs:
+        saved, _ = _split_flags(flags, names)
+        if _plain_permission(saved) == _plain_permission(wanted):
             continue
-        name = word.split("=", 1)[0]
-        if name in _ENTRY_FLAGS or name in _ENTRY_VALUE_FLAGS:
-            skip = name in _ENTRY_VALUE_FLAGS and "=" not in word
-            continue
-        kept.append(word)
-    return tuple(kept)
+        if not saved:
+            lacks.extend(wanted)
+        else:
+            differs.append(f"{' '.join(saved)} (its entry: {' '.join(wanted) or 'none'})")
+    parts = [f"saved flags lack {' '.join(lacks)}"] if lacks else []
+    if differs:
+        parts.append(f"saved flags have {', '.join(differs)}")
+    return ", ".join(parts)
+
+
+def _plain_permission(words: tuple[str, ...]) -> tuple[str, ...]:
+    """Claude's two spellings of one mode, as one."""
+    bypass = ("--permission-mode", "bypassPermissions")
+    return bypass if words == ("--dangerously-skip-permissions",) else words
 
 
 # --- move (issue #13 §4) --------------------------------------------------------------------------
