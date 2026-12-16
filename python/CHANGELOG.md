@@ -7,6 +7,12 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.38.2] - 2026-12-16
+
+### Fixed
+
+- `ccs restart` gives a keepalive session the permission mode and agent its `[[keepalive]]` entry names, in the same conversation and with the same phone link, when the flags Claude saved for it differ. `ccs doctor` names that command, and also reports a different mode or agent, not just a missing one. A keepalive session resumed with no saved job now gets its entry's permission mode and agent too. (#188)
+
 ## [0.38.1] - 2026-12-16
 
 ### Fixed
