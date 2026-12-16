@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from agent_sessions.claude import attach_pty, process_tree, view
-from agent_sessions.errors import CcError
+from agent_sessions.errors import CcError, NotTypedError
 from tests.conftest import FakeClaude
 
 ID = "0a0a0a0a"
@@ -93,8 +93,34 @@ def test_a_write_the_client_never_accepts_times_out(
 
     monkeypatch.setattr(attach_pty.os, "write", full)
     try:
-        with pytest.raises(CcError, match=r"did not accept 20 bytes within 0\.5 s"):
+        with pytest.raises(NotTypedError, match=r"did not accept 20 bytes within 0\.5 s"):
             att.write(b"y" * 20, timeout=0.5)
+    finally:
+        monkeypatch.undo()
+        att.detach(timeout=0.5)
+
+
+def test_a_write_that_stops_part_way_or_at_enter_may_have_typed(
+    fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_claude.screen(ID, "real_idle")
+    att = open_attach(fake_claude)
+    left = [5]  # the client takes 5 bytes, then goes away
+
+    def partial(fd: int, data: bytes) -> int:
+        del fd, data
+        if not left:
+            raise OSError
+        return left.pop()
+
+    monkeypatch.setattr(attach_pty.os, "write", partial)
+    try:
+        for step in (lambda: att.write(b"y" * 20), att.enter):
+            with pytest.raises(CcError, match="went away") as caught:
+                step()
+            assert not isinstance(caught.value, NotTypedError)
+        with pytest.raises(NotTypedError, match="went away"):
+            att.paste("hello")
     finally:
         monkeypatch.undo()
         att.detach(timeout=0.5)

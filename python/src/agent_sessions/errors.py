@@ -27,3 +27,7 @@ class ClaudeFailedError(CcError):
 
 class NotConfirmedError(CcError):
     """An action was taken but its effect could not be verified (the CLI exits 3)."""
+
+
+class NotTypedError(CcError):
+    """Typing failed before its first byte: nothing arrived, so sending again is safe."""

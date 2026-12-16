@@ -80,6 +80,7 @@ from agent_sessions.errors import (
     CcError,
     ClaudeFailedError,
     NotConfirmedError,
+    NotTypedError,
     SourceUnreadableError,
     UntrustedError,
 )
@@ -4266,10 +4267,11 @@ def _typing_may_have_started() -> Generator[None]:
 
     Any error, not only ccs's own: the text may have landed, and a caller that takes a crash for
     "not sent" sends it twice (https://github.com/Richard-Lynch/agent-sessions/issues/170).
+    `NotTypedError` is the exception: nothing was typed, so it stays a plain refusal.
     """
     try:
         yield
-    except NotConfirmedError:
+    except (NotConfirmedError, NotTypedError):
         raise
     except Exception as error:
         msg = f"typing may have started but delivery could not be confirmed: {error}"
@@ -4355,27 +4357,39 @@ def send_message_held(
         with _typing_may_have_started():
             attachment.paste(text)
             if not request.enter:
-                wanted = " ".join(text.split())
-                attachment.wait_for(
-                    lambda _: " ".join(_view_of(attachment).input_text.split()) == wanted,
-                    pacing.confirm_wait,
-                )
-                after = _view_of(attachment)
-                if " ".join(after.input_text.split()) != wanted:
-                    msg = "typed without Enter, but the input box does not show the text"
-                    raise NotConfirmedError(msg)
+                after = _draft_view(attachment, text, pacing)
                 return SendResult(session, text, before, after, "typed, not submitted")
             attachment.enter()
             after, how = _confirmed(
                 ctx, session, text, attachment, before=before, pacing=pacing, expect=expect
             )
             return SendResult(session, text, before, after, how)
+    except NotTypedError:  # so a detach that fails too does not say typing may have started
+        typing_started = False
+        raise
     finally:
         if typing_started:
             with _typing_may_have_started():
                 attachment.detach()
         else:
             attachment.detach()
+
+
+DRAFT_NOT_SHOWN = "typed without Enter, but the input box does not show the text"
+
+
+def _shows_draft(seen: view.View, text: str) -> bool:
+    """Is `text` what the input box holds (however the box wraps it)?"""
+    return " ".join(seen.input_text.split()) == " ".join(text.split())
+
+
+def _draft_view(attachment: attach_pty.Attachment, text: str, pacing: Pacing) -> view.View:
+    """The view once the input box shows `text`, typed without Enter; not confirmed otherwise."""
+    attachment.wait_for(lambda _: _shows_draft(_view_of(attachment), text), pacing.confirm_wait)
+    after = _view_of(attachment)
+    if not _shows_draft(after, text):
+        raise NotConfirmedError(DRAFT_NOT_SHOWN)
+    return after
 
 
 def _send_pane(
@@ -4409,9 +4423,14 @@ def _send_pane(
     before = _ready_view(look(), who)
     with _typing_may_have_started():
         agents_server(ctx).paste(pane.id, text, enter=request.enter)
-        if not request.enter:
-            return SendResult(session, text, before, look(), "typed, not submitted")
         deadline = time.monotonic() + pacing.confirm_wait
+        while not request.enter:
+            after = look()
+            if _shows_draft(after, text):
+                return SendResult(session, text, before, after, "typed, not submitted")
+            if time.monotonic() >= deadline:
+                raise NotConfirmedError(DRAFT_NOT_SHOWN)
+            pacing.sleep(pacing.poll)
         while True:
             after = look()
             how = _accepted(ctx, _Sent(session, text, before), after, expect)
@@ -4490,11 +4509,15 @@ def rename_session(ctx: Context, ref: str, new_name: str, pacing: Pacing = Pacin
             ctx, session, SendRequest(text=f"/rename {wanted}"), pacing, expect=renamed
         )
         if session.session_id:  # the record's name is a cache: the new one, once it shows
-            sessions.update(
-                ctx.paths,
-                session.session_id,
-                lambda r: None if r is None else replace(r, name=wanted),
-            )
+            try:
+                sessions.update(
+                    ctx.paths,
+                    session.session_id,
+                    lambda r: None if r is None else replace(r, name=wanted),
+                )
+            except (CcError, OSError) as error:  # the rename itself took
+                how = f"{result.confirmed_by}; cc's own record keeps the old name: {error}"
+                result = replace(result, confirmed_by=how)
     return result
 
 

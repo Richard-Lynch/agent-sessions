@@ -13,6 +13,7 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
 from agent_sessions import core, keepalive, picker, sessions
+from agent_sessions.claude import view
 from agent_sessions.cli import app
 from agent_sessions.config import config_path
 from agent_sessions.crew import identity, mailbox
@@ -484,6 +485,29 @@ def test_send_message_labels_session_caller(
     monkeypatch.setattr(core, "send_message", capture)
     assert "captured" in refused("send_message", session="target", text="hello")
     assert labels == [row.name]
+
+
+def test_a_confirmed_send_is_returned_when_its_session_cannot_be_read_again(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The message is there: an error would make the caller send it twice."""
+    fake_claude.agents([record("demo")])
+    session = core.read_sessions(ctx, include_all=False)[0]
+    empty = view.parse_view([], [])
+    sent = core.SendResult(session, "hello", empty, empty, "queued")
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(core, "send_message", lambda *_: sent)
+
+    def unreadable(*_args: object) -> None:
+        msg = "debug log: permission denied"
+        raise PermissionError(msg)
+
+    monkeypatch.setattr(core, "session_row", unreadable)
+    data = call("send_message", session="demo", text="hello")
+    assert isinstance(data, dict)
+    assert data["confirmed_by"] == "queued"
+    assert data["session_id"] == SID
+    assert data["sources"] == {"row": "not read again: debug log: permission denied"}
 
 
 def test_send_message_labels_unmanaged_caller(
