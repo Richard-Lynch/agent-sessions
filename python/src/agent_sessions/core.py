@@ -89,6 +89,11 @@ from agent_sessions.errors import (
 AGENTS_SOURCE = registry.AGENTS_SOURCE
 BACKGROUNDED_RE = re.compile(r"^backgrounded · (?P<id>[0-9a-f]{8}) ·", re.MULTILINE)
 FIND_WAIT = 5.0  # seconds for the new record to appear in `claude agents --json`
+# A new bg session can be listed long before its process is: 18 and 22 s on a Mac short of memory
+# (https://github.com/Richard-Lynch/agent-sessions/issues/157). While claude has printed its id and
+# not said it ended, the wait is this many times longer.
+SLOW_START = 6
+STARTING = "starting"  # the outcome of a start whose process is still not listed after that
 NOT_APPLICABLE = "—"  # an em dash: the RC column for a session with no bridge to read
 SESSIONS_SOURCE = "sessions.json"
 EXTERNAL = "ext"  # the BACKEND of a session running outside cc
@@ -1424,7 +1429,7 @@ class NewResult:
     session: Session
     work_dir: Path
     debug_log: Path
-    outcome: str  # "started" | "RC pending" | "RC connected"
+    outcome: str  # "started" | "RC pending" | "RC connected" | STARTING
     link: str | None
     notes: tuple[str, ...]
     attach: list[str] | None  # argv to exec next, unless detached
@@ -1547,10 +1552,15 @@ def _find_started(
     A live match wins; an ended one is remembered. Failing that, once the wait is over, a live
     copy of the resumed conversation is the session: calling it a failure would leave it running
     unbound (#35).
+
+    A NEW session whose id claude printed has started unless claude says it ended: with no process
+    listed yet it is waited for longer, then returned as it is (not `live`), never called dead. A
+    caller told that starts a second one (https://github.com/Richard-Lynch/agent-sessions/issues/157).
     """
     match = BACKGROUNDED_RE.search(output.stdout)
     short_id = match["id"] if match else None
-    deadline = time.monotonic() + pacing.find_wait
+    began = time.monotonic()
+    started = bool(short_id) and not expected.session_id
     ended: Session | None = None
     claude = ctx.claude_for(account)
     while True:
@@ -1560,12 +1570,18 @@ def _find_started(
         if live:
             return live[0]
         ended = matched[-1] if matched else ended
+        if started and (ended is None or ended.state is State.DEAD):
+            deadline = began + pacing.find_wait * SLOW_START
+        else:
+            deadline = began + pacing.find_wait
         if time.monotonic() >= deadline:
             copies = [s for s in found if expected.is_copy(s, short_id)]
             if copies:
                 return copies[0]
             break
         pacing.sleep(pacing.poll)
+    if started and ended is not None and ended.state is State.DEAD:
+        return ended
     if ended is not None:
         tail = claude.run("logs", ended.id, timeout=10.0).stdout.strip()[-1500:]
         what = f"{ended.state.value} right after starting"
@@ -1574,6 +1590,11 @@ def _find_started(
     printed = output.stdout.strip() or "(nothing)"
     who = short_id or repr(expected.name)
     msg = f"`claude --bg` exited 0 but no session {who} appeared; it printed: {printed}"
+    if started:
+        msg += (
+            f"\nIt may still be starting, and cc has not recorded it: look for {who} in `ccs ls` "
+            "before starting it again"
+        )
     raise CcError(msg)
 
 
@@ -2642,6 +2663,15 @@ def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
     outcome, link, rc_notes = _wait_for_rc(
         ctx, session, started.debug_log, started.since, pacing, claude
     )
+    if not session.live:  # it was still starting: look once more
+        listed = read_account_sessions(ctx, launch.account, include_all=True)
+        session = next((s for s in listed if s.background and s.id == session.id), session)
+    if session.state is State.DEAD:
+        outcome = STARTING
+        rc_notes.append(
+            f"claude lists {session.id} with no process yet: it may still be starting. cc manages "
+            f"it; do not start it again, `ccs ls` shows when it runs"
+        )
     return NewResult(
         session=session,
         work_dir=launch.work_dir,
@@ -2649,7 +2679,7 @@ def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
         outcome=outcome,
         link=link,
         notes=(*started.notes, *rc_notes),
-        attach=None if launch.detach else claude.attach_argv(session.id),
+        attach=None if launch.detach or outcome == STARTING else claude.attach_argv(session.id),
         account=launch.account.name if launch.account else "",
         attach_env=None if launch.detach else ctx.exec_env(launch.account),
     )
