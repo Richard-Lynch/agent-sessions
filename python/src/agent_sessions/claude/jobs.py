@@ -22,6 +22,12 @@ class JobState:
     respawn_flags: tuple[str, ...] = ()
     bridge_owner: str = ""  # bridgeOwnerAccountUuid: the account its Remote Control runs as
     respawn_flags_valid: bool = True
+    worktree: str = ""  # worktreePath: the worktree claude made for it, and `claude rm` deletes
+
+    @property
+    def in_worktree(self) -> bool:
+        """It runs in a worktree that dropping the job could delete."""
+        return bool(self.worktree) or "/.claude/worktrees/" in f"{self.cwd}/"
 
 
 @dataclass(frozen=True)
@@ -55,6 +61,7 @@ def _job(path: Path) -> JobState | None:
         session_id=_str(record, "sessionId"),
         cwd=_str(record, "cwd"),
         bridge_owner=_str(record, "bridgeOwnerAccountUuid"),
+        worktree=_str(record, "worktreePath"),
         respawn_flags_valid=isinstance(flags, list) and all(isinstance(f, str) for f in flags),
         respawn_flags=tuple(f for f in flags if isinstance(f, str))
         if isinstance(flags, list)

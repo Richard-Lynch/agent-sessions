@@ -150,6 +150,13 @@ class Claude:
         """`claude respawn <id>`: same conversation, new process, Remote Control reconnects."""
         return self.checked("respawn", session_id, timeout=STOP_TIMEOUT)
 
+    def remove(self, session_id: str) -> Output:
+        """`claude rm <id>`: forget a stopped job and its saved flags; the conversation is kept.
+
+        It also deletes a worktree claude made for the job: never call it for such a one.
+        """
+        return self.checked("rm", session_id, timeout=STOP_TIMEOUT)
+
     def mcp_add(self, name: str, command: list[str]) -> Output:
         """`claude mcp add -s user <name> -- <command…>`: an MCP server for every project."""
         return self.checked("mcp", "add", "-s", "user", name, "--", *command, timeout=STOP_TIMEOUT)

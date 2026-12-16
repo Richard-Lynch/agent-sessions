@@ -19,6 +19,7 @@ the root when a test created that folder, and `auth status --json` prints `auth/
 import fcntl
 import json
 import os
+import shutil
 import signal
 import sys
 import time
@@ -144,7 +145,10 @@ def _agents(root: Path, data_root: Path, argv: list[str]) -> None:
     if not data.exists():  # `--all` lists the live sessions too: none staged, the live ones
         data = data_root / "agents.json"
     text = data.read_text(encoding="utf-8") if data.exists() else "[]"
-    _answer(_spec(root, "agents_cmd"), _with_interactive(data_root, _after_stops(root, text)))
+    _answer(
+        _spec(root, "agents_cmd"),
+        _with_interactive(data_root, _after_rm(root, _after_stops(root, text))),
+    )
 
 
 def _running(pid: int) -> bool:
@@ -267,9 +271,38 @@ def _stop(root: Path, data_root: Path, job_id: str) -> None:
     _answer(spec, f"stopped {job_id}\n")
 
 
+def _end(root: Path, data_root: Path, argv: list[str]) -> None:
+    """`stop <id>` or `rm <id>`."""
+    if argv[0] == "stop":
+        _stop(root, data_root, argv[1])
+    _rm(root, argv[1])
+
+
+def _rm(root: Path, job_id: str) -> None:
+    """`rm <id>` as claude does it: the job and its saved flags go; the transcript stays.
+
+    It is listed again after the next `--bg`.
+    """
+    spec = _spec(root, "rm")
+    if spec.get("rc", 0) == 0 and not spec.get("ignored"):
+        (root / "removed.json").write_text(json.dumps([job_id]), encoding="utf-8")
+        shutil.rmtree(Path.home() / ".claude" / "jobs" / job_id, ignore_errors=True)
+    _answer(spec, f"removed {job_id}\n")
+
+
+def _after_rm(root: Path, text: str) -> str:
+    """The listing without a session `rm` removed since the last start."""
+    removed = root / "removed.json"
+    if not removed.exists():
+        return text
+    ids = set(json.loads(removed.read_text(encoding="utf-8")))
+    return json.dumps([r for r in json.loads(text) if r.get("id") not in ids])
+
+
 def _revive(root: Path) -> None:
     """A start or a respawn: what `stop` made gone runs again (the tests reuse pids)."""
     (root / "stopped.json").unlink(missing_ok=True)
+    (root / "removed.json").unlink(missing_ok=True)
     gone = root / "fake_gone.json"
     if gone.exists():
         tools = Path(os.environ["CCS_FAKE_TOOLS_DIR"])  # ruff: ignore[banned-api] the fake's seam
@@ -356,8 +389,8 @@ def main(argv: list[str]) -> None:
         _answer(_spec(root, "logs_cmd"), recorded)
     if argv[:1] == ["attach"] and len(argv) > 1:
         _attach(root, argv[1])
-    if argv[:1] == ["stop"] and len(argv) > 1:
-        _stop(root, data_root, argv[1])
+    if argv[:1] in (["stop"], ["rm"]) and len(argv) > 1:
+        _end(root, data_root, argv)
     if argv[:2] in (["mcp", "add"], ["mcp", "remove"]):
         _mcp(root, argv, config_dir)
     if argv[:1] == ["respawn"] and len(argv) > 1:

@@ -23,6 +23,7 @@ from hypothesis import settings
 
 from agent_sessions import config, core, supervise
 from agent_sessions.claude import attach_pty, trust
+from agent_sessions.claude.process import ambient_env
 from agent_sessions.crew import mailbox
 
 # Profiles: `standard` by default. Pick another on the command line: `make test
@@ -47,6 +48,14 @@ def pytest_configure(config: pytest.Config) -> None:
     ``config.addinivalue_line("markers", "name: what it means")``, and a dependency's warning you
     accept as a "filterwarnings" line naming its module.
     """
+
+
+@pytest.fixture(autouse=True)
+def outside_claude(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The suite may run from inside a Claude session; no test sees that session's variables."""
+    for name in ambient_env():
+        if name.startswith("CLAUDE") or name == "CCS_ACCOUNT":
+            monkeypatch.delenv(name)
 
 
 @pytest.fixture(autouse=True)
