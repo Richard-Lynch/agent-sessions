@@ -376,12 +376,19 @@ def peek(session: str, lines: int = 40) -> dict[str, object]:
 
 @server.tool
 @_guarded
-def send_message(session: str, text: str) -> dict[str, object]:
+def send_message(
+    session: str, text: str, *, while_attached: bool | None = None
+) -> dict[str, object]:
     """Deliver `text` to a session through the send gate (spec §9).
 
     Idle or busy only (claude queues mid-turn input), an EMPTY input box (never cleared),
-    confirmed before returning. Never a keepalive session, never one with a terminal attached, no
-    waiting: those overrides are CLI-only.
+    confirmed before returning. Never a keepalive session, no waiting: those overrides are CLI-only.
+
+    A session with a terminal attached is refused unless `while_attached` is true (left out, the
+    user's `[send] while_attached` setting decides). The message is then sent with someone
+    watching: a draft in their input box is put aside and comes back, and their status line can
+    show that an agent is typing. The result then has `attached` (where) and a `notice`: read it,
+    and `peek` to check that everything worked.
     """
     ctx = core.Context.load()
     who = _caller.get()
@@ -392,11 +399,14 @@ def send_message(session: str, text: str) -> dict[str, object]:
             None,
         )
         label = (caller_session.name if caller_session else "") or who.uuid
-    result = core.send_message(ctx, session, core.SendRequest(text=text, label=label))
+    result = core.send_message(
+        ctx, session, core.SendRequest(text=text, label=label, while_attached=while_attached)
+    )
     return {
         **_about(ctx, result.session),
         "confirmed_by": result.confirmed_by,
         "view_after": result.after.as_dict(),
+        **({"attached": result.attached, "notice": result.notice} if result.attached else {}),
     }
 
 

@@ -239,12 +239,12 @@ def test_supervisor_delivers_and_retries(
     )
     delivered: list[str] = []
 
-    def send(ctx: core.Context, uuid: str, request: core.SendRequest) -> None:
+    def send(ctx: core.Context, uuid: str, request: core.SendRequest) -> core.SendResult:
         if not delivered:
             delivered.append("busy")
             msg = "busy"
             raise core.CcError(msg)
-        landing(delivered)(ctx, uuid, request)
+        return landing(delivered)(ctx, uuid, request)
 
     monkeypatch.setattr(core, "send_message", send)
     supervisor = supervise.Supervisor(ctx)

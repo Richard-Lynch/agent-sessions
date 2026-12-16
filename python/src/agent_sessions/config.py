@@ -183,6 +183,13 @@ class TrustConfig:
 
 
 @dataclass(frozen=True)
+class SendConfig:
+    """`[send]`: what a send does when it does not say."""
+
+    while_attached: bool = False  # true: also into a session someone has open in a terminal
+
+
+@dataclass(frozen=True)
 class TmuxConfig:
     """`[tmux]`: the one tmux server tmux-backed sessions run in, for every account."""
 
@@ -293,6 +300,7 @@ class Config:
     picker: PickerConfig = field(default_factory=PickerConfig)  # new fields last: positional order
     attach: AttachConfig = field(default_factory=AttachConfig)
     trust: TrustConfig = field(default_factory=TrustConfig)
+    send: SendConfig = field(default_factory=SendConfig)
     tmux: TmuxConfig = field(default_factory=TmuxConfig)
     crew: CrewConfig = field(default_factory=CrewConfig)
     # `[aliases]` as written, in file order; `aliases.configured` adds each account's `cli_alias`.
@@ -331,6 +339,7 @@ def _fill[
         PickerConfig,
         AttachConfig,
         TrustConfig,
+        SendConfig,
         TmuxConfig,
         LogsConfig,
         SuperviseConfig,
@@ -702,6 +711,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         "picker",
         "attach",
         "trust",
+        "send",
         "tmux",
         "logs",
         "supervise",
@@ -759,6 +769,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         picker=picker,
         attach=_fill(AttachConfig, _table(data.get("attach", {}), "attach"), "attach"),
         trust=_fill(TrustConfig, _table(data.get("trust", {}), "trust"), "trust"),
+        send=_fill(SendConfig, _table(data.get("send", {}), "send"), "send"),
         tmux=tmux,
         logs=_fill(LogsConfig, _table(data.get("logs", {}), "logs"), "logs"),
         supervise=supervise,

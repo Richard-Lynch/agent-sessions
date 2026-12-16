@@ -35,3 +35,14 @@ _KEPT = {chr(NEWLINE), chr(TAB)}
 def printable(text: str) -> str:
     """`text` with tabs expanded and every control character removed (newlines are kept)."""
     return _UNSAFE_RE.sub(lambda m: m[0] if m[0] in _KEPT else "", text.expandtabs(TAB_WIDTH))
+
+
+_KEYS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def pasteable(text: str) -> str:
+    """`text` without the characters a terminal takes for keys; tabs and all else are kept.
+
+    Any kind of line ending becomes a newline.
+    """
+    return _KEYS_RE.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))

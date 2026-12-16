@@ -1293,6 +1293,15 @@ def send(
         bool,
         typer.Option("--force", help="Also a keepalive session, or one with a terminal attached."),
     ] = False,
+    while_attached: Annotated[
+        bool | None,
+        typer.Option(
+            "--while-attached/--no-while-attached",
+            help="Also when a terminal is attached: puts its draft aside, then back "
+            "(default: `[send] while_attached`, off).",
+            show_default=False,
+        ),
+    ] = None,
 ) -> None:
     """Deliver a message: attach privately, type it into an EMPTY input box, confirm, detach.
 
@@ -1307,12 +1316,19 @@ def send(
         msg = "nothing to send (pass MSG or pipe it in)"
         raise typer.BadParameter(msg)
     request = core.SendRequest(
-        text=text.rstrip("\n"), enter=not no_enter, force=force, wait_idle=wait_idle, label=label
+        text=text.rstrip("\n"),
+        enter=not no_enter,
+        force=force,
+        wait_idle=wait_idle,
+        label=label,
+        while_attached=while_attached,
     )
     with _reporting():
         result = core.send_message(context, session, request)
     shown = _shown_id(result.session)
     typer.echo(f"delivered to {result.session.name} ({shown}): {result.confirmed_by}")
+    if result.notice:
+        typer.echo(f"note: {result.notice}", err=True)
 
 
 @app.command()

@@ -25,6 +25,7 @@ from agent_sessions.errors import CcError, NotTypedError
 PASTE_START = b"\x1b[200~"
 PASTE_END = b"\x1b[201~"
 ENTER = b"\r"
+STASH = b"\x13"
 DETACH = b"\x1a"  # Ctrl+Z
 READ_CHUNK = 65536
 WRITE_CHUNK = 1024
@@ -213,6 +214,10 @@ class Attachment:
             self.write(ENTER)
         except NotTypedError as error:
             raise CcError(str(error)) from error
+
+    def stash(self) -> None:
+        """Ctrl+S: claude puts the box's text aside, or brings it back into an empty box."""
+        self.write(STASH)
 
     def detach(self, timeout: float = DETACH_WAIT) -> int | None:
         """Ctrl+Z, then let the client exit; the session keeps running. Returns its exit status."""

@@ -89,6 +89,7 @@ def _attach(root: Path, session_id: str) -> None:
     first = _screen_file(screens, session_id)
     after = _screen_file(screens, f"{session_id}.after")
     typing = _screen_file(screens, f"{session_id}.typing")  # shown once a paste has landed
+    stashed = _screen_file(screens, f"{session_id}.stashed")  # shown after Ctrl+S
     if first is not None:
         _show(first.read_bytes())
     typed = bytearray()
@@ -103,6 +104,8 @@ def _attach(root: Path, session_id: str) -> None:
             (root / "attach_input.bin").write_bytes(bytes(typed))
             if b"\x1a" in chunk:
                 break
+            if chunk == b"\x13" and stashed is not None:
+                _show(stashed.read_bytes())
             if b"\x1b[201~" in chunk and typing is not None:
                 pasted = bytes(typed).split(b"\x1b[200~")[-1].split(b"\x1b[201~")[0]
                 _show(typing.read_bytes().replace(b"{text}", pasted))

@@ -299,9 +299,9 @@ def _deliver(
     attempt = _now()
     with keepalive.crew_events_lock(ctx.paths):
         _status(ctx, uuid, str(message["id"]), "pending", "delivery attempt started")
-    unconfirmed = ""
+    unconfirmed = shared = ""
     try:
-        core.send_message(ctx, uuid, core.SendRequest(text=_notice(message)))
+        shared = core.send_message(ctx, uuid, core.SendRequest(text=_notice(message))).notice
     except NotConfirmedError as error:
         unconfirmed = str(error)
     except CcError as error:
@@ -316,9 +316,10 @@ def _deliver(
     elif wait is None:
         wait = LANDING_WAIT
     if _landed(ctx, uuid, {**message, "attempt_at": attempt}, wait):
-        return "delivered", "observed after unconfirmed paste" if unconfirmed else ""
+        return "delivered", "observed after unconfirmed paste" if unconfirmed else shared
     reason = unconfirmed or "pasted, but not seen in the recipient's transcript yet"
-    return "pending", f"{reason}; available in crew_inbox; do not resend"
+    pending = f"{reason}; available in crew_inbox; do not resend"
+    return "pending", f"{pending}. {shared}" if shared else pending
 
 
 def _landed(ctx: core.Context, uuid: str, message: dict[str, object], wait: float) -> bool:

@@ -33,12 +33,20 @@ _BUSY_RE = re.compile(
 _PERMISSION_RE = re.compile(r"^\s*Do you want to\b|^\s*Esc to cancel\b")
 _OPTION_RE = re.compile(rf"^\s*(?:{PROMPT_MARK}\s*)?1\.\s+Yes\b")
 _QUEUED_RE = re.compile(r"\bqueued\b", re.IGNORECASE)
+# Through `claude attach` the hint is on a row just above the box. In a session that runs in the
+# terminal itself it is below it, further down the narrower the window and the longer the status
+# line. Matched loosely: a hint that is missed could cost someone the draft they stashed, one seen
+# wrongly only refuses a send. Measured with claude 2.1.345, 45 to 160 columns.
+_STASHED_RE = re.compile(r"\bdraft stashed\b")
 _SHELL_HINT_RE = re.compile(r"!\s+for shell mode")
+
+STASH_ROWS = 3  # how far above the box its hints can be
 
 IDLE = "idle prompt"
 BUSY = "turn in progress"
 PERMISSION = "permission prompt"
 SHELL = "shell mode"
+SCROLLED = "pane someone is scrolling back in"  # tmux copy mode: it takes the keys, not claude
 UNRECOGNISED = "unrecognised"
 
 
@@ -51,6 +59,7 @@ class View:
     input_text: str
     input_empty: bool
     queued: tuple[str, ...]
+    stashed: bool = False  # claude holds a draft put aside with Ctrl+S
 
     @property
     def recognised(self) -> bool:
@@ -128,7 +137,17 @@ def parse_view(rows: list[str], faint: list[frozenset[int]] | None = None) -> Vi
         kind = BUSY
     else:
         kind = IDLE
-    return View(kind, input_box=True, input_text=text, input_empty=text == "", queued=queued)
+    beside = rows[max(0, span.start - STASH_ROWS) : span.start]
+    beside += rows[span.stop :]
+    stashed = any(_STASHED_RE.search(r) for r in beside)
+    return View(
+        kind,
+        input_box=True,
+        input_text=text,
+        input_empty=text == "",
+        queued=queued,
+        stashed=stashed,
+    )
 
 
 def contains(rows: list[str], text: str) -> bool:

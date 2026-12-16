@@ -21,7 +21,7 @@ from agent_sessions import cli, config, core, keepalive, sessions
 from agent_sessions.config import Account, Accounts
 from agent_sessions.crew import identity, mailbox
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
-from tests.conftest import FakeClaude, fixture_json, land, landing
+from tests.conftest import FakeClaude, fixture_json, land, landing, pasted
 from tests.test_core_new import record as live_record
 from tests.test_crew import record
 from tests.test_mcp import refused
@@ -775,11 +775,11 @@ def test_send_and_retry_serialize_delivery(
 
     monkeypatch.setattr(keepalive, "crew_delivery_lock", observed_lock)
 
-    def deliver(ctx: core.Context, uuid: str, request: core.SendRequest) -> None:
+    def deliver(ctx: core.Context, uuid: str, request: core.SendRequest) -> core.SendResult:
         attempts.append(request.text)
         entered.set()
         assert release.wait(5)
-        land(ctx, uuid, request.text)
+        return landing()(ctx, uuid, request)
 
     monkeypatch.setattr(core, "send_message", deliver)
     sender = threading.Thread(
@@ -1019,7 +1019,7 @@ def test_bad_attempt_timestamp_does_not_stop_other_recipients(ctx, fake_claude, 
     path.parent.mkdir(parents=True, exist_ok=True)
     path.touch()
     sent = []
-    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: sent.append(uuid))
+    monkeypatch.setattr(core, "send_message", pasted(lambda uuid, _text: sent.append(uuid)))
     with pytest.raises(SourceUnreadableError, match="attempt timestamp"):
         mailbox.retry(ctx, time.time())
     assert sent == [ids[1]]
@@ -1388,11 +1388,24 @@ def test_a_send_confirmed_by_the_screen_alone_stays_pending(
     assert mailbox._messages(ctx, uuid)[0]["delivery_status"] == "delivered"
 
 
+def test_the_sender_hears_that_a_terminal_was_attached(ctx, fake_claude, monkeypatch):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = _cli_who()
+    monkeypatch.setattr(core, "send_message", landing(notice="check it"))
+    result = mailbox.send(ctx, who, ids[0], "hello")
+    assert (result["status"], result["detail"]) == ("delivered", "check it")
+    monkeypatch.setattr(core, "send_message", pasted(lambda *_: None, "check it"))
+    monkeypatch.setattr(mailbox, "LANDING_WAIT", 0.0)
+    result = mailbox.send(ctx, who, ids[0], "hello again")
+    assert result["status"] == "pending"
+    assert "do not resend. check it" in str(result["detail"])
+
+
 def test_a_send_waits_for_a_transcript_written_a_moment_later(ctx, fake_claude, monkeypatch):
     _, ids = setup_mail(ctx, fake_claude, monkeypatch)
     sent: list[str] = []
     polls: list[float] = []
-    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: sent.append(request.text))
+    monkeypatch.setattr(core, "send_message", pasted(lambda _uuid, text: sent.append(text)))
     monkeypatch.setattr(mailbox, "LANDING_WAIT", 30.0)
 
     def sleep(seconds: float) -> None:
@@ -1423,7 +1436,7 @@ def test_the_supervisor_never_waits_for_a_transcript(ctx, fake_claude, monkeypat
     mailbox.send(ctx, _cli_who(), ids[0], "hello", "queue")
     live[0] = replace(live[0], kind="interactive", pid=1, status="idle")
     sent: list[str] = []
-    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: sent.append(request.text))
+    monkeypatch.setattr(core, "send_message", pasted(lambda _uuid, text: sent.append(text)))
     monkeypatch.setattr(mailbox, "LANDING_WAIT", 30.0)
     monkeypatch.setattr(mailbox.time, "sleep", lambda _: pytest.fail("the supervisor waited"))
     mailbox.retry(ctx, time.time())

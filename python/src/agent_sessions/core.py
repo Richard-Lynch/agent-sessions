@@ -27,7 +27,17 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from agent_sessions import __version__, accounts, aliases, keepalive, registry, sessions, worktrees
+from agent_sessions import (
+    __version__,
+    accounts,
+    aliases,
+    claims,
+    keepalive,
+    registry,
+    sessions,
+    shared_box,
+    worktrees,
+)
 from agent_sessions.claude import (
     attach_pty,
     jobs,
@@ -61,6 +71,7 @@ from agent_sessions.claude.state import (
     shown_state,
     sort_key,
 )
+from agent_sessions.claude.terminal_text import pasteable
 from agent_sessions.claude.trust import ensure_trusted, grant, is_repo, is_trusted, trust_key
 from agent_sessions.config import Account, Config, Keepalive, Paths, expand, load_config
 from agent_sessions.crew import (
@@ -1517,6 +1528,11 @@ class Pacing:
     attach_wait: float = 15.0  # seconds for `claude attach` to draw a recognisable prompt
     confirm_wait: float = 10.0  # seconds for typed text to be accepted or queued
     stop_wait: float = 30.0  # seconds for a stopped session's process to be gone
+    # A send into a session someone has open: the box must stay the same for `quiet` seconds, which
+    # also gives their status line (one refresh a second) the time to show the claim.
+    quiet: float = 2.0
+    quiet_wait: float = 10.0
+    key_wait: float = 3.0  # seconds for a key or a paste to show in the box
 
 
 @dataclass(frozen=True)
@@ -4416,6 +4432,9 @@ class SendRequest:
     force: bool = False
     wait_idle: float | None = None  # seconds to wait for `idle` before the gate (CLI only)
     label: str = ""
+    # Also when a terminal is attached, putting aside what its input box holds. None: the config's
+    # `[send] while_attached`. `force` alone skips the check and none of this care is taken.
+    while_attached: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -4425,6 +4444,8 @@ class SendResult:
     before: view.View
     after: view.View
     confirmed_by: str  # "input empty + busy" | "queued" | "typed, not submitted"
+    attached: str = ""  # where a terminal was attached, when it was sent all the same
+    notice: str = ""  # then: what the sender should know and check
 
 
 def _gate_state(session: Session) -> None:
@@ -4573,14 +4594,24 @@ def send_message_held(
     _gate_state(session)
     if not session.background:
         return _send_pane(ctx, session, request, pacing, expect)
-    others = [] if request.force else attached_clients(session)
+    shared = _while_attached(ctx, request)
+    others = [] if request.force and not shared else attached_clients(session)
+    if others and shared:
+        where = describe_clients(ctx, others)
+        _check_shared(request, where)
+        with claims.claimed(ctx.paths, session.session_id), _private_attachment(ctx, session) as a:
+            box = _AttachedBox(a)
+            if not a.wait_for(lambda _: _view_of(a).recognised, pacing.attach_wait):
+                msg = f"`claude attach {session.id}` showed no prompt the parser recognises"
+                raise CcError(msg)
+            return _send_shared(ctx, _Shared(session, request, where), box, pacing, expect)
     if others:
         msg = (
             f"another terminal is attached to {session.name or session.ref} "
-            f"({describe_clients(ctx, others)}); the text would land in its view. --force overrides"
+            f"({describe_clients(ctx, others)}); the text would land in its view. {ATTACHED_HINT}"
         )
         raise CcError(msg)
-    text = f"[{request.label}] {request.text}" if request.label else request.text
+    text = _typed_text(request)
     with _private_attachment(ctx, session) as attachment:
         if not attachment.wait_for(lambda _: _view_of(attachment).recognised, pacing.attach_wait):
             msg = (
@@ -4605,6 +4636,144 @@ def send_message_held(
                 ctx, session, text, attachment, before=before, pacing=pacing, expect=expect
             )
             return SendResult(session, text, before, after, how)
+
+
+def _typed_text(request: SendRequest) -> str:
+    """What is typed: the labelled text without terminal control sequences.
+
+    One of them ends a bracketed paste, and what follows it would be keys pressed in the session.
+
+    Raises:
+        CcError: nothing is left to send.
+    """
+    text = pasteable(request.text)
+    if not text.strip():
+        msg = "nothing to send: the message is blank"
+        raise CcError(msg)
+    return f"[{pasteable(request.label)}] {text}" if request.label else text
+
+
+ATTACHED_HINT = (
+    "`--while-attached` (MCP: `while_attached`) sends all the same and keeps what they were "
+    "typing; --force just types"
+)
+
+
+def _while_attached(ctx: Context, request: SendRequest) -> bool:
+    """Whether to send with care while a terminal is attached: the send's choice, else the config.
+
+    `force` without a choice keeps its own meaning (no check at all), whatever the config says.
+    """
+    if request.while_attached is not None:
+        return request.while_attached
+    return ctx.config.send.while_attached and not request.force
+
+
+def _check_shared(request: SendRequest, where: str) -> None:
+    if not request.enter:
+        msg = (
+            f"a terminal is attached ({where}): text typed without Enter would stay in its input "
+            f"box, in place of what they were typing. --force overrides"
+        )
+        raise CcError(msg)
+
+
+@dataclass(frozen=True)
+class _Shared:
+    """A send into a session that someone has open at `where`."""
+
+    session: Session
+    request: SendRequest
+    where: str
+
+
+@dataclass(frozen=True)
+class _AttachedBox:
+    """`shared_box.Box` through a private `claude attach`."""
+
+    attachment: attach_pty.Attachment
+
+    def look(self) -> view.View:
+        self.attachment.drain(deadline=time.monotonic() + 1.0)
+        return _view_of(self.attachment)
+
+    def paste(self, text: str) -> None:
+        self.attachment.paste(text)
+
+    def enter(self) -> None:
+        self.attachment.enter()
+
+    def stash(self) -> None:
+        self.attachment.stash()
+
+
+@dataclass(frozen=True)
+class _PaneBox:
+    """`shared_box.Box` in a pane of cc's tmux server."""
+
+    ctx: Context
+    pane: tmux.Pane
+
+    def look(self) -> view.View:
+        rendered, _ = _pane_view(self.ctx, self.pane)
+        seen = view.parse_view(rendered.rows(), rendered.faint())
+        scrolled = agents_server(self.ctx).in_mode(self.pane.id)
+        return replace(seen, kind=view.SCROLLED) if scrolled else seen
+
+    def paste(self, text: str) -> None:
+        agents_server(self.ctx).paste(self.pane.id, text, enter=False)
+
+    def enter(self) -> None:
+        agents_server(self.ctx).keys(self.pane.id, "Enter")
+
+    def stash(self) -> None:
+        agents_server(self.ctx).keys(self.pane.id, "C-s")
+
+
+def _send_shared(
+    ctx: Context,
+    shared: _Shared,
+    box: shared_box.Box,
+    pacing: Pacing,
+    expect: Callable[[], bool] | None,
+) -> SendResult:
+    """Send into a box someone else is looking at; their draft is kept (issue #179)."""
+    session, request = shared.session, shared.request
+    text = _typed_text(request)
+    timing = shared_box.Timing(
+        pacing.quiet,
+        pacing.quiet_wait,
+        pacing.key_wait,
+        pacing.confirm_wait,
+        min(pacing.poll, 0.2),
+        pacing.sleep,
+    )
+    taken = shared_box.take(box, timing)
+
+    def accepted(before: view.View, after: view.View) -> str:
+        return _taken_up(ctx, _Sent(session, text, before), after, expect)
+
+    with _typing_may_have_started():
+        done = shared_box.submit(box, text, taken, accepted, timing)
+    notice = f"A terminal was attached ({shared.where}) while this was sent. {CHECK_NOTICE}"
+    if done.draft == shared_box.RESTORED:
+        notice += " The draft in its input box was put aside and is back."
+    elif done.draft == shared_box.MISSING:
+        notice += (
+            " The draft in its input box was put aside, and ccs could not confirm that it came "
+            "back as it was: check, and tell them that Ctrl+S in an empty box may restore it."
+        )
+    elif taken.had_stash:
+        notice += " They had a draft stashed: claude puts it in the input box now."
+    return SendResult(
+        session, text, taken.before, done.after, done.how, attached=shared.where, notice=notice
+    )
+
+
+CHECK_NOTICE = (
+    "Someone may have been typing, or a prompt come up, at the same moment: check with `peek` that "
+    "the message arrived as you wrote it and that everything looks right."
+)
 
 
 @contextlib.contextmanager
@@ -4659,15 +4828,21 @@ def _send_pane(
     """
     who = session.name or session.ref
     pane = _pane_of(ctx, session)
-    pids = [] if request.force else tmux_clients(ctx, session)
+    shared = _while_attached(ctx, request)
+    pids = [] if request.force and not shared else tmux_clients(ctx, session)
     if pids:
         where = describe_clients(ctx, pids)
+        if shared:
+            _check_shared(request, where)
+            with claims.claimed(ctx.paths, session.session_id):
+                box = _PaneBox(ctx, pane)
+                return _send_shared(ctx, _Shared(session, request, where), box, pacing, expect)
         msg = (
             f"a terminal is attached to {who} in tmux ({where}); the text would land in its view."
-            " --force"
+            f" {ATTACHED_HINT}"
         )
         raise CcError(msg)
-    text = f"[{request.label}] {request.text}" if request.label else request.text
+    text = _typed_text(request)
 
     def look() -> view.View:
         rendered, _ = _pane_view(ctx, pane)
@@ -4725,11 +4900,18 @@ def _accepted(
     ctx: Context, sent: _Sent, after: view.View, expect: Callable[[], bool] | None
 ) -> str:
     """How `after` proves THIS submission was taken (§9 step 5), or "" when it does not yet."""
+    if expect is None and not (after.recognised and after.input_empty):
+        return ""
+    return _taken_up(ctx, sent, after, expect)
+
+
+def _taken_up(
+    ctx: Context, sent: _Sent, after: view.View, expect: Callable[[], bool] | None
+) -> str:
+    """The proof itself, whatever the input box holds now."""
     session, text, before = sent.session, sent.text, sent.before
     if expect is not None:
         return "effect observed" if expect() else ""
-    if not (after.recognised and after.input_empty):
-        return ""
     queued = [q for q in after.queued if q not in before.queued]
     if queued and view.contains(queued, text):
         return "queued"
@@ -4759,7 +4941,11 @@ def rename_session(ctx: Context, ref: str, new_name: str, pacing: Pacing = Pacin
 
     with keepalive.session_lock(ctx.paths, session.session_id or session.id):
         result = send_message_held(
-            ctx, session, SendRequest(text=f"/rename {wanted}"), pacing, expect=renamed
+            ctx,
+            session,
+            SendRequest(text=f"/rename {wanted}", while_attached=False),
+            pacing,
+            expect=renamed,
         )
         if session.session_id:  # the record's name is a cache: the new one, once it shows
             try:

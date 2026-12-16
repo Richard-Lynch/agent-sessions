@@ -201,3 +201,28 @@ def test_a_todo_list_and_a_long_reply_are_blocks_of_their_own() -> None:
         (view.BLANK, 6, 7),
         (view.OTHER, 7, 8),
     ]
+
+
+RULE = "\u2500" * 60
+BOX = [RULE, "\u276f ", RULE]
+HINT = " " * 44 + "draft stashed"
+
+
+@pytest.mark.parametrize(
+    ("rows", "stashed"),
+    [
+        ([HINT, *BOX, "  -- INSERT --"], True),  # through `claude attach`
+        (["    /effort \u00b7 draft stashed", *BOX, "  -- INSERT --"], True),
+        ([*BOX, "  my status" + HINT, "  -- INSERT --"], True),  # in the terminal itself
+        ([*BOX, "  -- INSERT --"], False),
+        ([HINT, "", "", "", "", *BOX, "  -- INSERT --"], False),  # somewhere in the transcript
+        ([*BOX, "  a status", "  -- INSERT --", "  Image in clipboard" + HINT, "   /rc"], True),
+        ([*BOX, "  a status", "  line of two rows", "  -- INSERT --", HINT, "  tmux"], True),
+        (["\u23fa I left your draft stashed", *BOX, "  -- INSERT --"], True),  # refuses: safe
+    ],
+)
+def test_a_stashed_draft_is_seen_on_either_side_of_the_box(
+    rows: list[str], *, stashed: bool
+) -> None:
+    seen = view.parse_view(rows)
+    assert (seen.input_empty, seen.stashed) == (True, stashed)
