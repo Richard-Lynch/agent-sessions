@@ -239,6 +239,16 @@ def test_enter_is_never_pressed_once_the_screen_is_something_else(kind: str, whe
     assert box.stash_text == "my draft"
 
 
+def test_scrolling_back_as_enter_is_pressed_proves_nothing() -> None:
+    def scrolls(box: Model, step: str) -> None:
+        if step == "look" and "enter" in box.steps:
+            box.kind = view.SCROLLED
+
+    taken = shared_box.take(box := Model(person=scrolls), TIMING)
+    with pytest.raises(NotConfirmedError, match="could not confirm"):
+        shared_box.submit(box, "hi", taken, lambda *_: "busy", TIMING)
+
+
 def test_a_message_nobody_took_is_not_confirmed() -> None:
     taken = shared_box.take(box := Model(), TIMING)
     with pytest.raises(NotConfirmedError, match="could not confirm"):
@@ -287,6 +297,10 @@ def test_a_claim_left_by_a_killed_ccs_is_swept(home: Path) -> None:
         pass
     left = paths.state_dir / "claims" / "00000000-0000-4000-8000-000000000002"
     left.write_text("1000\nold\n")
+    folder = left.with_name("a-folder")
+    folder.mkdir()
+    os.utime(folder, (1000, 1000))
     os.utime(left, (1000, 1000))
     with claims.claimed(paths, SID):
         assert not left.exists()
+        assert claims.path(paths, SID).exists()  # whatever could not be swept

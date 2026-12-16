@@ -181,7 +181,7 @@ def submit(
     (a turn may have ended since the box was taken), or "".
 
     Raises:
-        NotTypedError: nothing was typed; the draft was brought back.
+        NotTypedError: nothing was typed; the draft was brought back, or the error says where it is.
         NotConfirmedError: the message may be in the box or submitted.
     """
     try:
@@ -219,7 +219,8 @@ def submit(
     def proof(seen: view.View) -> str:
         # Not an empty box: the draft comes back into it, or the person types on.
         mine = alone(seen) and not back(seen)
-        return "" if not seen.recognised or mine else accepted(last, seen)
+        unclear = not seen.recognised or seen.kind == view.SCROLLED  # it may have eaten Enter
+        return "" if unclear or mine else accepted(last, seen)
 
     after = _wait(box, lambda v: bool(proof(v)), timing.confirm, timing)
     how = proof(after)
