@@ -1,4 +1,4 @@
-"""`cli_alias`: a command on PATH per account (`cc2` = `ccs claude --account sub2`).
+"""`cli_alias`: a command on PATH per account (`cc2` = `ccs --account sub2 --no-worktree`).
 
 Each alias is a shim, a three-line sh script written beside the running ccs (or in
 `[accounts] shim_dir`) that execs this ccs by its absolute path. Every ccs run reconciles them
@@ -30,7 +30,9 @@ _COMMENT = re.compile(
     rf"\A{re.escape(MARKER)} for account ([a-z0-9][a-z0-9_-]*) \(from (.+)\); "
     r"edit the config, not this file\Z"
 )
-_EXEC = re.compile(r'\Aexec (.+) claude --account ([a-z0-9][a-z0-9_-]*) "\$@"\Z')
+_EXEC = re.compile(r'\Aexec (.+) --account ([a-z0-9][a-z0-9_-]*) --no-worktree "\$@"\Z')
+# What a shim ran before an alias meant `ccs`: still ccs's own, so it is rewritten or removed.
+_OLD_EXEC = re.compile(r'\Aexec (.+) claude --account ([a-z0-9][a-z0-9_-]*) "\$@"\Z')
 
 
 @dataclass(frozen=True)
@@ -81,11 +83,15 @@ def _source(home: Path) -> str:
 
 
 def shim_text(account: str, executable: Path, home: Path) -> str:
-    """A shim's text: exec this ccs, on `account`, with the arguments passed through."""
+    """A shim's text: exec this ccs on `account`, in the current checkout, with the arguments.
+
+    `--no-worktree` is only the default (`-w NAME` after it wins), so a bare `cc1` starts where
+    you are instead of in a new git worktree.
+    """
     return (
         "#!/bin/sh\n"
         f"{MARKER} for account {account} (from {_source(home)}); edit the config, not this file\n"
-        f'exec {shlex.quote(str(executable))} claude --account {account} "$@"\n'
+        f'exec {shlex.quote(str(executable))} --account {account} --no-worktree "$@"\n'
     )
 
 
@@ -93,12 +99,14 @@ def read_shim(path: Path) -> Written | None:
     """What the shim at `path` says, or `None` when it is not exactly a shim `shim_text` writes.
 
     A regular file (never followed through a link), at most 1 KB, of exactly three lines: so a
-    script that mentions the marker, or an edited copy of a shim, is never taken for one.
+    script that mentions the marker, or an edited copy of a shim, is never taken for one. The text
+    an older ccs wrote (`_OLD_EXEC`) counts too.
     """
     lines = _small_text(path).split("\n")
     if lines[:1] != ["#!/bin/sh"] or lines[3:] != [""]:  # three lines, each ending in \n
         return None
-    comment, command = _COMMENT.match(lines[1]), _EXEC.match(lines[2])
+    comment = _COMMENT.match(lines[1])
+    command = _EXEC.match(lines[2]) or _OLD_EXEC.match(lines[2])
     if comment is None or command is None or comment.group(1) != command.group(2):
         return None
     executable = _one_word(command.group(1))
@@ -276,10 +284,10 @@ def autosync(home: Path | None = None, argv0: str | None = None) -> list[str]:
     return [] if run is None else sync_run(run)
 
 
-def alias_names(config: Config) -> list[str]:
-    """Every configured `cli_alias`, in config order."""
+def alias_accounts(config: Config) -> dict[str, str]:
+    """Every configured `cli_alias` and the account it runs on, in config order."""
     table = config.accounts.accounts if config.accounts else ()
-    return [a.cli_alias for a in table if a.cli_alias]
+    return {a.cli_alias: a.name for a in table if a.cli_alias}
 
 
 def _path_dirs() -> list[Path]:

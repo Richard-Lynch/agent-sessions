@@ -1872,7 +1872,7 @@ def shell_init_command() -> None:
     text = shell_init.render(
         _command_tree(),
         str(executable) if executable else shell_init.NAME,
-        aliases.alias_names(config),
+        aliases.alias_accounts(config),
         __version__,
     )
     sys.stdout.write(text)
@@ -1936,7 +1936,7 @@ def _refresh_init(run: aliases.Run) -> list[str]:
     executable = aliases.own_ccs(run.executable) or run.executable
     path = shell_init.cache_path(run.home)
     text = shell_init.render(
-        _command_tree(), str(executable), aliases.alias_names(run.config), __version__
+        _command_tree(), str(executable), aliases.alias_accounts(run.config), __version__
     )
     try:
         shell_init.write(path, text)

@@ -35,6 +35,16 @@ cli_alias = "cc"
 EDIT_NOTE = "edit the config, not this file"
 
 
+def old_shim(account: str, executable: Path, home: Path) -> str:
+    """The shim ccs wrote while an alias ran raw claude, byte for byte."""
+    return (
+        "#!/bin/sh\n"
+        f"{aliases.MARKER} for account {account} (from {home}/.config/cc/config.toml); "
+        f"{EDIT_NOTE}\n"
+        f'exec {executable} claude --account {account} "$@"\n'
+    )
+
+
 @pytest.fixture
 def ccs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A stand-in for the installed ccs, on PATH: records its arguments, one per line."""
@@ -94,12 +104,12 @@ def test_a_good_alias_may_use_dots_and_dashes() -> None:
 # --- the shim -------------------------------------------------------------------------------------
 
 
-def test_shim_text_execs_ccs_claude_on_the_account(home: Path) -> None:
+def test_shim_text_execs_ccs_on_the_account(home: Path) -> None:
     text = aliases.shim_text("sub2", Path("/opt/my bin/ccs"), home)
     assert text.splitlines() == [
         "#!/bin/sh",
         f"{aliases.MARKER} for account sub2 (from {home}/.config/cc/config.toml); {EDIT_NOTE}",
-        """exec '/opt/my bin/ccs' claude --account sub2 "$@\"""",
+        """exec '/opt/my bin/ccs' --account sub2 --no-worktree "$@\"""",
     ]
 
 
@@ -120,6 +130,9 @@ def test_a_shim_is_read_back_and_only_a_shim(home: Path, ccs: Path) -> None:
         "marker on another line": "#!/bin/sh\necho hi\n" + "\n".join(lines[1:]) + "\n",
         "edited copy": text + "echo debug\n",
         "edited exec": text.replace('"$@"', '--debug "$@"'),
+        "an option dropped": text.replace(" --no-worktree", ""),
+        "a command added": text.replace(" --account", " list --account"),
+        "half old, half new": text.replace(" --account", " claude --account"),
         "accounts differ": text.replace("account sub2 (", "account sub1 ("),
         "greps for it": f"#!/bin/sh\ngrep -l '{aliases.MARKER}' ~/.local/bin/*\n",
         "no last newline": text.rstrip("\n"),
@@ -149,7 +162,54 @@ def test_the_shim_passes_its_arguments_through(home: Path, ccs: Path, tmp_path: 
     [shim] = [s for s in aliases.sync(config(), home, ccs) if s.alias == "cc2"]
     subprocess.run([shim.path, "-p", "two words", ""], check=True)
     argv = (tmp_path / "argv").read_text(encoding="utf-8").split("\n")[:-1]
-    assert argv == ["claude", "--account", "sub2", "-p", "two words", ""]
+    assert argv == ["--account", "sub2", "--no-worktree", "-p", "two words", ""]
+
+
+# --- the shape before an alias meant ccs ---------------------------------------------------------
+
+
+def test_an_old_shim_is_ours_and_is_rewritten(home: Path, ccs: Path) -> None:
+    for alias, account in (("cc1", "sub1"), ("cc2", "sub2")):
+        shim = ccs.parent / alias
+        shim.write_text(old_shim(account, ccs, home), encoding="utf-8")
+        shim.chmod(0o755)
+        assert aliases.read_shim(shim) == aliases.Written(
+            account, ccs, str(home / ".config/cc/config.toml")
+        )
+    assert [s.status for s in aliases.sync(config(), home, ccs, write=False)] == ["outdated"] * 2
+    assert [s.status for s in aliases.sync(config(), home, ccs)] == ["written"] * 2
+    for alias, account in (("cc1", "sub1"), ("cc2", "sub2")):
+        text = (ccs.parent / alias).read_text(encoding="utf-8")
+        assert text == aliases.shim_text(account, ccs, home)
+    assert [s.status for s in aliases.sync(config(), home, ccs, write=False)] == ["ok"] * 2
+
+
+def test_an_old_shim_no_longer_configured_is_removed(home: Path, ccs: Path) -> None:
+    stale = ccs.parent / "cc9"
+    stale.write_text(old_shim("sub2", ccs, home), encoding="utf-8")
+    shims = aliases.sync(config(), home, ccs)
+    assert [(s.alias, s.status) for s in shims][2:] == [("cc9", "removed")]
+    assert not stale.exists()
+
+
+def test_an_edited_old_shim_is_a_collision(home: Path, ccs: Path) -> None:
+    text = old_shim("sub2", ccs, home)
+    shim = ccs.parent / "cc2"
+    edits = {
+        "edited exec": text.replace('"$@"', '--debug "$@"'),
+        "a line added": text + "echo debug\n",
+        "another command": text.replace(" claude ", " new "),
+        "account dropped": text.replace(" --account sub2", ""),
+        "accounts differ": text.replace("--account sub2", "--account sub1"),
+        "a command before ccs": text.replace("exec ", "exec env "),
+    }
+    for name, body in edits.items():
+        assert body != text, name
+        shim.write_text(body, encoding="utf-8")
+        assert aliases.sync(config(), home, ccs)[1].status == "collision", name
+        assert shim.read_text(encoding="utf-8") == body, name
+        aliases.sync(parse_config(""), home, ccs)  # nor is it stale, so never removed
+        assert shim.read_text(encoding="utf-8") == body, name
 
 
 # --- sync -----------------------------------------------------------------------------------------

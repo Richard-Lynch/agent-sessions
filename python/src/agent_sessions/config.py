@@ -241,7 +241,7 @@ class Account:
     config_dir: str  # as written; "" is the home account (CLAUDE_CONFIG_DIR unset)
     label: str = ""
     repo_selectable: bool = True
-    cli_alias: str = ""  # a command on PATH that runs `ccs claude --account NAME` (new fields last)
+    cli_alias: str = ""  # a command on PATH that runs `ccs --account NAME` (new fields last)
 
     @property
     def home(self) -> bool:
