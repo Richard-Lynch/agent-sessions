@@ -2,12 +2,14 @@
 
 import json
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from agent_sessions import core, picker_keys, sessions
-from agent_sessions.errors import CcError, SourceUnreadableError
+from agent_sessions.claude import tmux
+from agent_sessions.errors import CcError, NotTypedError, SourceUnreadableError
 from tests.conftest import FakeClaude
 from tests.test_accounts_core import SUB2_DIR, write_config
 from tests.test_tmux_backend import NAME, PACE, UUID, agents, capture_of, start
@@ -135,8 +137,49 @@ def test_send_refuses_a_screen_it_cannot_read_or_a_box_with_text(
     (screens / f"{UUID}.after.txt").write_text(capture_of("real_idle"))  # nothing happens
     with pytest.raises(core.NotConfirmedError, match="could not confirm"):
         core.send_message(ctx, "t1", core.SendRequest(text="hi"), PACE)
-    typed = core.send_message(ctx, "t1", core.SendRequest(text="later", enter=False), PACE)
+
+
+def test_send_without_enter_is_confirmed_by_the_input_box(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    screens = fake_claude.root / "screens"
+    draft = core.SendRequest(text="draft only", enter=False)
+    (screens / f"{UUID}.txt").write_text(capture_of("real_idle"))
+    with pytest.raises(core.NotConfirmedError, match="input box does not show the text"):
+        core.send_message(ctx, "t1", draft, replace(PACE, confirm_wait=0.2))
+    typing = Path(__file__).parent / "fixtures" / "screens" / "typing.txt"
+    (screens / f"{UUID}.typing.txt").write_text(typing.read_text())
+    state = fake_claude.tools.root / "tmuxstate.json"  # an empty box again
+    state.write_text(state.read_text().replace('"pasted": "draft only"', '"pasted": ""'))
+    typed = core.send_message(ctx, "t1", draft, PACE)
     assert typed.confirmed_by == "typed, not submitted"
+    assert typed.after.input_text == "draft only"
+
+
+def test_a_buffer_tmux_cannot_fill_is_a_plain_refusal(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing was pasted, so nothing says "do not resend"."""
+    start(ctx, agents)
+    (fake_claude.root / "screens" / f"{UUID}.txt").write_text(capture_of("real_idle"))
+    run = tmux.Server.run
+
+    def fail(command: str) -> None:
+        def broken(self: tmux.Server, *args: str, stdin: str | None = None) -> str:
+            if args[0] == command:
+                msg = f"tmux {command} exited 1"
+                raise CcError(msg)
+            return run(self, *args, stdin=stdin)
+
+        monkeypatch.setattr(tmux.Server, "run", broken)
+
+    fail("load-buffer")
+    with pytest.raises(NotTypedError, match="load-buffer exited 1"):
+        core.send_message(ctx, "t1", core.SendRequest(text="hi"), PACE)
+    fail("paste-buffer")
+    with pytest.raises(core.NotConfirmedError, match="typing may have started"):
+        core.send_message(ctx, "t1", core.SendRequest(text="hi"), PACE)
 
 
 def test_attach_and_peek_refuse_a_session_that_is_not_in_tmux(

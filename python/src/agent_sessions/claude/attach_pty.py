@@ -20,7 +20,7 @@ from pathlib import Path
 from agent_sessions.claude import process_tree
 from agent_sessions.claude.process import clean_env
 from agent_sessions.claude.screen import DEFAULT_COLUMNS, DEFAULT_LINES, Screen
-from agent_sessions.errors import CcError
+from agent_sessions.errors import CcError, NotTypedError
 
 PASTE_START = b"\x1b[200~"
 PASTE_END = b"\x1b[201~"
@@ -178,6 +178,10 @@ class Attachment:
 
         A pty's input buffer is small and a stalled client would leave a blocking write hanging
         past every other deadline; a partial write is continued, a full buffer waited on briefly.
+
+        Raises:
+            NotTypedError: it failed with none of `data` written.
+            CcError: it failed part way.
         """
         deadline = time.monotonic() + timeout
         view = memoryview(data)
@@ -185,7 +189,7 @@ class Attachment:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 msg = f"the attach client did not accept {len(view)} bytes within {timeout:g} s"
-                raise CcError(msg)
+                raise (NotTypedError if len(view) == len(data) else CcError)(msg)
             try:
                 _, writable, _ = select.select([], [self.fd], [], min(remaining, 0.25))
                 self.pump(0)  # keep reading: the client may be blocked on its own output
@@ -196,7 +200,7 @@ class Attachment:
                 continue
             except (OSError, ValueError) as error:
                 msg = f"the attach client went away while typing: {error}"
-                raise CcError(msg) from error
+                raise (NotTypedError if len(view) == len(data) else CcError)(msg) from error
             view = view[written:]
 
     def paste(self, text: str) -> None:
@@ -204,7 +208,11 @@ class Attachment:
         self.write(PASTE_START + text.encode("utf-8") + PASTE_END)
 
     def enter(self) -> None:
-        self.write(ENTER)
+        """Press Enter; a failure is never `NotTypedError`, as the text before it was typed."""
+        try:
+            self.write(ENTER)
+        except NotTypedError as error:
+            raise CcError(str(error)) from error
 
     def detach(self, timeout: float = DETACH_WAIT) -> int | None:
         """Ctrl+Z, then let the client exit; the session keeps running. Returns its exit status."""

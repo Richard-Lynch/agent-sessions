@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agent_sessions.claude import legacy_tmux
-from agent_sessions.errors import SourceUnreadableError
+from agent_sessions.errors import CcError, NotTypedError, SourceUnreadableError
 
 TIMEOUT = 3.0
 PREFIX = "agents-"
@@ -304,10 +304,14 @@ class Server:
         """Bracketed paste through a uniquely named buffer, then Enter unless `enter` is False.
 
         tmux sanitises control characters in a paste by default, and the brackets keep an
-        embedded newline from submitting early (issue #13 §3 Send).
+        embedded newline from submitting early (issue #13 §3 Send). `NotTypedError` when the
+        buffer could not be filled: the pane was not touched yet.
         """
         buffer = f"{BUFFER_PREFIX}{secrets.token_hex(4)}"
-        self.run("load-buffer", "-b", buffer, "-", stdin=text)
+        try:
+            self.run("load-buffer", "-b", buffer, "-", stdin=text)
+        except CcError as error:
+            raise NotTypedError(str(error)) from error
         self.run("paste-buffer", "-p", "-r", "-d", "-b", buffer, "-t", pane)
         if enter:
             self.run("send-keys", "-t", pane, "Enter")
