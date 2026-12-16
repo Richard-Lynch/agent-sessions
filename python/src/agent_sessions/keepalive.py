@@ -132,14 +132,23 @@ def unbind(paths: Paths, key: str) -> bool:
 
 
 def entry_for(
-    entries: tuple[Keepalive, ...], bindings: dict[str, Binding], session: Session
+    entries: tuple[Keepalive, ...],
+    bindings: dict[str, Binding],
+    session: Session,
+    *,
+    home: str = "",
 ) -> Keepalive | None:
-    """The keepalive entry this session is bound to, by id, never by name."""
+    """The keepalive entry this session is bound to, by id, never by name.
+
+    Its short id only counts on the entry's own account (its `account`, else `home`): another
+    account can have given the same one to another session.
+    """
     for entry in entries:
         binding = bindings.get(entry.key)
         if binding and session.session_id and binding.session_id == session.session_id:
             return entry
-        if binding and session.id and binding.id == session.id:
+        mine = session.account in {"", entry.account or home}
+        if binding and mine and session.id and binding.id == session.id:
             return entry
     return None
 

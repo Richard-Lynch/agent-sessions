@@ -144,7 +144,7 @@ def test_observe_and_list_see_it_on_tmux(
     assert picker.live_here(row)
     lines = picker.lines(listing)
     shown = next(line for line in lines if f"\t{UUID}\t" in line)
-    assert shown.endswith(f"\t{picker.SCREEN}")
+    assert shown.split("\t")[3] == picker.SCREEN
     assert "backend  tmux" in shown
     assert "enter: attach (prefix+d or Ctrl+Z returns)" in shown
     live = core.completion_candidates(core.CompletionKind.LIVE, "t", load=lambda: ctx)

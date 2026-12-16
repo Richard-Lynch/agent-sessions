@@ -1,4 +1,4 @@
-"""The picker's keys that keep it open: `ccs _key VERB REF`, which fzf runs (`execute`).
+"""The picker's keys that keep it open: `ccs _key VERB REF ACCOUNT`, which fzf runs (`execute`).
 
 fzf's own output is captured (it says what was picked), so these talk to the terminal itself
 (`/dev/tty`), never to stdout. A verb that only shows something returns without waiting: peek
@@ -12,7 +12,7 @@ import subprocess
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TextIO
 
@@ -203,12 +203,18 @@ VERBS: dict[str, Callable[[core.Context, Session, Terminal], bool]] = {
 }
 
 
-def run(verb: str, ref: str, term: Terminal, load: Callable[[], core.Context]) -> None:
-    """Do `verb` to the session `ref` names, talking on `term`; errors are said, not raised."""
+def run(
+    verb: str, ref: str, term: Terminal, load: Callable[[], core.Context], *, account: str = ""
+) -> None:
+    """Do `verb` to the session `ref` names, talking on `term`; errors are said, not raised.
+
+    With `account` (the row's), only that account's sessions are looked at, here and by the
+    verb: another account can have the same short id.
+    """
     if not ref:  # the list is empty: nothing is selected
         return
     try:
-        ctx = load()
+        ctx = replace(load(), only=account)
         session = core.resolve_session(ctx, ref, core.read_sessions(ctx, include_all=True))
         shown = VERBS[verb](ctx, session, term)
     except (core.CcError, OSError, subprocess.SubprocessError) as error:

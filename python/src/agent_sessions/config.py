@@ -8,6 +8,8 @@ error rather than a silent no-op, and a `[[keepalive]]` entry must carry `key` a
 `[accounts]`, `[pools]` and `[repos]` (several Claude subscriptions, issue #14) are optional; with
 no `[accounts]` table cc behaves exactly as it did before they existed, and the other two are
 refused. Only their structure is checked here; `agent_sessions.accounts` does everything else.
+
+`[aliases]` (commands that are ccs with arguments put in front) needs no accounts.
 """
 
 import re
@@ -42,8 +44,12 @@ SHAREABLE = (
 )
 ACCOUNT_NAME = re.compile(r"\A[a-z0-9][a-z0-9_-]*\Z")
 RESERVED_NAMES = frozenset({"default", "share", "shim_dir"})  # keys of [accounts] itself
-# A `cli_alias`: a command name safe to write as a file and to type, never `ccs` itself.
+# An alias: a command name safe to write as a file and to type, never `ccs` itself.
 CLI_ALIAS = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+# An alias's arguments are written into one line of a small script (`aliases.shim_text`): no line
+# break or other control character but a tab, and not more than this many bytes once quoted.
+ALIAS_CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+ALIAS_MAX = 16 * 1024
 # The picker's verbs and their keys (`[picker] keys` rebinds them; "" unbinds one). The picker is
 # modal, like vim: typing searches until esc, then a single character runs its verb. A key of one
 # character works only in that keys mode; any other (ctrl-x, f5…) works in both modes. Single
@@ -241,7 +247,7 @@ class Account:
     config_dir: str  # as written; "" is the home account (CLAUDE_CONFIG_DIR unset)
     label: str = ""
     repo_selectable: bool = True
-    cli_alias: str = ""  # a command on PATH that runs `ccs claude --account NAME` (new fields last)
+    cli_alias: str = ""  # short for `[aliases] X = ["--account", NAME]` (new fields last)
 
     @property
     def home(self) -> bool:
@@ -257,7 +263,7 @@ class Accounts:
     share: tuple[str, ...] = SHAREABLE
     pools: tuple[tuple[str, tuple[str, ...]], ...] = ()
     repos: tuple[tuple[str, str], ...] = ()  # (glob, account or pool), in file order
-    shim_dir: str = ""  # where the `cli_alias` shims go; "" = beside the running ccs
+    shim_dir: str = ""  # where the alias shims go; "" = beside the running ccs
 
     @property
     def home(self) -> Account:
@@ -289,6 +295,8 @@ class Config:
     trust: TrustConfig = field(default_factory=TrustConfig)
     tmux: TmuxConfig = field(default_factory=TmuxConfig)
     crew: CrewConfig = field(default_factory=CrewConfig)
+    # `[aliases]` as written, in file order; `aliases.configured` adds each account's `cli_alias`.
+    aliases: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 def config_path(home: Path) -> Path:
@@ -445,13 +453,46 @@ def _account(name: str, raw: object) -> Account:
 
 def _cli_alias(raw: object, where: str) -> str:
     alias = _str_value(raw, where)
-    if alias and (not CLI_ALIAS.match(alias) or alias == "ccs"):
+    if alias:
+        _check_command_name(alias, f"{where} =")
+    return alias
+
+
+def _check_command_name(name: str, where: str) -> None:
+    if not CLI_ALIAS.match(name) or name == "ccs":
         msg = (
-            f"config: {where} = {alias!r} is not a usable command name (letters, digits, '.', "
+            f"config: {where} {name!r} is not a usable command name (letters, digits, '.', "
             "'-' and '_', starting with a letter or digit; not ccs)"
         )
         raise ConfigError(msg)
-    return alias
+
+
+def _aliases(raw: object, accounts: Accounts | None) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """`[aliases]`: command names, each with the arguments put before the typed ones."""
+    owners = {a.cli_alias: a.name for a in accounts.accounts} if accounts else {}
+    found: list[tuple[str, tuple[str, ...]]] = []
+    for name, value in _table(raw, "aliases").items():
+        _check_command_name(name, "aliases:")
+        if name in owners:
+            msg = f"config: {name!r} is set in both [aliases] and accounts.{owners[name]}.cli_alias"
+            raise ConfigError(msg)
+        found.append((name, _alias_arguments(value, f"aliases.{name}")))
+    return tuple(found)
+
+
+def _alias_arguments(raw: object, where: str) -> tuple[str, ...]:
+    if not isinstance(raw, list):
+        msg = f'config: {where} must be a list of arguments, such as ["--account", "sub1"]'
+        raise ConfigError(msg)
+    words = tuple(_str_value(word, f"{where}[{i}]") for i, word in enumerate(raw))
+    for word in words:
+        if ALIAS_CONTROL.search(word):
+            msg = f"config: {where}: {word!r} does not fit on one line (a control character)"
+            raise ConfigError(msg)
+    if len(shlex.join(words).encode()) > ALIAS_MAX:
+        msg = f"config: {where} is too long (over {ALIAS_MAX} bytes)"
+        raise ConfigError(msg)
+    return words
 
 
 def _check_aliases(accounts: list[Account]) -> None:
@@ -669,6 +710,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         "accounts",
         "pools",
         "repos",
+        "aliases",
     }
     unknown = sorted(set(data) - sections)
     if unknown:
@@ -723,6 +765,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         keepalive=keepalives,
         accounts=accounts,
         crew=crew,
+        aliases=_aliases(data.get("aliases", {}), accounts),
         path=path,
     )
 

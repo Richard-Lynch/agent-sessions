@@ -14,7 +14,6 @@ from typer.testing import CliRunner
 
 import agent_sessions
 from agent_sessions import aliases, cli, core, shell_init
-from agent_sessions.config import parse_config
 from agent_sessions.mcp_server import server
 
 runner = CliRunner()
@@ -49,8 +48,14 @@ def write_config(home: Path, text: str = ALIASED) -> None:
     (home / ".claude-sub2").mkdir(exist_ok=True)
 
 
-def rendered(executable: str = "/opt/bin/ccs", names: tuple[str, ...] = ("cc2", "cc1")) -> str:
-    return shell_init.render(cli._command_tree(), executable, names, "9.9.9")
+ALIASES = {"cc2": ("--account", "sub2"), "cc1": ("--account", "sub1")}
+
+
+def rendered(
+    executable: str = "/opt/bin/ccs", aliased: dict[str, tuple[str, ...]] | None = None
+) -> str:
+    table = ALIASES if aliased is None else aliased
+    return shell_init.render(cli._command_tree(), executable, table, "9.9.9")
 
 
 def init_file(home: Path) -> Path:
@@ -144,16 +149,23 @@ def test_a_directory_only_path_completes_directories() -> None:
 
     tree = typer.main.get_command(demo)
     assert isinstance(tree, TyperGroup)
-    text = shell_init.render(tree, "/opt/bin/ccs", (), "9.9.9")
+    text = shell_init.render(tree, "/opt/bin/ccs", {}, "9.9.9")
     assert ":INTO:_path_files -/'" in text
     assert ":MANIFEST:_files'" in text
+
+
+def test_an_option_after_the_command_is_the_commands() -> None:
+    """`-w`, `--account`… are options of ccs and of `new`: after `new`, the root lets go of them."""
+    root = rendered().split("_ccs_cmd() {\n")[1].split("\n}\n")[0]
+    assert "'(-)1: :->command'" in root
+    assert "'(-)*:: :->args'" in root
 
 
 def test_ccs_cc_and_each_alias_are_registered() -> None:
     lines = rendered().splitlines()
     assert "  compdef _ccs 'ccs' 'cc'" in lines
     assert "  compdef _ccs_alias 'cc1' 'cc2'" in lines
-    assert not any("_ccs_alias" in line for line in rendered(names=()).splitlines()[-4:])
+    assert not any("_ccs_alias" in line for line in rendered(aliased={}).splitlines()[-4:])
 
 
 def test_help_text_is_quoted_for_zsh() -> None:
@@ -177,6 +189,42 @@ def test_zsh_reads_it(tmp_path: Path) -> None:
     )
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "_ccs: function"
+
+
+def test_an_alias_completes_as_ccs_with_its_arguments() -> None:
+    table: dict[str, tuple[str, ...]] = {**ALIASES, "agents": (), "odd": ("new", "a b")}
+    body = rendered(aliased=table).split("_ccs_alias() {\n")[1].split("\n}\n")[0]
+    assert "(cc1) preset=('--account' 'sub1') ;;" in body
+    assert "(cc2) preset=('--account' 'sub2') ;;" in body
+    assert "(agents) preset=() ;;" in body
+    assert "(odd) preset=('new' ''\\''a b'\\''') ;;" in body  # as typed: quotes and all
+    assert body.endswith("  _ccs")
+
+
+@pytest.mark.skipif(ZSH is None, reason="needs zsh (the Mac; the devcontainer has none)")
+@pytest.mark.parametrize(
+    ("alias", "words"),
+    [
+        ("cc2", "5 'cc2' '--account' 'sub2' 'attach' ''"),
+        ("agents", "3 'agents' 'attach' ''"),
+        ("here", "6 'here' 'new' '-n' ''\\''a b'\\''' 'attach' ''"),
+    ],
+)
+def test_zsh_puts_an_aliases_arguments_before_the_words(
+    tmp_path: Path, alias: str, words: str
+) -> None:
+    assert ZSH is not None
+    path = tmp_path / "init.zsh"
+    table: dict[str, tuple[str, ...]] = {**ALIASES, "agents": (), "here": ("new", "-n", "a b")}
+    path.write_text(rendered(aliased=table), encoding="utf-8")
+    script = (
+        f"source {path}; _ccs() {{ print -r -- $CURRENT ${{(qq)words}} }}; "
+        f'service={alias}; words=({alias} attach ""); CURRENT=3; _ccs_alias'
+    )
+    done = subprocess.run(
+        [ZSH, "-f", "-c", script], capture_output=True, text=True, check=True, timeout=60
+    )
+    assert done.stdout == f"{words}\n"
 
 
 # --- B: the cache --------------------------------------------------------------------------------
@@ -220,7 +268,7 @@ def test_entry_writes_the_init_file_once(
     assert run_entry(monkeypatch, [str(ccs), "list"]) == [["list"]]
     path = init_file(home)
     text = path.read_text(encoding="utf-8")
-    assert text == rendered(str(ccs), ("cc1", "cc2")).replace("9.9.9", agent_sessions.__version__)
+    assert text == rendered(str(ccs)).replace("9.9.9", agent_sessions.__version__)
     os.utime(path, (1_000_000, 1_000_000))
     run_entry(monkeypatch, [str(ccs), "doctor"])
     assert path.stat().st_mtime == 1_000_000  # nothing changed: not rewritten
@@ -278,7 +326,7 @@ def test_entry_names_the_path_ccs_never_a_uv_path(
     for argv0 in (ccs, venv / "ccs"):  # via PATH, and as a pre-0.18.0 MCP registration ran it
         run_entry(monkeypatch, [str(argv0), "mcp"])
         text = init_file(home).read_text(encoding="utf-8")
-        assert text == rendered(str(ccs), ()).replace("9.9.9", agent_sessions.__version__)
+        assert text == rendered(str(ccs), {}).replace("9.9.9", agent_sessions.__version__)
         assert str(venv) not in text
         assert core.ccs_executable() == ccs  # the same path the MCP registration uses
 
@@ -365,8 +413,7 @@ def test_this_run_carries_the_config(home: Path, ccs: Path) -> None:
     run = aliases.this_run(home, str(ccs))
     assert run is not None
     assert run.executable == ccs
-    assert aliases.alias_names(run.config) == ["cc1", "cc2"]
-    assert aliases.alias_names(parse_config("")) == []
+    assert aliases.configured(run.config) == ALIASES
 
 
 # --- ccs shell-init ------------------------------------------------------------------------------
@@ -388,9 +435,7 @@ def test_shell_init_prints_what_the_cache_holds(
     monkeypatch.setattr(sys, "argv", [str(ccs)])
     result = runner.invoke(cli.app, ["shell-init"])
     assert result.exit_code == 0, result.output
-    assert result.stdout == rendered(str(ccs), ("cc1", "cc2")).replace(
-        "9.9.9", agent_sessions.__version__
-    )
+    assert result.stdout == rendered(str(ccs)).replace("9.9.9", agent_sessions.__version__)
 
 
 @pytest.mark.usefixtures("home")

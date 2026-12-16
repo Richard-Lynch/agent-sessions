@@ -38,8 +38,8 @@ Validate, in order:
 
 1. `ccs --version` shows the new version.
 2. `ccs account aliases --check` exits 0 (exit 3 means a shim is out of sync).
-3. `cc1 auth status --text` and `cc2 auth status --text` each show a signed-in Claude subscription, and the two are different logins: compare the two emails in the shell without printing them (for example, test whether they are equal and print only the result). The machine file's `label` (for example "Max, first") is a human name and won't appear in the output. Never paste an email or org into a PR or report; say "distinct logins: yes/no".
-4. `cc1 mcp get cc` and `cc2 mcp get cc`, each through its shim so the account is explicit (read-only; never hand-set `CLAUDE_CONFIG_DIR`). Expected command `~/.local/bin/ccs` with args `mcp` once #44 ships, the uv venv path before.
+3. `ccs claude --account sub1 auth status --text` and `ccs claude --account sub2 auth status --text` each show a signed-in Claude subscription, and the two are different logins: compare the two emails in the shell without printing them (for example, test whether they are equal and print only the result). The machine file's `label` (for example "Max, first") is a human name and won't appear in the output. Never paste an email or org into a PR or report; say "distinct logins: yes/no".
+4. `ccs claude --account sub1 mcp get cc` and `ccs claude --account sub2 mcp get cc` (read-only; never hand-set `CLAUDE_CONFIG_DIR`). Expected command `~/.local/bin/ccs` with args `mcp` once #44 ships, the uv venv path before.
 5. `head -1 ~/.cache/ccs/init.zsh` shows the new version after one `ccs` run (#45).
 
 ## Caveats (step 10, Report)

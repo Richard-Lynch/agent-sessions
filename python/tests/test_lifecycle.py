@@ -316,7 +316,7 @@ def test_one_row_per_conversation_with_the_job_id_still_naming_it() -> None:
     other = core.parse_agents(json.dumps([record("x", sessionId="other")]))[0]
     rows, aliases, bg_ids = registry.by_conversation([ended, live, other])
     assert rows == [live, other]
-    assert aliases == {"0f0f0f0f": SID}
+    assert aliases == {("", "0f0f0f0f"): SID}
     assert bg_ids == {SID: "0f0f0f0f", ID: ID}
 
 

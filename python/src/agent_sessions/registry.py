@@ -55,8 +55,9 @@ class Registry:
     table: process_tree.ProcessTable | None
     sources: dict[str, str] = field(default_factory=dict)
     # A record left out because another one stands for its conversation: its ref → the kept
-    # one's, so a stopped job's short id still names the conversation (issue #13 §5 REF).
-    aliases: dict[str, str] = field(default_factory=dict)
+    # one's, so a stopped job's short id still names the conversation (issue #13 §5 REF). By
+    # account too: short ids are only unique within one.
+    aliases: dict[tuple[str, str], str] = field(default_factory=dict)
     bg_ids: dict[str, str] = field(default_factory=dict)  # kept ref → its conversation's job id
     managed: frozenset[str] = frozenset()  # the uuids sessions.json records (issue #13 §1)
     # A live background session's ref → its attach clients (none: absent); None when they could
@@ -297,19 +298,19 @@ def _rank(session: Session) -> tuple[bool, bool, int]:
 
 def by_conversation(
     sessions: list[Session],
-) -> tuple[list[Session], dict[str, str], dict[str, str]]:
+) -> tuple[list[Session], dict[tuple[str, str], str], dict[str, str]]:
     """One record per (account, conversation uuid): rows keyed by uuid (issue #13 §5).
 
     The one kept is the live record, else a background one, else the newest; the others are left
-    out, each ref mapped to the kept one's. Also returned: the job id (a background record's short
-    id) of every kept record that has one, live or ended.
+    out, each (account, ref) mapped to the kept one's ref. Also returned: the job id (a background
+    record's short id) of every kept record that has one, live or ended.
     """
     groups: dict[tuple[str, str], list[Session]] = {}
     for session in sessions:
         if session.session_id:
             groups.setdefault((session.account, session.session_id), []).append(session)
     kept: set[int] = set()
-    aliases: dict[str, str] = {}
+    aliases: dict[tuple[str, str], str] = {}
     bg_ids: dict[str, str] = {}
     for group in groups.values():
         best = min(group, key=_rank)
@@ -317,7 +318,9 @@ def by_conversation(
         jobs = sorted((s for s in group if s.background and s.id), key=_rank)
         if jobs:
             bg_ids[best.ref] = jobs[0].id
-        aliases.update({s.ref: best.ref for s in group if s is not best and s.ref != best.ref})
+        aliases.update(
+            {(s.account, s.ref): best.ref for s in group if s is not best and s.ref != best.ref}
+        )
     rows = [s for s in sessions if not s.session_id or id(s) in kept]
     return rows, aliases, bg_ids
 

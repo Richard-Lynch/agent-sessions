@@ -1,7 +1,7 @@
-"""The zsh init file: static completion for ccs, `cc` and every `cli_alias`, cached on disk.
+"""The zsh init file: static completion for ccs, `cc` and every alias, cached on disk.
 
 `~/.cache/ccs/init.zsh` (under `$XDG_CACHE_HOME` when that is set) is written by every ccs run that
-also syncs the `cli_alias` shims, and only when its text would change, so `.zshrc` can source it
+also syncs the alias shims, and only when its text would change, so `.zshrc` can source it
 without starting Python. The completion is generated from the Typer command tree: commands,
 options and their arguments are spelled out in zsh, and only an argument with a dynamic value (a
 session, an account, a keepalive entry, a directory under `[new] code_dir`) asks ccs, through
@@ -10,8 +10,9 @@ Typer's own completion protocol. `ccs shell-init` prints the same text.
 
 import os
 import re
+import shlex
 import tempfile
-from collections.abc import Iterable, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from typer.core import TyperArgument, TyperCommand, TyperGroup, TyperOption
@@ -22,8 +23,8 @@ NAME = "ccs"
 FILE = "init.zsh"
 # The interactive name dotfiles gives ccs (a zsh function); completed like ccs itself.
 INTERACTIVE = "cc"
-# `ccs claude ARGS…` passes its arguments to claude, and a `cli_alias` is `ccs claude --account X`:
-# both complete as `claude` does (whatever completion the shell has for it).
+# `ccs claude ARGS…` passes its arguments to claude: they complete as `claude`'s do (whatever
+# completion the shell has for it).
 PASSTHROUGH = "claude"
 MODE = 0o644
 
@@ -50,9 +51,13 @@ def stamp(version: str) -> str:
     return f"# {NAME} {version}"
 
 
-def render(root: TyperGroup, executable: str, aliases: Iterable[str], version: str) -> str:
-    """The init file's text: completion for ccs, its interactive name and each alias."""
-    alias_names = sorted(set(aliases))
+def render(
+    root: TyperGroup, executable: str, aliases: Mapping[str, Sequence[str]], version: str
+) -> str:
+    """The init file's text: completion for ccs, its interactive name and each alias.
+
+    `aliases` is each alias and the arguments it puts in front.
+    """
     parts = [
         stamp(version),
         f"# Written by {NAME} on every run that changes it; edit nothing here. In ~/.zshrc, after",
@@ -60,13 +65,13 @@ def render(root: TyperGroup, executable: str, aliases: Iterable[str], version: s
         "",
         _dynamic_function(executable),
         _entry_function(),
-        _alias_function(),
+        _alias_function(aliases),
         *_command_functions(root, (), top=True),
         "if (( $+functions[compdef] )); then",
         f"  compdef _{NAME} {_q(NAME)} {_q(INTERACTIVE)}",
     ]
-    if alias_names:
-        parts.append(f"  compdef _{NAME}_alias {' '.join(_q(a) for a in alias_names)}")
+    if aliases:
+        parts.append(f"  compdef _{NAME}_alias {' '.join(_q(a) for a in sorted(aliases))}")
     parts.append("fi")
     return "\n".join(parts) + "\n"
 
@@ -119,9 +124,29 @@ def _entry_function() -> str:
     )
 
 
-def _alias_function() -> str:
-    """A `cli_alias` runs `ccs claude --account X ARGS…`: its arguments complete as claude's."""
-    return f"_{NAME}_alias() {{\n  words[1]={PASSTHROUGH}\n  _normal\n}}\n"
+def _alias_function(aliases: Mapping[str, Sequence[str]]) -> str:
+    """An alias is `ccs ARGUMENTS… TYPED…`: complete exactly that.
+
+    Its arguments go into the words (quoted, as if typed), so a subcommand among them completes as
+    that subcommand, and what ccs itself looks up (a session) is asked for on the alias's account.
+    """
+    cases = "".join(
+        f"    ({_case_word(alias)}) preset=({' '.join(_q(shlex.quote(a)) for a in aliases[alias])})"
+        " ;;\n"
+        for alias in sorted(aliases)
+    )
+    return (
+        f"_{NAME}_alias() {{\n"
+        "  local -a preset\n"
+        "  case $service in\n"
+        f"{cases}"
+        "    (*) return 1 ;;\n"
+        "  esac\n"
+        '  words=("$words[1]" "${(@)preset}" "${(@)words[2,-1]}")\n'
+        "  (( CURRENT += $#preset ))\n"
+        f"  _{NAME}\n"
+        "}\n"
+    )
 
 
 def _command_functions(
@@ -165,7 +190,8 @@ def _group_function(
     ]
     # `ccs DIR` is `ccs new DIR`: the first word may be a directory as well as a command.
     dirs = "      _path_files -/ && ret=0\n" if top else ""
-    specs = [*_option_specs(group), "'1: :->command'", "'*:: :->args'"]
+    # `(-)`: once there is a command, an option is the command's, though the group has one so named.
+    specs = [*_option_specs(group), "'(-)1: :->command'", "'(-)*:: :->args'"]
     return (
         f"{_function_name(path)}() {{\n"
         '  local curcontext="$curcontext" state state_descr line ret=1\n'

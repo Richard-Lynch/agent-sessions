@@ -808,14 +808,15 @@ def test_picker_lines_carry_the_account(multi: core.Context, fake_claude: FakeCl
     listing = core.list_sessions(multi)
     header, line = picker.lines(listing)[:2]
     assert "ACCOUNT" in header
-    drawn, ref, card, shows = line.split("\t")
+    drawn, ref, card, shows, owner = line.split("\t")
+    assert owner == "sub2"
     assert shows == picker.SCREEN
     assert "sub2" in drawn
     assert ref == ID
     assert "account  sub2" in card.split(picker.CARD_SEP)
     fake_claude.tools.fzf_picks("", line)
     picked = picker.run(listing, str(fake_claude.bin_dir / "fzf"), PickerConfig(), ccs="ccs")
-    assert picked == picker.Pick("enter", ID)
+    assert picked == picker.Pick("enter", ID, owner="sub2")
 
 
 # --- MCP ------------------------------------------------------------------------------------------
