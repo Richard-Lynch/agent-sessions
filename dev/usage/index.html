@@ -1716,6 +1716,14 @@ ccs<span class="w"> </span>restart<span class="w"> </span>SESSION<span class="w"
 ccs<span class="w"> </span>keep<span class="w"> </span>launcher<span class="w">       </span><span class="c1"># show whether the supervisor keeps it alive</span>
 ccs<span class="w"> </span>keep<span class="w"> </span>launcher<span class="w"> </span>off<span class="w">   </span><span class="c1"># pause supervision (on to resume it)</span>
 </code></pre></div>
+<p><strong>Changing an entry's <code>permission</code> or <code>agent</code>.</strong> Claude Code keeps the flags a background session was
+started with, and a respawn reuses them, so an entry changed later does not reach a session that
+already runs. <code>ccs doctor</code> then says which flags differ and names the command: <code>ccs restart SESSION</code>.
+For such a session it stops it, has claude drop the saved job (<code>claude rm</code>, which keeps the
+conversation) and resumes the same conversation with the entry's flags; the other saved flags, the
+pin and the phone's Remote Control link stay. The supervisor never does this by itself. A session in
+a git worktree under <code>.claude/worktrees</code>, or one with no transcript yet, is only respawned, and
+doctor names <code>--fresh</code> instead: dropping its job could delete the worktree.</p>
 <p><code>heal</code> respawns when the session is idle and unattached, otherwise types <code>/remote-control</code>. It
 reports healed only on a fresh heartbeat; otherwise it says "cannot verify" and exits 3. When <code>ps</code>
 cannot say whether a terminal is attached, <code>heal</code> refuses unless <code>--force</code>, which types
