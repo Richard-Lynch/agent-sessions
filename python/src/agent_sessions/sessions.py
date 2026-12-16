@@ -60,9 +60,8 @@ class Record:
     conflict: tuple[str, ...] = field(default=())
     crew: Crew | None = None
     stopped_job: str = ""  # verified explicit stop of this particular background job
-    starting_since: str = (
-        ""  # when cc launched it, if it had no process yet when cc stopped waiting
-    )
+    # When cc launched it, if it still had no process when cc stopped waiting for it.
+    starting_since: str = ""
 
     def as_json(self) -> dict[str, object]:
         data: dict[str, object] = {

@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from agent_sessions import core, keepalive, registry, sessions
+from agent_sessions.claude.process import Claude
 from agent_sessions.config import config_path
 from agent_sessions.errors import CcError, NotConfirmedError
 from tests.conftest import FIXTURES, FakeClaude, fixture_json
@@ -74,25 +75,102 @@ def starting(fake: FakeClaude, *, calls: int | None = None) -> None:
     fake.agents([bg_record("t1")], include_all=True)
 
 
-def test_stop_waits_for_a_starting_session_then_stops_it(
+def managed(ctx: core.Context, *, starting_since: str = "") -> None:
+    record = sessions.Record(backend="bg", dir="/work", name="t1", starting_since=starting_since)
+    sessions.update(ctx.paths, SID, lambda _: record)
+
+
+def test_stop_of_a_starting_session_that_got_its_process_stops_that(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    starting(fake_claude, calls=3)
+    managed(ctx)
+    asked: list[str] = []
+    stop = type(ctx.claude).stop
+
+    def too_early(claude: Claude, job: str) -> None:  # the first one comes before the process
+        asked.append(job)
+        if len(asked) > 1:
+            stop(claude, job)
+
+    monkeypatch.setattr(Claude, "stop", too_early)
+    core.stop_session(ctx, "t1", pacing=FAST)
+    assert asked == [ID, ID]
+    assert sessions.read(ctx.paths)[SID].stopped_job == ID
+
+
+def test_stop_of_a_starting_session_is_proven_by_claudes_own_record(
     ctx: core.Context, fake_claude: FakeClaude
 ) -> None:
-    starting(fake_claude, calls=4)
-    record = sessions.Record(backend="bg", dir="/work", name="t1")
-    sessions.update(ctx.paths, SID, lambda _: record)
-    core.stop_session(ctx, "t1", pacing=replace(FAST, find_wait=5.0))
+    raw = bg_record("t1", pid=None, status=None, startedAt=int(time.time() * 1000))
+    fake_claude.agents([])
+    for n in (1, 2):
+        fake_claude.agents([raw], include_all=True, call=n)
+    fake_claude.agents([{**raw, "state": "stopped"}], include_all=True)
+    managed(ctx)
+    core.stop_session(ctx, "t1", pacing=FAST)
     assert ["stop", ID] in fake_claude.argvs()
-    assert sessions.read(ctx.paths)[SID].stopped_job == ID  # seen live, stopped, seen gone
+    assert sessions.read(ctx.paths)[SID].stopped_job == ID
 
 
-def test_stop_of_a_session_that_never_gets_a_process_is_not_confirmed(
-    ctx: core.Context, fake_claude: FakeClaude
+def test_stop_of_a_session_that_stays_starting_is_not_confirmed(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     starting(fake_claude)
-    with pytest.raises(NotConfirmedError, match="still starting"):
+    managed(ctx)
+    monkeypatch.setattr(Claude, "stop", lambda *_: None)
+    with pytest.raises(NotConfirmedError, match="does not list it as stopped"):
+        core.stop_session(ctx, "t1", pacing=replace(FAST, stop_wait=0.2))
+    assert not sessions.read(ctx.paths)[SID].stopped_job
+
+
+def test_stop_never_acts_on_a_starting_session_without_a_conversation_id(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    raw = bg_record("t1", sessionId="", pid=None, status=None, startedAt=int(time.time() * 1000))
+    fake_claude.agents([])
+    fake_claude.agents([raw], include_all=True)
+    with pytest.raises(CcError, match="no conversation id yet"):
         core.stop_session(ctx, "t1", pacing=FAST)
+    assert ["stop", ID] not in fake_claude.argvs()
+
+
+def test_stop_refuses_a_name_a_live_and_a_starting_session_share(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    live = bg_record("t1", id="0b0b0b0b", sessionId="00000000-0000-4000-8000-0000000000b1")
+    raw = bg_record("t1", pid=None, status=None, startedAt=int(time.time() * 1000))
+    fake_claude.agents([live])
+    fake_claude.agents([live, raw], include_all=True)
+    with pytest.raises(CcError, match="names 2 sessions"):
+        core.stop_session(ctx, "t1", pacing=FAST)
+    assert not [a for a in fake_claude.argvs() if a[0] == "stop"]
+
+
+def test_a_launch_cc_noted_is_not_resumed_whatever_claude_lists(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    stopped = bg_record("t1", state="stopped", pid=None, status=None, cwd=str(tmp_path))
+    fake_claude.agents([])
+    fake_claude.agents([stopped], include_all=True)
+    managed(ctx, starting_since=datetime.now(tz=UTC).isoformat())
+    assert core.resume_session(ctx, SID, detach=True, pacing=FAST).outcome == "starting"
+    assert not [a for a in fake_claude.argvs() if a[0] == "--bg"]
+
+
+def test_a_copy_with_no_process_yet_is_never_called_stopped(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    stopped = bg_record("t1", state="stopped", pid=None, status=None, cwd=str(tmp_path))
+    other = "00000000-0000-4000-8000-0000000000c1"
+    copy = bg_record("t1", sessionId=other, pid=None, status=None, cwd=str(tmp_path))
+    fake_claude.agents([])
+    fake_claude.agents([stopped], include_all=True, before_start=True)
+    fake_claude.agents([copy], include_all=True)
+    fake_claude.set("bg", stdout=BG_LINE)
+    with pytest.raises(NotConfirmedError, match="starting a COPY"):
+        core.resume_session(ctx, SID, detach=True, pacing=FAST)
     assert ["stop", ID] in fake_claude.argvs()
-    assert sessions.read(ctx.paths).get(SID) is None  # nothing is recorded as stopped
 
 
 # --- resume ---------------------------------------------------------------------------------------
@@ -159,6 +237,7 @@ def test_a_resumed_job_still_listed_as_stopped_may_be_starting(
     fake_claude.set("bg", stdout=BG_LINE)
     with pytest.raises(CcError, match="may still be starting"):
         core.resume_session(ctx, "t1", detach=True, pacing=FAST)
+    assert sessions.read(ctx.paths)[SID].starting_since
 
 
 def test_resume_by_id_after_stop_continues_the_same_id(

@@ -918,8 +918,7 @@ def _stopped(ctx: core.Context, target: core.Session | None) -> bool:
     """Whether the recipient has ended. One still starting has not: its mail waits for it."""
     if target is None:
         return True
-    record = sessions.read(ctx.paths).get(target.session_id)
-    state = core.effective_state(target, record).state
+    state = core.settled_state(ctx, target, sessions.read(ctx.paths))
     return state in (State.STOPPED, State.DEAD, State.FAILED)
 
 

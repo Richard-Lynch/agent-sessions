@@ -386,6 +386,24 @@ def test_concurrent_spawns_respect_last_child_slot(ctx, tmp_path, monkeypatch):
     assert any(isinstance(outcome, str) and "max_children 1" in outcome for outcome in outcomes)
 
 
+@pytest.mark.parametrize("listed", [True, False])
+def test_a_child_still_starting_takes_a_child_slot(ctx, tmp_path, monkeypatch, listed):
+    parent_id = "00000000-0000-4000-8000-000000000001"
+    parent = Session("background", "p", parent_id, "p", str(tmp_path), 100, None, None, None)
+    now_ms = int(time.time() * 1000)
+    child = Session("background", "c", SID, "c", str(tmp_path), None, None, "blocked", now_ms)
+    crew = sessions.Crew(parent_id, "session", 1, False, "now", "task")
+    since = "" if listed else sessions.now_iso()
+    record = sessions.Record("bg", str(tmp_path), "c", crew=crew, starting_since=since)
+    sessions.update(ctx.paths, SID, lambda _: record)
+    ctx = replace(ctx, config=replace(ctx.config, crew=replace(ctx.config.crew, max_children=1)))
+    rows = [parent, child] if listed else [parent]
+    monkeypatch.setattr(core, "read_sessions", lambda *_args, **_kwargs: rows)
+    caller = identity.Caller(parent_id, "session", "ppid", parent)
+    with pytest.raises(CcError, match="max_children 1"):
+        core.crew_spawn(ctx, caller, core.CrewSpawnRequest("work"))
+
+
 @pytest.mark.parametrize("managed", [True, False])
 @pytest.mark.parametrize("workspace_kind", ["parent", "worktree"])
 def test_session_caller_inherits_account_directory_and_permission(

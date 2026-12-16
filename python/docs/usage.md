@@ -125,8 +125,7 @@ forms) are refused after `--`; use cc's own options for those.
 link once Remote Control's bridge reports connected. It waits up to `[new] rc_wait` seconds for
 that. On a slow machine a background session can also be **starting**: Claude has it, but lists no
 process for it after 30 seconds. ccs manages it already, so do not start it again; `ccs ls` shows
-when it runs. `resume` and `adopt` report the same, and `stop` waits for the process so that it can
-stop it.
+when it runs. `resume` and `adopt` report the same, and `stop` works on it too.
 
 ### A git worktree per session
 
