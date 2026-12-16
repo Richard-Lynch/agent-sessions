@@ -158,9 +158,8 @@ def _attach_here(target: core.AttachTarget) -> None:
     Without fzf, or with `[attach] view = false`, ccs becomes the attach command as before. A
     `switch` (already inside cc's tmux) returns at once, so ccs runs it and is done: drawing the
     view would draw it in the pane just left.
-    With a root `--account` the view opens on the account the session is on.
+    With a root `--account` the view opens on the account of the session just left.
     """
-    shown = target.account if root_options.current().account else ""
     fzf = _fzf()
     with _reporting():
         context = core.Context.load()
@@ -171,6 +170,7 @@ def _attach_here(target: core.AttachTarget) -> None:
         status = _run_attached(target.argv, target.env)
         if not _left_on_purpose(status):
             typer.echo(f"`{Path(target.argv[0]).name} attach` exited {status}", err=True)
+        shown = target.account if root_options.current().account else ""
         chosen = _agents_view(context, fzf, target, shown)
         if chosen is None:
             return

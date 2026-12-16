@@ -14,8 +14,8 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner, Result
 
-from agent_sessions import account_ops, cli, core, keepalive, picker_keys
-from agent_sessions.config import PICKER_KEYS
+from agent_sessions import account_ops, cli, core, keepalive, picker, picker_keys
+from agent_sessions.config import PICKER_KEYS, PickerConfig
 from tests.conftest import FAKES, FakeClaude, install_fake
 from tests.test_accounts_core import CONFIG, SUB2_DIR, agents_on, auth, write_config
 from tests.test_core_new import record
@@ -339,6 +339,37 @@ def test_the_agents_view_resumes_and_forks_the_rows_session(
         runner.invoke(cli.app, [*CC1, "attach", "one"])
     assert acted == [("resume", "old"), ("fork", "old")]
     del attached
+
+
+@pytest.mark.parametrize(("root", "shown"), [(CC1, ["sub1", "sub2"]), ((), ["", ""])])
+def test_the_agents_view_opens_on_the_account_of_the_session_just_left(
+    fake_claude: FakeClaude,
+    attached: Attached,
+    monkeypatch: pytest.MonkeyPatch,
+    root: tuple[str, ...],
+    shown: list[str],
+) -> None:
+    """A digit in the view switched to sub2: the next view is sub2's too, not the root's."""
+    opened: list[str] = []
+    pick = picker.pick
+
+    def recorded(
+        listing: core.Listing,
+        fzf: str,
+        settings: PickerConfig,
+        *,
+        ccs: str,
+        scope: picker.Scope,
+        view: core.AttachTarget | None = None,
+    ) -> picker.Pick | None:
+        opened.append(scope.account)
+        return pick(listing, fzf, settings, ccs=ccs, scope=scope, view=view)
+
+    monkeypatch.setattr(picker, "pick", recorded)
+    press(fake_claude, "enter", "two", "sub2", "2")
+    assert runner.invoke(cli.app, [*root, "attach", "one"]).exit_code == 0
+    assert [directory for _, directory in attached] == ["", SUB2_DIR]
+    assert opened == shown
 
 
 @pytest.mark.parametrize("name", ["one", "two"])
