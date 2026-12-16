@@ -1,5 +1,8 @@
-"""`cli_alias`: the config key, the shims and their sync, and `ccs account aliases`."""
+"""`[aliases]` and `cli_alias`: the config, the shims and their sync, and `ccs account aliases`."""
 
+import json
+import re
+import shlex
 import subprocess
 import sys
 from dataclasses import replace
@@ -9,7 +12,7 @@ import pytest
 from typer.testing import CliRunner
 
 from agent_sessions import account_ops, aliases, cli
-from agent_sessions.config import Config, parse_config
+from agent_sessions.config import ALIAS_MAX, Config, parse_config
 from agent_sessions.errors import ConfigError
 
 runner = CliRunner()
@@ -33,6 +36,20 @@ config_dir = "~/.b"
 cli_alias = "cc"
 """
 EDIT_NOTE = "edit the config, not this file"
+ON = {"sub1": ("--account", "sub1"), "sub2": ("--account", "sub2")}
+# Words a shell would change if they were not quoted, and an empty one.
+ODD = (
+    "two words",
+    "it's",
+    'say "hi"',
+    "$HOME `id` \\",
+    "*.py ?[a]",
+    "",
+    "~",
+    "#x",
+    "a;b|c&",
+    "\té\u2028!",
+)
 
 
 def old_shim(account: str, executable: Path, home: Path) -> str:
@@ -86,6 +103,17 @@ def test_cli_alias_is_read_per_account() -> None:
         ("[accounts.a]\nconfig_dir = ''\ncli_alias = 'ccs'\n", "not ccs"),
         ("[accounts.a]\nconfig_dir = ''\ncli_alias = 2\n", "must be str"),
         (TWICE, "set on both a and b"),
+        ("[aliases]\n'c c' = []\n", "'c c' is not a usable command name"),
+        ("[aliases]\nccs = []\n", "not ccs"),
+        ("[aliases]\n'' = []\n", "not a usable command name"),
+        ("[aliases]\na = '--account sub1'\n", "aliases.a must be a list of arguments"),
+        ("[aliases]\na = ['new', 2]\n", r"aliases.a\[1\] must be str"),
+        ('[aliases]\na = ["two\\nlines"]\n', "does not fit on one line"),
+        ('[aliases]\na = ["\\r"]\n', "does not fit on one line"),
+        ('[aliases]\na = ["\\u0000"]\n', "does not fit on one line"),
+        (f"[aliases]\na = ['{'x' * 20_000}']\n", "too long"),
+        ("aliases = 'a'\n", "aliases must be a table"),
+        (ALIASED + "[aliases]\ncc2 = []\n", "both \\[aliases\\] and accounts.sub2.cli_alias"),
         ("[accounts]\nshim_dir = 'bin'\n[accounts.a]\nconfig_dir = ''\n", "absolute"),
         ("[accounts.shim_dir]\nconfig_dir = ''\n", "reserved"),
     ],
@@ -101,28 +129,44 @@ def test_a_good_alias_may_use_dots_and_dashes() -> None:
     assert table.accounts[0].cli_alias == "Cc-1.x_y"
 
 
+def test_aliases_are_names_and_arguments() -> None:
+    both = config(ALIASED + '[aliases]\nagents = []\nraw1 = ["claude", "--account", "sub1"]\n')
+    assert aliases.configured(both) == {
+        "cc1": ("--account", "sub1"),
+        "cc2": ("--account", "sub2"),
+        "agents": (),
+        "raw1": ("claude", "--account", "sub1"),
+    }
+    alone = config("[aliases]\nagents = []\n")  # needs no [accounts]
+    assert alone.accounts is None
+    assert aliases.configured(alone) == {"agents": ()}
+    assert aliases.configured(config("")) == {}
+
+
 # --- the shim -------------------------------------------------------------------------------------
 
 
-def test_shim_text_execs_ccs_on_the_account(home: Path) -> None:
-    text = aliases.shim_text("sub2", Path("/opt/my bin/ccs"), home)
-    assert text.splitlines() == [
-        "#!/bin/sh",
-        f"{aliases.MARKER} for account sub2 (from {home}/.config/cc/config.toml); {EDIT_NOTE}",
-        """exec '/opt/my bin/ccs' --account sub2 --no-worktree "$@\"""",
-    ]
+def test_shim_text_execs_ccs_with_the_arguments_first(home: Path) -> None:
+    text = aliases.shim_text(ON["sub2"], Path("/opt/my bin/ccs"), home)
+    shebang, comment, run = text.splitlines()
+    assert shebang == "#!/bin/sh"
+    source = f"{aliases.MARKER} (from {home}/.config/cc/config.toml); {EDIT_NOTE} ["
+    assert comment.startswith(source)
+    assert run == """exec '/opt/my bin/ccs' --account sub2 "$@\""""
+    plain = aliases.shim_text((), Path("/opt/ccs"), home)
+    assert plain.splitlines()[2] == 'exec /opt/ccs "$@"'
 
 
 def test_a_shim_is_read_back_and_only_a_shim(home: Path, ccs: Path) -> None:
     aliases.sync(config(), home, ccs)
     shim = ccs.parent / "cc2"
     written = aliases.read_shim(shim)
-    assert written == aliases.Written("sub2", ccs, str(home / ".config/cc/config.toml"))
+    assert written == aliases.Written(ON["sub2"], ccs, str(home / ".config/cc/config.toml"))
     spaced = home / "my bin" / "ccs"
     other = home / "other"
-    other.write_text(aliases.shim_text("sub1", spaced, home), encoding="utf-8")
+    other.write_text(aliases.shim_text(ON["sub1"], spaced, home), encoding="utf-8")
     assert aliases.read_shim(other) == aliases.Written(
-        "sub1", spaced, str(home / ".config/cc/config.toml")
+        ON["sub1"], spaced, str(home / ".config/cc/config.toml")
     )
     text = shim.read_text(encoding="utf-8")
     lines = text.splitlines()
@@ -130,16 +174,23 @@ def test_a_shim_is_read_back_and_only_a_shim(home: Path, ccs: Path) -> None:
         "marker on another line": "#!/bin/sh\necho hi\n" + "\n".join(lines[1:]) + "\n",
         "edited copy": text + "echo debug\n",
         "edited exec": text.replace('"$@"', '--debug "$@"'),
-        "an option dropped": text.replace(" --no-worktree", ""),
+        "an option added": text.replace(' "$@"', ' --no-worktree "$@"'),
+        "the options dropped": text.replace(" --account sub2", ""),
+        "another account": text.replace("sub2", "sub1"),
         "a command added": text.replace(" --account", " list --account"),
         "half old, half new": text.replace(" --account", " claude --account"),
-        "accounts differ": text.replace("account sub2 (", "account sub1 ("),
+        "another ccs": text.replace(str(ccs), "/opt/ccs"),
+        "another config": text.replace("config.toml", "config2.toml"),
+        "no digest": re.sub(r" \[[0-9a-f]+\]", "", text),
+        "quoted another way": text.replace("--account", "'--account'"),
+        "a comment after it": text.replace('"$@"', '"$@" # mine'),
         "greps for it": f"#!/bin/sh\ngrep -l '{aliases.MARKER}' ~/.local/bin/*\n",
         "no last newline": text.rstrip("\n"),
-        "too big": text + "#" * 2000 + "\n",
+        "too big": text + "#" * 70_000 + "\n",
         "badly quoted": text.replace(str(ccs), "'/a b"),
     }
     for name, body in not_shims.items():
+        assert body != text, name
         other.write_text(body, encoding="utf-8")
         assert aliases.read_shim(other) is None, name
     link = home / "link"
@@ -151,7 +202,7 @@ def test_a_shim_is_read_back_and_only_a_shim(home: Path, ccs: Path) -> None:
 def test_the_config_path_in_a_shim_is_one_line(tmp_path: Path, ccs: Path) -> None:
     odd = tmp_path / "a\nb"
     odd.mkdir()
-    text = aliases.shim_text("sub2", ccs, odd)
+    text = aliases.shim_text(ON["sub2"], ccs, odd)
     assert len(text.splitlines()) == 3
     assert "a?b" in text.splitlines()[1]
     (ccs.parent / "cc2").write_text(text, encoding="utf-8")
@@ -162,7 +213,54 @@ def test_the_shim_passes_its_arguments_through(home: Path, ccs: Path, tmp_path: 
     [shim] = [s for s in aliases.sync(config(), home, ccs) if s.alias == "cc2"]
     subprocess.run([shim.path, "-p", "two words", ""], check=True)
     argv = (tmp_path / "argv").read_text(encoding="utf-8").split("\n")[:-1]
-    assert argv == ["--account", "sub2", "--no-worktree", "-p", "two words", ""]
+    assert argv == ["--account", "sub2", "-p", "two words", ""]
+
+
+def test_odd_arguments_reach_ccs_unchanged(home: Path, ccs: Path, tmp_path: Path) -> None:
+    table = ", ".join(json.dumps(word) for word in ODD)
+    odd = config(f"[aliases]\nodd = [{table}]\nagents = []\n")
+    assert [s.status for s in aliases.sync(odd, home, ccs)] == ["written"] * 2
+    for alias, presets in (("odd", list(ODD)), ("agents", [])):
+        subprocess.run([ccs.parent / alias, "a b", "$HOME"], check=True, cwd=tmp_path)
+        argv = (tmp_path / "argv").read_text(encoding="utf-8").split("\n")[:-1]
+        assert argv == [*presets, "a b", "$HOME"]
+    written = aliases.read_shim(ccs.parent / "odd")
+    assert written is not None
+    assert written.arguments == ODD
+    assert {s.status for s in aliases.sync(odd, home, ccs)} == {"ok"}
+    assert [s.status for s in aliases.sync(config(""), home, ccs)] == ["removed"] * 2
+
+
+def test_the_longest_arguments_the_config_takes_are_still_a_shim(home: Path, ccs: Path) -> None:
+    word = "'" * ((ALIAS_MAX - 2) // 5)  # a quote is the character that grows most when quoted
+    assert ALIAS_MAX - 5 <= len(shlex.quote(word)) <= ALIAS_MAX
+    long = config(f'[aliases]\nlong = ["{word}"]\n')
+    assert [s.status for s in aliases.sync(long, home, ccs)] == ["written"]
+    assert [s.status for s in aliases.sync(long, home, ccs)] == ["ok"]
+    assert [s.status for s in aliases.sync(config(""), home, ccs)] == ["removed"]
+
+
+def test_an_edited_shim_is_never_rewritten_or_removed(home: Path, ccs: Path) -> None:
+    """Any arguments may be configured, so an edited line looks like one: the digest tells."""
+    aliases.sync(config(), home, ccs)
+    shim = ccs.parent / "cc2"
+    edited = shim.read_text(encoding="utf-8").replace("--account sub2", "--account sub2 new --bg")
+    shim.write_text(edited, encoding="utf-8")
+    assert aliases.sync(config(), home, ccs)[1].status == "collision"
+    assert [s.alias for s in aliases.sync(config(""), home, ccs)] == ["cc1"]
+    assert shim.read_text(encoding="utf-8") == edited
+
+
+def test_replacing_cli_alias_by_aliases_renames_the_command(home: Path, ccs: Path) -> None:
+    old = ccs.parent / "cc1"
+    old.write_text(old_shim("sub1", ccs, home), encoding="utf-8")
+    accounts = ALIASED.replace('cli_alias = "cc1"\n', "").replace('cli_alias = "cc2"\n', "")
+    renamed = config(accounts + '[aliases]\nagents1 = ["--account", "sub1"]\n')
+    assert [(s.alias, s.status) for s in aliases.sync(renamed, home, ccs)] == [
+        ("agents1", "written"),
+        ("cc1", "removed"),
+    ]
+    assert sorted(p.name for p in ccs.parent.iterdir()) == ["agents1", "ccs"]
 
 
 # --- the shape before an alias meant ccs ---------------------------------------------------------
@@ -174,13 +272,13 @@ def test_an_old_shim_is_ours_and_is_rewritten(home: Path, ccs: Path) -> None:
         shim.write_text(old_shim(account, ccs, home), encoding="utf-8")
         shim.chmod(0o755)
         assert aliases.read_shim(shim) == aliases.Written(
-            account, ccs, str(home / ".config/cc/config.toml")
+            ("claude", "--account", account), ccs, str(home / ".config/cc/config.toml")
         )
     assert [s.status for s in aliases.sync(config(), home, ccs, write=False)] == ["outdated"] * 2
     assert [s.status for s in aliases.sync(config(), home, ccs)] == ["written"] * 2
     for alias, account in (("cc1", "sub1"), ("cc2", "sub2")):
         text = (ccs.parent / alias).read_text(encoding="utf-8")
-        assert text == aliases.shim_text(account, ccs, home)
+        assert text == aliases.shim_text(ON[account], ccs, home)
     assert [s.status for s in aliases.sync(config(), home, ccs, write=False)] == ["ok"] * 2
 
 
@@ -202,6 +300,8 @@ def test_an_edited_old_shim_is_a_collision(home: Path, ccs: Path) -> None:
         "account dropped": text.replace(" --account sub2", ""),
         "accounts differ": text.replace("--account sub2", "--account sub1"),
         "a command before ccs": text.replace("exec ", "exec env "),
+        # A shape no released ccs wrote.
+        "root options": text.replace(" claude --account sub2", " --account sub2 --no-worktree"),
     }
     for name, body in edits.items():
         assert body != text, name
@@ -217,13 +317,13 @@ def test_an_edited_old_shim_is_a_collision(home: Path, ccs: Path) -> None:
 
 def test_sync_writes_then_leaves_alone(home: Path, ccs: Path) -> None:
     shims = aliases.sync(config(), home, ccs)
-    assert [(s.alias, s.account, s.status) for s in shims] == [
-        ("cc1", "sub1", "written"),
-        ("cc2", "sub2", "written"),
+    assert [(s.alias, s.arguments, s.status) for s in shims] == [
+        ("cc1", ON["sub1"], "written"),
+        ("cc2", ON["sub2"], "written"),
     ]
     path = ccs.parent / "cc2"
     assert path.stat().st_mode & 0o777 == 0o755
-    assert path.read_text(encoding="utf-8") == aliases.shim_text("sub2", ccs, home)
+    assert path.read_text(encoding="utf-8") == aliases.shim_text(ON["sub2"], ccs, home)
     before = path.stat().st_mtime_ns
     assert {s.status for s in aliases.sync(config(), home, ccs)} == {"ok"}
     assert path.stat().st_mtime_ns == before
@@ -234,10 +334,10 @@ def test_sync_rewrites_a_changed_shim(home: Path, ccs: Path) -> None:
     aliases.sync(config(), home, ccs)
     moved = config(ALIASED.replace('cli_alias = "cc2"', 'cli_alias = "cc3"').replace("cc1", "cc2"))
     shims = aliases.sync(moved, home, ccs)
-    assert [(s.alias, s.account, s.status) for s in shims] == [
-        ("cc2", "sub1", "written"),
-        ("cc3", "sub2", "written"),
-        ("cc1", "", "removed"),
+    assert [(s.alias, s.arguments, s.status) for s in shims] == [
+        ("cc2", ON["sub1"], "written"),
+        ("cc3", ON["sub2"], "written"),
+        ("cc1", (), "removed"),
     ]
     assert "--account sub1" in (ccs.parent / "cc2").read_text(encoding="utf-8")
     assert not (ccs.parent / "cc1").exists()
@@ -279,7 +379,7 @@ def test_sync_never_touches_a_file_it_did_not_write(home: Path, ccs: Path) -> No
     assert mine.read_text(encoding="utf-8") == "#!/bin/sh\necho mine\n"
     assert link.is_symlink()
     assert aliases.problems(shims)[1] == (
-        f"cli_alias cc2: {mine} exists and is not a ccs shim; left alone"
+        f"alias cc2: {mine} exists and is not a ccs shim; left alone"
     )
     # Not configured and not a shim: never stale either.
     assert aliases.sync(parse_config(""), home, ccs) == []
@@ -306,9 +406,9 @@ def test_sync_leaves_another_installs_and_another_homes_shims(
 ) -> None:
     other_ccs = tmp_path / "other-ccs"
     other_ccs.write_text("", encoding="utf-8")
-    (ccs.parent / "theirs").write_text(aliases.shim_text("sub2", other_ccs, home), encoding="utf-8")
+    (ccs.parent / "theirs").write_text(aliases.shim_text(ON["sub2"], other_ccs, home), "utf-8")
     elsewhere = tmp_path / "elsewhere"
-    (ccs.parent / "other-home").write_text(aliases.shim_text("sub2", ccs, elsewhere), "utf-8")
+    (ccs.parent / "other-home").write_text(aliases.shim_text(ON["sub2"], ccs, elsewhere), "utf-8")
     assert aliases.sync(parse_config(""), home, ccs) == []
     # `HOME=/tmp/x ccs …` reads another (empty) config: only that config's shims go.
     aliases.sync(config(), home, ccs)
@@ -428,7 +528,7 @@ def test_entry_warns_on_stderr_and_still_runs(
     assert (ccs.parent / "cc1").exists()
     err = capsys.readouterr().err
     assert err == (
-        f"ccs: cli_alias cc2: {ccs.parent / 'cc2'} exists and is not a ccs shim; left alone "
+        f"ccs: alias cc2: {ccs.parent / 'cc2'} exists and is not a ccs shim; left alone "
         "(see `ccs account aliases`)\n"
     )
 
@@ -508,10 +608,10 @@ def test_account_aliases_and_check(home: Path, ccs: Path, monkeypatch: pytest.Mo
     monkeypatch.setenv("PATH", str(ccs.parent))
     result = runner.invoke(cli.app, ["account", "aliases", "--check"])
     assert result.exit_code == cli.EXIT_PROBLEMS, result.output
-    assert [line.split()[:3] for line in result.output.splitlines()] == [
-        ["ALIAS", "ACCOUNT", "STATUS"],
-        ["cc1", "sub1", "missing"],
-        ["cc2", "sub2", "missing"],
+    assert [re.split("  +", line)[:3] for line in result.output.splitlines()] == [
+        ["ALIAS", "ARGUMENTS", "STATUS"],
+        ["cc1", "--account sub1", "missing"],
+        ["cc2", "--account sub2", "missing"],
     ]
     assert not (ccs.parent / "cc1").exists()
     result = runner.invoke(cli.app, ["account", "aliases"])
@@ -520,7 +620,20 @@ def test_account_aliases_and_check(home: Path, ccs: Path, monkeypatch: pytest.Mo
     assert "!!" not in result.output
     result = runner.invoke(cli.app, ["account", "aliases", "--check"])
     assert result.exit_code == 0, result.output
-    assert [line.split()[2] for line in result.output.splitlines()[1:]] == ["ok", "ok"]
+    assert [re.split("  +", line)[2] for line in result.output.splitlines()[1:]] == ["ok", "ok"]
+
+
+def test_account_aliases_lists_every_alias_without_accounts(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_config(home, "[aliases]\nagents = []\nhere = ['new', '-n', 'a b']\n")
+    monkeypatch.setattr(sys, "argv", [str(ccs)])
+    result = runner.invoke(cli.app, ["account", "aliases"])
+    assert result.exit_code == 0, result.output
+    assert [re.split("  +", line) for line in result.output.splitlines()[1:]] == [
+        ["agents", "-", "written", str(ccs.parent / "agents")],
+        ["here", "new -n 'a b'", "written", str(ccs.parent / "here")],
+    ]
 
 
 def test_account_aliases_notes_a_directory_off_path(
@@ -551,7 +664,7 @@ def test_account_aliases_with_none_configured(
     monkeypatch.setattr(sys, "argv", [str(ccs)])
     result = runner.invoke(cli.app, ["account", "aliases", "--check"])
     assert result.exit_code == 0, result.output
-    assert result.output.startswith("no cli_alias configured")
+    assert result.output.startswith("no aliases configured")
 
 
 def test_account_aliases_needs_the_installed_command(

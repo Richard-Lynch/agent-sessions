@@ -24,7 +24,7 @@ from tests.test_accounts_core import CONFIG, SUB2_DIR, agents_on, arm_sub2, auth
 from tests.test_core_new import FAST, arm, record
 
 runner = CliRunner()
-CC1 = ["--account", "sub1", "--no-worktree"]  # what the cc1 shim puts first
+CC1 = ["--account", "sub1"]  # what the cc1 shim puts first
 ONE = "00000000-0000-4000-8000-000000000901"
 TWO = "00000000-0000-4000-8000-000000000902"
 KEEPALIVE = """
@@ -398,15 +398,17 @@ def requests(monkeypatch: pytest.MonkeyPatch) -> list[core.NewRequest]:
 @pytest.mark.parametrize(
     ("argv", "account", "worktree", "name"),
     [
-        (CC1, "sub1", "never", ""),
-        ([*CC1, "new"], "sub1", "never", ""),
+        (CC1, "sub1", None, ""),  # `[new] worktree` decides, as for ccs
+        ([*CC1, "new"], "sub1", None, ""),
+        ([*CC1, "--no-worktree"], "sub1", "never", ""),
+        (["--no-worktree", "new", "-n", "a"], None, "never", "a"),
         ([*CC1, "-n", "a", "-w", "b"], "sub1", "b", "a"),
         ([*CC1, "-n", "a", "new", "-w", "b"], "sub1", "b", "a"),
         ([*CC1, "new", "-n", "a", "-w", "b"], "sub1", "b", "a"),
-        (["--account", "sub1", "-w", "b", "new", "--no-worktree"], "sub1", "never", ""),
         (["--account", "sub1", "-w", "b", "new", "-w", "c"], "sub1", "c", ""),
-        ([*CC1, "new", "--account", "sub2"], "sub2", "never", ""),
-        ([*CC1, "--account", "sub2"], "sub2", "never", ""),
+        ([*CC1, "new", "--account", "sub2"], "sub2", None, ""),
+        ([*CC1, "--account", "sub2"], "sub2", None, ""),
+        (["--account=sub1", "--account=sub2"], "sub2", None, ""),
         # Without a root --account, as ever.
         ([], None, None, ""),
         (["-n", "a", "new", "--account", "sub2"], "sub2", None, "a"),
@@ -437,9 +439,16 @@ def test_news_own_pool_wins(multi: core.Context, requests: list[core.NewRequest]
 def test_worktree_rules_hold_before_the_command_too(
     multi: core.Context, requests: list[core.NewRequest]
 ) -> None:
-    both = runner.invoke(cli.app, [*CC1, "new", "-w", "x", "--no-worktree"])
-    assert both.exit_code == 2
-    assert "cannot be combined" in both.output
+    for argv in (
+        ["new", "-w", "x", "--no-worktree"],
+        ["-w", "x", "--no-worktree"],
+        ["-w", "x", "--no-worktree", "list"],
+        ["-w", "x", "new", "--no-worktree"],
+        ["--no-worktree", "new", "-w", "x"],
+    ):
+        both = runner.invoke(cli.app, [*CC1, *argv])
+        assert both.exit_code == 2, argv
+        assert "cannot be combined" in both.output, argv
     reserved = runner.invoke(cli.app, [*CC1, "-w", "auto"])
     assert reserved.exit_code == 2
     assert "reserved" in reserved.output
@@ -486,7 +495,7 @@ def test_claude_runs_on_it_with_its_arguments_unchanged(
 ) -> None:
     ran: list[tuple[list[str], dict[str, str]]] = []
     monkeypatch.setattr(cli, "_execve", lambda argv, env: ran.append((argv, env)))
-    sub2 = ["--account", "sub2", "--no-worktree", "claude"]
+    sub2 = ["--account", "sub2", "claude"]
     for args in (["--resume"], ["-p", "a b", "--account-like", ""], ["--help"]):
         result = runner.invoke(cli.app, [*sub2, *args])
         assert result.exit_code == 0, result.output
@@ -642,13 +651,13 @@ def test_the_scanned_options_are_the_callbacks() -> None:
     [
         ([], 0, ""),
         (["list"], 0, ""),
-        ([*CC1, "list"], 3, "sub1"),
-        (CC1, 3, "sub1"),
+        ([*CC1, "list"], 2, "sub1"),
+        (CC1, 2, "sub1"),
         (["--account=sub1", "-nx", "-dw", "y", "list"], 4, "sub1"),
         (["-dn", "list", "ls"], 2, ""),
         (["-n", "--account", "ls"], 2, ""),  # the name is "--account"
-        ([*CC1, "--", "list"], 4, "sub1"),
-        ([*CC1, "--account", "sub2", "ls"], 5, "sub2"),
+        ([*CC1, "--", "list"], 3, "sub1"),
+        ([*CC1, "--account", "sub2", "ls"], 4, "sub2"),
         (["--account"], 1, ""),
         (["list", "--account", "sub1"], 0, ""),
     ],
@@ -666,6 +675,19 @@ def test_a_directory_after_the_shims_options_is_new_there() -> None:
         assert cli.rewrite_argv([*before, "ls"], cli.COMMANDS) == [*before, "ls"]
 
 
+def test_an_alias_that_names_a_command_is_that_command() -> None:
+    """`raw1 = ["claude", …]`: what is typed goes to the command, never read as ccs's own."""
+    for argv in (
+        ["claude", "--account", "sub1", "--resume"],
+        ["claude", "--account", "sub1", "~/x"],
+        ["new", "--bg", "~/x"],
+        [*CC1, "new", "-n", "a", "--bg", "~/x"],
+        ["account", "aliases"],
+    ):
+        assert cli.rewrite_argv(argv, cli.COMMANDS) == argv
+        assert root_options.unknown_option(argv) == ""
+
+
 def run_entry(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> int:
     """`ccs ARGV` as the console script runs it: its exit status."""
     monkeypatch.setattr(sys, "argv", ["ccs", *argv])
@@ -674,8 +696,12 @@ def run_entry(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> int:
     return left.value.code if isinstance(left.value.code, int) else 0
 
 
-def test_mcp_behind_the_shims_options_keeps_stdout_clean(
-    multi: core.Context, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("before", [CC1, ["--account=sub1"], ["-n", "a", *CC1]])
+def test_mcp_behind_an_aliases_options_keeps_stdout_clean(
+    multi: core.Context,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    before: list[str],
 ) -> None:
     def broken() -> None:
         msg = "unexpected"
@@ -683,7 +709,7 @@ def test_mcp_behind_the_shims_options_keeps_stdout_clean(
 
     monkeypatch.setattr(aliases, "this_run", broken)
     monkeypatch.setattr(server, "run", lambda: pytest.fail("the server started"))
-    assert run_entry(monkeypatch, [*CC1, "mcp"]) == 2
+    assert run_entry(monkeypatch, [*before, "mcp"]) == 2
     out, err = capsys.readouterr()
     assert out == ""
     assert "skipped the shim and zsh init sync" in err
@@ -695,8 +721,9 @@ def test_account_aliases_behind_the_shims_options_shows_its_own_sync(
     multi: core.Context, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(aliases, "this_run", lambda: pytest.fail("synced first"))
-    assert run_entry(monkeypatch, [*CC1, "account", "aliases"]) == 2
-    assert "ccs account aliases" in capsys.readouterr().err
+    for before in (CC1, ["--account=sub1"]):
+        assert run_entry(monkeypatch, [*before, "account", "aliases"]) == 2
+        assert "ccs account aliases" in capsys.readouterr().err
     del multi
 
 
@@ -754,15 +781,15 @@ def test_completion_behind_the_shims_options_offers_the_accounts_sessions(
     multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     on_both(fake_claude)
-    limited = offered(monkeypatch, "cc1 --account sub1 --no-worktree attach ")
+    limited = offered(monkeypatch, "cc1 --account sub1 attach ")
     assert "one" in limited
     assert "two" not in limited
     every = offered(monkeypatch, "ccs attach ")
     assert "one" in every
     assert "two" in every
     assert "watch" in offered(monkeypatch, "ccs keep ")
-    assert "watch" not in offered(monkeypatch, "cc1 --account sub1 --no-worktree keep ")
-    assert "watch" in offered(monkeypatch, "cc2 --account sub2 --no-worktree keep ")
+    assert "watch" not in offered(monkeypatch, "cc1 --account sub1 keep ")
+    assert "watch" in offered(monkeypatch, "cc2 --account sub2 keep ")
     assert "sub2" in offered(monkeypatch, "ccs --account ")
     del multi
 

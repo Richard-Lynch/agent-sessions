@@ -1,7 +1,7 @@
-"""The zsh init file: static completion for ccs, `cc` and every `cli_alias`, cached on disk.
+"""The zsh init file: static completion for ccs, `cc` and every alias, cached on disk.
 
 `~/.cache/ccs/init.zsh` (under `$XDG_CACHE_HOME` when that is set) is written by every ccs run that
-also syncs the `cli_alias` shims, and only when its text would change, so `.zshrc` can source it
+also syncs the alias shims, and only when its text would change, so `.zshrc` can source it
 without starting Python. The completion is generated from the Typer command tree: commands,
 options and their arguments are spelled out in zsh, and only an argument with a dynamic value (a
 session, an account, a keepalive entry, a directory under `[new] code_dir`) asks ccs, through
@@ -10,6 +10,7 @@ Typer's own completion protocol. `ccs shell-init` prints the same text.
 
 import os
 import re
+import shlex
 import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -50,10 +51,12 @@ def stamp(version: str) -> str:
     return f"# {NAME} {version}"
 
 
-def render(root: TyperGroup, executable: str, aliases: Mapping[str, str], version: str) -> str:
+def render(
+    root: TyperGroup, executable: str, aliases: Mapping[str, Sequence[str]], version: str
+) -> str:
     """The init file's text: completion for ccs, its interactive name and each alias.
 
-    `aliases` is each `cli_alias` and its account.
+    `aliases` is each alias and the arguments it puts in front.
     """
     parts = [
         stamp(version),
@@ -121,24 +124,26 @@ def _entry_function() -> str:
     )
 
 
-def _alias_function(aliases: Mapping[str, str]) -> str:
-    """A `cli_alias` is `ccs --account X --no-worktree ARGS…`: complete exactly that.
+def _alias_function(aliases: Mapping[str, Sequence[str]]) -> str:
+    """An alias is `ccs ARGUMENTS… TYPED…`: complete exactly that.
 
-    The options its shim adds go into the words, so what ccs itself looks up (a session) is asked
-    for on the alias's account.
+    Its arguments go into the words (quoted, as if typed), so a subcommand among them completes as
+    that subcommand, and what ccs itself looks up (a session) is asked for on the alias's account.
     """
     cases = "".join(
-        f"    ({_case_word(alias)}) account={_q(aliases[alias])} ;;\n" for alias in sorted(aliases)
+        f"    ({_case_word(alias)}) preset=({' '.join(_q(shlex.quote(a)) for a in aliases[alias])})"
+        " ;;\n"
+        for alias in sorted(aliases)
     )
     return (
         f"_{NAME}_alias() {{\n"
-        "  local account\n"
+        "  local -a preset\n"
         "  case $service in\n"
         f"{cases}"
         "    (*) return 1 ;;\n"
         "  esac\n"
-        '  words=("$words[1]" --account "$account" --no-worktree "${(@)words[2,-1]}")\n'
-        "  (( CURRENT += 3 ))\n"
+        '  words=("$words[1]" "${(@)preset}" "${(@)words[2,-1]}")\n'
+        "  (( CURRENT += $#preset ))\n"
         f"  _{NAME}\n"
         "}\n"
     )

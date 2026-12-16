@@ -14,7 +14,6 @@ from typer.testing import CliRunner
 
 import agent_sessions
 from agent_sessions import aliases, cli, core, shell_init
-from agent_sessions.config import parse_config
 from agent_sessions.mcp_server import server
 
 runner = CliRunner()
@@ -49,10 +48,12 @@ def write_config(home: Path, text: str = ALIASED) -> None:
     (home / ".claude-sub2").mkdir(exist_ok=True)
 
 
-ALIASES = {"cc2": "sub2", "cc1": "sub1"}
+ALIASES = {"cc2": ("--account", "sub2"), "cc1": ("--account", "sub1")}
 
 
-def rendered(executable: str = "/opt/bin/ccs", aliased: dict[str, str] | None = None) -> str:
+def rendered(
+    executable: str = "/opt/bin/ccs", aliased: dict[str, tuple[str, ...]] | None = None
+) -> str:
     table = ALIASES if aliased is None else aliased
     return shell_init.render(cli._command_tree(), executable, table, "9.9.9")
 
@@ -183,26 +184,40 @@ def test_zsh_reads_it(tmp_path: Path) -> None:
     assert done.stdout.strip() == "_ccs: function"
 
 
-def test_an_alias_completes_as_ccs_on_its_account() -> None:
-    body = rendered().split("_ccs_alias() {\n")[1].split("\n}\n")[0]
-    assert "(cc1) account='sub1' ;;" in body
-    assert "(cc2) account='sub2' ;;" in body
+def test_an_alias_completes_as_ccs_with_its_arguments() -> None:
+    table: dict[str, tuple[str, ...]] = {**ALIASES, "agents": (), "odd": ("new", "a b")}
+    body = rendered(aliased=table).split("_ccs_alias() {\n")[1].split("\n}\n")[0]
+    assert "(cc1) preset=('--account' 'sub1') ;;" in body
+    assert "(cc2) preset=('--account' 'sub2') ;;" in body
+    assert "(agents) preset=() ;;" in body
+    assert "(odd) preset=('new' ''\\''a b'\\''') ;;" in body  # as typed: quotes and all
     assert body.endswith("  _ccs")
 
 
 @pytest.mark.skipif(ZSH is None, reason="needs zsh (the Mac; the devcontainer has none)")
-def test_zsh_puts_the_shims_options_before_the_words(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("alias", "words"),
+    [
+        ("cc2", "5 'cc2' '--account' 'sub2' 'attach' ''"),
+        ("agents", "3 'agents' 'attach' ''"),
+        ("here", "6 'here' 'new' '-n' ''\\''a b'\\''' 'attach' ''"),
+    ],
+)
+def test_zsh_puts_an_aliases_arguments_before_the_words(
+    tmp_path: Path, alias: str, words: str
+) -> None:
     assert ZSH is not None
     path = tmp_path / "init.zsh"
-    path.write_text(rendered(), encoding="utf-8")
+    table: dict[str, tuple[str, ...]] = {**ALIASES, "agents": (), "here": ("new", "-n", "a b")}
+    path.write_text(rendered(aliased=table), encoding="utf-8")
     script = (
         f"source {path}; _ccs() {{ print -r -- $CURRENT ${{(qq)words}} }}; "
-        'service=cc2; words=(cc2 attach ""); CURRENT=3; _ccs_alias'
+        f'service={alias}; words=({alias} attach ""); CURRENT=3; _ccs_alias'
     )
     done = subprocess.run(
         [ZSH, "-f", "-c", script], capture_output=True, text=True, check=True, timeout=60
     )
-    assert done.stdout == "6 'cc2' '--account' 'sub2' '--no-worktree' 'attach' ''\n"
+    assert done.stdout == f"{words}\n"
 
 
 # --- B: the cache --------------------------------------------------------------------------------
@@ -391,8 +406,7 @@ def test_this_run_carries_the_config(home: Path, ccs: Path) -> None:
     run = aliases.this_run(home, str(ccs))
     assert run is not None
     assert run.executable == ccs
-    assert aliases.alias_accounts(run.config) == {"cc1": "sub1", "cc2": "sub2"}
-    assert aliases.alias_accounts(parse_config("")) == {}
+    assert aliases.configured(run.config) == ALIASES
 
 
 # --- ccs shell-init ------------------------------------------------------------------------------

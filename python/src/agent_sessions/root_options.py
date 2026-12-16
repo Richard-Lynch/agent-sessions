@@ -1,8 +1,8 @@
 """The options before the command: `ccs --account NAME [-w NAME|--no-worktree] COMMAND …`.
 
-A `cli_alias` such as `cc1` is `ccs --account sub1 --no-worktree`, so what a root `--account` means
-for each command is decided here, once, in `USES`. No command may ignore it: `enforce` refuses one
-that cannot be about a single account, and one nobody has classified yet.
+An alias such as `cc1` is `ccs --account sub1`, so what a root `--account` means for each command
+is decided here, once, in `USES`. No command may ignore it: `enforce` refuses one that cannot be
+about a single account, and one nobody has classified yet.
 """
 
 import difflib

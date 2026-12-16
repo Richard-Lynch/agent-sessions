@@ -1846,7 +1846,7 @@ def account_aliases(
         bool, typer.Option("--check", help="Change nothing; exit 3 when a shim is out of sync.")
     ] = False,
 ) -> None:
-    """The `cli_alias` commands: each alias, its account, status and shim (ccs keeps them in sync).
+    """The `[aliases]` (and `cli_alias`) commands: each one's arguments, status and shim.
 
     Every ccs run writes missing shims, rewrites changed ones and removes ones no longer
     configured; this shows the result. A file ccs did not write is never touched (a collision).
@@ -1865,7 +1865,7 @@ def account_aliases(
 
 @app.command("shell-init")
 def shell_init_command() -> None:
-    """Print the zsh init file: completion for ccs, cc and each cli_alias, no Python per TAB.
+    """Print the zsh init file: completion for ccs, cc and each alias, no Python per TAB.
 
     ccs keeps the same text in ~/.cache/ccs/init.zsh, so `.zshrc` can source that instead.
     """
@@ -1875,7 +1875,7 @@ def shell_init_command() -> None:
     text = shell_init.render(
         _command_tree(),
         str(executable) if executable else shell_init.NAME,
-        aliases.alias_accounts(config),
+        aliases.configured(config),
         __version__,
     )
     sys.stdout.write(text)
@@ -1939,7 +1939,7 @@ def _refresh_init(run: aliases.Run) -> list[str]:
     executable = aliases.own_ccs(run.executable) or run.executable
     path = shell_init.cache_path(run.home)
     text = shell_init.render(
-        _command_tree(), str(executable), aliases.alias_accounts(run.config), __version__
+        _command_tree(), str(executable), aliases.configured(run.config), __version__
     )
     try:
         shell_init.write(path, text)
