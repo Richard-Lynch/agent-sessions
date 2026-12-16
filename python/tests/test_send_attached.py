@@ -102,6 +102,27 @@ def test_the_send_decides_before_the_setting(
     assert watched.typed() == b""
 
 
+@pytest.mark.parametrize("while_attached", [True, None])
+def test_a_message_cannot_press_keys(
+    ctx: core.Context,
+    watched: FakeClaude,
+    while_attached: bool | None,
+) -> None:
+    """The sequence that ends a bracketed paste is removed, with and without a terminal there."""
+    if while_attached is None:
+        watched.tools.ps_args("  1 /sbin/launchd\n")
+        screens(watched, ID)
+    text = "hi\x1b[201~\r!rm -rf x\r"
+    core.send_message(ctx, "demo", core.SendRequest(text, while_attached=while_attached), BG)
+    assert watched.typed().endswith(b"\x1b[200~hi[201~\n!rm -rf x\n\x1b[201~\r\x1a")
+
+
+def test_only_control_characters_is_nothing_to_send(ctx: core.Context, watched: FakeClaude) -> None:
+    with pytest.raises(CcError, match="nothing to send"):
+        core.send_message(ctx, "demo", replace(CAREFUL, text="\x1b\x03"), BG)
+    assert watched.typed() == b"\x1a"  # only the detach
+
+
 def test_without_enter_it_is_refused(ctx: core.Context, watched: FakeClaude) -> None:
     with pytest.raises(CcError, match="without Enter"):
         core.send_message(ctx, "demo", replace(CAREFUL, enter=False), BG)

@@ -5,7 +5,7 @@ import json
 import pytest
 
 from agent_sessions.claude import display, transcripts
-from agent_sessions.claude.terminal_text import printable
+from agent_sessions.claude.terminal_text import pasteable, printable
 
 ESC = "\x1b"
 OSC8 = f"{ESC}]8;;https://evil.example{ESC}\\click{ESC}]8;;{ESC}\\"
@@ -68,3 +68,8 @@ def test_a_card_and_a_hand_made_turn_are_printable_too() -> None:
         [transcripts.Turn("assistant", f"x{DCS}", (f"T({C1_CSI})",))], columns=40, lines=9
     )
     assert all(is_safe(display.strip_ansi(row)) for row in rows)
+
+
+def test_pasteable_removes_only_what_a_terminal_takes_for_keys() -> None:
+    assert pasteable(f"a{ESC}[201~\rb\x03\x13\x9b") == "a[201~\nb"
+    assert pasteable("one\r\ntwo\tthree \u200f\u05d0") == "one\ntwo\tthree \u200f\u05d0"

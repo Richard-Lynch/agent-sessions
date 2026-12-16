@@ -185,6 +185,23 @@ def test_a_screen_that_is_not_a_prompt_is_refused(kind: str) -> None:
     assert box.steps == []
 
 
+@pytest.mark.parametrize("kind", [view.PERMISSION, view.SHELL])
+@pytest.mark.parametrize("when", ["stash", "paste"])
+def test_enter_is_never_pressed_once_the_screen_is_something_else(kind: str, when: str) -> None:
+    """Enter on a permission prompt would answer it."""
+
+    def comes_up(box: Model, step: str) -> None:
+        if step == when:
+            box.kind = kind
+
+    box = Model(text="my draft", person=comes_up)
+    with pytest.raises(CcError):
+        send(box)
+    assert "enter" not in box.steps
+    assert (when == "paste") == ("paste" in box.steps)
+    assert box.stash_text == "my draft"
+
+
 def test_a_message_nobody_took_is_not_confirmed() -> None:
     taken = shared_box.take(box := Model(), TIMING)
     with pytest.raises(NotConfirmedError, match="could not confirm"):

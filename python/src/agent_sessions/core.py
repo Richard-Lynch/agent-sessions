@@ -71,6 +71,7 @@ from agent_sessions.claude.state import (
     shown_state,
     sort_key,
 )
+from agent_sessions.claude.terminal_text import pasteable
 from agent_sessions.claude.trust import ensure_trusted, grant, is_repo, is_trusted, trust_key
 from agent_sessions.config import Account, Config, Keepalive, Paths, expand, load_config
 from agent_sessions.crew import (
@@ -4610,7 +4611,7 @@ def send_message_held(
             f"({describe_clients(ctx, others)}); the text would land in its view. {ATTACHED_HINT}"
         )
         raise CcError(msg)
-    text = f"[{request.label}] {request.text}" if request.label else request.text
+    text = _typed_text(request)
     with _private_attachment(ctx, session) as attachment:
         if not attachment.wait_for(lambda _: _view_of(attachment).recognised, pacing.attach_wait):
             msg = (
@@ -4635,6 +4636,21 @@ def send_message_held(
                 ctx, session, text, attachment, before=before, pacing=pacing, expect=expect
             )
             return SendResult(session, text, before, after, how)
+
+
+def _typed_text(request: SendRequest) -> str:
+    """What is typed: the labelled text without terminal control sequences.
+
+    One of them ends a bracketed paste, and what follows it would be keys pressed in the session.
+
+    Raises:
+        CcError: nothing is left to send.
+    """
+    text = pasteable(request.text)
+    if not text.strip():
+        msg = "nothing to send: the message holds only control characters"
+        raise CcError(msg)
+    return f"[{pasteable(request.label)}] {text}" if request.label else text
 
 
 ATTACHED_HINT = (
@@ -4721,7 +4737,7 @@ def _send_shared(
 ) -> SendResult:
     """Send into a box someone else is looking at; their draft is kept (issue #179)."""
     session, request = shared.session, shared.request
-    text = f"[{request.label}] {request.text}" if request.label else request.text
+    text = _typed_text(request)
     timing = shared_box.Timing(
         pacing.quiet,
         pacing.quiet_wait,
@@ -4823,7 +4839,7 @@ def _send_pane(
             f" {ATTACHED_HINT}"
         )
         raise CcError(msg)
-    text = f"[{request.label}] {request.text}" if request.label else request.text
+    text = _typed_text(request)
 
     def look() -> view.View:
         rendered, _ = _pane_view(ctx, pane)

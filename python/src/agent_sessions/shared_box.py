@@ -81,6 +81,11 @@ def _same(one: str, other: str) -> bool:
     return "".join(one.split()) == "".join(other.split())
 
 
+def _typeable(seen: view.View) -> bool:
+    """A prompt to type at: never a permission prompt (Enter would answer it) or shell mode."""
+    return seen.kind in {view.IDLE, view.BUSY}
+
+
 def _wait(box: Box, done: Callable[[view.View], bool], wait: float, timing: Timing) -> view.View:
     """The first view that is `done`, else the last one read."""
     deadline = time.monotonic() + wait
@@ -100,7 +105,7 @@ def _quiet(box: Box, timing: Timing) -> view.View:
     deadline = time.monotonic() + timing.quiet_wait
     last, since = box.look(), time.monotonic()
     while True:
-        if last.recognised and last.kind not in {view.IDLE, view.BUSY}:
+        if last.recognised and not _typeable(last):
             msg = f"not sending: the session shows a {last.kind}"
             raise CcError(msg)
         now = time.monotonic()
@@ -133,8 +138,12 @@ def take(box: Box, timing: Timing) -> Taken:
         )
         raise CcError(msg)
     box.stash()
-    emptied = _wait(box, lambda v: v.input_empty and v.stashed, timing.step, timing)
-    if not (emptied.input_empty and emptied.stashed):
+
+    def put_aside(seen: view.View) -> bool:
+        return _typeable(seen) and seen.input_empty and seen.stashed
+
+    emptied = _wait(box, put_aside, timing.step, timing)
+    if not put_aside(emptied):
         msg = (
             "not sending: the draft in the input box could not be stashed (Ctrl+S), or someone "
             "typed meanwhile; if the box looks empty, Ctrl+S in it brings the draft back"
@@ -176,7 +185,8 @@ def submit(
 
     def alone(seen: view.View) -> bool:
         shown = seen.input_text
-        return _same(shown, text) or _PLACEHOLDER.fullmatch(shown.strip()) is not None
+        mine = _same(shown, text) or _PLACEHOLDER.fullmatch(shown.strip()) is not None
+        return _typeable(seen) and mine
 
     aside = " Their draft is stashed: Ctrl+S in an empty box brings it back." if taken.draft else ""
     shown = alone(_wait(box, alone, timing.step, timing))
@@ -184,7 +194,8 @@ def submit(
     if not (shown and alone(box.look())):
         msg = (
             "typed, but NOT submitted: the input box does not show the message alone, so someone "
-            f"may have typed at the same moment. The message is still in their box.{aside}"
+            "may have typed at the same moment, or a prompt came up. The message may still be in "
+            f"their box.{aside}"
         )
         raise NotConfirmedError(msg)
     box.enter()
