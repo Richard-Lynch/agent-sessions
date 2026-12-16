@@ -7,6 +7,13 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.38.1] - 2026-12-16
+
+### Fixed
+
+- A send says what really happened. If typing fails before anything reaches the session, it is a plain error, not "not confirmed", so it is safe to send again. On tmux, `send --no-enter` succeeds only when the input box shows the text. Once an action is confirmed, MCP tools and `ccs rename` report it even when the session's details cannot be read, or cc's own record cannot be updated, afterwards. (#184)
+- A session that is still starting is no longer taken for dead. `ccs ls`, the picker and the MCP tools show it as `starting` for up to two minutes after its start. `resume` and `adopt` wait for a slow start as `new` does, an adopted session is always recorded, and a starting session is not resumed a second time. `stop` works on it, or says that it cannot verify the stop, and it counts towards the crew's `max_children`. Crew mail to it waits instead of being refused or resuming it, and `crew spawn` no longer holds up other crew commands while it waits for Remote Control. (#187)
+
 ## [0.38.0] - 2026-12-16
 
 ### Breaking
