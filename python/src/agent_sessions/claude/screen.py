@@ -54,9 +54,11 @@ class _FaintScreen(pyte.Screen):
 
     def draw(self, data: str) -> None:
         for char in data:
+            before = self.cursor.x
             super().draw(char)
             line, x = self.buffer[self.cursor.y], self.cursor.x
-            if x < self.columns and line[x].data == "":
+            # A combining character moves nothing and overwrites nothing.
+            if x != before and x < self.columns and line[x].data == "":
                 # The stub of a wide character this one has just overwritten: now a blank.
                 line[x] = line[x]._replace(data=" ")
 

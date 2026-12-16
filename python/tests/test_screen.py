@@ -100,6 +100,8 @@ def test_a_draft_is_never_taken_for_a_suggestion(drawn: str, text: str) -> None:
 def test_half_overwritten_wide_characters_still_render() -> None:
     assert screen.render("界\rX".encode()).rows() == ["X"]
     assert screen.render("界b\rX".encode()).rows() == ["X b"]
+    accented = styled("界b\r\x1b[C\u0301".encode())  # drawn from the second half: still whole
+    assert [(c.text, c.width) for c in accented] == [("界\u0301", 2), ("b", 1)]
     assert screen.render("界b\r\x1b[X".encode()).rows() == ["  b"]
 
 
