@@ -10,7 +10,7 @@ suggested-prompt text from text the user typed (recorded 2026-12-04: `ESC[2m Try
 """
 
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import pyte
@@ -26,16 +26,16 @@ _COLOUR_GROUP = {5: 3, 2: 5}  # `38;5;n` is 3 parameters, `38;2;r;g;b` is 5
 
 
 class _FaintScreen(pyte.Screen):
-    """A pyte screen that also remembers the cells drawn while SGR 2 (faint) was on."""
+    """A pyte screen whose cells also remember whether SGR 2 (faint) was on when they were drawn.
 
-    def __init__(self, columns: int, lines: int) -> None:
-        self.faint_cells: set[tuple[int, int]] = set()
-        self._faint = False
-        super().__init__(columns, lines)
+    The flag is kept in the cell's `blink`, which nothing here reads: pyte then carries it through
+    every draw, erase, insert, delete, scroll and cursor restore, as it does a colour.
+    """
 
     def select_graphic_rendition(self, *attrs: int) -> None:
         # An extended colour (`38;5;n`, `38;2;r;g;b`, same for 48 and 58) carries a `2` or `5`
         # that is a colour mode, never an intensity: skip the whole group.
+        faint = self.cursor.attrs.blink
         params = list(attrs or (_SGR_RESET,))
         i = 0
         while i < len(params):
@@ -45,69 +45,63 @@ class _FaintScreen(pyte.Screen):
                 i += _COLOUR_GROUP.get(mode, 1) if mode is not None else 1
                 continue
             if attr == _SGR_FAINT:
-                self._faint = True
+                faint = True
             elif attr in {_SGR_RESET, _SGR_NORMAL_INTENSITY}:
-                self._faint = False
+                faint = False
             i += 1
         super().select_graphic_rendition(*attrs)
+        self.cursor.attrs = self.cursor.attrs._replace(blink=faint)
 
     def draw(self, data: str) -> None:
-        # One character at a time, so the cell recorded is the one pyte really used: a draw that
-        # wraps at the right margin continues on the next row, and the cursor says where.
         for char in data:
+            before = self.cursor.x
             super().draw(char)
-            cell = (self.cursor.y, max(self.cursor.x - 1, 0))
-            if self._faint:
-                self.faint_cells.add(cell)
-            else:
-                self.faint_cells.discard(cell)
+            line, x = self.buffer[self.cursor.y], self.cursor.x
+            # A combining character moves nothing and overwrites nothing.
+            if x != before and x < self.columns and line[x].data == "":
+                # The stub of a wide character this one has just overwritten: now a blank.
+                line[x] = line[x]._replace(data=" ")
 
-    def _forget(self, keep: Callable[[int, int], bool]) -> None:
-        self.faint_cells = {c for c in self.faint_cells if keep(*c)}
 
-    def erase_in_line(self, how: int = 0, private: bool = False) -> None:  # ruff: ignore[boolean-type-hint-positional-argument, boolean-default-value-positional-argument] pyte's own signature
-        y, x = self.cursor.y, self.cursor.x
-        super().erase_in_line(how, private)
-        if how == 0:  # to the end of the line
-            self._forget(lambda cy, cx: cy != y or cx < x)
-        elif how == 1:  # to the beginning of the line
-            self._forget(lambda cy, cx: cy != y or cx > x)
-        else:
-            self._forget(lambda cy, _cx: cy != y)
+# What pyte raises on a sequence it parses but cannot handle: a handler that takes no `private`
+# marker or fewer parameters, an erase mode it does not know, a parameter that is not a number.
+_UNHANDLED = (TypeError, ValueError, LookupError, NameError, AssertionError)
 
-    def erase_in_display(self, how: int = 0, *args: object, **kwargs: object) -> None:
-        y, x = self.cursor.y, self.cursor.x
-        super().erase_in_display(how, *args, **kwargs)
-        if how == 0:  # from the cursor to the end of the screen
-            self._forget(lambda cy, cx: cy < y or (cy == y and cx < x))
-        elif how == 1:  # from the start of the screen to the cursor
-            self._forget(lambda cy, cx: cy > y or (cy == y and cx > x))
-        else:
-            self.faint_cells.clear()
 
-    def index(self) -> None:
-        """Scrolling up moves every row's faint cells up with it."""
-        at_bottom = (
-            self.cursor.y == self.margins.bottom
-            if self.margins
-            else self.cursor.y == self.lines - 1
-        )
-        super().index()
-        if at_bottom:
-            self.faint_cells = {(cy - 1, cx) for (cy, cx) in self.faint_cells if cy >= 1}
+_ABORTS = "\x18\x1a\x1b"  # CAN, SUB and ESC end a sequence early
 
-    def reverse_index(self) -> None:
-        """Scrolling down moves every row's faint cells down with it."""
-        at_top = self.cursor.y == (self.margins.top if self.margins else 0)
-        super().reverse_index()
-        if at_top:
-            self.faint_cells = {
-                (cy + 1, cx) for (cy, cx) in self.faint_cells if cy + 1 < self.lines
-            }
 
-    def reset(self) -> None:
-        super().reset()
-        self.faint_cells.clear()
+def _is_final(char: str) -> bool:
+    """Does `char` end a control sequence (ECMA-48: `@` to `~`)?"""
+    return "@" <= char <= "~"
+
+
+class _TolerantStream(pyte.ByteStream):
+    """A pyte stream that skips a sequence pyte cannot handle, as a terminal does.
+
+    pyte 0.8.2 raises on valid output such as `ESC[?6n`, which would lose the rest of the read:
+    https://github.com/Richard-Lynch/agent-sessions/issues/170, and upstream
+    https://github.com/selectel/pyte/issues/209.
+    """
+
+    _skipping = False  # inside a sequence that failed before its end
+
+    def _send_to_parser(self, data: str) -> bool | None:
+        if self._skipping and data not in _ABORTS:
+            self._skipping = not _is_final(data)
+            return not self._skipping
+        self._skipping = False
+        try:
+            return super()._send_to_parser(data)
+        except _UNHANDLED as error:  # pyte has reset its parser
+            if self.listener is not None:  # `cursor_to_line` moves the cursor before it raises
+                self.listener.ensure_vbounds()
+            if isinstance(error, ValueError):
+                # A parameter is read at its delimiter, so the rest may still be to come.
+                if data in _ABORTS:
+                    return super()._send_to_parser(data)
+                self._skipping = not _is_final(data)
+            return not self._skipping
 
 
 DEFAULT_COLOUR = "default"
@@ -220,17 +214,15 @@ class Screen:
         # LNM: a bare LF also returns the carriage, so output captured without ONLCR (a raw pty,
         # a dump written with "\n") lands in column 0 like the real terminal showed it.
         self._screen.set_mode(pyte.modes.LNM)
-        self._stream = pyte.ByteStream(self._screen)
+        self._stream = _TolerantStream(self._screen)
 
     def feed(self, data: bytes) -> None:
         self._stream.feed(data)
 
     def rows(self) -> list[str]:
         """Every row, right-trimmed, trailing blank rows dropped (cropped to `width` columns)."""
-        if self.width is None:
-            rows = [row.rstrip() for row in self._screen.display]
-        else:  # by cell, so a wide character counts as the two columns it takes
-            rows = [plain(self._cells(y)) for y in range(self.lines)]
+        # By cell, never pyte's `display`: that raises on a wide character's leftover stub.
+        rows = [plain(self._cells(y)) for y in range(self.lines)]
         while rows and not rows[-1]:
             rows.pop()
         return rows
@@ -244,7 +236,6 @@ class Screen:
 
     def _cells(self, y: int) -> tuple[Cell, ...]:
         """Row `y`'s cells up to `width` columns, trailing blanks dropped."""
-        faint = self._screen.faint_cells
         columns = self.columns if self.width is None else min(self.width, self.columns)
         line = self._screen.buffer[y]
         cells: list[Cell] = []
@@ -253,19 +244,19 @@ class Screen:
             char = line[x]
             if x + 1 == columns < self.columns and char.data and line[x + 1].data == "":
                 break  # a wide character the crop cuts in half: left out, as it does not fit
-            wide = x + 1 < columns and char.data != "" and line[x + 1].data == ""
+            # A stub after a blank is what an erase left of a wide character, not its second half.
+            wide = x + 1 < columns and char.data not in {"", " "} and line[x + 1].data == ""
             style = Style(
                 fg=char.fg,
                 bg=char.bg,
                 bold=char.bold,
-                faint=(y, x) in faint,
+                faint=char.blink,
                 italics=char.italics,
                 underscore=char.underscore,
                 strikethrough=char.strikethrough,
                 reverse=char.reverse,
             )
-            if char.data:
-                cells.append(Cell(char.data, style, 2 if wide else 1))
+            cells.append(Cell(char.data or " ", style, 2 if wide else 1))
             x += 2 if wide else 1
         # Trailing blanks go even when styled (the user prompt's grey band runs to the edge),
         # as `rows()` right-trims: a pane narrower than the screen should not wrap a band.
@@ -274,10 +265,15 @@ class Screen:
         return tuple(cells)
 
     def faint(self) -> list[frozenset[int]]:
-        """For each row of `rows()`, the columns that were drawn faint."""
-        count = len(self.rows())
+        """For each row of `rows()`, the positions in its text that were drawn faint.
+
+        Positions, not columns: a wide character is two columns but one character of the row.
+        """
         return [
-            frozenset(x for (y, x) in self._screen.faint_cells if y == row) for row in range(count)
+            frozenset(
+                i for i, faint in enumerate(c.style.faint for c in row for _ in c.text) if faint
+            )
+            for row in self.styled_rows()
         ]
 
     def text(self) -> str:
