@@ -3,6 +3,10 @@
 The plain-language version. The [CHANGELOG](https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md)
 has every detail and is what each GitHub release is built from.
 
+## 0.38.0 (2026-12-16)
+
+**`cc1` is now ccs on that account.** `cc1` starts a session you can detach from and come back to, just as `ccs` does, on that account; `cc1 ls`, `cc1 attach`, `cc1 new` and every other ccs command work the same way. To reach Claude's own command line, put `claude` in between: what was `cc1 --resume` is now `cc1 claude --resume`. Nothing to set up: the first ccs run after the upgrade rewrites the commands; open a new shell for the new completion. You can also name commands yourself, with any arguments built in, under `[aliases]` in the config.
+
 ## 0.37.0 (2026-12-15)
 
 **A roomier picker.** `cc ls` now gives the session list two thirds of the screen, so long names and repos are no longer cut to ten characters. One UPDATED column says how long ago anything happened to a session, and WHERE now reads as "where it runs → where it is open" (`bg → iterm`), with a legend under `?`. A `[picker] preview_window` you set yourself is kept.

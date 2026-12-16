@@ -1,1 +1,0 @@
-A picker or agents-view key acts on exactly the row's session when two accounts have sessions with the same short id: resume and fork could take the other account's, and most other keys refused. A stopped conversation shown with `a` can be resumed or forked when only its transcript is left.

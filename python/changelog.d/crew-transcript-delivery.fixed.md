@@ -1,1 +1,0 @@
-Crew mail is marked delivered only when its notice is in the recipient's transcript: output on the recipient's screen that looked like a queued notice could count as a delivery. A pasted notice not seen there stays pending, is never pasted twice, and is marked delivered once it shows up.
