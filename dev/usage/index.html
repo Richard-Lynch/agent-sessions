@@ -1063,7 +1063,7 @@ forms) are refused after <code>--</code>; use cc's own options for those.</p>
 link once Remote Control's bridge reports connected. It waits up to <code>[new] rc_wait</code> seconds for
 that. On a slow machine a background session can also be <strong>starting</strong>: Claude has it, but lists no
 process for it after 30 seconds. ccs manages it already, so do not start it again; <code>ccs ls</code> shows
-when it runs.</p>
+when it runs. <code>resume</code> and <code>adopt</code> report the same, and <code>stop</code> works on it too.</p>
 <h3 id="a-git-worktree-per-session">A git worktree per session</h3>
 <p>In a git repository, <code>new</code> starts each session <strong>in its own git worktree</strong>, so parallel sessions
 in one repo never edit the same checkout. ccs passes Claude's own <code>--worktree NAME</code>: Claude
@@ -1143,6 +1143,10 @@ of the three: how long ago anything cc can date happened to it. <code>ccs list -
 <tr>
 <td><code>shell</code></td>
 <td>In <code>!</code> shell mode.</td>
+</tr>
+<tr>
+<td><code>starting</code></td>
+<td>Started in the last two minutes, and claude lists no process for it yet.</td>
 </tr>
 <tr>
 <td><code>stopped</code></td>
