@@ -5,7 +5,7 @@ with claude 2.1.345 (https://github.com/Richard-Lynch/agent-sessions/issues/179)
 
 - Ctrl+S puts the box's text in a stash and empties the box; on an empty box it brings it back.
   There is ONE stash: a second one replaces the first, so a draft is never stashed over another.
-- Submitting a message brings the stash back into the box by itself.
+- Submitting a message brings the stash back into the box by itself, a queued one too.
 - A paste lands whole in vim's normal mode too, and leaves the mode as it was.
 - A long paste shows as `[Pasted text #1 +11 lines]`.
 
@@ -14,6 +14,7 @@ be quiet, and reads it back twice before it presses Enter. What is typed between
 Enter (milliseconds) goes with the message: that cannot be ruled out, so the sender is told so.
 """
 
+import contextlib
 import re
 import time
 from collections.abc import Callable
@@ -27,9 +28,12 @@ _PLACEHOLDER = re.compile(r"\[Pasted text #\d+(?: \+\d+ lines?)?\]")
 
 HOLD = 0.3  # seconds the message must stand in the box alone before Enter
 
+STASHED = " Their draft is stashed: Ctrl+S in an empty box brings it back."
+COLLAPSES = 200  # characters: no shorter one-line message shows as a placeholder
+
 NONE = ""
 RESTORED = "restored"
-MISSING = "missing"
+MISSING = "missing"  # not seen to come back as it was
 
 
 class Box(Protocol):
@@ -152,26 +156,29 @@ def take(box: Box, timing: Timing) -> Taken:
     return Taken(emptied, before.input_text, had_stash=False)
 
 
-def _give_back(box: Box, taken: Taken, timing: Timing) -> None:
+def _give_back(box: Box, taken: Taken, timing: Timing) -> bool:
     """Bring the draft back when nothing was typed: only into a box that is still empty."""
     if not taken.draft:
-        return
-    seen = box.look()
-    if seen.input_empty and seen.stashed:
-        box.stash()
-        _wait(box, lambda v: not v.stashed, timing.step, timing)
+        return True
+    with contextlib.suppress(CcError):  # the client may be what went away
+        seen = box.look()
+        if _typeable(seen) and seen.input_empty and seen.stashed:
+            box.stash()
+            return _wait(box, lambda v: not v.stashed, timing.step, timing).input_text != ""
+    return False
 
 
 def submit(
     box: Box,
     text: str,
     taken: Taken,
-    accepted: Callable[[view.View], str],
+    accepted: Callable[[view.View, view.View], str],
     timing: Timing,
 ) -> Sent:
     """Type `text` into the taken box, submit it only if it stands there alone, and confirm it.
 
-    `accepted` says how a view proves that the message was taken, or "".
+    `accepted` says how a view proves that the message was taken, given the last one before Enter
+    (a turn may have ended since the box was taken), or "".
 
     Raises:
         NotTypedError: nothing was typed; the draft was brought back.
@@ -179,19 +186,25 @@ def submit(
     """
     try:
         box.paste(text)
-    except NotTypedError:
-        _give_back(box, taken, timing)
-        raise
+    except NotTypedError as error:
+        if _give_back(box, taken, timing):
+            raise
+        msg = f"{error}.{STASHED}"
+        raise NotTypedError(msg) from error
+
+    long = "\n" in text or len(text) > COLLAPSES
 
     def alone(seen: view.View) -> bool:
         shown = seen.input_text
-        mine = _same(shown, text) or _PLACEHOLDER.fullmatch(shown.strip()) is not None
+        collapsed = long and _PLACEHOLDER.fullmatch(shown.strip()) is not None
+        mine = _same(shown, text) or collapsed
         return _typeable(seen) and mine
 
-    aside = " Their draft is stashed: Ctrl+S in an empty box brings it back." if taken.draft else ""
+    aside = STASHED if taken.draft else ""
     shown = alone(_wait(box, alone, timing.step, timing))
     timing.sleep(HOLD)
-    if not (shown and alone(box.look())):
+    last = box.look()
+    if not (shown and alone(last)):
         msg = (
             "typed, but NOT submitted: the input box does not show the message alone, so someone "
             "may have typed at the same moment, or a prompt came up. The message may still be in "
@@ -206,7 +219,7 @@ def submit(
     def proof(seen: view.View) -> str:
         # Not an empty box: the draft comes back into it, or the person types on.
         mine = alone(seen) and not back(seen)
-        return "" if not seen.recognised or mine else accepted(seen)
+        return "" if not seen.recognised or mine else accepted(last, seen)
 
     after = _wait(box, lambda v: bool(proof(v)), timing.confirm, timing)
     how = proof(after)

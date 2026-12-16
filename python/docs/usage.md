@@ -416,9 +416,13 @@ what someone is typing. It is therefore refused, unless you opt in: per send wit
    alone; otherwise nothing is submitted, and the error says what is left in the box.
 5. Confirms the message, and that the draft is back: Claude restores it when a message is submitted.
 
+It also refuses at a permission prompt, in shell mode, while someone is scrolled back in tmux, and
+with `--no-enter`. A draft that was stashed before, with the box empty, lands in the box: Claude does
+that on every submit.
+
 Vim's mode stays as it was. The sender is told that a terminal was attached and to check the result,
-because one gap cannot be closed: a key pressed in the instant between the last look and Enter goes
-with the message. `--force` does none of this: it just types.
+because one gap cannot be closed: a key pressed, or a prompt that comes up, in the instant between
+the last look and Enter. `--force` alone does none of this: it just types.
 
 The claim is the file `~/.local/state/cc/claims/<session id>`: its first line is when it expires (Unix
 seconds), its second what to show (`UNDER AGENT CONTROL`). A status line command can show it, with

@@ -256,6 +256,11 @@ def _list_clients(socket_path: Path, root: Path, state: State, rest: list[str]) 
     sys.stdout.write(recorded.read_text() if recorded.exists() else "")
 
 
+def _display(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:
+    del socket_path, state, rest
+    sys.stdout.write("1\n" if (root / "tmux_scrolled").exists() else "0\n")
+
+
 def _nothing(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:
     del socket_path, root, state, rest
 
@@ -271,6 +276,7 @@ COMMANDS = {
     "load-buffer": _load_buffer,
     "paste-buffer": _paste,
     "send-keys": _send_keys,
+    "display-message": _display,
     "bind-key": _nothing,
     "select-window": _nothing,
     "select-pane": _nothing,

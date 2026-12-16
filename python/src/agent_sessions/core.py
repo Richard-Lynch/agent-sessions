@@ -4648,7 +4648,7 @@ def _typed_text(request: SendRequest) -> str:
     """
     text = pasteable(request.text)
     if not text.strip():
-        msg = "nothing to send: the message holds only control characters"
+        msg = "nothing to send: the message is blank"
         raise CcError(msg)
     return f"[{pasteable(request.label)}] {text}" if request.label else text
 
@@ -4716,7 +4716,9 @@ class _PaneBox:
 
     def look(self) -> view.View:
         rendered, _ = _pane_view(self.ctx, self.pane)
-        return view.parse_view(rendered.rows(), rendered.faint())
+        seen = view.parse_view(rendered.rows(), rendered.faint())
+        scrolled = agents_server(self.ctx).in_mode(self.pane.id)
+        return replace(seen, kind=view.SCROLLED) if scrolled else seen
 
     def paste(self, text: str) -> None:
         agents_server(self.ctx).paste(self.pane.id, text, enter=False)
@@ -4747,29 +4749,30 @@ def _send_shared(
         pacing.sleep,
     )
     taken = shared_box.take(box, timing)
-    sent = _Sent(session, text, taken.before)
+
+    def accepted(before: view.View, after: view.View) -> str:
+        return _taken_up(ctx, _Sent(session, text, before), after, expect)
+
     with _typing_may_have_started():
-        done = shared_box.submit(
-            box, text, taken, lambda seen: _taken_up(ctx, sent, seen, expect), timing
-        )
+        done = shared_box.submit(box, text, taken, accepted, timing)
     notice = f"A terminal was attached ({shared.where}) while this was sent. {CHECK_NOTICE}"
     if done.draft == shared_box.RESTORED:
         notice += " The draft in its input box was put aside and is back."
     elif done.draft == shared_box.MISSING:
         notice += (
-            " The draft in its input box was put aside and was NOT seen to come back: tell them "
-            "that Ctrl+S in an empty box may restore it."
+            " The draft in its input box was put aside, and ccs could not confirm that it came "
+            "back as it was: check, and tell them that Ctrl+S in an empty box may restore it."
         )
     elif taken.had_stash:
-        notice += " A draft they had stashed is in the input box now."
+        notice += " They had a draft stashed: claude puts it in the input box now."
     return SendResult(
         session, text, taken.before, done.after, done.how, attached=shared.where, notice=notice
     )
 
 
 CHECK_NOTICE = (
-    "Someone may have been typing at the same moment: check with `peek` that the message arrived "
-    "as you wrote it and that everything looks right."
+    "Someone may have been typing, or a prompt come up, at the same moment: check with `peek` that "
+    "the message arrived as you wrote it and that everything looks right."
 )
 
 

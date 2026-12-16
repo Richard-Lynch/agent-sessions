@@ -216,7 +216,9 @@ HINT = " " * 44 + "draft stashed"
         ([*BOX, "  my status" + HINT, "  -- INSERT --"], True),  # in the terminal itself
         ([*BOX, "  -- INSERT --"], False),
         ([HINT, "", "", "", "", *BOX, "  -- INSERT --"], False),  # somewhere in the transcript
-        (["\u23fa I left your draft stashed", *BOX, "  -- INSERT --"], False),
+        ([*BOX, "  a status", "  -- INSERT --", "  Image in clipboard" + HINT, "   /rc"], True),
+        ([*BOX, "  a status", "  line of two rows", "  -- INSERT --", HINT, "  tmux"], True),
+        (["\u23fa I left your draft stashed", *BOX, "  -- INSERT --"], True),  # refuses: safe
     ],
 )
 def test_a_stashed_draft_is_seen_on_either_side_of_the_box(

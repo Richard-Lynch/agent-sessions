@@ -151,6 +151,19 @@ def test_a_tmux_pane_takes_the_same_steps(
     assert typed == b"C-s\x1b[200~run the tests\x1b[201~\r"
 
 
+def test_someone_scrolled_back_in_tmux_is_left_alone(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    """Copy mode takes Enter and Ctrl+S, while a paste reaches claude."""
+    start(ctx, agents)
+    with_tmux_clients(fake_claude, "tmux_clients_one.txt")
+    screens(fake_claude, UUID)
+    (fake_claude.tools.root / "tmux_scrolled").touch()
+    with pytest.raises(CcError, match="scrolling back"):
+        core.send_message(ctx, "t1", CAREFUL, TMUX)
+    assert not list(fake_claude.tools.root.glob("tmux_typed_*"))
+
+
 def test_the_cli_passes_the_choice_and_prints_the_notice(
     ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:

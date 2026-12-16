@@ -320,6 +320,10 @@ class Server:
         """Press keys by tmux's names (`Enter`, `C-s`)."""
         self.run("send-keys", "-t", pane, *names)
 
+    def in_mode(self, pane: str) -> bool:
+        """Whether someone is in copy mode there (scrolled back): it takes the keys pressed."""
+        return self.run("display-message", "-p", "-t", pane, "#{pane_in_mode}").strip() == "1"
+
     def select(self, pane: str) -> None:
         self.run("select-window", "-t", pane)
         self.run("select-pane", "-t", pane)

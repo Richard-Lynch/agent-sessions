@@ -32,6 +32,9 @@ def claimed(paths: Paths, session_id: str) -> Generator[None]:
     note = path(paths, session_id)
     with contextlib.suppress(OSError):
         note.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for old in note.parent.iterdir():  # a killed ccs left it
+            if old.stat().st_mtime < time.time() - LIFETIME:
+                old.unlink(missing_ok=True)
         fresh = note.with_suffix(".tmp")
         fresh.write_text(f"{int(time.time()) + LIFETIME}\n{NOTICE}\n", encoding="utf-8")
         fresh.replace(note)

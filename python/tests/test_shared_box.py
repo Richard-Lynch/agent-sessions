@@ -4,6 +4,7 @@ The model does what was measured with claude 2.1.345: one stash, Ctrl+S puts the
 brings it back into an empty box, and submitting brings it back by itself.
 """
 
+import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -71,7 +72,7 @@ class Model:
 def send(box: Model, text: str = "run the tests") -> shared_box.Sent:
     taken = shared_box.take(box, TIMING)
     return shared_box.submit(
-        box, text, taken, lambda seen: "busy" if seen.kind is view.BUSY else "", TIMING
+        box, text, taken, lambda _, seen: "busy" if seen.kind is view.BUSY else "", TIMING
     )
 
 
@@ -150,7 +151,7 @@ def test_typing_mixed_into_the_message_is_never_submitted(collapse: bool) -> Non
 
     box = Model(text="my draft", person=types_with_the_paste, collapse=collapse)
     with pytest.raises(NotConfirmedError, match="NOT submitted") as caught:
-        send(box)
+        send(box, "line\n" * 12)
     assert "Ctrl+S in an empty box" in str(caught.value)
     assert (box.submitted, box.stash_text) == ([], "my draft")
 
@@ -177,7 +178,43 @@ def test_a_paste_that_typed_nothing_brings_the_draft_back() -> None:
     assert (box.text, box.stash_text) == ("my draft", "")
 
 
-@pytest.mark.parametrize("kind", [view.PERMISSION, view.SHELL])
+def test_a_client_that_went_away_says_where_the_draft_is() -> None:
+    def client_dies(box: Model, step: str) -> None:
+        if step == "look" and "paste" in box.steps:
+            msg = "the client went away"
+            raise CcError(msg)
+
+    box = Model(text="my draft", paste_works=False, person=client_dies)
+    with pytest.raises(NotTypedError, match=r"went away\. Their draft is stashed"):
+        send(box)
+
+
+def test_a_turn_that_ends_before_enter_is_judged_from_there() -> None:
+    """The message starts a new turn then; it is not queued."""
+
+    def turn_ends(box: Model, step: str) -> None:
+        if step == "paste":
+            box.kind = view.IDLE
+
+    box = Model(kind=view.BUSY, person=turn_ends)
+    taken = shared_box.take(box, TIMING)
+    before: list[str] = []
+
+    def accepted(last: view.View, _seen: view.View) -> str:
+        before.append(last.kind)
+        return "busy"
+
+    shared_box.submit(box, "hi", taken, accepted, TIMING)
+    assert set(before) == {view.IDLE}
+
+
+def test_a_placeholder_is_not_a_short_message() -> None:
+    box = Model(collapse=True)
+    with pytest.raises(NotConfirmedError, match="NOT submitted"):
+        send(box, "hi")
+
+
+@pytest.mark.parametrize("kind", [view.PERMISSION, view.SHELL, view.SCROLLED])
 def test_a_screen_that_is_not_a_prompt_is_refused(kind: str) -> None:
     box = Model(kind=kind)
     with pytest.raises(CcError, match=f"shows a {kind}"):
@@ -205,7 +242,7 @@ def test_enter_is_never_pressed_once_the_screen_is_something_else(kind: str, whe
 def test_a_message_nobody_took_is_not_confirmed() -> None:
     taken = shared_box.take(box := Model(), TIMING)
     with pytest.raises(NotConfirmedError, match="could not confirm"):
-        shared_box.submit(box, "hi", taken, lambda _: "", TIMING)
+        shared_box.submit(box, "hi", taken, lambda *_: "", TIMING)
 
 
 # --- claims ---------------------------------------------------------------------------------------
@@ -242,3 +279,14 @@ def test_a_claim_that_cannot_be_written_stops_nothing(home: Path) -> None:
         pass
     with claims.claimed(paths, "../escape"):
         assert not (paths.state_dir / "escape").exists()
+
+
+def test_a_claim_left_by_a_killed_ccs_is_swept(home: Path) -> None:
+    paths = Paths.build(home, Config())
+    with claims.claimed(paths, SID):
+        pass
+    left = paths.state_dir / "claims" / "00000000-0000-4000-8000-000000000002"
+    left.write_text("1000\nold\n")
+    os.utime(left, (1000, 1000))
+    with claims.claimed(paths, SID):
+        assert not left.exists()
