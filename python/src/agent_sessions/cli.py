@@ -48,6 +48,9 @@ def _looks_like_dir(word: str) -> bool:
     )
 
 
+WORKTREE_OR_NOT = "--worktree and --no-worktree cannot be combined; pass one"
+
+
 def rewrite_argv(argv: list[str], commands: frozenset[str]) -> list[str]:
     """`ccs [top-level options] DIR …` becomes `ccs [options] new DIR …` when DIR is not a command.
 
@@ -365,7 +368,7 @@ def main(
     no_worktree: Annotated[
         bool,
         typer.Option(
-            "--no-worktree", help="With no command: run here, not in a new worktree (-w wins)."
+            "--no-worktree", help="With no command: run in DIR itself, not in a new worktree."
         ),
     ] = False,
     version: Annotated[
@@ -380,6 +383,8 @@ def main(
 ) -> None:
     """Run, list, attach to and supervise Claude Code sessions."""
     del version
+    if worktree and no_worktree:
+        raise typer.BadParameter(WORKTREE_OR_NOT)
     if account is not None:
         with _reporting():
             core.check_account(account)
@@ -498,12 +503,10 @@ def new(
         msg = "--tmux and --bg cannot be combined; pass one"
         raise typer.BadParameter(msg)
     backend = "tmux" if tmux else ("bg" if bg else None)
+    worktree = worktree or root.worktree
+    no_worktree = no_worktree or root.no_worktree
     if worktree and no_worktree:
-        msg = "--worktree and --no-worktree cannot be combined; pass one"
-        raise typer.BadParameter(msg)
-    if not worktree and not no_worktree:  # before the command they are defaults, and -w wins
-        worktree = root.worktree
-        no_worktree = root.no_worktree and not worktree
+        raise typer.BadParameter(WORKTREE_OR_NOT)
     if worktree in {"auto", "never"}:
         msg = f"-w {worktree}: `auto` and `never` are reserved; name the worktree something else"
         raise typer.BadParameter(msg)
