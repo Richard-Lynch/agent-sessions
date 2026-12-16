@@ -311,6 +311,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#0380-2026-12-16" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        0.38.0 (2026-12-16)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#0370-2026-12-15" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -825,6 +836,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#0380-2026-12-16" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        0.38.0 (2026-12-16)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#0370-2026-12-15" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1287,6 +1309,8 @@
 <h1 id="release-notes">Release notes</h1>
 <p>The plain-language version. The <a href="https://github.com/Richard-Lynch/agent-sessions/blob/main/python/CHANGELOG.md">CHANGELOG</a>
 has every detail and is what each GitHub release is built from.</p>
+<h2 id="0380-2026-12-16">0.38.0 (2026-12-16)</h2>
+<p><strong><code>cc1</code> is now ccs on that account.</strong> <code>cc1</code> starts a session you can detach from and come back to, just as <code>ccs</code> does, on that account; <code>cc1 ls</code>, <code>cc1 attach</code>, <code>cc1 new</code> and every other ccs command work the same way. To reach Claude's own command line, put <code>claude</code> in between: what was <code>cc1 --resume</code> is now <code>cc1 claude --resume</code>. Nothing to set up: the first ccs run after the upgrade rewrites the commands; open a new shell for the new completion. You can also name commands yourself, with any arguments built in, under <code>[aliases]</code> in the config.</p>
 <h2 id="0370-2026-12-15">0.37.0 (2026-12-15)</h2>
 <p><strong>A roomier picker.</strong> <code>cc ls</code> now gives the session list two thirds of the screen, so long names and repos are no longer cut to ten characters. One UPDATED column says how long ago anything happened to a session, and WHERE now reads as "where it runs → where it is open" (<code>bg → iterm</code>), with a legend under <code>?</code>. A <code>[picker] preview_window</code> you set yourself is kept.</p>
 <h2 id="0360-2026-12-14">0.36.0 (2026-12-14)</h2>
