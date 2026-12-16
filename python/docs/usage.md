@@ -95,8 +95,9 @@ ccs new ~/code/my-repo -- --add-dir ~/code/other   # raw claude arguments after 
 `ccs new [DIR] [PROMPT]` runs `claude --bg --remote-control --name …` and then attaches.
 
 `-n`, `-d`, `-w`, `--no-worktree` and `--account` also work before the command, so a bare `ccs` (or
-`ccs DIR`) takes them: `ccs -n t1 -w t1`. One given again on `new` wins, and `-w` with
-`--no-worktree` is an error wherever the two are given. `--account` there works with every command: see
+`ccs DIR`) takes them: `ccs -n t1 -w t1`. One given on `new` itself wins over those
+before it (`-w` and `--no-worktree` count as one choice); `-w` and `--no-worktree` given together, in
+either place, are an error. `--account` there works with every command: see
 [One account for any command](#one-account-for-any-command-ccs-account-name).
 
 | Option                                 | Meaning                                                                                                                            |

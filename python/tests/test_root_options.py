@@ -402,6 +402,8 @@ def requests(monkeypatch: pytest.MonkeyPatch) -> list[core.NewRequest]:
         ([*CC1, "new"], "sub1", None, ""),
         ([*CC1, "--no-worktree"], "sub1", "never", ""),
         (["--no-worktree", "new", "-n", "a"], None, "never", "a"),
+        ([*CC1, "-w", "b", "new", "--no-worktree"], "sub1", "never", ""),  # new's own wins
+        ([*CC1, "--no-worktree", "new", "-w", "b"], "sub1", "b", ""),
         ([*CC1, "-n", "a", "-w", "b"], "sub1", "b", "a"),
         ([*CC1, "-n", "a", "new", "-w", "b"], "sub1", "b", "a"),
         ([*CC1, "new", "-n", "a", "-w", "b"], "sub1", "b", "a"),
@@ -443,8 +445,6 @@ def test_worktree_rules_hold_before_the_command_too(
         ["new", "-w", "x", "--no-worktree"],
         ["-w", "x", "--no-worktree"],
         ["-w", "x", "--no-worktree", "list"],
-        ["-w", "x", "new", "--no-worktree"],
-        ["--no-worktree", "new", "-w", "x"],
     ):
         both = runner.invoke(cli.app, [*CC1, *argv])
         assert both.exit_code == 2, argv
@@ -781,9 +781,11 @@ def test_completion_behind_the_shims_options_offers_the_accounts_sessions(
     multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     on_both(fake_claude)
-    limited = offered(monkeypatch, "cc1 --account sub1 attach ")
-    assert "one" in limited
-    assert "two" not in limited
+    for before in ("--account sub1", "--account=sub1", "-n a --account sub1 -w b"):
+        limited = offered(monkeypatch, f"cc1 {before} attach ")
+        assert "one" in limited, before
+        assert "two" not in limited, before
+    assert "sub2" in offered(monkeypatch, "here new -n 'a b' --account ")  # a command preset
     every = offered(monkeypatch, "ccs attach ")
     assert "one" in every
     assert "two" in every

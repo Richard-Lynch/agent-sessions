@@ -503,10 +503,10 @@ def new(
         msg = "--tmux and --bg cannot be combined; pass one"
         raise typer.BadParameter(msg)
     backend = "tmux" if tmux else ("bg" if bg else None)
-    worktree = worktree or root.worktree
-    no_worktree = no_worktree or root.no_worktree
     if worktree and no_worktree:
         raise typer.BadParameter(WORKTREE_OR_NOT)
+    if not worktree and not no_worktree:  # either one here wins over both before the command
+        worktree, no_worktree = root.worktree, root.no_worktree
     if worktree in {"auto", "never"}:
         msg = f"-w {worktree}: `auto` and `never` are reserved; name the worktree something else"
         raise typer.BadParameter(msg)
