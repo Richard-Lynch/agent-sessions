@@ -117,7 +117,9 @@ forms) are refused after `--`; use cc's own options for those.
 
 `new` reports an honest outcome: **started**, **RC pending**, or **RC connected** with the phone
 link once Remote Control's bridge reports connected. It waits up to `[new] rc_wait` seconds for
-that.
+that. On a slow machine a background session can also be **starting**: Claude has it, but lists no
+process for it after 30 seconds. ccs manages it already, so do not start it again; `ccs ls` shows
+when it runs.
 
 ### A git worktree per session
 

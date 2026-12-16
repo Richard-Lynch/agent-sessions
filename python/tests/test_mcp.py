@@ -78,6 +78,22 @@ def fast(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(core, name, wrapped)
 
 
+def test_a_session_still_starting_is_never_reported_dead(
+    fake_claude: FakeClaude, ctx: core.Context, tmp_path: Path, fast: None
+) -> None:
+    """https://github.com/Richard-Lynch/agent-sessions/issues/157"""
+    del ctx, fast
+    stdout = f"backgrounded · {ID} · t1 (idle — send a prompt to start)\n"
+    fake_claude.set("bg", stdout=stdout, debug_lines=CONNECTED)
+    fake_claude.agents([])
+    fake_claude.agents([record("t1", pid=None, status=None)], include_all=True)
+    result = call("new_session", directory=str(tmp_path), name="t1", trust=True)
+    assert isinstance(result, dict)
+    assert result["outcome"] == "starting"
+    row = result["session"]
+    assert (row["id"], row["state"], row["managed"]) == (ID, "unknown", True)
+
+
 def test_tool_list_is_the_agent_facing_set() -> None:
     async def names() -> list[str]:
         async with Client(server) as client:

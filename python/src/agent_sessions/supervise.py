@@ -471,6 +471,8 @@ class Supervisor:
             return f"fresh start failed: {error}"
         mem = self.memory(entry.key)
         mem.started_at = time.time()
+        if not result.session.live:  # still starting: a resume now could start it twice
+            mem.next_restart_at = max(mem.next_restart_at, mem.started_at + STARTUP_GRACE)
         mem.healed_at = mem.unhealthy_since = 0.0
         mem.respawns = 0
         keepalive.bind(self.ctx.paths, entry.key, result.session)

@@ -1,0 +1,1 @@
+`ccs new` and the MCP `new_session` no longer report a slow background session as "dead right after starting": they wait longer for its process, then report `starting` with its id. ccs manages the session from then on, so `stop_session` works once it runs, and the message says not to start it again.

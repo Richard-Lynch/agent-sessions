@@ -2,6 +2,7 @@
 
 import json
 import threading
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -229,6 +230,76 @@ def test_a_session_that_dies_at_once_is_an_error_with_its_output(
     fake_claude.agents([record("t1", state="failed", pid=None, status=None)], include_all=True)
     fake_claude.logs(ID, "Error: no API key\n")
     with pytest.raises(CcError, match=r"is failed right after starting\nError: no API key"):
+        core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
+
+
+def slow_start(fake: FakeClaude, calls: int | None) -> None:
+    """`--bg` prints the id, but `--all` lists no process for it (until the n-th call)."""
+    arm(fake)
+    starting = [record("t1", pid=None, status=None)]
+    if calls is None:
+        fake.agents(starting, include_all=True)
+        return
+    for n in range(1, calls + 1):
+        fake.agents(starting, include_all=True, call=n)
+
+
+def test_a_slow_start_is_waited_for(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """https://github.com/Richard-Lynch/agent-sessions/issues/157"""
+    slow_start(fake_claude, 3)
+    monkeypatch.setattr(core, "SLOW_START", 60_000)  # a minute, where a plain find has 1 ms
+    request = core.NewRequest(dir=str(work), name="t1", detach=True)
+    result = core.new_session(ctx, request, replace(FAST, find_wait=0.001))
+    assert result.outcome == "RC connected"
+    assert result.session.live
+
+
+def test_a_session_with_no_process_yet_is_starting_not_dead(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    slow_start(fake_claude, None)
+    result = core.new_session(ctx, core.NewRequest(dir=str(work), name="t1"), FAST)
+    assert result.outcome == core.STARTING
+    assert result.session.id == ID
+    assert result.attach is None  # nothing to attach to yet
+    assert "do not start it again" in result.notes[-1]
+    assert core.started_by_cc(ctx.paths, result.session)  # so `stop_session` takes it
+    assert ctx.paths.debug_log(SID).exists()
+
+
+def test_a_slow_start_that_fails_during_the_rc_wait_is_an_error(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slow_start(fake_claude, None)
+    fake_claude.logs(ID, "Error: no API key\n")
+
+    def fail_meanwhile(*_args: object) -> tuple[str, str | None, list[str]]:
+        failed = [record("t1", state="failed", pid=None, status=None)]
+        fake_claude.agents(failed, include_all=True)
+        return "RC pending", None, []
+
+    monkeypatch.setattr(core, "_wait_for_rc", fail_meanwhile)
+    with pytest.raises(CcError, match=r"is failed right after starting\nError: no API key"):
+        core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
+
+
+def test_a_new_session_whose_record_goes_away_is_not_starting(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    slow_start(fake_claude, 2)
+    fake_claude.agents([], include_all=True)
+    with pytest.raises(CcError, match=f"no session {ID} appeared"):
+        core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
+
+
+def test_a_session_that_never_appears_may_still_be_starting(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    arm(fake_claude)
+    fake_claude.agents([], include_all=True)
+    with pytest.raises(CcError, match=f"look for {ID} in `ccs ls` before starting it again"):
         core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
 
 
