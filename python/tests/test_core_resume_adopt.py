@@ -6,13 +6,15 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from agent_sessions import core, keepalive, registry
+from agent_sessions import core, keepalive, registry, sessions
 from agent_sessions.config import config_path
-from agent_sessions.errors import CcError
+from agent_sessions.errors import CcError, NotConfirmedError
 from tests.conftest import FIXTURES, FakeClaude, fixture_json
 from tests.test_core_new import CONNECTED, FAST, ID, SID
 from tests.test_core_new import record as bg_record
@@ -35,6 +37,62 @@ def woke(
     fake.agents(live_before or [])
     fake.agents([bg_record(name)], include_all=True)
     fake.logs(ID, (FIXTURES / "logs_with_link.txt").read_text())
+
+
+# --- starting (no process yet) --------------------------------------------------------------------
+
+
+def test_starting_stopped_and_dead_are_told_apart_in_one_place() -> None:
+    def state(record: sessions.Record | None = None, **extra: object) -> core.State:
+        raw = bg_record("t1", pid=None, status=None, **extra)
+        return core.effective_state(core.parse_agents(json.dumps([raw]))[0], record).state
+
+    now = time.time()
+    just_now = int(now * 1000)
+    note = sessions.Record(
+        backend="bg", dir="/w", name="t1", starting_since=datetime.now(tz=UTC).isoformat()
+    )
+    assert state() is core.State.DEAD
+    assert state(startedAt=just_now) is core.State.STARTING
+    assert state(startedAt=just_now - int(core.START_GRACE * 1000) - 1000) is core.State.DEAD
+    assert state(startedAt=just_now, state="done") is core.State.DEAD  # it finished a turn
+    assert state(note, state="done") is core.State.STARTING  # cc has just resumed it
+    assert state(replace(note, stopped_job=ID), startedAt=just_now) is core.State.STOPPED
+    assert state(note, state="failed") is core.State.FAILED
+    assert state(replace(note, starting_since="?")) is core.State.DEAD
+
+
+def starting(fake: FakeClaude, *, calls: int | None = None) -> None:
+    """A managed session with no process (for the first `calls` full listings), then live."""
+    raw = bg_record("t1", pid=None, status=None, startedAt=int(time.time() * 1000))
+    fake.agents([])
+    if calls is None:
+        fake.agents([raw], include_all=True)
+        return
+    for n in range(1, calls + 1):
+        fake.agents([raw], include_all=True, call=n)
+    fake.agents([bg_record("t1")], include_all=True)
+
+
+def test_stop_waits_for_a_starting_session_then_stops_it(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    starting(fake_claude, calls=4)
+    record = sessions.Record(backend="bg", dir="/work", name="t1")
+    sessions.update(ctx.paths, SID, lambda _: record)
+    core.stop_session(ctx, "t1", pacing=replace(FAST, find_wait=5.0))
+    assert ["stop", ID] in fake_claude.argvs()
+    assert sessions.read(ctx.paths)[SID].stopped_job == ID  # seen live, stopped, seen gone
+
+
+def test_stop_of_a_session_that_never_gets_a_process_is_not_confirmed(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    starting(fake_claude)
+    with pytest.raises(NotConfirmedError, match="still starting"):
+        core.stop_session(ctx, "t1", pacing=FAST)
+    assert ["stop", ID] in fake_claude.argvs()
+    assert sessions.read(ctx.paths).get(SID) is None  # nothing is recorded as stopped
 
 
 # --- resume ---------------------------------------------------------------------------------------
@@ -68,6 +126,39 @@ def test_bare_resume_keeps_the_id_and_passes_no_flags(
     assert fake_claude.bg_call()["cwd"] == str(tmp_path.resolve())
     assert result.debug_log == ctx.paths.debug_log(ID)
     assert not list(ctx.paths.log_dir.glob("pending-*"))
+
+
+def test_a_slow_resume_is_starting_and_is_not_resumed_twice(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    """https://github.com/Richard-Lynch/agent-sessions/issues/182"""
+    stopped = bg_record("t1", state="stopped", pid=None, status=None, cwd=str(tmp_path))
+    fake_claude.agents([])
+    fake_claude.agents([stopped], include_all=True, before_start=True)
+    # It keeps its first `startedAt`, so only cc's own note says that it started just now.
+    coming = bg_record("t1", state="done", pid=None, status=None, cwd=str(tmp_path))
+    fake_claude.agents([coming], include_all=True)
+    fake_claude.set("bg", stdout=BG_LINE, debug_lines=CONNECTED)
+    fake_claude.logs(ID, "")
+    result = core.resume_session(ctx, "t1", detach=False, pacing=FAST)
+    assert (result.outcome, result.attach) == ("starting", None)
+    assert core.session_row(ctx, result.session)[0].state is core.State.STARTING
+    again = core.resume_session(ctx, "t1", detach=False, pacing=FAST)
+    assert again.outcome == "starting"
+    assert "not started a second time" in again.notes[0]
+    assert len([a for a in fake_claude.argvs() if a[0] == "--bg"]) == 1
+
+
+def test_a_resumed_job_still_listed_as_stopped_may_be_starting(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    """Its record from before the resume says nothing about the resume."""
+    stopped = bg_record("t1", state="stopped", pid=None, status=None, cwd=str(tmp_path))
+    fake_claude.agents([])
+    fake_claude.agents([stopped], include_all=True)
+    fake_claude.set("bg", stdout=BG_LINE)
+    with pytest.raises(CcError, match="may still be starting"):
+        core.resume_session(ctx, "t1", detach=True, pacing=FAST)
 
 
 def test_resume_by_id_after_stop_continues_the_same_id(
@@ -307,6 +398,32 @@ def test_adopt_stops_exactly_that_pid_and_resumes_its_uuid(
     calls = (fake_claude.tools.root / "tmux_calls.txt").read_text()
     assert "kill" not in calls
     assert all("list-panes" in line for line in calls.splitlines())
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_an_adopted_session_that_is_slow_to_start_is_never_lost(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    tmp_path: Path,
+    victim: subprocess.Popen[bytes],
+    *,
+    listed: bool,
+) -> None:
+    """Its original process is gone by then: https://github.com/Richard-Lynch/agent-sessions/issues/182"""
+    arm_adopt(fake_claude, victim.pid, tmp_path)
+    uuid = "00000000-0000-4000-8000-000000000201"
+    coming = bg_record("ext", sessionId=uuid, cwd=str(tmp_path), pid=None, status=None)
+    fake_claude.agents([coming] if listed else [], include_all=True)
+    target = core.resolve_adoptable("ext", ctx.read())
+    if listed:
+        result = core.adopt_session(ctx, target, core.NewRequest(detach=True), pacing=FAST)
+        assert result.outcome == "starting"
+    else:
+        with pytest.raises(CcError, match="may still be starting"):
+            core.adopt_session(ctx, target, core.NewRequest(detach=True), pacing=FAST)
+    record = sessions.read(ctx.paths)[uuid]
+    assert (record.name, record.dir) == ("ext", str(tmp_path))
+    assert record.starting_since
 
 
 def test_adopt_refuses_mid_turn_unless_forced(

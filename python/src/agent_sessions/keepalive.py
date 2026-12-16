@@ -27,7 +27,7 @@ from agent_sessions.config import Keepalive, Paths
 from agent_sessions.errors import CcError
 
 LOCK_WAIT = 30.0  # seconds a lifecycle action waits for another holder before giving up
-# A slow background start holds the creation lock for half a minute: room for a few in a row.
+# A slow background start holds the creation and crew locks for half a minute: room for a few.
 CREATION_WAIT = 120.0
 
 
@@ -229,7 +229,7 @@ def session_lock(paths: Paths, session_id: str, *, wait: float = LOCK_WAIT) -> G
 
 
 @contextmanager
-def crew_lifecycle_lock(paths: Paths, *, wait: float = LOCK_WAIT) -> Generator[None]:
+def crew_lifecycle_lock(paths: Paths, *, wait: float = CREATION_WAIT) -> Generator[None]:
     """Serialize crew topology changes and cascades before creation and session locks."""
     with _flock(
         paths.state_dir / "locks" / "crew-lifecycle.lock", wait=wait, what="crew lifecycle"

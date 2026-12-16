@@ -159,6 +159,7 @@ _STATES: dict[State, tuple[str, str, str]] = {
     State.BUSY: ("◐", "busy", "33"),
     State.IDLE: ("●", "idle", "32"),
     State.SHELL: ("$", "shell", "36"),
+    State.STARTING: ("◌", "start", "36"),
     State.FAILED: ("✗", "fail", "31"),
     State.DEAD: ("✗", "dead", "2;31"),
     State.STOPPED: ("○", "stop", "2"),

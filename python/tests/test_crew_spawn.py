@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from agent_sessions import cli, core, sessions
+from agent_sessions import cli, core, keepalive, sessions
 from agent_sessions.claude import jobs
 from agent_sessions.claude.state import Session
 from agent_sessions.config import Account, Accounts
@@ -17,6 +17,33 @@ from agent_sessions.crew import brief, identity, permissions
 from agent_sessions.errors import CcError
 from tests.test_core_new import SID, arm
 from tests.test_worktrees import GIT, make_repo
+
+
+def test_spawn_waits_for_remote_control_without_the_crew_locks(
+    ctx, fake_claude, tmp_path: Path, monkeypatch
+):
+    """https://github.com/Richard-Lynch/agent-sessions/issues/182"""
+    arm(fake_claude)
+    monkeypatch.setattr(core, "ensure_trusted", lambda *args, **kwargs: None)
+    free: list[bool] = []
+
+    def wait_for_rc(*_args):
+        with (
+            keepalive.crew_lifecycle_lock(ctx.paths, wait=0),
+            keepalive.creation_lock(ctx.paths, wait=0),
+        ):
+            free.append(SID in sessions.read(ctx.paths))
+        return "RC pending", None, []
+
+    monkeypatch.setattr(core, "_wait_for_rc", wait_for_rc)
+    core.crew_spawn(
+        ctx,
+        identity.Caller(None, "cli", "env"),
+        core.CrewSpawnRequest(
+            "do work", name="t1", workspace="dir", directory=str(tmp_path), permission="plan"
+        ),
+    )
+    assert free == [True]  # and the child is already recorded
 
 
 def test_owner_spawn_starts_and_records_brief(ctx, fake_claude, tmp_path: Path, monkeypatch):
@@ -27,7 +54,7 @@ def test_owner_spawn_starts_and_records_brief(ctx, fake_claude, tmp_path: Path, 
     monkeypatch.setattr(
         core,
         "new_session_held",
-        lambda ctx, req: original(
+        lambda ctx, req, **_: original(
             ctx, req, core.Pacing(rc_wait=0, find_wait=0.3, poll=0.01, sleep=lambda _: None)
         ),
     )
@@ -74,7 +101,7 @@ def test_spawn_settings_layer(ctx, fake_claude, tmp_path, monkeypatch, enabled):
     monkeypatch.setattr(
         core,
         "new_session_held",
-        lambda ctx, req: original(
+        lambda ctx, req, **_: original(
             ctx, req, core.Pacing(rc_wait=0, find_wait=0.3, poll=0.01, sleep=lambda _: None)
         ),
     )
@@ -145,7 +172,7 @@ def test_cli_owner(ctx, fake_claude, tmp_path: Path, monkeypatch):
     monkeypatch.setattr(
         core,
         "new_session_held",
-        lambda ctx, req: original(
+        lambda ctx, req, **_: original(
             ctx, req, core.Pacing(rc_wait=0, find_wait=0.3, poll=0.01, sleep=lambda _: None)
         ),
     )
@@ -275,7 +302,7 @@ def test_brief_uses_final_allocated_name(ctx, fake_claude, tmp_path, monkeypatch
     monkeypatch.setattr(
         core,
         "new_session_held",
-        lambda ctx, req: original(
+        lambda ctx, req, **_: original(
             ctx, req, core.Pacing(rc_wait=0, find_wait=0.3, poll=0.01, sleep=lambda _: None)
         ),
     )
@@ -297,7 +324,7 @@ def test_brief_failure_after_launch_returns_partial_success(
     monkeypatch.setattr(
         core,
         "new_session_held",
-        lambda ctx, req: original(
+        lambda ctx, req, **_: original(
             ctx, req, core.Pacing(rc_wait=0, find_wait=0.3, poll=0.01, sleep=lambda _: None)
         ),
     )
@@ -331,7 +358,7 @@ def test_concurrent_spawns_respect_last_child_slot(ctx, tmp_path, monkeypatch):
     monkeypatch.setattr(core, "read_sessions", lambda *_args, **_kwargs: list(listed))
     monkeypatch.setattr(core, "saved_options", lambda *_args: core.SavedOptions(permission="plan"))
 
-    def start(_ctx, request):
+    def start(_ctx, request, **_):
         time.sleep(0.1)
         sessions.update(
             ctx.paths,
@@ -390,7 +417,7 @@ def test_session_caller_inherits_account_directory_and_permission(
     monkeypatch.setattr(core, "saved_options", lambda *_args: core.SavedOptions(permission="plan"))
     requests = []
 
-    def start(_ctx, request):
+    def start(_ctx, request, **_):
         requests.append(request)
         child = replace(parent, session_id=SID, name=request.name)
         return core.NewResult(
@@ -478,7 +505,7 @@ def test_dir_brief_contains_branch(ctx, fake_claude, tmp_path, monkeypatch):
     monkeypatch.setattr(
         core,
         "new_session_held",
-        lambda ctx, req: original(
+        lambda ctx, req, **_: original(
             ctx, req, core.Pacing(rc_wait=0, find_wait=0.3, poll=0.01, sleep=lambda _: None)
         ),
     )
