@@ -56,11 +56,19 @@ class _FaintScreen(pyte.Screen):
         # wraps at the right margin continues on the next row, and the cursor says where.
         for char in data:
             super().draw(char)
-            cell = (self.cursor.y, max(self.cursor.x - 1, 0))
+            y, x = self.cursor.y, max(self.cursor.x - 1, 0)
+            line = self.buffer[y]
+            cells = {(y, x)}
+            if x > 0 and line[x].data == "":  # a wide character: its own cell, then a stub
+                cells.add((y, x - 1))
             if self._faint:
-                self.faint_cells.add(cell)
+                self.faint_cells |= cells
             else:
-                self.faint_cells.discard(cell)
+                self.faint_cells -= cells
+            after = self.cursor.x
+            if after < self.columns and line[after].data == "":
+                # The stub of a wide character this one has just overwritten: now a blank.
+                line[after] = line[after]._replace(data=" ")
 
     def _forget(self, keep: Callable[[int, int], bool]) -> None:
         self.faint_cells = {c for c in self.faint_cells if keep(*c)}
@@ -107,12 +115,21 @@ class _FaintScreen(pyte.Screen):
 
     def reset(self) -> None:
         super().reset()
+        self._faint = False
         self.faint_cells.clear()
 
 
 # What pyte raises on a sequence it parses but cannot handle: a handler that takes no `private`
 # marker or fewer parameters, an erase mode it does not know, a parameter that is not a number.
 _UNHANDLED = (TypeError, ValueError, LookupError, NameError, AssertionError)
+
+
+_ABORTS = "\x18\x1a\x1b"  # CAN, SUB and ESC end a sequence early
+
+
+def _is_final(char: str) -> bool:
+    """Does `char` end a control sequence (ECMA-48: `@` to `~`)?"""
+    return "@" <= char <= "~"
 
 
 class _TolerantStream(pyte.ByteStream):
@@ -123,11 +140,22 @@ class _TolerantStream(pyte.ByteStream):
     https://github.com/selectel/pyte/issues/209.
     """
 
+    _skipping = False  # inside a sequence that failed before its end
+
     def _send_to_parser(self, data: str) -> bool | None:
+        if self._skipping and data not in _ABORTS:
+            self._skipping = not _is_final(data)
+            return not self._skipping
+        self._skipping = False
         try:
             return super()._send_to_parser(data)
-        except _UNHANDLED:
-            return True  # pyte has reset its parser: plain text comes next
+        except _UNHANDLED as error:  # pyte has reset its parser
+            # A parameter is read at its delimiter, so a bad one can leave the rest still to come.
+            self._skipping = isinstance(error, ValueError) and not _is_final(data)
+            if self.listener is not None:  # a handler may have moved the cursor before it raised
+                self.listener.ensure_hbounds()
+                self.listener.ensure_vbounds()
+            return not self._skipping
 
 
 DEFAULT_COLOUR = "default"
@@ -247,10 +275,8 @@ class Screen:
 
     def rows(self) -> list[str]:
         """Every row, right-trimmed, trailing blank rows dropped (cropped to `width` columns)."""
-        if self.width is None:
-            rows = [row.rstrip() for row in self._screen.display]
-        else:  # by cell, so a wide character counts as the two columns it takes
-            rows = [plain(self._cells(y)) for y in range(self.lines)]
+        # By cell, never pyte's `display`: that raises on a wide character's leftover stub.
+        rows = [plain(self._cells(y)) for y in range(self.lines)]
         while rows and not rows[-1]:
             rows.pop()
         return rows
@@ -273,7 +299,8 @@ class Screen:
             char = line[x]
             if x + 1 == columns < self.columns and char.data and line[x + 1].data == "":
                 break  # a wide character the crop cuts in half: left out, as it does not fit
-            wide = x + 1 < columns and char.data != "" and line[x + 1].data == ""
+            # A stub after a blank is what an erase left of a wide character, not its second half.
+            wide = x + 1 < columns and char.data not in {"", " "} and line[x + 1].data == ""
             style = Style(
                 fg=char.fg,
                 bg=char.bg,
@@ -284,8 +311,7 @@ class Screen:
                 strikethrough=char.strikethrough,
                 reverse=char.reverse,
             )
-            if char.data:
-                cells.append(Cell(char.data, style, 2 if wide else 1))
+            cells.append(Cell(char.data or " ", style, 2 if wide else 1))
             x += 2 if wide else 1
         # Trailing blanks go even when styled (the user prompt's grey band runs to the edge),
         # as `rows()` right-trims: a pane narrower than the screen should not wrap a band.
@@ -294,10 +320,15 @@ class Screen:
         return tuple(cells)
 
     def faint(self) -> list[frozenset[int]]:
-        """For each row of `rows()`, the columns that were drawn faint."""
-        count = len(self.rows())
+        """For each row of `rows()`, the positions in its text that were drawn faint.
+
+        Positions, not columns: a wide character is two columns but one character of the row.
+        """
         return [
-            frozenset(x for (y, x) in self._screen.faint_cells if y == row) for row in range(count)
+            frozenset(
+                i for i, faint in enumerate(c.style.faint for c in row for _ in c.text) if faint
+            )
+            for row in self.styled_rows()
         ]
 
     def text(self) -> str:

@@ -221,7 +221,7 @@ class Attachment:
                     self.process.kill()
                     self.process.wait(timeout=timeout)
             finally:
-                os.close(self.fd)
                 with contextlib.suppress(OSError):
                     (helpers_dir() / str(self.process.pid)).unlink(missing_ok=True)
+                os.close(self.fd)
         return self.process.returncode

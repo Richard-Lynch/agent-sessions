@@ -2,7 +2,7 @@
 
 import pytest
 
-from agent_sessions.claude import screen
+from agent_sessions.claude import screen, view
 from tests.conftest import screen_fixture
 
 
@@ -46,6 +46,49 @@ def test_a_skipped_sequence_split_across_reads_leaves_the_text_alone() -> None:
     for chunk in (b"he\x1b[", b"?6", b"nllo"):
         s.feed(chunk)
     assert s.rows() == ["hello"]
+
+
+def test_a_handler_that_fails_after_moving_the_cursor_keeps_it_on_screen() -> None:
+    """Text drawn off the screen would leave a stale empty prompt for the send gate."""
+    s = screen.Screen(columns=20, lines=3)
+    s.feed("\x1b[3;1H\u276f ".encode() + b"\x1b[?6h\x1b[9999ddraft")
+    assert s.rows()[2] == "draft"  # origin mode moved the cursor to column 1
+
+
+def test_a_sequence_that_fails_midway_is_skipped_to_its_end() -> None:
+    for end in (b";1Htail", b";1\x1b[1Gtail"):  # ended by its final byte, or by a new sequence
+        whole = screen.Screen(columns=20, lines=3)
+        whole.feed(b"\x1b[" + b"1" * 5000 + end)
+        split = screen.Screen(columns=20, lines=3)
+        for byte in b"\x1b[" + b"1" * 5000 + end:
+            split.feed(bytes([byte]))
+        assert whole.rows() == split.rows() == ["tail"]
+
+
+BOX = "─" * 30
+
+
+@pytest.mark.parametrize(
+    ("drawn", "text"),
+    [
+        ("\u276f \x1b[2mab\x1b[22m\r\x1b[2C界", "界"),  # wide, over a faint suggestion
+        ("\x1b[2mold\x1bc{box}\r\n\u276f draft", "draft"),  # a full reset ends faint too
+        ("\u276f \x1b[2m界界\x1b[22mab", "ab"),  # columns and text positions differ
+        ("\u276f \x1b[2m界界 suggestion\x1b[22m", ""),
+    ],
+)
+def test_a_draft_is_never_taken_for_a_suggestion(drawn: str, text: str) -> None:
+    data = f"{BOX}\r\n{drawn.replace('{box}', BOX)}\r\n{BOX}".encode()
+    s = screen.render(data, columns=40, lines=6)
+    parsed = view.parse_view(s.rows(), s.faint())
+    assert parsed.recognised
+    assert (parsed.input_text, parsed.input_empty) == (text, text == "")
+
+
+def test_half_overwritten_wide_characters_still_render() -> None:
+    assert screen.render("界\rX".encode()).rows() == ["X"]
+    assert screen.render("界b\rX".encode()).rows() == ["X b"]
+    assert screen.render("界b\r\x1b[X".encode()).rows() == ["  b"]
 
 
 def styled(data: bytes) -> tuple[screen.Cell, ...]:
