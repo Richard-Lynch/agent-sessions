@@ -7,6 +7,16 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.39.0] - 2026-12-16
+
+### Added
+
+- `ccs send --while-attached` and `while_attached` on the MCP `send_message` send to a session that someone has open in a terminal; `[send] while_attached = true` makes it the default, crew mail included. A draft in the input box is put aside and comes back, vim's mode is kept, and the message is submitted only if it stands in the box alone. The sender is told that a terminal was attached and to check the result, and a status line can show `UNDER AGENT CONTROL` meanwhile. Without the option or the setting, such a send is still refused. (#193)
+
+### Fixed
+
+- A message holding terminal control characters (an escape sequence in a pasted log, say) can no longer press keys in the session it is sent to: they are removed, on the bg backend as tmux already did. (#193)
+
 ## [0.38.2] - 2026-12-16
 
 ### Fixed
