@@ -233,6 +233,11 @@ def resolve(ctx: core.Context, records: dict[str, sessions.Record], ref: str) ->
     return found.session_id
 
 
+# How long a send waits for its notice to reach the recipient's transcript. Claude Code writes it as
+# the turn starts or the message is queued: within half a second in real use (2026-12-16).
+LANDING_WAIT = 3.0
+LANDING_POLL = 0.25
+
 # The structured reason on a status record for a send refused because the recipient is stopped;
 # `crew_wait` matches it (not the prose detail): https://github.com/Richard-Lynch/agent-sessions/issues/112
 REASON_RECIPIENT_STOPPED = "recipient_stopped"
@@ -279,23 +284,36 @@ def _deliver(ctx: core.Context, uuid: str, message: dict[str, object]) -> tuple[
     attempt = _now()
     with keepalive.crew_events_lock(ctx.paths):
         _status(ctx, uuid, str(message["id"]), "pending", "delivery attempt started")
+    unconfirmed = ""
     try:
         core.send_message(ctx, uuid, core.SendRequest(text=_notice(message)))
     except NotConfirmedError as error:
-        # Typed once but unconfirmed (typically a busy recipient): look for the exact notice in
-        # the transcript before calling it pending. The screen is never evidence (a draft, a
-        # quote or echoed output can look like a queued notice). Never paste again either way.
-        # https://github.com/Richard-Lynch/agent-sessions/issues/122
-        try:
-            seen = _observed(ctx, uuid, {**message, "attempt_at": attempt})
-        except CcError:
-            seen = False
-        if seen:
-            return "delivered", "observed after unconfirmed paste"
-        return "pending", f"{error}; available in crew_inbox; do not resend"
+        unconfirmed = str(error)
     except CcError as error:
         return "pending", f"gate refused: {error}"
-    return "delivered", ""
+    # The send gate judges by the screen, where a draft, a quote or echoed output can look like
+    # the notice: it says the paste went in, never that it was delivered. Only the exact notice in
+    # the transcript does. Never paste again either way: `retry` looks for it later.
+    # https://github.com/Richard-Lynch/agent-sessions/issues/122
+    # https://github.com/Richard-Lynch/agent-sessions/issues/169
+    if _landed(ctx, uuid, {**message, "attempt_at": attempt}, 0 if unconfirmed else LANDING_WAIT):
+        return "delivered", "observed after unconfirmed paste" if unconfirmed else ""
+    reason = unconfirmed or "pasted, but not seen in the recipient's transcript yet"
+    return "pending", f"{reason}; available in crew_inbox; do not resend"
+
+
+def _landed(ctx: core.Context, uuid: str, message: dict[str, object], wait: float) -> bool:
+    """Whether the notice reaches the recipient's transcript within `wait` seconds."""
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            if _observed(ctx, uuid, message):
+                return True
+        except CcError:  # unreadable now: `retry` reports it
+            return False
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(LANDING_POLL)
 
 
 def _observed(ctx: core.Context, uuid: str, message: dict[str, object]) -> bool:
@@ -312,9 +330,12 @@ def _observed(ctx: core.Context, uuid: str, message: dict[str, object]) -> bool:
     except ValueError as error:
         msg = "cannot read crew mailbox attempt timestamp"
         raise SourceUnreadableError(msg) from error
+    key = str(message.get("room_msg_id") or message["id"])[:8]
     try:
         with path.open(encoding="utf-8") as stream:
             for line in stream:
+                if key not in line:  # every notice carries it: most rows need no parsing
+                    continue
                 try:
                     row = json.loads(line)
                     if not isinstance(row, dict) or row.get("type") not in (

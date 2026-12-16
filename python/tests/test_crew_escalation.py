@@ -14,7 +14,7 @@ from agent_sessions.claude import view
 from agent_sessions.config import Account, Accounts
 from agent_sessions.crew import approvals, escalation, identity, mailbox
 from agent_sessions.errors import CcError
-from tests.conftest import FakeClaude, fixture_json
+from tests.conftest import FakeClaude, fixture_json, landing
 from tests.test_crew import record
 from tests.test_crew_mailbox import setup_mail
 from tests.test_mcp import refused
@@ -239,12 +239,12 @@ def test_supervisor_delivers_and_retries(
     )
     delivered: list[str] = []
 
-    def send(_ctx: core.Context, _uuid: str, request: core.SendRequest) -> None:
+    def send(ctx: core.Context, uuid: str, request: core.SendRequest) -> None:
         if not delivered:
             delivered.append("busy")
             msg = "busy"
             raise core.CcError(msg)
-        delivered.append(request.text)
+        landing(delivered)(ctx, uuid, request)
 
     monkeypatch.setattr(core, "send_message", send)
     supervisor = supervise.Supervisor(ctx)
@@ -352,9 +352,7 @@ def test_supervisor_malformed_audit_still_retries_mail(ctx, fake_claude, monkeyp
     with pytest.raises(core.SourceUnreadableError):
         escalation.tick(ctx, live, time.time(), {})
     delivered = []
-    monkeypatch.setattr(
-        core, "send_message", lambda _ctx, _uuid, request: delivered.append(request.text)
-    )
+    monkeypatch.setattr(core, "send_message", landing(delivered))
     supervisor = supervise.Supervisor(ctx)
     supervisor.tick(time.time())
     assert any("hello" in message for message in delivered)

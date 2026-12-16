@@ -20,7 +20,8 @@ from agent_sessions import cli, config, core, keepalive, sessions
 from agent_sessions.config import Account, Accounts
 from agent_sessions.crew import identity, mailbox
 from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
-from tests.conftest import FakeClaude, fixture_json
+from tests.conftest import FakeClaude, fixture_json, land, landing
+from tests.test_core_new import record as live_record
 from tests.test_crew import record
 from tests.test_mcp import refused
 
@@ -44,7 +45,7 @@ def setup_mail(
             ctx.paths, key, lambda _, i=i: replace(record(ids[0] if i else None), name=f"node{i}")
         )
     monkeypatch.setattr(core, "read_sessions", lambda *args, **kwargs: live)
-    monkeypatch.setattr(core, "send_message", lambda *args, **kwargs: None)
+    monkeypatch.setattr(core, "send_message", landing())
     return live, ids
 
 
@@ -219,7 +220,7 @@ def test_send_read_retry_and_audit(
     assert result["status"] == "pending"
     assert mailbox.inbox(ctx, ids[0])["messages"]
     assert not mailbox.inbox(ctx, ids[0])["messages"]
-    monkeypatch.setattr(core, "send_message", lambda *args, **kwargs: None)
+    monkeypatch.setattr(core, "send_message", landing())
     live[0] = replace(live[0], kind="interactive", status="idle")
     mailbox.retry(ctx, time.time())
     records = mailbox._read(ctx, ids[0])
@@ -311,7 +312,7 @@ def test_controls_unicode_and_retry(
 ) -> None:
     live, ids = setup_mail(ctx, fake_claude, monkeypatch)
     sent: list[str] = []
-    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: sent.append(request.text))
+    monkeypatch.setattr(core, "send_message", landing(sent))
     who = identity.Caller(ids[0], "session", "env")
     body = "\x1b[201~\x15!command\u0085\u2028\u2029"
     sessions.update(ctx.paths, ids[0], lambda _: replace(record(), name="bad\x1b[201~"))
@@ -476,7 +477,7 @@ def test_retry_oldest_first_and_five_per_tick(
         mailbox.send(ctx, who, ids[1], str(i), "queue")
     live[1] = replace(live[1], kind="interactive", pid=1, status="idle")
     sent: list[str] = []
-    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: sent.append(request.text))
+    monkeypatch.setattr(core, "send_message", landing(sent))
     mailbox.retry(ctx, time.time())
     assert [text.rsplit(" ", 1)[-1] for text in sent] == list("01234")
     mailbox.retry(ctx, time.time())
@@ -585,9 +586,7 @@ def test_interrupted_gate_recovers_stored_intent(
     assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "pending"
     live[0] = replace(live[0], kind="interactive", pid=1, status="idle")
     delivered: list[str] = []
-    monkeypatch.setattr(
-        core, "send_message", lambda ctx, uuid, request: delivered.append(request.text)
-    )
+    monkeypatch.setattr(core, "send_message", landing(delivered))
     mailbox.retry(ctx, time.time())
     assert not delivered
     assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "pending"
@@ -610,7 +609,7 @@ def test_interrupted_throttle_does_not_deliver(
         mailbox.send(ctx, who, ids[0], "duplicate")
     monkeypatch.setattr(mailbox, "_status", original)
     sent: list[str] = []
-    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: sent.append(request.text))
+    monkeypatch.setattr(core, "send_message", landing(sent))
     mailbox.retry(ctx, time.time())
     assert not sent
     assert mailbox._messages(ctx, ids[0])[-1]["delivery_status"] == "failed"
@@ -746,6 +745,7 @@ def test_send_and_retry_serialize_delivery(
         attempts.append(request.text)
         entered.set()
         assert release.wait(5)
+        land(ctx, uuid, request.text)
 
     monkeypatch.setattr(core, "send_message", deliver)
     sender = threading.Thread(
@@ -784,7 +784,7 @@ def test_retry_defers_stored_for_waiting_and_budget(
     assert all(m["delivery_status"] == "pending" for m in mailbox._messages(ctx, ids[0]))
     live[0] = replace(live[0], kind="interactive", status="idle")
     sent: list[str] = []
-    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: sent.append(request.text))
+    monkeypatch.setattr(core, "send_message", landing(sent))
     mailbox.retry(ctx, time.time())
     assert len(sent) == 5
     assert [m["delivery_status"] for m in mailbox._messages(ctx, ids[0])] == [
@@ -917,7 +917,7 @@ def test_legacy_post_paste_capture_failure_is_reconciled(ctx, fake_claude, monke
     mailbox._status(ctx, ids[0], str(result["id"]), "pending", "tmux capture failed")
     live[0] = replace(live[0], kind="interactive", pid=1, status="idle")
     sent = []
-    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: sent.append(request.text))
+    monkeypatch.setattr(core, "send_message", landing(sent))
     mailbox.retry(ctx, time.time())
     assert not sent
     message = mailbox._messages(ctx, ids[0])[0]
@@ -954,7 +954,7 @@ def test_legacy_queued_system_notice_is_delivered_after_upgrade(ctx, fake_claude
         mailbox._write(ctx, ids[0], notice)
         mailbox._status(ctx, ids[0], "approval", "pending")
     sent = []
-    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: sent.append(request.text))
+    monkeypatch.setattr(core, "send_message", landing(sent))
     mailbox.retry(ctx, time.time())
     mailbox.retry(ctx, time.time())
     assert len(sent) == 1
@@ -1057,7 +1057,7 @@ def test_delivered_status_survives_later_pending_record(ctx, fake_claude, monkey
     result = mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[0], "hello")
     mailbox._status(ctx, ids[0], str(result["id"]), "pending", "old retry")
     sent = []
-    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: sent.append(request.text))
+    monkeypatch.setattr(core, "send_message", landing(sent))
     mailbox.retry(ctx, time.time())
     assert not sent
     assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "delivered"
@@ -1324,6 +1324,63 @@ def test_unconfirmed_notice_is_delivered_when_the_busy_turn_ends(ctx, fake_claud
     mailbox.retry(ctx, time.time())
     assert len(typed) == 1
     assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "delivered"
+
+
+def test_a_send_confirmed_by_the_screen_alone_stays_pending(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    """Output that echoes the notice and "queued" passes the send gate; it proves no delivery.
+
+    https://github.com/Richard-Lynch/agent-sessions/issues/169
+    """
+    uuid = "00000000-0000-4000-8000-00000000000b"
+    row = live_record("busy-one", id="0b0b0b0b", sessionId=uuid, status="busy", state="working")
+    fake_claude.agents([row])
+    fake_claude.agents([row], include_all=True)
+    fake_claude.screen("0b0b0b0b", "real_midturn_bash", after="queued")
+    sessions.update(ctx.paths, uuid, lambda _: record())
+    result = mailbox.send(ctx, _cli_who(), uuid, "hello")
+    assert result["status"] == "pending"
+    assert "not seen in the recipient's transcript" in str(result["detail"])
+    assert "do not resend" in str(result["detail"])
+    typed = fake_claude.typed()
+    assert typed.count(b"hello") == 1
+    mailbox.retry(ctx, time.time())
+    assert fake_claude.typed() == typed  # at most one paste
+    assert mailbox._messages(ctx, uuid)[0]["delivery_status"] == "pending"
+    land(ctx, uuid, mailbox._notice(mailbox._messages(ctx, uuid)[0]), "queue-operation")
+    mailbox.retry(ctx, time.time())
+    assert fake_claude.typed() == typed
+    assert mailbox._messages(ctx, uuid)[0]["delivery_status"] == "delivered"
+
+
+def test_a_send_waits_for_a_transcript_written_a_moment_later(ctx, fake_claude, monkeypatch):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    sent: list[str] = []
+    polls: list[float] = []
+    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: sent.append(request.text))
+    monkeypatch.setattr(mailbox, "LANDING_WAIT", 30.0)
+
+    def sleep(seconds: float) -> None:
+        polls.append(seconds)
+        if len(polls) == 2:
+            land(ctx, ids[0], sent[0])
+
+    monkeypatch.setattr(mailbox.time, "sleep", sleep)
+    assert mailbox.send(ctx, _cli_who(), ids[0], "hello")["status"] == "delivered"
+    assert len(polls) == 2
+    assert len(sent) == 1
+
+
+def test_an_unreadable_transcript_leaves_a_sent_notice_pending(ctx, fake_claude, monkeypatch):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    for project in ("one", "two"):  # two transcripts for one conversation: refused as evidence
+        path = ctx.paths.projects_dir / project / f"{ids[0]}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("")
+    result = mailbox.send(ctx, _cli_who(), ids[0], "hello")
+    assert result["status"] == "pending"
+    assert "do not resend" in str(result["detail"])
 
 
 def _cli_who() -> identity.Caller:

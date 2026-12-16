@@ -632,8 +632,10 @@ TEXT may come from stdin, and `ccs crew inbox SESSION` inspects mail without mar
 
 Stopped recipients default to refusal after storage. Choose `on_stopped="resume"` to resume an
 allowed descendant, or `on_stopped="queue"` to wait for its next start. Gate refusals remain
-pending; the supervisor retries them and expires them after 24 hours. If a paste is unconfirmed,
-the supervisor checks the recipient transcript for the notice and does not paste it again.
+pending; the supervisor retries them and expires them after 24 hours. A message counts as delivered
+only once its notice is in the recipient's transcript, never from what the screen shows. A pasted
+notice that is not there within a few seconds stays pending: the supervisor keeps checking the
+transcript and does not paste it again.
 The message remains available in the inbox; do not send it again. Read mail is not pasted. Without the supervisor,
 pending mail is not delivered. Messages and status changes are recorded in the crew audit log.
 The sender limit defaults to 30 messages per minute; set `[crew]` and
