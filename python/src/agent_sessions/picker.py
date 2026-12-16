@@ -202,6 +202,7 @@ class Pick:
     key: str
     ref: str
     verb: str = "attach"
+    account: str = ""  # whose sessions the list was showing ("" for every account's)
 
 
 @dataclass(frozen=True)
@@ -1094,6 +1095,7 @@ def pick(
             check=False,
             env=env,
         )
+        shown = Scope.load(state).account  # 1, 2… may have changed it
     if done.returncode in FZF_NOTHING_PICKED:
         return None
     if done.returncode != 0:
@@ -1101,7 +1103,8 @@ def pick(
         msg = f"fzf failed (exit {done.returncode}; cc needs fzf {FZF_MINIMUM}+): {detail}"
         raise core.CcError(msg)
     key, ref = picked_key_and_ref(done.stdout)
-    return Pick(key=key, ref=ref, verb=bindings.verbs.get(key, "attach")) if ref else None
+    verb = bindings.verbs.get(key, "attach")
+    return Pick(key=key, ref=ref, verb=verb, account=shown) if ref else None
 
 
 def picked_key_and_ref(output: str) -> tuple[str, str]:

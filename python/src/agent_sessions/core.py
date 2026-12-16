@@ -2841,11 +2841,15 @@ def resolve_resumable(ref: str, reg: registry.Registry, only: str = "") -> Sessi
         or s.ref in reg.bg_ids
         or s.session_id in reg.managed  # a live tmux session: resume attaches to it
     ]
-    ref = reg.aliases.get(ref, ref)
     owners_elsewhere: set[str] = set()
     if only:
-        owners_elsewhere = {s.account for s in candidates if _names(s, ref)} - {only}
+        owners_elsewhere = {
+            s.account for s in candidates if _names(s, reg.aliases.get((s.account, ref), ref))
+        } - {only}
         candidates = [s for s in candidates if s.account == only]
+        ref = reg.aliases.get((only, ref), ref)
+    else:
+        ref = {old: kept for (_, old), kept in reg.aliases.items()}.get(ref, ref)
     exact = [s for s in candidates if ref in {s.id, s.session_id} and ref]
     owners = sorted({s.account for s in exact})
     if len(owners) > 1:

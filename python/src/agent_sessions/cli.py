@@ -248,6 +248,7 @@ def _start_picked(
     """The session enter (on one that is not live in the background), fork, adopt or new start.
 
     `None` when adopt is not confirmed. A row a reload added is not in `row`: it is read again.
+    A new session runs on the account the list was showing, else the root `--account`.
     """
     every = [] if row else core.read_sessions(ctx, include_all=True)
     session = row.session if row else core.resolve(picked.ref, every)
@@ -261,7 +262,7 @@ def _start_picked(
         request = core.NewRequest(
             dir=session.cwd,
             worktree="never" if root.no_worktree else None,
-            account=root.account or None,
+            account=picked.account or root.account or None,
         )
         return core.new_session(ctx, request)
     if picked.verb == "adopt":

@@ -290,7 +290,7 @@ current mode's main keys (`enter attach · x stop · ? keys · / search · q qui
 | o           | open the folder (`open`, or `xdg-open`), and say which                                   | back in the picker |
 | f           | fork: a copy (`resume --fork`)                                                           | attached to it     |
 | A           | adopt a session running outside cc, after a y/N                                          | attached to it     |
-| n           | a new session in the same folder                                                         | attached to it     |
+| n           | a new session in the same folder, on the account the list shows (if it shows one)        | attached to it     |
 | a           | show or hide stopped sessions (`--all`)                                                  | the list, reloaded |
 | 1, 2…       | only the first, second… account's sessions; 0 every account (with two or more accounts)  | the list, reloaded |
 | R           | reload (the list goes stale in a picker left open)                                       | the list, reloaded |
@@ -989,8 +989,10 @@ command does exactly one of three things with it:
 - A limited command lists, offers in its picker and matches only that account's sessions. A name
   both accounts use means that account's. A SESSION that is only on another account is an error
   naming that account, and nothing is done to it.
-- `stop` still stops the session's crew children with it, and the `ccs list` picker's `1`, `2`… keys
-  still show another account.
+- `stop` still stops the session's crew children with it.
+- In the `ccs list` picker and the agents view, `1`, `2`… switch to another account's sessions and
+  `0` to every account's, and the keys then act on the sessions shown: the account is where the list
+  starts, and leaving it is your choice. Reloading, or showing stopped sessions, stays on it.
 - An option `ccs` does not have is an error that names the way to claude, such as
   `ccs --account sub1 claude --resume`.
 

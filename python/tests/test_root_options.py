@@ -7,6 +7,7 @@ import json
 import re
 import sys
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -279,25 +280,109 @@ def test_resumes_own_account_wins(multi: core.Context, fake_claude: FakeClaude) 
 
 
 def test_the_drain_leaves_another_accounts_sessions_alone(
-    multi: core.Context, fake_claude: FakeClaude, tmp_path: Path
+    multi: core.Context, fake_claude: FakeClaude, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    on_both(fake_claude)
+    """A Claude of each account in a pane of the owner's own tmux: only sub1's is taken."""
+    panes = {"one": (901, 501, ONE), "two": (902, 502, TWO)}
+    rows = "".join(
+        f"  {shell} 1 -zsh\n  {pid} {shell} claude\n" for pid, shell, _ in panes.values()
+    )
+    fake_claude.tools.ps_table(f"    1     0 /sbin/launchd\n{rows}")
+    fake_claude.tools.tmux_server(
+        "default", "".join(f"{shell}\tdeck\t0.0\t/\n" for _, shell, _ in panes.values())
+    )
+    both: dict[str, list[dict[str, object]]] = {
+        name: [
+            {
+                "kind": "interactive",
+                "sessionId": uuid,
+                "name": name,
+                "cwd": "/",
+                "pid": pid,
+                "status": "idle",
+                "startedAt": 1_700_000_000_000,
+            }
+        ]
+        for name, (pid, _, uuid) in panes.items()
+    }
+    for pid, _, _ in panes.values():
+        fake_claude.tools.lstart(pid)
+    for every in (False, True):
+        fake_claude.agents(both["one"], include_all=every)
+        agents_on(fake_claude, both["two"], include_all=every)
+    taken: list[str] = []
+
+    def not_adopted(
+        _ctx: core.Context, target: core.AdoptTarget, *_a: object, **_k: object
+    ) -> None:
+        taken.append(target.session.name)
+        msg = "a test"
+        raise CcError(msg)
+
+    monkeypatch.setattr(core, "adopt_session", not_adopted)
+    manifest = tmp_path / "m.json"
+
+    def drain(*argv: str) -> dict[str, str]:
+        taken.clear()
+        result = runner.invoke(cli.app, [*argv, "--manifest", str(manifest)])
+        assert result.exit_code == 0, result.output
+        return {e["name"]: e["result"] for e in json.loads(manifest.read_text(encoding="utf-8"))}
+
+    assert drain(*CC1, "adopt", "--all-legacy") == {"one": "error: a test"}
+    assert taken == ["one"]
+    assert drain("adopt", "--all-legacy") == {"one": "error: a test", "two": "error: a test"}
+    assert taken == ["one", "two"]
+    # A retry of that manifest, on one account: the other's entry stays as it was.
+    entries = json.loads(manifest.read_text(encoding="utf-8"))
+    manifest.write_text(
+        json.dumps([{**e, "result": "pending: approve it"} for e in entries]), encoding="utf-8"
+    )
+    assert drain(*CC1, "adopt", "--retry") == {"one": "error: a test", "two": "pending: approve it"}
+    assert taken == ["one"]
     del multi
-    seen: list[str] = []
-    drain = core.drain_legacy
 
-    def limited(
-        ctx: core.Context, manifest: Path, *, retry: bool, force: bool, trust: bool
-    ) -> list[dict[str, object]]:
-        seen.append(ctx.only)
-        return drain(ctx, manifest, retry=retry, force=force, trust=trust)
 
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(core, "drain_legacy", limited)
-        argv = ["adopt", "--all-legacy", "--manifest", str(tmp_path / "m.json")]
-        assert runner.invoke(cli.app, [*CC1, *argv]).exit_code == 0
-        assert runner.invoke(cli.app, argv).exit_code == 0
-    assert seen == ["sub1", ""]
+def test_another_accounts_old_short_id_does_not_redirect(
+    multi: core.Context, fake_claude: FakeClaude
+) -> None:
+    """Short ids are unique within an account only: sub2's ended job had the id of sub1's `one`."""
+    other = ONE.replace("901", "905")
+    ended = {"state": "stopped", "status": None, "pid": None, "startedAt": 1}
+    sub1 = [
+        record("one", id="11111111", sessionId=ONE, pid=901),
+        record("other", id="22222222", sessionId=other, pid=905),
+    ]
+    sub2 = [
+        record("two", **{"id": "11111111", "sessionId": TWO, **ended}),
+        record("two", **{"id": "55555555", "sessionId": TWO, **ended}),
+        record("two", id="22222222", sessionId=TWO, pid=902),
+    ]
+    for every in (False, True):
+        fake_claude.agents(sub1, include_all=every)
+        agents_on(fake_claude, sub2, include_all=every)
+    reg = multi.read(include_all=True)
+    assert core.resolve_resumable("11111111", reg, "sub1").session_id == ONE
+    assert core.resolve_resumable("22222222", reg, "sub1").session_id == other
+    for job in ("11111111", "55555555", "22222222"):
+        assert core.resolve_resumable(job, reg, "sub2").session_id == TWO
+    with pytest.raises(CcError, match="55555555 is on sub2, not sub1"):
+        core.resolve_resumable("55555555", reg, "sub1")
+
+
+def test_another_accounts_name_does_not_hide_a_crew_session(
+    multi: core.Context, fake_claude: FakeClaude
+) -> None:
+    """sub2 has a session NAMED as sub1's short id: on sub1 the id means sub1's."""
+    on_both(fake_claude)
+    manage(multi, ONE, "one", "sub1")
+    manage(multi, TWO, "11111111", "sub2")
+    records = sessions.read(multi.paths)
+    assert mailbox.resolve(replace(multi, only="sub1"), records, "11111111") == ONE
+    assert mailbox.resolve(replace(multi, only="sub2"), records, "11111111") == TWO
+    with pytest.raises(CcError, match="one is on sub1, not sub2"):
+        mailbox.resolve(replace(multi, only="sub2"), records, "one")
+    result = runner.invoke(cli.app, [*CC1, "crew", "replies", "11111111"])
+    assert result.exit_code == 0, result.output
 
 
 def test_crew_tree_holds_only_the_accounts_teams(
@@ -356,6 +441,11 @@ def test_the_picker_offers_the_account_and_keeps_to_it(
         reloaded = runner.invoke(cli.app, ["_lines", str(state)])
         assert "one" in reloaded.stdout
         assert "two" not in reloaded.stdout
+    # `a` (stopped ones too) keeps to it; only a digit, the person's own choice, leaves it.
+    assert "two" not in runner.invoke(cli.app, ["_lines", str(state), "--all"]).stdout
+    switched = runner.invoke(cli.app, ["_lines", str(state), "--account", "2"]).stdout
+    assert "two" in switched
+    assert "one" not in switched
     del multi, tty
 
 
@@ -429,6 +519,48 @@ def test_what_new_is_asked_for(
     [request] = requests
     assert (request.account, request.pool) == (account, None)
     assert (request.worktree, request.name) == (worktree, name)
+    del multi
+
+
+@pytest.mark.parametrize(
+    ("argv", "digit", "account"),
+    [
+        (["ls"], None, None),  # every account is shown: the usual rules
+        (["ls", "--account", "sub2"], None, "sub2"),
+        ([*CC1, "ls"], None, "sub1"),
+        ([*CC1, "ls", "--account", "sub2"], None, "sub2"),
+        ([*CC1, "ls"], 2, "sub2"),
+        ([*CC1, "ls", "--account", "sub2"], 1, "sub1"),
+        ([*CC1, "ls"], 0, "sub1"),  # every account is shown: the root one
+        (["ls"], 2, "sub2"),
+    ],
+)
+def test_the_pickers_new_runs_on_the_account_shown(
+    multi: core.Context,
+    fake_claude: FakeClaude,
+    requests: list[core.NewRequest],
+    argv: list[str],
+    digit: int | None,
+    account: str | None,
+) -> None:
+    on_both(fake_claude)
+    fzf = fake_claude.bin_dir / "fzf"
+    if digit is not None:  # fzf runs `_lines --account N` when the digit is typed
+        real = fzf.rename(fzf.with_name("fzf-real"))
+        fzf.write_text(
+            f"#!{sys.executable}\n"
+            "import os, re, sys\n"
+            "from pathlib import Path\n"
+            "from agent_sessions import picker\n"
+            "state = re.search(r\"/[^ ']*/scope\\.json\", ' '.join(sys.argv))\n"
+            f"state and picker.rescope(Path(state[0]), account={digit})\n"
+            f"os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])\n",
+            encoding="utf-8",
+        )
+        fzf.chmod(0o755)
+    fake_claude.tools.fzf_picks("n", "both  idle\t33333333\tboth")
+    result = runner.invoke(cli.app, argv)
+    assert [request.account for request in requests] == [account], result.output
     del multi
 
 
