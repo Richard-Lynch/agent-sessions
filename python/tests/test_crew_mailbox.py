@@ -1383,6 +1383,37 @@ def test_an_unreadable_transcript_leaves_a_sent_notice_pending(ctx, fake_claude,
     assert "do not resend" in str(result["detail"])
 
 
+def test_the_supervisor_never_waits_for_a_transcript(ctx, fake_claude, monkeypatch):
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    live[0] = replace(live[0], kind="transcript", pid=None)
+    mailbox.send(ctx, _cli_who(), ids[0], "hello", "queue")
+    live[0] = replace(live[0], kind="interactive", pid=1, status="idle")
+    sent: list[str] = []
+    monkeypatch.setattr(core, "send_message", lambda ctx, uuid, request: sent.append(request.text))
+    monkeypatch.setattr(mailbox, "LANDING_WAIT", 30.0)
+    monkeypatch.setattr(mailbox.time, "sleep", lambda _: pytest.fail("the supervisor waited"))
+    mailbox.retry(ctx, time.time())
+    assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "pending"
+    land(ctx, ids[0], sent[0])
+    mailbox.retry(ctx, time.time())
+    assert len(sent) == 1
+    assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == "delivered"
+
+
+@pytest.mark.parametrize(("landed", "status"), [(True, "delivered"), (False, "failed")])
+def test_an_old_message_expires_only_when_it_never_landed(
+    ctx, fake_claude, monkeypatch, landed, status
+):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    typed = _unconfirmed(monkeypatch)
+    mailbox.send(ctx, _cli_who(), ids[0], "hello")
+    if landed:
+        land(ctx, ids[0], typed[0])
+    mailbox.retry(ctx, time.time() + mailbox.EXPIRY_SECONDS + 60)
+    assert mailbox._messages(ctx, ids[0])[0]["delivery_status"] == status
+    assert len(typed) == 1
+
+
 def _cli_who() -> identity.Caller:
     return identity.Caller(None, "cli", "env")
 

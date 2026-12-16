@@ -279,7 +279,10 @@ def _notice(message: dict[str, object]) -> str:
     return header + first[: min(200, NOTICE_LIMIT - len(header) - len(suffix))] + suffix
 
 
-def _deliver(ctx: core.Context, uuid: str, message: dict[str, object]) -> tuple[str, str]:
+def _deliver(
+    ctx: core.Context, uuid: str, message: dict[str, object], *, wait: float | None = None
+) -> tuple[str, str]:
+    """Paste the notice once; "delivered" when the transcript shows it within `wait` seconds."""
     # Record intent before the gate: a crash after typing must never cause another paste.
     attempt = _now()
     with keepalive.crew_events_lock(ctx.paths):
@@ -296,7 +299,11 @@ def _deliver(ctx: core.Context, uuid: str, message: dict[str, object]) -> tuple[
     # the transcript does. Never paste again either way: `retry` looks for it later.
     # https://github.com/Richard-Lynch/agent-sessions/issues/122
     # https://github.com/Richard-Lynch/agent-sessions/issues/169
-    if _landed(ctx, uuid, {**message, "attempt_at": attempt}, 0 if unconfirmed else LANDING_WAIT):
+    if unconfirmed:  # the gate has already waited
+        wait = 0
+    elif wait is None:
+        wait = LANDING_WAIT
+    if _landed(ctx, uuid, {**message, "attempt_at": attempt}, wait):
         return "delivered", "observed after unconfirmed paste" if unconfirmed else ""
     reason = unconfirmed or "pasted, but not seen in the recipient's transcript yet"
     return "pending", f"{reason}; available in crew_inbox; do not resend"
@@ -1116,10 +1123,17 @@ def _retry_needed(ctx: core.Context, uuid: str, message: dict[str, object]) -> b
         return False
     if not message.get("attempt_at"):
         return True
-    if _observed(ctx, uuid, message):
-        with keepalive.crew_events_lock(ctx.paths):
-            _status(ctx, uuid, str(message["id"]), "delivered", "observed in transcript")
+    _settle(ctx, uuid, message)
     return False
+
+
+def _settle(ctx: core.Context, uuid: str, message: dict[str, object]) -> bool:
+    """Mark a pasted message delivered when its notice is in the transcript by now."""
+    if not message.get("attempt_at") or not _observed(ctx, uuid, message):
+        return False
+    with keepalive.crew_events_lock(ctx.paths):
+        _status(ctx, uuid, str(message["id"]), "delivered", "observed in transcript")
+    return True
 
 
 def _retry_recipient(
@@ -1137,6 +1151,8 @@ def _retry_recipient(
             msg = "cannot read crew mailbox timestamp"
             raise SourceUnreadableError(msg) from error
         if expired:
+            if _settle(ctx, uuid, message):  # it landed after the last pass
+                continue
             with keepalive.crew_events_lock(ctx.paths):
                 _status(ctx, uuid, str(message["id"]), "failed", "expired")
             continue
@@ -1151,7 +1167,8 @@ def _retry_recipient(
                 _status(ctx, uuid, str(message["id"]), "stored")
         target = current.get(uuid)
         if target and target.state in (State.IDLE, State.BUSY) and count < RETRY_LIMIT:
-            status, detail = _deliver(ctx, uuid, message)
+            # No wait: the next pass looks again, and one slow recipient must not hold up the rest.
+            status, detail = _deliver(ctx, uuid, message, wait=0)
             count += 1
         elif (target is None or target.state in (State.STOPPED, State.DEAD, State.FAILED)) and (
             message.get("delivery_status") in (None, "stored")
