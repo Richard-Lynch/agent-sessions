@@ -65,6 +65,15 @@ def test_a_sequence_that_fails_midway_is_skipped_to_its_end() -> None:
         assert whole.rows() == split.rows() == ["tail"]
 
 
+def test_a_skipped_sequence_keeps_a_pending_wrap() -> None:
+    assert screen.render(b"abcd\x1b[?6ne", columns=4, lines=3).rows() == ["abcd", "e"]
+
+
+def test_an_escape_that_ends_a_bad_sequence_starts_the_next() -> None:
+    data = b"keep\x1b[" + b"1" * 5000 + b"\x1b[2J\x1b[Htail"
+    assert screen.render(data, columns=20, lines=3).rows() == ["tail"]
+
+
 BOX = "─" * 30
 
 
@@ -75,6 +84,9 @@ BOX = "─" * 30
         ("\x1b[2mold\x1bc{box}\r\n\u276f draft", "draft"),  # a full reset ends faint too
         ("\u276f \x1b[2m界界\x1b[22mab", "ab"),  # columns and text positions differ
         ("\u276f \x1b[2m界界 suggestion\x1b[22m", ""),
+        ("\u276f \x1b[2m界\x1b[22mX\r\x1b[2C\x1b[2P", "X"),  # the suggestion deleted
+        ("\u276f X\r\x1b[2C\x1b[2m\x1b[2@ab\x1b[22m", "X"),  # one inserted before the draft
+        ("\x1b7\x1b[2m\x1b8\u276f draft", "draft"),  # a restored cursor is not faint
     ],
 )
 def test_a_draft_is_never_taken_for_a_suggestion(drawn: str, text: str) -> None:

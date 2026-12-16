@@ -215,13 +215,20 @@ class Attachment:
                 deadline = time.monotonic() + timeout
                 while self.alive and time.monotonic() < deadline:
                     self.pump(0.1)
-        finally:  # whatever reading the last frame raised, never leave a client attached
-            try:
-                if self.alive:
-                    self.process.kill()
-                    self.process.wait(timeout=timeout)
-            finally:
-                with contextlib.suppress(OSError):
-                    (helpers_dir() / str(self.process.pid)).unlink(missing_ok=True)
-                os.close(self.fd)
+        except BaseException:  # never leave a client attached; what went wrong first is reported
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                self._end(timeout)
+            raise
+        self._end(timeout)
         return self.process.returncode
+
+    def _end(self, timeout: float) -> None:
+        """Make sure the client is gone, and drop its pty and its helper note."""
+        try:
+            if self.alive:
+                self.process.kill()
+                self.process.wait(timeout=timeout)
+        finally:
+            with contextlib.suppress(OSError):
+                (helpers_dir() / str(self.process.pid)).unlink(missing_ok=True)
+            os.close(self.fd)

@@ -162,7 +162,16 @@ def test_detach_cleans_up_when_reading_fails(
         msg = "unreadable frame"
         raise RuntimeError(msg)
 
+    real_kill = att.process.kill
+
+    def kill_then_fail() -> None:  # a cleanup error must not hide the first one
+        real_kill()
+        att.process.wait(timeout=5)
+        msg = "cleanup failed"
+        raise OSError(msg)
+
     monkeypatch.setattr(attach_pty.Attachment, "pump", broken)
+    monkeypatch.setattr(att.process, "kill", kill_then_fail)
     with pytest.raises(RuntimeError, match="unreadable frame"):
         att.detach(timeout=2.0)
     assert not att.alive
