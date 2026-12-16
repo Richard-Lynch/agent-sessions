@@ -749,6 +749,11 @@ def _shrunk(
     return table
 
 
+def _fzf_line(*fields: str) -> str:
+    """One fzf line: a tab or a line break inside a field (a folder may hold one) is a space."""
+    return "\t".join(re.sub(r"[\t\n\r]", " ", field) for field in fields)
+
+
 def lines(
     listing: core.Listing,
     now: float | None = None,
@@ -783,14 +788,14 @@ def lines(
     header = "  ".join(
         title.removeprefix("x ").ljust(widths[i]) for i, title in enumerate(titles)
     ).rstrip()
-    out = [f"{_DIM}{header}{_RESET}\t\t\t\t"]
+    out = [_fzf_line(f"{_DIM}{header}{_RESET}", "", "", "", "")]
     for row, cells in zip(ordered, table, strict=True):
         drawn = "  ".join(
             shown + " " * (widths[i] - len(plain)) for i, (plain, shown) in enumerate(cells)
         ).rstrip()
         s = row.session
-        fields = (drawn, s.ref, CARD_SEP.join(card(row, action)), preview_kind(row), s.account)
-        out.append("\t".join(fields))
+        shown = CARD_SEP.join(card(row, action))
+        out.append(_fzf_line(drawn, s.ref, shown, preview_kind(row), s.account))
     return out
 
 

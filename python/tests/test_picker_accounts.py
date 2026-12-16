@@ -284,6 +284,26 @@ def test_a_key_that_changes_a_session_changes_the_rows(
     assert acted == [(verb, row.name)], screen.shown
 
 
+def test_a_tab_or_a_line_break_in_a_row_adds_no_field(
+    fake_claude: FakeClaude,
+    attached: Attached,
+    acted: list[tuple[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    odd = record("a\tb\nc\rd", id=LIVE, sessionId=UUID(902), cwd="/work/a\tb\nc\rd/repo")
+    for every in (False, True):
+        agents_on(fake_claude, [odd], include_all=every)
+    row = Reach("a b c d", "sub2")
+    row.press(fake_claude, "enter")
+    assert attached == [(["attach", LIVE], SUB2_DIR)]
+    screen = Screen(monkeypatch, tmp_path / "tty.txt")
+    screen.answers = "y\n\n"
+    row.press(fake_claude, PICKER_KEYS["stop"])
+    run_bound(fake_claude, "fzf_executed.txt")
+    assert acted == [("stop", odd["name"])], screen.shown
+
+
 @on_a_live_row
 def test_a_key_that_shows_a_session_shows_the_rows(
     fake_claude: FakeClaude,
