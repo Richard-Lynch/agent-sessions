@@ -208,16 +208,20 @@ class Attachment:
 
     def detach(self, timeout: float = DETACH_WAIT) -> int | None:
         """Ctrl+Z, then let the client exit; the session keeps running. Returns its exit status."""
-        if self.alive:
-            with contextlib.suppress(OSError):  # already gone: nothing to detach from
-                os.write(self.fd, DETACH)
-            deadline = time.monotonic() + timeout
-            while self.alive and time.monotonic() < deadline:
-                self.pump(0.1)
+        try:
             if self.alive:
-                self.process.kill()
-                self.process.wait(timeout=timeout)
-        os.close(self.fd)
-        with contextlib.suppress(OSError):
-            (helpers_dir() / str(self.process.pid)).unlink(missing_ok=True)
+                with contextlib.suppress(OSError):  # already gone: nothing to detach from
+                    os.write(self.fd, DETACH)
+                deadline = time.monotonic() + timeout
+                while self.alive and time.monotonic() < deadline:
+                    self.pump(0.1)
+        finally:  # whatever reading the last frame raised, never leave a client attached
+            try:
+                if self.alive:
+                    self.process.kill()
+                    self.process.wait(timeout=timeout)
+            finally:
+                os.close(self.fd)
+                with contextlib.suppress(OSError):
+                    (helpers_dir() / str(self.process.pid)).unlink(missing_ok=True)
         return self.process.returncode

@@ -110,6 +110,26 @@ class _FaintScreen(pyte.Screen):
         self.faint_cells.clear()
 
 
+# What pyte raises on a sequence it parses but cannot handle: a handler that takes no `private`
+# marker or fewer parameters, an erase mode it does not know, a parameter that is not a number.
+_UNHANDLED = (TypeError, ValueError, LookupError, NameError, AssertionError)
+
+
+class _TolerantStream(pyte.ByteStream):
+    """A pyte stream that skips a sequence pyte cannot handle, as a terminal does.
+
+    pyte 0.8.2 raises on valid output such as `ESC[?6n`, which would lose the rest of the read:
+    https://github.com/Richard-Lynch/agent-sessions/issues/170, and upstream
+    https://github.com/selectel/pyte/issues/209.
+    """
+
+    def _send_to_parser(self, data: str) -> bool | None:
+        try:
+            return super()._send_to_parser(data)
+        except _UNHANDLED:
+            return True  # pyte has reset its parser: plain text comes next
+
+
 DEFAULT_COLOUR = "default"
 # pyte's names for the 16 colours, back to their SGR numbers (the bright ones from 90 and 100).
 _FG_CODES = {name: code for code, name in {**FG_ANSI, **FG_AIXTERM}.items()}
@@ -220,7 +240,7 @@ class Screen:
         # LNM: a bare LF also returns the carriage, so output captured without ONLCR (a raw pty,
         # a dump written with "\n") lands in column 0 like the real terminal showed it.
         self._screen.set_mode(pyte.modes.LNM)
-        self._stream = pyte.ByteStream(self._screen)
+        self._stream = _TolerantStream(self._screen)
 
     def feed(self, data: bytes) -> None:
         self._stream.feed(data)

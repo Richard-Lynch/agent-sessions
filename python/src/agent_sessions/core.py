@@ -4122,12 +4122,16 @@ def _is_busy(ctx: Context, session: Session) -> bool:
 
 @contextlib.contextmanager
 def _typing_may_have_started() -> Generator[None]:
-    """Distinguish a safe gate refusal from an error during or after typing."""
+    """Distinguish a safe gate refusal from an error during or after typing.
+
+    Any error, not only ccs's own: the text may have landed, and a caller that takes a crash for
+    "not sent" sends it twice (https://github.com/Richard-Lynch/agent-sessions/issues/170).
+    """
     try:
         yield
     except NotConfirmedError:
         raise
-    except CcError as error:
+    except Exception as error:
         msg = f"typing may have started but delivery could not be confirmed: {error}"
         raise NotConfirmedError(msg) from error
 

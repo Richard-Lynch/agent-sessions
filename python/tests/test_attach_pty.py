@@ -146,3 +146,26 @@ def test_a_client_ccs_runs_is_noted_while_it_runs(
     finally:
         att.detach()
     assert not entry.exists()
+
+
+def test_detach_cleans_up_when_reading_fails(
+    fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An error while the client draws its last frame must not leave it attached."""
+    monkeypatch.setattr(attach_pty, "helpers_dir", lambda: tmp_path / "helpers")
+    (fake_claude.bin_dir / "claude").write_text("#!/bin/sh\nwhile :; do sleep 1; done\n")
+    att = open_attach(fake_claude)
+    entry = tmp_path / "helpers" / str(att.process.pid)
+    assert entry.exists()
+
+    def broken(_self: attach_pty.Attachment, _timeout: float) -> bool:
+        msg = "unreadable frame"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(attach_pty.Attachment, "pump", broken)
+    with pytest.raises(RuntimeError, match="unreadable frame"):
+        att.detach(timeout=2.0)
+    assert not att.alive
+    assert not entry.exists()
+    with pytest.raises(OSError, match="Bad file descriptor"):
+        os.fstat(att.fd)

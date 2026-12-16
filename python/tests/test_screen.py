@@ -1,5 +1,7 @@
 """Rendering escape-laden output into rows, with the faint cells remembered."""
 
+import pytest
+
 from agent_sessions.claude import screen
 from tests.conftest import screen_fixture
 
@@ -15,6 +17,35 @@ def test_clear_and_home_replace_the_screen() -> None:
     s.feed(b"\x1b[2J\x1b[Hnew")
     assert s.rows() == ["new"]
     assert s.text() == "new"
+
+
+@pytest.mark.parametrize(
+    "sequence",
+    [
+        b"\x1b[?6n",  # a private status query
+        b"\x1b[6n",
+        b"\x1b[?996n",
+        b"\x1b[?4m",  # a private marker on a handler that takes none
+        b"\x1b[?2A",
+        b"\x1b[1;2;3A",  # more parameters than the handler takes
+        b"\x1b[9K",  # an erase mode that does not exist
+        "\x1b[\u00b2A".encode(),  # a digit that is not a number
+    ],
+)
+def test_a_sequence_pyte_cannot_handle_is_skipped(sequence: bytes) -> None:
+    s = screen.Screen(columns=20, lines=3)
+    s.feed(b"before " + sequence)
+    s.feed(b"\r\n\x1b[2mdim\x1b[22m after")
+    assert s.rows()[0].startswith("before")
+    assert s.rows()[1] == "dim after"
+    assert s.faint()[1] == frozenset({0, 1, 2})
+
+
+def test_a_skipped_sequence_split_across_reads_leaves_the_text_alone() -> None:
+    s = screen.Screen(columns=20, lines=3)
+    for chunk in (b"he\x1b[", b"?6", b"nllo"):
+        s.feed(chunk)
+    assert s.rows() == ["hello"]
 
 
 def styled(data: bytes) -> tuple[screen.Cell, ...]:

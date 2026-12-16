@@ -1,0 +1,1 @@
+`ccs send`, `ccs peek` and the MCP `send_message` no longer crash on terminal sequences the renderer cannot handle (such as a private status query), an unexpected error after typing is reported as not confirmed instead of a crash, and a failed detach no longer leaves its client attached.
