@@ -484,6 +484,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#aliases-commands-of-your-own" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Aliases: commands of your own
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#shell-completion-the-cached-zsh-init-file" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -533,6 +544,17 @@
     <span class="md-ellipsis">
       <span class="md-typeset">
         Choose an account
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#one-account-for-any-command-ccs-account-name" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        One account for any command: <code>ccs --account NAME</code>
       </span>
     </span>
   </a>
@@ -764,6 +786,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#aliases-commands-of-your-own" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Aliases: commands of your own
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#shell-completion-the-cached-zsh-init-file" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -813,6 +846,17 @@
     <span class="md-ellipsis">
       <span class="md-typeset">
         Choose an account
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#one-account-for-any-command-ccs-account-name" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        One account for any command: <code>ccs --account NAME</code>
       </span>
     </span>
   </a>
@@ -944,6 +988,11 @@ ccs<span class="w"> </span>new<span class="w"> </span>owner/repo<span class="w">
 ccs<span class="w"> </span>new<span class="w"> </span>~/code/my-repo<span class="w"> </span>--<span class="w"> </span>--add-dir<span class="w"> </span>~/code/other<span class="w">   </span><span class="c1"># raw claude arguments after --</span>
 </code></pre></div>
 <p><code>ccs new [DIR] [PROMPT]</code> runs <code>claude --bg --remote-control --name …</code> and then attaches.</p>
+<p><code>-n</code>, <code>-d</code>, <code>-w</code>, <code>--no-worktree</code> and <code>--account</code> also work before the command, so a bare <code>ccs</code> (or
+<code>ccs DIR</code>) takes them: <code>ccs -n t1 -w t1</code>. One given on <code>new</code> itself wins over those
+before it (<code>-w</code> and <code>--no-worktree</code> count as one choice); <code>-w</code> and <code>--no-worktree</code> given together, in
+either place, are an error. <code>--account</code> there works with every command: see
+<a href="#one-account-for-any-command-ccs-account-name">One account for any command</a>.</p>
 <table>
 <thead>
 <tr>
@@ -1289,7 +1338,7 @@ current mode's main keys (<code>enter attach · x stop · ? keys · / search · 
 </tr>
 <tr>
 <td>n</td>
-<td>a new session in the same folder</td>
+<td>a new session in the same folder, on the account the list shows (if it shows one)</td>
 <td>attached to it</td>
 </tr>
 <tr>
@@ -1331,6 +1380,8 @@ current mode's main keys (<code>enter attach · x stop · ? keys · / search · 
 </table>
 <p>Other letters do nothing in normal mode. Esc leaving normal mode needs fzf 0.46+; with an older
 fzf, q leaves and esc stays in normal mode.</p>
+<p>A key acts on exactly the row's session, on its own account: two accounts can have sessions with
+the same short id.</p>
 <p>After a reload the cursor stays on the session it was on, even when rows above it came or went
 (fzf 0.71+, which can track a row by its session; an older fzf keeps the row number instead).</p>
 <p>Rebind any verb in <code>[picker] keys</code> (below), or unbind it with <code>""</code>. A key of one character (<code>S</code>,
@@ -1534,6 +1585,7 @@ session someone else started. The drain records a refused folder as <code>pendin
 the same way.</p>
 <h2 id="pass-through-to-claude">Pass through to claude</h2>
 <div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>claude<span class="w"> </span>--version<span class="w">        </span><span class="c1"># runs `claude ARGS…` unchanged</span>
+ccs<span class="w"> </span>claude<span class="w"> </span>--resume<span class="w">         </span><span class="c1"># Claude's own options go here: ccs never passes one on by guessing</span>
 </code></pre></div>
 <h2 id="configuration-configccconfigtoml">Configuration: <code>~/.config/cc/config.toml</code></h2>
 <p>Optional. Without it cc uses generic defaults: the current directory, <code>~</code>, and claude's own
@@ -1594,6 +1646,10 @@ does not know, or a value of the wrong type, is an error rather than silently ig
 <span class="w">                              </span><span class="c1"># macOS notification (see "Waiting alert"); 0 turns it off</span>
 
 <span class="c1"># One table per always-on session (see "Keepalive sessions"). `key` and `permission` are required.</span>
+<span class="k">[aliases]</span><span class="w">                     </span><span class="c1"># commands of your own: ccs with arguments in front (see Aliases)</span>
+<span class="n">agents</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[]</span><span class="w">                   </span><span class="c1"># `agents ARGS` is `ccs ARGS`</span>
+<span class="n">here</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"--no-worktree"</span><span class="p">]</span><span class="w">      </span><span class="c1"># `here ARGS` is `ccs --no-worktree ARGS`</span>
+
 <span class="k">[[keepalive]]</span>
 <span class="n">key</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"launcher"</span><span class="w">              </span><span class="c1"># the identity: unique, never reused for another session</span>
 <span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"cc-launcher"</span><span class="w">          </span><span class="c1"># the session's name</span>
@@ -1883,10 +1939,50 @@ scripts and build tools expect it. If you want to type <code>cc</code>, define i
 <p><code>ccs doctor</code> reports which <code>cc</code> is on PATH. Anything non-interactive (launchd, hotkey tools, Claude's
 Bash tool) should call <code>ccs</code> by absolute path. Hidden short forms exist for typing: <code>ccs a</code>
 (attach), <code>ccs r</code> (resume) and <code>ccs ls</code> (list).</p>
+<h2 id="aliases-commands-of-your-own">Aliases: commands of your own</h2>
+<p>Each key of <code>[aliases]</code> is a command, and its value the arguments ccs puts in front of what you
+type. Everything else is plain <code>ccs</code>. It needs no <code>[accounts]</code>:</p>
+<div class="highlight"><pre><span></span><code><span class="k">[aliases]</span>
+<span class="n">agents</span><span class="w">  </span><span class="o">=</span><span class="w"> </span><span class="p">[]</span><span class="w">                              </span><span class="c1"># ccs under another name</span>
+<span class="n">agents1</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"--account"</span><span class="p">,</span><span class="w"> </span><span class="s2">"sub1"</span><span class="p">]</span><span class="w">           </span><span class="c1"># ccs on sub1: `agents1 ls`, `agents1 attach X`, …</span>
+<span class="n">raw1</span><span class="w">    </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"claude"</span><span class="p">,</span><span class="w"> </span><span class="s2">"--account"</span><span class="p">,</span><span class="w"> </span><span class="s2">"sub1"</span><span class="p">]</span><span class="w"> </span><span class="c1"># claude itself on sub1: `raw1 --resume`</span>
+</code></pre></div>
+<ul>
+<li>Any <code>ccs</code> arguments will do, a command included. They are given to ccs exactly as written: no
+  <code>~</code>, <code>$HOME</code> or <code>*</code> is expanded. An argument cannot hold a line break.</li>
+<li>What you type comes after them, so it wins as it would on one command line: <code>agents1 --account
+  sub2 ls</code> and <code>agents1 new --account sub2</code> are on sub2.</li>
+<li>A name uses letters, digits, <code>.</code>, <code>-</code> and <code>_</code>, starts with a letter or digit, and is not <code>ccs</code>.
+  The same name twice, here or as a <code>cli_alias</code>, is an error.</li>
+</ul>
+<p>Each alias is a small <code>sh</code> script (a shim) that execs ccs by its absolute path. There is nothing to
+run: every ccs command first brings the shims in line with the config. It
+writes missing ones, rewrites changed ones and removes ones no longer configured, and touches no
+file when nothing changed. Shims go in the directory of the ccs that ran (<code>~/.local/bin</code> for a
+<code>uv tool</code> install), or in <code>[accounts] shim_dir</code>. Without <code>shim_dir</code>, a ccs whose directory is not
+on PATH writes none.</p>
+<p>ccs only rewrites or removes a file that is exactly a shim as it wrote it: three lines, the
+marker comment naming the config file and ending in a checksum of the shim, and the <code>exec</code> line. The
+shims older versions wrote (<code>exec … claude --account NAME</code>) count too, so the next ccs run rewrites
+them in place, or removes them when their name is no longer configured. Anything else with an
+alias's name, a symlink, or an edited copy of a shim is a collision, left alone and reported in one
+line on stderr. A shim no longer configured is removed only when it came from this config file and
+execs this ccs (or a ccs that no longer exists), so another install's shims, or a run with another
+<code>HOME</code>, leave yours alone. A problem never stops the command you ran.</p>
+<p>Two things follow from this. Changing <code>shim_dir</code> leaves the shims in the old folder: ccs writes
+the new ones but never sweeps the old folder, so delete the old shims by hand. And an exact,
+unedited copy of a shim counts as ccs's own, wherever it is: copy and edit it if you want to keep
+one ccs will not manage.</p>
+<div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>account<span class="w"> </span>aliases<span class="w">           </span><span class="c1"># each alias, its arguments, status and shim; writes what is missing</span>
+ccs<span class="w"> </span>account<span class="w"> </span>aliases<span class="w"> </span>--check<span class="w">   </span><span class="c1"># change nothing; exit 3 when a shim is missing, outdated or stale</span>
+</code></pre></div>
+<p>Statuses are <code>ok</code>, <code>written</code>, <code>removed</code> (a stale shim), <code>collision</code> and <code>error: ...</code>; with
+<code>--check</code>, <code>missing</code>, <code>outdated</code> and <code>stale</code> instead of writing. It also warns when PATH does not
+find a shim, or finds another command of that name first.</p>
 <h2 id="shell-completion-the-cached-zsh-init-file">Shell completion: the cached zsh init file</h2>
-<p>Every ccs run that keeps the <code>cli_alias</code> commands in sync (see below) also keeps
+<p>Every ccs run that keeps the <a href="#aliases-commands-of-your-own">aliases</a> in sync also keeps
 <code>~/.cache/ccs/init.zsh</code> (under <code>$XDG_CACHE_HOME</code> when that is set) up to date: zsh completion for
-<code>ccs</code>, <code>cc</code> and each <code>cli_alias</code>, written from ccs's own command tree. It is rewritten only when
+<code>ccs</code>, <code>cc</code> and each alias, written from ccs's own command tree. It is rewritten only when
 its text would change, and its first line names the ccs version that wrote it (<code># ccs 0.14.0</code>).
 Source it from <code>~/.zshrc</code>, after <code>compinit</code>:</p>
 <div class="highlight"><pre><span></span><code><span class="c1"># ~/.zshrc</span>
@@ -1894,11 +1990,12 @@ Source it from <code>~/.zshrc</code>, after <code>compinit</code>:</p>
 </code></pre></div>
 <p>Commands, options and paths complete without starting Python. Only a value ccs has to look up (a
 session, an account or pool, a keepalive entry, a folder under <code>[new] code_dir</code>) runs ccs, the
-same way Typer's completion always has. A <code>cli_alias</code> such as <code>cc2</code> completes like <code>claude</code>
-itself, since that is what it runs. <code>ccs shell-init</code> prints the same text, for
+same way Typer's completion always has. An alias completes as <code>ccs</code> with its arguments would: like
+<code>ccs</code> itself, offering only its account's sessions when it names one, or like the command its
+arguments name. <code>ccs shell-init</code> prints the same text, for
 <code>eval "$(ccs shell-init)"</code> or a file of your own. The file is not written under <code>python -m</code>, while
 completing, or for a ccs that PATH does not reach (set <code>[accounts] shim_dir</code>), the same rules the
-<code>cli_alias</code> commands follow; run any <code>ccs</code> command (<code>ccs --version</code> will do) to write it.</p>
+aliases follow; run any <code>ccs</code> command (<code>ccs --version</code> will do) to write it.</p>
 <h2 id="accounts">Accounts</h2>
 <p>An account is a Claude Code config directory someone logged in to. Accounts are fully isolated:
 conversations, transcripts and memory are never shared. By default only configuration is linked
@@ -1912,12 +2009,12 @@ is read. To configure accounts in <code>~/.config/cc/config.toml</code>:</p>
 <div class="highlight"><pre><span></span><code><span class="k">[accounts]</span>
 <span class="n">default</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"sub1"</span><span class="w">             </span><span class="c1"># optional; defaults to the home account</span>
 <span class="c1"># share = [...]             # optional; defaults to all seven configuration names</span>
-<span class="c1"># shim_dir = "~/bin"        # optional; where cli_alias commands go (default: beside ccs)</span>
+<span class="c1"># shim_dir = "~/bin"        # optional; where the [aliases] commands go (default: beside ccs)</span>
 
 <span class="k">[accounts.sub1]</span>
 <span class="n">config_dir</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">""</span><span class="w">              </span><span class="c1"># home: your existing ~/.claude login</span>
 <span class="n">label</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"Max, personal"</span>
-<span class="n">cli_alias</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"cc1"</span><span class="w">            </span><span class="c1"># optional; `cc1 ARGS` runs `ccs claude --account sub1 ARGS`</span>
+<span class="n">cli_alias</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"cc1"</span><span class="w">            </span><span class="c1"># optional; short for `cc1 = ["--account", "sub1"]` in [aliases]</span>
 
 <span class="k">[accounts.sub2]</span>
 <span class="n">config_dir</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"~/.claude-sub2"</span>
@@ -1940,32 +2037,19 @@ or start with <code>~/</code>, with no trailing slash, <code>//</code>, <code>.<
 distinct and not nested. Account and pool names share one namespace and must match
 <code>[a-z0-9][a-z0-9_-]*</code>; <code>default</code>, <code>share</code> and <code>shim_dir</code> are reserved.</p>
 <h3 id="a-command-per-account-cli_alias">A command per account: <code>cli_alias</code></h3>
-<p><code>cli_alias = "cc2"</code> on <code>[accounts.sub2]</code> puts a <code>cc2</code> command on PATH: <code>cc2 ARGS...</code> is
-<code>ccs claude --account sub2 ARGS...</code>, so the identity check and the account's environment apply as
-always. Each alias is a small <code>sh</code> script (a shim) that execs ccs by its absolute path. Aliases use
-letters, digits, <code>.</code>, <code>-</code> and <code>_</code>, start with a letter or digit, are unique across accounts, and
-cannot be <code>ccs</code>.</p>
-<p>There is nothing to run: every ccs command first brings the shims in line with the config. It
-writes missing ones, rewrites changed ones and removes ones no longer configured, and touches no
-file when nothing changed. Shims go in the directory of the ccs that ran (<code>~/.local/bin</code> for a
-<code>uv tool</code> install), or in <code>[accounts] shim_dir</code>. Without <code>shim_dir</code>, a ccs whose directory is not
-on PATH writes none (so <code>ccs mcp</code>, which runs from the uv tool's own folder, never does).</p>
-<p>ccs only rewrites or removes a file that is exactly a shim as it writes them: three lines, the
-marker comment naming the account and the config file, and the <code>exec</code> line. Anything else with an
-alias's name, a symlink, or an edited copy is a collision, left alone and reported in one line on
-stderr. A shim no longer configured is removed only when it came from this config file and
-execs this ccs (or a ccs that no longer exists), so another install's shims, or a run with another
-<code>HOME</code>, leave yours alone. A problem never stops the command you ran.</p>
-<p>Two things follow from this. Changing <code>shim_dir</code> leaves the shims in the old folder: ccs writes
-the new ones but never sweeps the old folder, so delete the old shims by hand. And an exact,
-unedited copy of a shim counts as ccs's own, wherever it is: copy and edit it if you want to keep
-one ccs will not manage.</p>
-<div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>account<span class="w"> </span>aliases<span class="w">           </span><span class="c1"># each alias, its account, status and shim; writes what is missing</span>
-ccs<span class="w"> </span>account<span class="w"> </span>aliases<span class="w"> </span>--check<span class="w">   </span><span class="c1"># change nothing; exit 3 when a shim is missing, outdated or stale</span>
+<p><code>cli_alias = "cc2"</code> on <code>[accounts.sub2]</code> is short for <code>cc2 = ["--account", "sub2"]</code> in
+<a href="#aliases-commands-of-your-own"><code>[aliases]</code></a>: a <code>cc2</code> command that is <code>ccs</code> on that account,
+whatever the command (see
+<a href="#one-account-for-any-command-ccs-account-name">One account for any command</a>):</p>
+<div class="highlight"><pre><span></span><code>cc2<span class="w">                       </span><span class="c1"># a new session on sub2, attached, as `ccs` alone would start it</span>
+cc2<span class="w"> </span>-n<span class="w"> </span>fix<span class="w"> </span>-w<span class="w"> </span>fix<span class="w">         </span><span class="c1"># the same, named, in a git worktree of that name</span>
+cc2<span class="w"> </span>ls<span class="w">                    </span><span class="c1"># sub2's sessions</span>
+cc2<span class="w"> </span>attach<span class="w"> </span>fix<span class="w">            </span><span class="c1"># one of them; a session that is only on sub1 is refused</span>
+cc2<span class="w"> </span>claude<span class="w"> </span>--resume<span class="w">       </span><span class="c1"># Claude's own command line, on sub2</span>
 </code></pre></div>
-<p>Statuses are <code>ok</code>, <code>written</code>, <code>removed</code> (a stale shim), <code>collision</code> and <code>error: ...</code>; with
-<code>--check</code>, <code>missing</code>, <code>outdated</code> and <code>stale</code> instead of writing. It also warns when PATH does not
-find a shim, or finds another command of that name first. <code>ccs account ls --json</code> and MCP
+<p>An alias used to run claude directly: <code>cc2 --resume</code> is now <code>cc2 claude --resume</code>, and <code>cc2 mcp get
+cc</code> is <code>cc2 claude mcp get cc</code>. For a command that still is raw claude, use
+<code>raw2 = ["claude", "--account", "sub2"]</code> in <code>[aliases]</code>. <code>ccs account ls --json</code> and MCP
 <code>accounts_status</code> show each account's <code>cli_alias</code>.</p>
 <h3 id="set-up-another-account">Set up another account</h3>
 <div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>account<span class="w"> </span>add<span class="w"> </span>sub2<span class="w"> </span>--config-dir<span class="w"> </span>~/.claude-sub2
@@ -1995,7 +2079,8 @@ the identity check cannot see their effects. After a deliberate re-login, use
 <h3 id="choose-an-account">Choose an account</h3>
 <p>For a new session, the first applicable rule wins:</p>
 <ol>
-<li><code>ccs new --account NAME</code> or <code>ccs new --pool NAME</code>.</li>
+<li><code>ccs new --account NAME</code> or <code>ccs new --pool NAME</code>, else <code>--account NAME</code> before the command
+   (what an alias such as <code>cc1</code> gives).</li>
 <li>The default override set by <code>ccs account use</code>.</li>
 <li>The repo root's <code>.cc.toml</code>, containing exactly one of <code>account = "sub2"</code> or <code>pool = "subs"</code>.
    Only names are allowed; unknown keys and names are refused, as is an account marked
@@ -2019,6 +2104,8 @@ checked when read. A bad file or a target no longer configured makes <code>new</
 are unaffected. The override never moves running sessions or affects keepalive entries. It appears
 in the <code>ccs list</code> footer and JSON (<code>override</code>), <code>ccs account ls</code> and <code>ccs doctor</code>, which warns
 when an override has no end and is over 24 hours old.</p>
+<p>The account is never read from the environment: <code>CCS_ACCOUNT</code> is only there for the claude ccs
+starts and what it runs, such as a status line.</p>
 <p>Resume, attach, stop, peek, send, heal and restart follow the session's own account.
 <code>ccs resume NAME --account OTHER</code> is refused with a hint to use <code>ccs new --account OTHER</code>.
 <code>ccs list</code> adds an ACCOUNT column when there is more than one account, and <code>--account NAME</code>
@@ -2026,7 +2113,8 @@ filters it. Its footer shows the override and accounts that cannot launch; JSON 
 <code>account</code>, with top-level <code>override</code> and <code>notices</code>. The picker shows the account too.</p>
 <p>With accounts configured, <code>ccs claude --account NAME ARGS...</code> or <code>ccs claude --pool NAME
 ARGS...</code> selects an account. <code>--account</code>, <code>--pool</code> and <code>--force-settings</code> must be leading options;
-without a selection the same rules as <code>new</code> apply to the current folder. The identity check runs
+without a selection the account before <code>claude</code> (<code>ccs --account NAME claude ARGS...</code>), or else the
+same rules as <code>new</code> for the current folder, applies. The identity check runs
 first. Register the MCP server per account with <code>ccs mcp install --account NAME</code> or
 <code>ccs mcp install --all</code>.</p>
 <p><code>ccs doctor</code> reports each account's login, <code>configDirectory</code>, whether its fingerprint is pinned,
@@ -2041,6 +2129,43 @@ account status and the override. No MCP tool adds accounts or logs in.</p>
 <p>This release does not include usage tracking, cooling or statusline ingest, honouring
 <code>$CLAUDE_CONFIG_DIR</code> in single-account mode, sharing conversations across accounts, or moving
 sessions between accounts.</p>
+<h3 id="one-account-for-any-command-ccs-account-name">One account for any command: <code>ccs --account NAME</code></h3>
+<p><code>ccs --account NAME COMMAND</code> is COMMAND on one account. NAME must be a configured account. Every
+command does exactly one of three things with it:</p>
+<table>
+<thead>
+<tr>
+<th>With <code>ccs --account NAME</code></th>
+<th>Commands</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Runs on it</strong></td>
+<td><code>ccs</code> alone, <code>ccs DIR</code>, <code>new</code>, <code>claude</code>, <code>mcp install</code>, <code>crew spawn</code>, <code>account login</code>, <code>account status</code>, <code>account relink</code></td>
+</tr>
+<tr>
+<td><strong>Is limited to its sessions</strong></td>
+<td><code>list</code>, <code>attach</code>, <code>resume</code>, <code>stop</code>, <code>peek</code>, <code>send</code>, <code>rename</code>, <code>move</code>, <code>tmux</code>, <code>bg</code>, <code>heal</code>, <code>restart</code>, <code>adopt</code>, <code>keep</code>, <code>crew tree</code>, <code>crew send</code>, <code>crew inbox</code>, <code>crew replies</code></td>
+</tr>
+<tr>
+<td><strong>Refuses</strong>, naming what to run</td>
+<td><code>mcp</code>, <code>shell-init</code>, <code>supervise</code>, <code>doctor</code>, <code>account ls</code>, <code>account add</code>, <code>account use</code>, <code>account aliases</code>, and the <code>crew</code> commands about requests, rooms and the log</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>The command's own <code>--account</code>, <code>--pool</code>, <code>mcp install --all</code> or account NAME wins over it.</li>
+<li>A limited command lists, offers in its picker and matches only that account's sessions. A name
+  both accounts use means that account's. A SESSION that is only on another account is an error
+  naming that account, and nothing is done to it.</li>
+<li><code>stop</code> still stops the session's crew children with it.</li>
+<li>In the <code>ccs list</code> picker and the agents view, <code>1</code>, <code>2</code>… switch to another account's sessions and
+  <code>0</code> to every account's, and the keys then act on the sessions shown: the account is where the list
+  starts, and leaving it is your choice. Reloading, or showing stopped sessions, stays on it.</li>
+<li>An option <code>ccs</code> does not have is an error that names the way to claude, such as
+  <code>ccs --account sub1 claude --resume</code>.</li>
+</ul>
 <h2 id="files">Files</h2>
 <table>
 <thead>
@@ -2088,7 +2213,7 @@ sessions between accounts.</p>
 </tr>
 <tr>
 <td><code>~/.cache/ccs/init.zsh</code></td>
-<td>zsh completion for <code>ccs</code>, <code>cc</code> and each <code>cli_alias</code>, kept by every run (<code>$XDG_CACHE_HOME</code> when set).</td>
+<td>zsh completion for <code>ccs</code>, <code>cc</code> and each alias, kept by every run (<code>$XDG_CACHE_HOME</code> when set).</td>
 </tr>
 </tbody>
 </table>
