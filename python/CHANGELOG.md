@@ -7,6 +7,25 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.38.0] - 2026-12-16
+
+### Breaking
+
+- A `cli_alias` command is now ccs on that account: `cc1 ARGS…` runs `ccs --account sub1 ARGS…`, so `cc1` alone starts and attaches a session as `ccs` does (in tmux by default, with the same `[new] worktree` setting), and `cc1 ls` and `cc1 attach X` are about that account's sessions. It used to run claude directly: type `cc1 claude ARGS…` for that (`cc1 claude --resume`, `cc1 claude mcp get cc`). The next ccs run rewrites the existing commands in place, and zsh completes an alias as ccs, with its own account's sessions. (#174)
+
+### Added
+
+- `[aliases]` in the config gives ccs commands of your own: a name and the arguments put in front of what you type, such as `agents = []` (ccs under another name) or `agents1 = ["--account", "sub1"]`. It needs no `[accounts]`, and zsh completes each one as ccs with those arguments. `[accounts.NAME] cli_alias = "x"` is short for `x = ["--account", "NAME"]`, and `ccs account aliases` lists every alias with its arguments. (#174)
+- `ccs --account NAME COMMAND` works with every command: it runs on that account (`new`, `claude`, `mcp install`, `crew spawn`...), lists, picks and matches only its sessions (a SESSION on another account is refused, naming that account), or is refused by commands that are not about one account. `-w/--worktree NAME` and `--no-worktree` work before the command too, like `-n` and `-d`, and an option ccs does not have names the `ccs claude` command to use instead. (#174)
+
+### Fixed
+
+- A picker or agents-view key acts on exactly the row's session when two accounts have sessions with the same short id: resume and fork could take the other account's, and most other keys refused. A stopped conversation shown with `a` can be resumed or forked when only its transcript is left. (#174)
+- zsh completes the other options of `ccs new` after `-n NAME` or `-d`; it used to offer nothing more. (#174)
+- `ccs send`, `ccs peek` and the MCP `send_message` no longer crash on terminal sequences the renderer cannot handle (such as a private status query), an unexpected error after typing is reported as not confirmed instead of a crash, and a failed detach no longer leaves its client attached. A draft after a wide character or a terminal reset is no longer taken for an empty input box, and a half-overwritten wide character no longer crashes the rendering. (#177)
+- Crew mail is marked delivered only when its notice is in the recipient's transcript: output on the recipient's screen that looked like a queued notice could count as a delivery. A pasted notice not seen there stays pending, is never pasted twice, and is marked delivered once it shows up. (#180)
+- `ccs new` and the MCP `new_session` no longer report a slow background session as "dead right after starting": they wait longer for its process, then report `starting` with its id. ccs manages the session from then on, so `stop_session` works once it runs, and the message says not to start it again. (#181)
+
 ## [0.37.0] - 2026-12-15
 
 ### Added
