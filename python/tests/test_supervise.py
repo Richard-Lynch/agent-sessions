@@ -347,6 +347,29 @@ def test_an_unbound_entry_with_no_live_namesake_starts_fresh(
     assert keepalive.read_bindings(ctx.paths)["k1"].id == ID
 
 
+def test_a_fresh_session_still_starting_is_not_resumed_at_the_next_tick(
+    home: Path, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    """A slow start outlasts the first backoff; a resume then could start it twice."""
+    ctx = configured(
+        home,
+        fake_claude,
+        f'[[keepalive]]\nkey = "k1"\nname = "demo"\ndir = "{tmp_path}"\npermission = "plan"\n',
+    )
+    fake_claude.agents([])
+    fake_claude.agents([], include_all=True, before_start=True)
+    starting = bg_record("demo", cwd=str(tmp_path), pid=None, status=None)
+    fake_claude.agents([starting], include_all=True)
+    fake_claude.set("bg", stdout=f"backgrounded · {ID} · demo (idle)\n", debug_lines=CONNECTED)
+    fake_claude.logs(ID, "")
+    sup = supervisor(ctx)
+    began = datetime.now(tz=UTC).timestamp()
+    assert "(starting)" in sup.tick(began)["k1"][1]
+    action, reason = sup.tick(began + supervise.STARTUP_GRACE - 1)["k1"]
+    assert (action, "backing off" in reason) == ("wait", True)
+    assert len([a for a in fake_claude.argvs() if a[0] == "--bg"]) == 1
+
+
 def test_respawn_never_happens_while_attached(home: Path, fake_claude: FakeClaude) -> None:
     ctx = configured(home, fake_claude, K1)
     fake_claude.agents([bg_record("demo")])

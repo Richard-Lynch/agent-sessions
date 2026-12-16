@@ -269,6 +269,31 @@ def test_a_session_with_no_process_yet_is_starting_not_dead(
     assert ctx.paths.debug_log(SID).exists()
 
 
+def test_a_slow_start_that_fails_during_the_rc_wait_is_an_error(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slow_start(fake_claude, None)
+    fake_claude.logs(ID, "Error: no API key\n")
+
+    def fail_meanwhile(*_args: object) -> tuple[str, str | None, list[str]]:
+        failed = [record("t1", state="failed", pid=None, status=None)]
+        fake_claude.agents(failed, include_all=True)
+        return "RC pending", None, []
+
+    monkeypatch.setattr(core, "_wait_for_rc", fail_meanwhile)
+    with pytest.raises(CcError, match=r"is failed right after starting\nError: no API key"):
+        core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
+
+
+def test_a_new_session_whose_record_goes_away_is_not_starting(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    slow_start(fake_claude, 2)
+    fake_claude.agents([], include_all=True)
+    with pytest.raises(CcError, match=f"no session {ID} appeared"):
+        core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
+
+
 def test_a_session_that_never_appears_may_still_be_starting(
     ctx: core.Context, fake_claude: FakeClaude, work: Path
 ) -> None:

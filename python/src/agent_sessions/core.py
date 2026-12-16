@@ -1540,6 +1540,13 @@ class _Expected:
         )
 
 
+def _ended_at_once(claude: Claude, ended: Session, name: str) -> CcError:
+    """The error for a session that ended as it started, with its last output."""
+    tail = claude.run("logs", ended.id, timeout=10.0).stdout.strip()[-1500:]
+    what = f"{ended.state.value} right after starting"
+    return CcError(f"session {ended.id} ({name}) is {what}\n{tail}")
+
+
 def _find_started(
     ctx: Context,
     output: Output,
@@ -1569,7 +1576,8 @@ def _find_started(
         live = [s for s in matched if s.live]
         if live:
             return live[0]
-        ended = matched[-1] if matched else ended
+        if matched or started:  # a new session whose record went away is not listed, not starting
+            ended = matched[-1] if matched else None
         if started and (ended is None or ended.state is State.DEAD):
             deadline = began + pacing.find_wait * SLOW_START
         else:
@@ -1583,10 +1591,7 @@ def _find_started(
     if started and ended is not None and ended.state is State.DEAD:
         return ended
     if ended is not None:
-        tail = claude.run("logs", ended.id, timeout=10.0).stdout.strip()[-1500:]
-        what = f"{ended.state.value} right after starting"
-        msg = f"session {ended.id} ({expected.name}) is {what}\n{tail}"
-        raise CcError(msg)
+        raise _ended_at_once(claude, ended, expected.name)
     printed = output.stdout.strip() or "(nothing)"
     who = short_id or repr(expected.name)
     msg = f"`claude --bg` exited 0 but no session {who} appeared; it printed: {printed}"
@@ -2666,6 +2671,8 @@ def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
     if not session.live:  # it was still starting: look once more
         listed = read_account_sessions(ctx, launch.account, include_all=True)
         session = next((s for s in listed if s.background and s.id == session.id), session)
+        if not session.live and session.state is not State.DEAD:
+            raise _ended_at_once(claude, session, launch.name)
     if session.state is State.DEAD:
         outcome = STARTING
         rc_notes.append(
