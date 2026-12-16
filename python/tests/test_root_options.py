@@ -558,7 +558,7 @@ def test_the_pickers_new_runs_on_the_account_shown(
             encoding="utf-8",
         )
         fzf.chmod(0o755)
-    fake_claude.tools.fzf_picks("n", "both  idle\t33333333\tboth")
+    fake_claude.tools.fzf_picks("n", "both  idle\t33333333\tboth\tscreen\tsub1")
     result = runner.invoke(cli.app, argv)
     assert [request.account for request in requests] == [account], result.output
     del multi

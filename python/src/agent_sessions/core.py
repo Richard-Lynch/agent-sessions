@@ -921,12 +921,13 @@ def _resolve_session(ctx: Context, ref: str, found: list[Session]) -> Session:
 
 @dataclass(frozen=True)
 class AttachTarget:
-    """What to run to attach to a session, in which environment, and the session's ref."""
+    """What to run to attach to a session, in which environment, and whose session it is."""
 
     argv: list[str]
     env: dict[str, str] | None
     ref: str
     switch: bool = False  # `tmux switch-client`: returns at once, there is nothing to wait on
+    account: str = ""  # the session's; `ref` names one session on it
 
 
 def attach_target(ctx: Context, ref: str, *, nest: bool = False) -> AttachTarget:
@@ -939,7 +940,7 @@ def attach_target(ctx: Context, ref: str, *, nest: bool = False) -> AttachTarget
     account = ctx.account(session.account)
     if session.background:
         argv = ctx.claude_for(account).attach_argv(session.id)
-        return AttachTarget(argv, ctx.exec_env(account), session.ref)
+        return AttachTarget(argv, ctx.exec_env(account), session.ref, account=session.account)
     seen = observe(ctx, session.session_id, account)
     seen.refuse_unsure(session.name or session.ref)
     if seen.where is not Where.TMUX or seen.pane is None:
@@ -949,7 +950,7 @@ def attach_target(ctx: Context, ref: str, *, nest: bool = False) -> AttachTarget
     target = _pane_attach(ctx, session.session_id, session.ref, nest=nest)
     if isinstance(target, str):
         raise CcError(target)
-    return target
+    return replace(target, account=session.account)
 
 
 def _pane_attach(ctx: Context, uuid: str, ref: str, *, nest: bool = False) -> AttachTarget | str:
@@ -4062,7 +4063,8 @@ def _peek_pane(ctx: Context, session: Session, lines: int) -> Peek:
 
 def keepalive_entry(ctx: Context, session: Session) -> Keepalive | None:
     """The `[[keepalive]]` entry this session is bound to (spec §5: by key → id, never by name)."""
-    return keepalive.entry_for(ctx.config.keepalive, keepalive.read_bindings(ctx.paths), session)
+    bindings = keepalive.read_bindings(ctx.paths)
+    return keepalive.entry_for(ctx.config.keepalive, bindings, session, home=_home_name(ctx))
 
 
 def is_keepalive(ctx: Context, session: Session) -> bool:

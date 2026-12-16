@@ -28,7 +28,7 @@ import string
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -197,12 +197,21 @@ DESCRIPTIONS = {
 
 @dataclass(frozen=True)
 class Pick:
-    """What the picker returned: the key pressed (`enter`, …), the session's ref, and the verb."""
+    """What the picker returned: the key pressed (`enter`, …), the verb, and the row's session.
+
+    A ref names one session on its account only, so `ref` and `owner` go together.
+    """
 
     key: str
     ref: str
     verb: str = "attach"
     account: str = ""  # whose sessions the list was showing ("" for every account's)
+    owner: str = ""  # the account the session is on ("" without accounts)
+
+    def row(self, rows: Iterable[core.Row]) -> core.Row | None:
+        """The one of `rows` that was picked."""
+        key = (self.owner, self.ref)
+        return next((r for r in rows if (r.session.account, r.session.ref) == key), None)
 
 
 @dataclass(frozen=True)
@@ -747,12 +756,15 @@ def lines(
     width: int | None = None,
     colours: Mapping[str, str] | None = None,
 ) -> list[str]:
-    """The column header, then one fzf line per row: drawn row, ref, card, and what to preview.
+    """The column header, then one fzf line per row.
+
+    Its fields: the drawn row, the ref, the card, what to preview, and the session's account (a
+    ref names one session only with it).
 
     ACCOUNT is drawn in each account's colour from `colours` (account → SGR, as
     `PickerConfig.account_sgr` gives it); an account not in it, or no `colours`, is uncoloured.
 
-    The last field is `screen` for a live background session (the preview shows its screen),
+    What to preview is `screen` for a live background session (the preview shows its screen),
     `conversation␟ACCOUNT␟ID` for any other with a conversation id (its transcript's last turns)
     and `card` for the rest (the card); only a screen asks claude. NAME and REPO take their
     whole text when `width` holds the row; when it does not, they are cut (the longer first)
@@ -771,13 +783,14 @@ def lines(
     header = "  ".join(
         title.removeprefix("x ").ljust(widths[i]) for i, title in enumerate(titles)
     ).rstrip()
-    out = [f"{_DIM}{header}{_RESET}\t\t\t"]
+    out = [f"{_DIM}{header}{_RESET}\t\t\t\t"]
     for row, cells in zip(ordered, table, strict=True):
         drawn = "  ".join(
             shown + " " * (widths[i] - len(plain)) for i, (plain, shown) in enumerate(cells)
         ).rstrip()
-        shows = preview_kind(row)
-        out.append(f"{drawn}\t{row.session.ref}\t{CARD_SEP.join(card(row, action))}\t{shows}")
+        s = row.session
+        fields = (drawn, s.ref, CARD_SEP.join(card(row, action)), preview_kind(row), s.account)
+        out.append("\t".join(fields))
     return out
 
 
@@ -916,20 +929,23 @@ def _key_lists(action: str, keys: list[str]) -> str:
 
 
 def _exit_bind(key: str) -> str:
-    """The `--bind` for a key that ends the picker: fzf prints the key, then a row with the ref.
+    """The `--bind` for a key that ends the picker: fzf prints the key, then the row's session.
+
+    That is a row with only its ref and account fields (`picked_fields` reads either).
 
     That is what `--expect` prints, but `--expect` keys cannot be unbound in insert mode.
     """
-    return f"{key}:become(printf '%s\\n\\t%s\\n' {shlex.quote(key)} {{2}})"
+    return f"{key}:become(printf '%s\\n\\t%s\\t\\t\\t%s\\n' {shlex.quote(key)} {{2}} {{5}})"
 
 
 def _bind(verb: str, key: str, ccs: str, state: Path) -> str:
     """The `--bind` for a verb that keeps the picker open."""
     relist = f"{ccs} {shlex.join(['_lines', str(state)])}"
+    run = f"execute({ccs} _key {verb} -- {{2}} {{5}})"
     if verb in CHANGE_VERBS:
-        return f"{key}:execute({ccs} _key {verb} -- {{2}})+reload({relist})"
+        return f"{key}:{run}+reload({relist})"
     if verb in SHOW_VERBS:
-        return f"{key}:execute({ccs} _key {verb} -- {{2}})"
+        return f"{key}:{run}"
     actions = {
         "reload": f"reload({relist})",
         "all": f"reload({relist} --all)",
@@ -942,8 +958,9 @@ def _bind(verb: str, key: str, ccs: str, state: Path) -> str:
 def tracked(binds: tuple[str, ...]) -> tuple[str, ...]:
     """`binds`, each one that reloads first tracking the session under the cursor (fzf 0.71+).
 
-    With `--id-nth=2`, fzf then finds that session by its ref in the new list, so the cursor
-    stays on it even when rows above it come or go. The tracking is one-off: moving ends it.
+    With `--id-nth=2,5`, fzf then finds that session by its ref and account in the new list, so
+    the cursor stays on it even when rows above it come or go. The tracking is one-off: moving
+    ends it.
     """
     return tuple(
         bind.replace(":", ":track-current+", 1) if "reload(" in bind else bind for bind in binds
@@ -1017,7 +1034,8 @@ def run(
     view: str | None = None,
 ) -> Pick | None:
     """0.4's call: `pick` over every session (or, with `action`, a left-out session's)."""
-    return pick(listing, fzf, settings, ccs=ccs, view=view, scope=Scope(action=action))
+    left = None if view is None else core.AttachTarget([], None, view)
+    return pick(listing, fzf, settings, ccs=ccs, view=left, scope=Scope(action=action))
 
 
 def pick(
@@ -1027,7 +1045,7 @@ def pick(
     *,
     ccs: str,
     scope: Scope,
-    view: str | None = None,
+    view: core.AttachTarget | None = None,
 ) -> Pick | None:
     """Pick one row; `None` when cancelled.
 
@@ -1039,7 +1057,7 @@ def pick(
 
     With `view` this is the agents view a detach (Ctrl+Z) lands on: it opens in normal mode, so
     one q or esc (q only, before fzf 0.46) goes back to the shell, and the cursor starts on the
-    session `view` names (a ref, id or name; "" for none): the one just left.
+    session just left, the one `view` attached to (its ref; "" for none).
 
     Raises:
         CcError: fzf itself failed (too old for these options, or a bad `[picker]` setting).
@@ -1073,14 +1091,14 @@ def pick(
         argv = fzf_argv(
             fzf,
             settings,
-            preview=f"{ccs} _preview --state {quoted} -- {{2}} {{3}} {{4}}",
+            preview=f"{ccs} _preview --state {quoted} -- {{2}} {{3}} {{4}} {{5}}",
             header=bindings.header,
             prompt=bindings.prompt,
             binds=tracked(bindings.binds) if track else bindings.binds,
         )
-        if track:  # a row's identity is its ref, so a tracked reload finds the session again
-            argv.append("--id-nth=2")
-        position = _position(listing, view or "")
+        if track:  # a row is its ref and account, so a tracked reload finds the session again
+            argv.append("--id-nth=2,5")
+        position = _position(listing, view.ref, view.account) if view else 0
         if position:  # once: a reload must not move the cursor back
             argv.append(f"--bind=load:pos({position})+unbind(load)")
         env = fzf_env()
@@ -1102,21 +1120,23 @@ def pick(
         detail = " ".join(done.stderr.split()[:40]) or "no message"
         msg = f"fzf failed (exit {done.returncode}; cc needs fzf {FZF_MINIMUM}+): {detail}"
         raise core.CcError(msg)
-    key, ref = picked_key_and_ref(done.stdout)
+    key, ref, owner = picked_fields(done.stdout)
     verb = bindings.verbs.get(key, "attach")
-    return Pick(key=key, ref=ref, verb=verb, account=shown) if ref else None
+    return Pick(key=key, ref=ref, verb=verb, account=shown, owner=owner) if ref else None
 
 
-def picked_key_and_ref(output: str) -> tuple[str, str]:
-    """The key and the session's ref from fzf's output: a row (enter), or a key line then a row.
+def picked_fields(output: str) -> tuple[str, str, str]:
+    """The key, and the session's ref and account, from fzf's output.
+
+    That is a row (enter), or a key line then a row.
 
     A key that ends the picker prints its name on a line of its own first (`_exit_bind`), as
     `--expect` would; a row always holds a tab, a key line never does.
     """
     first, _, rest = output.partition("\n")
     key, chosen = ("enter", first) if "\t" in first else (first.strip() or "enter", rest)
-    _, _, after = chosen.strip("\n").partition("\t")
-    return key, after.partition("\t")[0]
+    _, ref, _, _, owner = [*chosen.strip("\n").split("\t"), "", "", "", ""][:5]
+    return key, ref, owner
 
 
 def toggle_help(state: Path) -> None:
@@ -1268,12 +1288,15 @@ def _is_folder(line: str) -> bool:
     return line.startswith(("folder ", "worktree ")) and len(line.split(maxsplit=1)) > 1
 
 
-def _position(listing: core.Listing, current: str) -> int:
-    """The 1-based row of the session `current` names (its ref, id or name), else 0."""
+def _position(listing: core.Listing, current: str, account: str = "") -> int:
+    """The 1-based row of the session `current` names (its ref, id or name), else 0.
+
+    With `account`, only a row on it.
+    """
     if not current:
         return 0
     for index, row in enumerate(_crew_cells(listing, account=listing.account_column)[0], start=1):
         s = row.session
-        if current in {s.ref, s.id, s.session_id, s.name}:
+        if account in {"", s.account} and current in {s.ref, s.id, s.session_id, s.name}:
             return index
     return 0

@@ -302,6 +302,9 @@ current mode's main keys (`enter attach · x stop · ? keys · / search · q qui
 Other letters do nothing in normal mode. Esc leaving normal mode needs fzf 0.46+; with an older
 fzf, q leaves and esc stays in normal mode.
 
+A key acts on exactly the row's session, on its own account: two accounts can have sessions with
+the same short id.
+
 After a reload the cursor stays on the session it was on, even when rows above it came or went
 (fzf 0.71+, which can track a row by its session; an older fzf keeps the row number instead).
 

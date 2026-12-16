@@ -619,11 +619,11 @@ def test_picker_attaches_on_enter(
     # fork, adopt and new end the picker; stop runs inside it, then the list reloads.
     assert all(any(a.startswith(f"--bind={k}:become(") for a in argv) for k in ("f", "A", "n"))
     assert any(
-        a.startswith("--bind=x:execute(") and " _key stop -- {2})+reload(" in a for a in argv
+        a.startswith("--bind=x:execute(") and " _key stop -- {2} {5})+reload(" in a for a in argv
     )
     preview = next(a for a in argv if a.startswith("--preview="))
     assert " _preview --state " in preview
-    assert preview.endswith(" -- {2} {3} {4}")
+    assert preview.endswith(" -- {2} {3} {4} {5}")
 
 
 def test_picker_cancel_does_nothing(

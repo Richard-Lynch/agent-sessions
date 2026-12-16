@@ -138,17 +138,19 @@ def test_ccs_list_binds_every_verb(
     for verb in ("stop", "restart", "heal", "send", "rename", "keep", "move"):
         action = bound[PICKER_KEYS[verb]]
         assert re.fullmatch(
-            rf"execute\(.* _key {verb} -- \{{2\}}\)\+reload\(.* _lines .*\)", action
+            rf"execute\(.* _key {verb} -- \{{2\}} \{{5\}}\)\+reload\(.* _lines .*\)", action
         )
     for verb in ("peek", "copy", "open"):
-        assert re.fullmatch(rf"execute\(.* _key {verb} -- \{{2\}}\)", bound[PICKER_KEYS[verb]])
+        assert re.fullmatch(
+            rf"execute\(.* _key {verb} -- \{{2\}} \{{5\}}\)", bound[PICKER_KEYS[verb]]
+        )
     assert re.fullmatch(r"reload\(.* _lines \S+\)", bound["R"])
     assert re.fullmatch(r"reload\(.* _lines \S+ --all\)", bound["a"])
     assert re.fullmatch(r"execute-silent\(.* _help \S+\)\+refresh-preview", bound["?"])
     assert bound["v"] == "toggle-preview"
     # fork, adopt and new end the picker, printing their key as --expect would.
     for key in ("f", "A", "n"):
-        assert bound[key] == f"become(printf '%s\\n\\t%s\\n' {key} {{2}})"
+        assert bound[key] == f"become(printf '%s\\n\\t%s\\t\\t\\t%s\\n' {key} {{2}} {{5}})"
     assert not any(a.startswith("--expect") for a in argv)
     assert "--header=type to search · enter attach · esc keys" in argv
     assert "--prompt=> " in argv
@@ -260,12 +262,12 @@ def test_on_fzf_071_a_reload_keeps_the_cursor_on_its_session(
     fake_claude.agents(fixture_json("agents_live.json"))
     runner.invoke(cli.app, ["list"])
     argv = fzf_argv(fake_claude)
-    assert "--id-nth=2" in argv  # a row is its ref, the hidden field 2
+    assert "--id-nth=2,5" in argv  # a row is its ref and its account, the hidden fields 2 and 5
     bound = binds(argv)
     # Every reload first tracks the session under the cursor; fzf finds it again by its ref.
     for verb in ("stop", "restart", "heal", "send", "rename", "keep"):
         assert bound[PICKER_KEYS[verb]].startswith("track-current+execute("), verb
-        assert f"_key {verb} -- {{2}})+reload(" in bound[PICKER_KEYS[verb]]
+        assert f"_key {verb} -- {{2}} {{5}})+reload(" in bound[PICKER_KEYS[verb]]
     for reloading in ("R", "a"):
         assert bound[reloading].startswith("track-current+reload("), reloading
     for verb in ("peek", "copy", "open"):  # nothing is reloaded: nothing to track
@@ -284,7 +286,7 @@ def test_an_older_or_unreadable_fzf_reloads_untracked(
         fake_claude.tools.fzf_version(version)
         runner.invoke(cli.app, ["list"])
         argv = fzf_argv(fake_claude)
-        assert "--id-nth=2" not in argv, version
+        assert not any(a.startswith("--id-nth") for a in argv), version
         assert not any("track-current" in action for action in binds(argv).values()), version
 
 
@@ -402,13 +404,12 @@ def test_picker_keys_are_checked() -> None:
 
 
 def test_fzf_output_is_a_row_or_a_key_then_a_row() -> None:
-    assert picker.picked_key_and_ref(f"demo  idle\t{ID}\tcard\n") == ("enter", ID)
-    assert picker.picked_key_and_ref(f"\ndemo  idle\t{ID}\tcard\n") == ("enter", ID)
-    assert picker.picked_key_and_ref(f"f\n\t{ID}\n") == ("f", ID)  # what become prints
-    assert picker.picked_key_and_ref("f\n\t\n") == (
-        "f",
-        "",
-    )  # an empty list: nothing picked
+    row = f"demo  idle\t{ID}\tcard\tscreen\tsub1\n"
+    assert picker.picked_fields(row) == ("enter", ID, "sub1")
+    assert picker.picked_fields(f"\n{row}") == ("enter", ID, "sub1")
+    assert picker.picked_fields(f"f\n\t{ID}\t\t\tsub1\n") == ("f", ID, "sub1")  # become prints it
+    assert picker.picked_fields(f"demo  idle\t{ID}\tcard\tscreen\t\n") == ("enter", ID, "")
+    assert picker.picked_fields("f\n\t\t\t\t\n") == ("f", "", "")  # an empty list: nothing picked
 
 
 # --- the keys that keep the picker open (`ccs _key`) ----------------------------------------------
