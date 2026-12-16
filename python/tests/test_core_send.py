@@ -413,6 +413,30 @@ def test_a_send_that_typed_nothing_is_a_plain_refusal(
     assert not isinstance(caught.value, NotConfirmedError)
 
 
+def test_a_confirmed_send_survives_a_detach_that_fails(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    idle_then_busy(fake_claude)
+    fake_claude.screen(ID, "real_idle", after="real_midturn_bash")
+    detach = attach_pty.Attachment.detach
+
+    def leave(self: attach_pty.Attachment) -> None:
+        detach(self)
+        msg = "the client would not go"
+        raise CcError(msg)
+
+    monkeypatch.setattr(attach_pty.Attachment, "detach", leave)
+    result = core.send_message(ctx, "demo", core.SendRequest(text="hello"), FAST)
+    assert result.confirmed_by
+
+
+def test_a_draft_is_recognised_however_the_box_wraps_it() -> None:
+    rows = ["\u2500" * 20, "\u276f see https://example", "  .com/a/long/path", "\u2500" * 20]
+    seen = view.parse_view(rows)
+    assert core._shows_draft(seen, "see https://example.com/a/long/path")
+    assert not core._shows_draft(seen, "see https://example.com/another")
+
+
 def test_a_rename_that_took_is_returned_when_the_record_cannot_be_written(
     ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:

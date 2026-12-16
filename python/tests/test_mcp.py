@@ -507,6 +507,9 @@ def test_a_confirmed_send_is_returned_when_its_session_cannot_be_read_again(
     assert isinstance(data, dict)
     assert data["confirmed_by"] == "queued"
     assert data["session_id"] == SID
+    row = data["session"]
+    assert isinstance(row, dict)
+    assert (row["state"], row["managed"], row["bg_id"]) == ("unknown", None, ID)
     assert data["sources"] == {"row": "not read again: debug log: permission denied"}
 
 

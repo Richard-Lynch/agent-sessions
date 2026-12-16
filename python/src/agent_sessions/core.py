@@ -4331,15 +4331,7 @@ def send_message_held(
         )
         raise CcError(msg)
     text = f"[{request.label}] {request.text}" if request.label else request.text
-    claude = ctx.claude_for(session.account)
-    argv = claude.attach_argv(session.id)
-    attachment = (
-        attach_pty.Attachment.open(argv, env=claude.child_env())
-        if ctx.multi
-        else attach_pty.Attachment.open(argv)
-    )
-    typing_started = False
-    try:
+    with _private_attachment(ctx, session) as attachment:
         if not attachment.wait_for(lambda _: _view_of(attachment).recognised, pacing.attach_wait):
             msg = (
                 f"`claude attach {session.id}` showed no prompt the parser recognises "
@@ -4353,7 +4345,6 @@ def send_message_held(
         if not before.input_empty:
             msg = f"not sending: the input box holds text ({before.input_text!r}); never cleared"
             raise CcError(msg)
-        typing_started = True
         with _typing_may_have_started():
             attachment.paste(text)
             if not request.enter:
@@ -4364,14 +4355,26 @@ def send_message_held(
                 ctx, session, text, attachment, before=before, pacing=pacing, expect=expect
             )
             return SendResult(session, text, before, after, how)
-    except NotTypedError:  # so a detach that fails too does not say typing may have started
-        typing_started = False
-        raise
+
+
+@contextlib.contextmanager
+def _private_attachment(ctx: Context, session: Session) -> Generator[attach_pty.Attachment]:
+    """A `claude attach` of cc's own to a background session, detached on the way out.
+
+    A detach that fails never replaces the outcome: by then the block has returned what it
+    confirmed, or raised what went wrong.
+    """
+    claude = ctx.claude_for(session.account)
+    argv = claude.attach_argv(session.id)
+    attachment = (
+        attach_pty.Attachment.open(argv, env=claude.child_env())
+        if ctx.multi
+        else attach_pty.Attachment.open(argv)
+    )
+    try:
+        yield attachment
     finally:
-        if typing_started:
-            with _typing_may_have_started():
-                attachment.detach()
-        else:
+        with contextlib.suppress(Exception):
             attachment.detach()
 
 
@@ -4379,8 +4382,8 @@ DRAFT_NOT_SHOWN = "typed without Enter, but the input box does not show the text
 
 
 def _shows_draft(seen: view.View, text: str) -> bool:
-    """Is `text` what the input box holds (however the box wraps it)?"""
-    return " ".join(seen.input_text.split()) == " ".join(text.split())
+    """Is `text` what the input box holds? Spaces are ignored: the box wraps a word anywhere."""
+    return "".join(seen.input_text.split()) == "".join(text.split())
 
 
 def _draft_view(attachment: attach_pty.Attachment, text: str, pacing: Pacing) -> view.View:

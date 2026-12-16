@@ -76,14 +76,19 @@ def _about(ctx: core.Context, session: Session) -> dict[str, object]:
     """What every per-session result says about its session: its `list_sessions` row, read now.
 
     The action is done by now, so a source that cannot be read never makes the call an error: a
-    caller told that does it again. The session is then described as the action saw it, with the
-    reason under `sources`.
+    caller told that does it again. The session is then described by what the action knew of it,
+    its state and whether cc manages it unknown, with the reason under `sources`.
     """
     try:
         return core.session_result(*core.session_row(ctx, session, _caller.get()))
     except (CcError, OSError) as error:
-        row = core.Row(session, rc="?", where="?", backend="?", attached=None)
-        return core.session_result(row, {"row": f"not read again: {error}"})
+        job = session.id if session.background else ""
+        row = core.Row(
+            session, rc="?", where="?", backend="?", multi=ctx.multi, bg_id=job, attached=None
+        )
+        about = core.session_result(row, {"row": f"not read again: {error}"})
+        unknown = {"state": core.State.UNKNOWN.value, "managed": None}
+        return {**about, "session": {**row.as_dict(raw=False), **unknown}}
 
 
 def _started(ctx: core.Context, result: core.NewResult) -> dict[str, object]:
