@@ -95,9 +95,8 @@ ccs new ~/code/my-repo -- --add-dir ~/code/other   # raw claude arguments after 
 `ccs new [DIR] [PROMPT]` runs `claude --bg --remote-control --name …` and then attaches.
 
 `-n`, `-d`, `-w`, `--no-worktree` and `--account` also work before the command, so a bare `ccs` (or
-`ccs DIR`) takes them: `ccs -n t1 -w t1`. There `--no-worktree` is only a default: a `-w NAME`,
-before the command or on `new`, wins over it. On `new` itself the two cannot be combined.
-`--account` there works with every command: see
+`ccs DIR`) takes them: `ccs -n t1 -w t1`. One given again on `new` wins, and `-w` with
+`--no-worktree` is an error wherever the two are given. `--account` there works with every command: see
 [One account for any command](#one-account-for-any-command-ccs-account-name).
 
 | Option                                 | Meaning                                                                                                                            |
@@ -519,6 +518,10 @@ waiting_alert = 5             # minutes a non-keepalive session may wait at a pr
                               # macOS notification (see "Waiting alert"); 0 turns it off
 
 # One table per always-on session (see "Keepalive sessions"). `key` and `permission` are required.
+[aliases]                     # commands of your own: ccs with arguments in front (see Aliases)
+agents = []                   # `agents ARGS` is `ccs ARGS`
+here = ["--no-worktree"]      # `here ARGS` is `ccs --no-worktree ARGS`
+
 [[keepalive]]
 key = "launcher"              # the identity: unique, never reused for another session
 name = "cc-launcher"          # the session's name
@@ -736,11 +739,60 @@ fi
 Bash tool) should call `ccs` by absolute path. Hidden short forms exist for typing: `ccs a`
 (attach), `ccs r` (resume) and `ccs ls` (list).
 
+## Aliases: commands of your own
+
+Each key of `[aliases]` is a command, and its value the arguments ccs puts in front of what you
+type. Everything else is plain `ccs`. It needs no `[accounts]`:
+
+```toml
+[aliases]
+agents  = []                              # ccs under another name
+agents1 = ["--account", "sub1"]           # ccs on sub1: `agents1 ls`, `agents1 attach X`, …
+raw1    = ["claude", "--account", "sub1"] # claude itself on sub1: `raw1 --resume`
+```
+
+- Any `ccs` arguments will do, a command included. They are given to ccs exactly as written: no
+  `~`, `$HOME` or `*` is expanded. An argument cannot hold a line break.
+- What you type comes after them, so it wins as it would on one command line: `agents1 --account
+  sub2 ls` and `agents1 new --account sub2` are on sub2.
+- A name uses letters, digits, `.`, `-` and `_`, starts with a letter or digit, and is not `ccs`.
+  The same name twice, here or as a `cli_alias`, is an error.
+
+Each alias is a small `sh` script (a shim) that execs ccs by its absolute path. There is nothing to
+run: every ccs command first brings the shims in line with the config. It
+writes missing ones, rewrites changed ones and removes ones no longer configured, and touches no
+file when nothing changed. Shims go in the directory of the ccs that ran (`~/.local/bin` for a
+`uv tool` install), or in `[accounts] shim_dir`. Without `shim_dir`, a ccs whose directory is not
+on PATH writes none.
+
+ccs only rewrites or removes a file that is exactly a shim as it wrote it: three lines, the
+marker comment naming the config file and ending in a checksum of the shim, and the `exec` line. The
+shims older versions wrote (`exec … claude --account NAME`) count too, so the next ccs run rewrites
+them in place, or removes them when their name is no longer configured. Anything else with an
+alias's name, a symlink, or an edited copy of a shim is a collision, left alone and reported in one
+line on stderr. A shim no longer configured is removed only when it came from this config file and
+execs this ccs (or a ccs that no longer exists), so another install's shims, or a run with another
+`HOME`, leave yours alone. A problem never stops the command you ran.
+
+Two things follow from this. Changing `shim_dir` leaves the shims in the old folder: ccs writes
+the new ones but never sweeps the old folder, so delete the old shims by hand. And an exact,
+unedited copy of a shim counts as ccs's own, wherever it is: copy and edit it if you want to keep
+one ccs will not manage.
+
+```bash
+ccs account aliases           # each alias, its arguments, status and shim; writes what is missing
+ccs account aliases --check   # change nothing; exit 3 when a shim is missing, outdated or stale
+```
+
+Statuses are `ok`, `written`, `removed` (a stale shim), `collision` and `error: ...`; with
+`--check`, `missing`, `outdated` and `stale` instead of writing. It also warns when PATH does not
+find a shim, or finds another command of that name first.
+
 ## Shell completion: the cached zsh init file
 
-Every ccs run that keeps the `cli_alias` commands in sync (see below) also keeps
+Every ccs run that keeps the [aliases](#aliases-commands-of-your-own) in sync also keeps
 `~/.cache/ccs/init.zsh` (under `$XDG_CACHE_HOME` when that is set) up to date: zsh completion for
-`ccs`, `cc` and each `cli_alias`, written from ccs's own command tree. It is rewritten only when
+`ccs`, `cc` and each alias, written from ccs's own command tree. It is rewritten only when
 its text would change, and its first line names the ccs version that wrote it (`# ccs 0.14.0`).
 Source it from `~/.zshrc`, after `compinit`:
 
@@ -751,11 +803,12 @@ Source it from `~/.zshrc`, after `compinit`:
 
 Commands, options and paths complete without starting Python. Only a value ccs has to look up (a
 session, an account or pool, a keepalive entry, a folder under `[new] code_dir`) runs ccs, the
-same way Typer's completion always has. A `cli_alias` such as `cc2` completes like `ccs` itself,
-since that is what it runs, and offers its own account's sessions. `ccs shell-init` prints the same text, for
+same way Typer's completion always has. An alias completes as `ccs` with its arguments would: like
+`ccs` itself, offering only its account's sessions when it names one, or like the command its
+arguments name. `ccs shell-init` prints the same text, for
 `eval "$(ccs shell-init)"` or a file of your own. The file is not written under `python -m`, while
 completing, or for a ccs that PATH does not reach (set `[accounts] shim_dir`), the same rules the
-`cli_alias` commands follow; run any `ccs` command (`ccs --version` will do) to write it.
+aliases follow; run any `ccs` command (`ccs --version` will do) to write it.
 
 ## Accounts
 
@@ -775,12 +828,12 @@ is read. To configure accounts in `~/.config/cc/config.toml`:
 [accounts]
 default = "sub1"             # optional; defaults to the home account
 # share = [...]             # optional; defaults to all seven configuration names
-# shim_dir = "~/bin"        # optional; where cli_alias commands go (default: beside ccs)
+# shim_dir = "~/bin"        # optional; where the [aliases] commands go (default: beside ccs)
 
 [accounts.sub1]
 config_dir = ""              # home: your existing ~/.claude login
 label = "Max, personal"
-cli_alias = "cc1"            # optional; `cc1 ARGS` is `ccs ARGS` on sub1
+cli_alias = "cc1"            # optional; short for `cc1 = ["--account", "sub1"]` in [aliases]
 
 [accounts.sub2]
 config_dir = "~/.claude-sub2"
@@ -806,51 +859,22 @@ distinct and not nested. Account and pool names share one namespace and must mat
 
 ### A command per account: `cli_alias`
 
-`cli_alias = "cc2"` on `[accounts.sub2]` puts a `cc2` command on PATH: `cc2 ARGS...` is
-`ccs --account sub2 --no-worktree ARGS...`, so it is `ccs` on that account, whatever the command
-(see [One account for any command](#one-account-for-any-command-ccs-account-name)):
+`cli_alias = "cc2"` on `[accounts.sub2]` is short for `cc2 = ["--account", "sub2"]` in
+[`[aliases]`](#aliases-commands-of-your-own): a `cc2` command that is `ccs` on that account,
+whatever the command (see
+[One account for any command](#one-account-for-any-command-ccs-account-name)):
 
 ```bash
-cc2                       # a new session here on sub2, attached (no new git worktree)
-cc2 -n fix -w fix         # the same, named, in a git worktree of its own
+cc2                       # a new session on sub2, attached, as `ccs` alone would start it
+cc2 -n fix -w fix         # the same, named, in a git worktree of that name
 cc2 ls                    # sub2's sessions
 cc2 attach fix            # one of them; a session that is only on sub1 is refused
 cc2 claude --resume       # Claude's own command line, on sub2
 ```
 
 An alias used to run claude directly: `cc2 --resume` is now `cc2 claude --resume`, and `cc2 mcp get
-cc` is `cc2 claude mcp get cc`. Each alias is a small `sh` script (a shim) that execs ccs by its absolute path. Aliases use
-letters, digits, `.`, `-` and `_`, start with a letter or digit, are unique across accounts, and
-cannot be `ccs`.
-
-There is nothing to run: every ccs command first brings the shims in line with the config. It
-writes missing ones, rewrites changed ones and removes ones no longer configured, and touches no
-file when nothing changed. Shims go in the directory of the ccs that ran (`~/.local/bin` for a
-`uv tool` install), or in `[accounts] shim_dir`. Without `shim_dir`, a ccs whose directory is not
-on PATH writes none (so `ccs mcp`, which runs from the uv tool's own folder, never does).
-
-ccs only rewrites or removes a file that is exactly a shim as it writes them: three lines, the
-marker comment naming the account and the config file, and the `exec` line. The `exec` line older
-versions wrote (`ccs claude --account NAME`) counts, so those shims are rewritten in place by the
-next ccs run. Anything else with an
-alias's name, a symlink, or an edited copy is a collision, left alone and reported in one line on
-stderr. A shim no longer configured is removed only when it came from this config file and
-execs this ccs (or a ccs that no longer exists), so another install's shims, or a run with another
-`HOME`, leave yours alone. A problem never stops the command you ran.
-
-Two things follow from this. Changing `shim_dir` leaves the shims in the old folder: ccs writes
-the new ones but never sweeps the old folder, so delete the old shims by hand. And an exact,
-unedited copy of a shim counts as ccs's own, wherever it is: copy and edit it if you want to keep
-one ccs will not manage.
-
-```bash
-ccs account aliases           # each alias, its account, status and shim; writes what is missing
-ccs account aliases --check   # change nothing; exit 3 when a shim is missing, outdated or stale
-```
-
-Statuses are `ok`, `written`, `removed` (a stale shim), `collision` and `error: ...`; with
-`--check`, `missing`, `outdated` and `stale` instead of writing. It also warns when PATH does not
-find a shim, or finds another command of that name first. `ccs account ls --json` and MCP
+cc` is `cc2 claude mcp get cc`. For a command that still is raw claude, use
+`raw2 = ["claude", "--account", "sub2"]` in `[aliases]`. `ccs account ls --json` and MCP
 `accounts_status` show each account's `cli_alias`.
 
 ### Set up another account
@@ -890,7 +914,7 @@ the identity check cannot see their effects. After a deliberate re-login, use
 For a new session, the first applicable rule wins:
 
 1. `ccs new --account NAME` or `ccs new --pool NAME`, else `--account NAME` before the command
-   (what a `cli_alias` gives).
+   (what an alias such as `cc1` gives).
 2. The default override set by `ccs account use`.
 3. The repo root's `.cc.toml`, containing exactly one of `account = "sub2"` or `pool = "subs"`.
    Only names are allowed; unknown keys and names are refused, as is an account marked
@@ -982,7 +1006,7 @@ command does exactly one of three things with it:
 | `~/.local/state/cc/locks/`                     | One lifecycle lock per conversation (`<uuid>.lock`), so a stop, restart or resume never races another.                                                                                                                  |
 | `~/.config/cc/overrides.toml`                  | The default override (`ccs account use`); written only by cc, mode 0600.                                                                                                                                                |
 | `~/.local/state/cc/accounts.json`              | Each account's pinned login fingerprint (a hash), mode 0600.                                                                                                                                                            |
-| `~/.cache/ccs/init.zsh`                        | zsh completion for `ccs`, `cc` and each `cli_alias`, kept by every run (`$XDG_CACHE_HOME` when set).                                                                                                                    |
+| `~/.cache/ccs/init.zsh`                        | zsh completion for `ccs`, `cc` and each alias, kept by every run (`$XDG_CACHE_HOME` when set).                                                                                                                          |
 
 ## Troubleshooting: `ccs doctor`
 
