@@ -13,7 +13,9 @@ import os
 import socket
 import stat
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -21,6 +23,7 @@ from hypothesis import settings
 
 from agent_sessions import config, core, supervise
 from agent_sessions.claude import attach_pty, trust
+from agent_sessions.crew import mailbox
 
 # Profiles: `standard` by default. Pick another on the command line: `make test
 # ARGS="--hypothesis-profile=thorough"` (more examples, before a release, say) or `quick` (a fast
@@ -54,6 +57,35 @@ def no_real_notifications(monkeypatch: pytest.MonkeyPatch) -> None:
         pytest.fail(f"a test tried a real notification: {title}: {message}")
 
     monkeypatch.setattr(supervise, "notify_macos", refuse)
+
+
+@pytest.fixture(autouse=True)
+def no_landing_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fake send lands its notice at once or never: no test waits for the transcript."""
+    monkeypatch.setattr(mailbox, "LANDING_WAIT", 0.0)
+
+
+def land(ctx: core.Context, uuid: str, text: str, kind: str = "user") -> None:
+    """Write `text` to the session's transcript, as Claude Code does with a prompt it took."""
+    path = ctx.paths.projects_dir / "project" / f"{uuid}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    row: dict[str, object] = {"type": kind, "timestamp": datetime.now(tz=UTC).isoformat()}
+    row |= {"message": {"content": text}} if kind == "user" else {"content": text}
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(row) + "\n")
+
+
+def landing(
+    sent: list[str] | None = None,
+) -> Callable[[core.Context, str, core.SendRequest], None]:
+    """A `core.send_message` whose text reaches the recipient's transcript; noted in `sent`."""
+
+    def send(ctx: core.Context, uuid: str, request: core.SendRequest) -> None:
+        if sent is not None:
+            sent.append(request.text)
+        land(ctx, uuid, request.text)
+
+    return send
 
 
 @pytest.fixture(autouse=True)

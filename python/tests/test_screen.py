@@ -1,6 +1,8 @@
 """Rendering escape-laden output into rows, with the faint cells remembered."""
 
-from agent_sessions.claude import screen
+import pytest
+
+from agent_sessions.claude import screen, view
 from tests.conftest import screen_fixture
 
 
@@ -15,6 +17,92 @@ def test_clear_and_home_replace_the_screen() -> None:
     s.feed(b"\x1b[2J\x1b[Hnew")
     assert s.rows() == ["new"]
     assert s.text() == "new"
+
+
+@pytest.mark.parametrize(
+    "sequence",
+    [
+        b"\x1b[?6n",  # a private status query
+        b"\x1b[6n",
+        b"\x1b[?996n",
+        b"\x1b[?4m",  # a private marker on a handler that takes none
+        b"\x1b[?2A",
+        b"\x1b[1;2;3A",  # more parameters than the handler takes
+        b"\x1b[9K",  # an erase mode that does not exist
+        "\x1b[\u00b2A".encode(),  # a digit that is not a number
+    ],
+)
+def test_a_sequence_pyte_cannot_handle_is_skipped(sequence: bytes) -> None:
+    s = screen.Screen(columns=20, lines=3)
+    s.feed(b"before " + sequence)
+    s.feed(b"\r\n\x1b[2mdim\x1b[22m after")
+    assert s.rows()[0].startswith("before")
+    assert s.rows()[1] == "dim after"
+    assert s.faint()[1] == frozenset({0, 1, 2})
+
+
+def test_a_skipped_sequence_split_across_reads_leaves_the_text_alone() -> None:
+    s = screen.Screen(columns=20, lines=3)
+    for chunk in (b"he\x1b[", b"?6", b"nllo"):
+        s.feed(chunk)
+    assert s.rows() == ["hello"]
+
+
+def test_a_handler_that_fails_after_moving_the_cursor_keeps_it_on_screen() -> None:
+    """Text drawn off the screen would leave a stale empty prompt for the send gate."""
+    s = screen.Screen(columns=20, lines=3)
+    s.feed("\x1b[3;1H\u276f ".encode() + b"\x1b[?6h\x1b[9999ddraft")
+    assert s.rows()[2] == "draft"  # origin mode moved the cursor to column 1
+
+
+def test_a_sequence_that_fails_midway_is_skipped_to_its_end() -> None:
+    for end in (b";1Htail", b";1\x1b[1Gtail"):  # ended by its final byte, or by a new sequence
+        whole = screen.Screen(columns=20, lines=3)
+        whole.feed(b"\x1b[" + b"1" * 5000 + end)
+        split = screen.Screen(columns=20, lines=3)
+        for byte in b"\x1b[" + b"1" * 5000 + end:
+            split.feed(bytes([byte]))
+        assert whole.rows() == split.rows() == ["tail"]
+
+
+def test_a_skipped_sequence_keeps_a_pending_wrap() -> None:
+    assert screen.render(b"abcd\x1b[?6ne", columns=4, lines=3).rows() == ["abcd", "e"]
+
+
+def test_an_escape_that_ends_a_bad_sequence_starts_the_next() -> None:
+    data = b"keep\x1b[" + b"1" * 5000 + b"\x1b[2J\x1b[Htail"
+    assert screen.render(data, columns=20, lines=3).rows() == ["tail"]
+
+
+BOX = "─" * 30
+
+
+@pytest.mark.parametrize(
+    ("drawn", "text"),
+    [
+        ("\u276f \x1b[2mab\x1b[22m\r\x1b[2C界", "界"),  # wide, over a faint suggestion
+        ("\x1b[2mold\x1bc{box}\r\n\u276f draft", "draft"),  # a full reset ends faint too
+        ("\u276f \x1b[2m界界\x1b[22mab", "ab"),  # columns and text positions differ
+        ("\u276f \x1b[2m界界 suggestion\x1b[22m", ""),
+        ("\u276f \x1b[2m界\x1b[22mX\r\x1b[2C\x1b[2P", "X"),  # the suggestion deleted
+        ("\u276f X\r\x1b[2C\x1b[2m\x1b[2@ab\x1b[22m", "X"),  # one inserted before the draft
+        ("\x1b7\x1b[2m\x1b8\u276f draft", "draft"),  # a restored cursor is not faint
+    ],
+)
+def test_a_draft_is_never_taken_for_a_suggestion(drawn: str, text: str) -> None:
+    data = f"{BOX}\r\n{drawn.replace('{box}', BOX)}\r\n{BOX}".encode()
+    s = screen.render(data, columns=40, lines=6)
+    parsed = view.parse_view(s.rows(), s.faint())
+    assert parsed.recognised
+    assert (parsed.input_text, parsed.input_empty) == (text, text == "")
+
+
+def test_half_overwritten_wide_characters_still_render() -> None:
+    assert screen.render("界\rX".encode()).rows() == ["X"]
+    assert screen.render("界b\rX".encode()).rows() == ["X b"]
+    accented = styled("界b\r\x1b[C\u0301".encode())  # drawn from the second half: still whole
+    assert [(c.text, c.width) for c in accented] == [("界\u0301", 2), ("b", 1)]
+    assert screen.render("界b\r\x1b[X".encode()).rows() == ["  b"]
 
 
 def styled(data: bytes) -> tuple[screen.Cell, ...]:

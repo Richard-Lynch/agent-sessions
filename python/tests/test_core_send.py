@@ -92,6 +92,33 @@ def test_attach_error_during_paste_is_unconfirmed(ctx, fake_claude, monkeypatch)
         core.send_message(ctx, "demo", core.SendRequest(text="hello"), FAST)
 
 
+def test_an_unexpected_error_after_typing_is_unconfirmed(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The text may have landed, so a caller must not read a crash as "not sent"."""
+    fake_claude.agents([record("demo")])
+    fake_claude.screen(ID, "real_idle", after="real_midturn_bash")
+
+    def broken_enter(_self: core.attach_pty.Attachment) -> None:
+        msg = "parser bug"
+        raise TypeError(msg)
+
+    monkeypatch.setattr(core.attach_pty.Attachment, "enter", broken_enter)
+    with pytest.raises(NotConfirmedError, match=r"typing may have started.*parser bug"):
+        core.send_message(ctx, "demo", core.SendRequest(text="hello"), FAST)
+
+
+def test_a_private_status_query_does_not_stop_a_send(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    idle_then_busy(fake_claude)
+    fake_claude.screen(ID, "real_idle", after="real_midturn_bash")
+    drawn = fake_claude.root / "screens" / f"{ID}.bin"
+    drawn.write_bytes(b"\x1b[?6n" + drawn.read_bytes() + b"\x1b[?6n")
+    result = core.send_message(ctx, "demo", core.SendRequest(text="run the tests"), FAST)
+    assert result.confirmed_by == "input empty + busy"
+
+
 def test_send_to_a_busy_session_is_queued(ctx: core.Context, fake_claude: FakeClaude) -> None:
     fake_claude.agents([record("busy-one", id="0b0b0b0b", status="busy", state="working")])
     fake_claude.screen("0b0b0b0b", "real_midturn_bash", after="queued")
