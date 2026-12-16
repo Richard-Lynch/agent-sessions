@@ -129,7 +129,7 @@ def test_scope_and_detach(ctx, monkeypatch):
     monkeypatch.setattr(
         core,
         "resolve_resumable",
-        lambda ref, reg: Session("background", ref, ref, ref, "/", 1, None, None, None),
+        lambda ref, reg, only="": Session("background", ref, ref, ref, "/", 1, None, None, None),
     )
     caller = identity.Caller("child", "session", "env")
     assert core.crew_target(ctx, caller, "grandchild") == "grandchild"
@@ -227,7 +227,7 @@ def test_mcp_lifecycle_scope(ctx, monkeypatch):
     monkeypatch.setattr(
         core,
         "resolve_resumable",
-        lambda ref, reg: Session("background", ref, ref, ref, "/", 1, None, None, None),
+        lambda ref, reg, only="": Session("background", ref, ref, ref, "/", 1, None, None, None),
     )
     for tool in (mcp_server.crew_stop, mcp_server.crew_resume, mcp_server.crew_detach):
         for ref in ("root", "sibling", "stranger", "child"):
@@ -521,7 +521,7 @@ def _lineage(ctx, monkeypatch, parents):
     monkeypatch.setattr(
         core,
         "resolve_resumable",
-        lambda ref, reg: Session("background", ref, ref, ref, "/", 1, None, None, None),
+        lambda ref, reg, only="": Session("background", ref, ref, ref, "/", 1, None, None, None),
     )
 
 

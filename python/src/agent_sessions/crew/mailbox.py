@@ -216,7 +216,12 @@ def _status(
 
 
 def resolve(ctx: core.Context, records: dict[str, sessions.Record], ref: str) -> str:
-    matches = [key for key, record in records.items() if ref in (key, record.name)]
+    """The managed session `ref` names; with `ctx.only`, one on that account."""
+    named = [key for key, record in records.items() if ref in (key, record.name)]
+    home = ctx.config.accounts.home.name if ctx.config.accounts else ""
+    matches = [key for key in named if not ctx.only or records[key].owner(home) == ctx.only]
+    if named and not matches:
+        raise core.elsewhere_error(ref, {records[key].owner(home) for key in named}, ctx.only)
     if len(matches) == 1 and not records[matches[0]].conflict:
         return matches[0]
     if matches:
@@ -226,7 +231,7 @@ def resolve(ctx: core.Context, records: dict[str, sessions.Record], ref: str) ->
     reg = registry.Registry(
         rows, {}, {}, [], None, aliases=aliases, bg_ids=bg_ids, managed=frozenset(records)
     )
-    found = core.resolve_resumable(ref, reg)
+    found = core.resolve_resumable(ref, reg, ctx.only)
     if found.session_id not in records or records[found.session_id].conflict:
         msg = f"{ref!r} does not identify one managed session; use its uuid"
         raise CcError(msg)

@@ -19,7 +19,7 @@ import sys
 import time
 import uuid as uuids
 from collections import Counter
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -102,6 +102,8 @@ class Context:
     config: Config
     paths: Paths
     tmux_dir: Path | None = None  # None: tmux's own socket directory for this uid
+    # `ccs --account NAME COMMAND`: a SESSION names only this account's sessions ("": every one's).
+    only: str = ""
 
     @classmethod
     def load(cls, home: Path | None = None, tmux_dir: Path | None = None) -> Context:
@@ -857,12 +859,51 @@ def resolve(ref: str, sessions: list[Session]) -> Session:
     raise CcError(msg)
 
 
+def elsewhere_error(ref: str, owners: Iterable[str], only: str) -> CcError:
+    """The refusal of a session `--account` leaves out: it names the account that has it."""
+    return CcError(
+        f"{ref} is on {', '.join(sorted(set(owners)))}, not {only}; "
+        f"--account {only} only reaches sessions on {only}"
+    )
+
+
+def _names(session: Session, ref: str) -> bool:
+    """Whether `ref` is the session's name, short id, uuid or tmux session name."""
+    uuid = session.session_id
+    return ref in {session.name, session.id, uuid, tmux.session_name(uuid) if uuid else ""}
+
+
+def _owners_elsewhere(ctx: Context, ref: str) -> set[str]:
+    """The accounts that have a session `ref` names, stopped ones too; none when `ctx.only` does.
+
+    Read only once `ref` failed to resolve on `ctx.only`, so an unreadable account is left out.
+    """
+    found, _ = read_sessions_tolerant(ctx, include_all=True)
+    stopped = registry.record_sessions(_records_or_none(ctx.paths), found, _home_name(ctx))
+    owners = {s.account for s in (*found, *stopped) if ref and _names(s, ref)}
+    return set() if ctx.only in owners else owners
+
+
 def resolve_session(ctx: Context, ref: str, found: list[Session]) -> Session:
     """`resolve`, plus the live sessions cc runs in tmux (issue #13 §5 REF).
 
     A tmux-backed session is an interactive record whose uuid cc manages; it is named by its name,
-    its uuid, or its tmux session `agents-<hex>`. Anything else resolves as `resolve` does.
+    its uuid, or its tmux session `agents-<hex>`. Anything else resolves as `resolve` does. With
+    `ctx.only`, just that account's sessions can match, and one that is only on another account is
+    refused by that account's name.
     """
+    if not ctx.only:
+        return _resolve_session(ctx, ref, found)
+    try:
+        return _resolve_session(ctx, ref, [s for s in found if s.account == ctx.only])
+    except CcError as error:
+        owners = _owners_elsewhere(ctx, ref)
+        if owners:
+            raise elsewhere_error(ref, owners, ctx.only) from error
+        raise
+
+
+def _resolve_session(ctx: Context, ref: str, found: list[Session]) -> Session:
     records = _records_or_none(ctx.paths)
     managed = [s for s in found if s.kind == "interactive" and s.live and s.session_id in records]
     if ref.startswith(tmux.PREFIX):
@@ -1112,7 +1153,7 @@ def crew_target(ctx: Context, caller: Caller, ref: str) -> str:
     """Resolve and authorize a managed descendant without widening scope on errors."""
     records = sessions.read(ctx.paths)
     reg = ctx.read(include_all=True, with_transcripts=True)
-    target = resolve_resumable(ref, reg)
+    target = resolve_resumable(ref, reg, ctx.only)
     uuid = target.session_id
     record = records.get(uuid)
     home = ctx.config.accounts.home.name if ctx.config.accounts else ""
@@ -1260,6 +1301,7 @@ def completion_candidates(
     incomplete: str,
     load: Callable[[], Context] = Context.load,
     now: float | None = None,
+    account: str = "",
 ) -> list[Candidate]:
     """The sessions an argument of `kind` can name, as (value, description), in `cc list` order.
 
@@ -1267,6 +1309,7 @@ def completion_candidates(
     when it has no name, when several candidates share the name (which then refuses to resolve),
     or when `incomplete` already starts it. Live listings only (spec §4.5: never transcripts);
     completion cannot report an error, so an unreadable account just contributes nothing.
+    `account` offers that account's sessions only (`ccs --account NAME`).
     """
     now = time.time() if now is None else now
     try:
@@ -1277,6 +1320,8 @@ def completion_candidates(
     records = _records_or_none(ctx.paths)
     if kind is CompletionKind.RESUMABLE:
         found = [*found, *registry.record_sessions(records, found, _home_name(ctx))]
+    if account:
+        found = [s for s in found if s.account == account]
     managed = frozenset(records)
     sessions = sorted((s for s in found if _completes(kind, s, managed)), key=sort_key)
     names = Counter(s.name for s in sessions if s.name)
@@ -1327,9 +1372,12 @@ def account_candidates(
 
 
 def keepalive_candidates(
-    incomplete: str, load: Callable[[], Config] = _home_config
+    incomplete: str, load: Callable[[], Config] = _home_config, only: str = ""
 ) -> list[Candidate]:
-    """`[[keepalive]]` keys, and the session names they keep, as `keepalive · <dir> · <account>`."""
+    """`[[keepalive]]` keys, and the session names they keep, as `keepalive · <dir> · <account>`.
+
+    `only` offers the entries that run on that account.
+    """
     try:
         config = load()
     except CcError:
@@ -1338,6 +1386,8 @@ def keepalive_candidates(
     candidates: dict[str, str] = {}
     for entry in config.keepalive:
         account = entry.account or home
+        if only and account != only:
+            continue
         detail = " · ".join(p for p in ("keepalive", entry.dir, account) if p)
         candidates.setdefault(entry.key, detail)
         if entry.name:
@@ -1657,6 +1707,9 @@ def _live_names(ctx: Context) -> set[str]:
     return {s.name for s in sessions if s.live}
 
 
+NO_ACCOUNTS = "--account/--pool need [accounts] in ~/.config/cc/config.toml"
+
+
 @dataclass(frozen=True)
 class AccountChoice:
     """The account a new conversation gets, why, and the notes `new` prints about it."""
@@ -1665,6 +1718,14 @@ class AccountChoice:
     chosen_by: str = ""
     notes: tuple[str, ...] = ()
     explain: tuple[str, ...] = ()
+
+
+def check_account(name: str, home: Path | None = None) -> None:
+    """Refuse a root `--account NAME` in `new --account`'s words; no launch check."""
+    config = load_config(Path.home() if home is None else home)
+    if config.accounts is None:
+        raise CcError(NO_ACCOUNTS)
+    accounts.get(config, name)
 
 
 def _gate(ctx: Context, account: Account) -> accounts.Gate:
@@ -1678,8 +1739,7 @@ def choose_account(ctx: Context, request: NewRequest, work_dir: Path) -> Account
     """
     if not ctx.multi:
         if request.account or request.pool:
-            msg = "--account/--pool need [accounts] in ~/.config/cc/config.toml"
-            raise CcError(msg)
+            raise CcError(NO_ACCOUNTS)
         return AccountChoice(None)
     problem = accounts.settings_problem(request.extra, force=request.force_settings)
     if problem:
@@ -1716,6 +1776,7 @@ class CrewSpawnRequest:
     effort: str | None = None
     agent: str | None = None
     independent: bool = False
+    account: str = ""  # the owner's choice; a child of a session runs on its parent's account
 
 
 UNIDENTIFIED_SPAWNER = "cannot identify the calling session; refusing to spawn"
@@ -1849,12 +1910,22 @@ def crew_ceiling(ctx: Context, parent: Session, requested: str | None) -> tuple[
     return permissions.ceiling(saved.permission, requested, settings)
 
 
+def _crew_account(parent: Session | None, request: CrewSpawnRequest) -> str:
+    """A child runs on its parent's account; the owner's on the one asked for ("": the rules)."""
+    if parent is None:
+        return request.account
+    if request.account not in ("", parent.account):
+        msg = f"a crew child runs on its parent's account ({parent.account}), not {request.account}"
+        raise CcError(msg)
+    return parent.account
+
+
 def _crew_spawn(
     ctx: Context, caller: Caller, request: CrewSpawnRequest, event: dict[str, object]
 ) -> CrewSpawnResult:
     _records, parent_record, parent, depth = _crew_parent(ctx, caller, event)
     event["depth"] = depth
-    account = parent.account if parent else ""
+    account = _crew_account(parent, request)
     mode = request.permission if request.permission is not None else ctx.config.new.permission
     notes: list[str] = []
     if parent:
@@ -2709,14 +2780,15 @@ def exec_environment(account: str | None, home: Path | None = None) -> dict[str,
 
 
 def passthrough_command(
-    ctx: Context, args: list[str], cwd: Path
+    ctx: Context, args: list[str], cwd: Path, *, account: str | None = None
 ) -> tuple[list[str], dict[str, str]]:
     """`cc claude [--account N | --pool P] [--force-settings] ARGS…` in multi-account mode.
 
     The account follows the same rules as `new` for `cwd`, and the identity check runs before the
-    exec. The exec inherits this environment with only the account variables adjusted.
+    exec. The exec inherits this environment with only the account variables adjusted. `account`
+    is what `ccs --account NAME claude` named: a leading `--account` or `--pool` wins over it.
     """
-    account = pool = None
+    default, account, pool = account, None, None
     force = False
     rest = list(args)
     while rest:
@@ -2738,6 +2810,8 @@ def passthrough_command(
             force, rest = True, rest[1:]
         else:
             break
+    if account is None and pool is None:
+        account = default
     request = NewRequest(account=account, pool=pool, extra=tuple(rest), force_settings=force)
     chosen = choose_account(ctx, request, cwd)
     env = ctx.exec_env(chosen.account) or {}
@@ -2747,8 +2821,11 @@ def passthrough_command(
 # --- resume ---------------------------------------------------------------------------------------
 
 
-def resolve_resumable(ref: str, reg: registry.Registry) -> Session:
+def resolve_resumable(ref: str, reg: registry.Registry, only: str = "") -> Session:
     """A session to resume: live or stopped background, or a transcript, by id, uuid or name.
+
+    With `only`, just that account's sessions can match, and one that is only on another account
+    is refused by that account's name.
 
     Raises:
         CcError: nothing matches, or several stopped sessions share the name (they are listed, with
@@ -2765,6 +2842,10 @@ def resolve_resumable(ref: str, reg: registry.Registry) -> Session:
         or s.session_id in reg.managed  # a live tmux session: resume attaches to it
     ]
     ref = reg.aliases.get(ref, ref)
+    owners_elsewhere: set[str] = set()
+    if only:
+        owners_elsewhere = {s.account for s in candidates if _names(s, ref)} - {only}
+        candidates = [s for s in candidates if s.account == only]
     exact = [s for s in candidates if ref in {s.id, s.session_id} and ref]
     owners = sorted({s.account for s in exact})
     if len(owners) > 1:
@@ -2787,6 +2868,8 @@ def resolve_resumable(ref: str, reg: registry.Registry) -> Session:
         )
         msg = f"{ref!r} names {len(by_name)} sessions; resume one by id:\n{lines}"
         raise CcError(msg)
+    if owners_elsewhere:
+        raise elsewhere_error(ref, owners_elsewhere, only)
     msg = (
         f"no session {ref}"
         if SHORT_ID.match(ref) or UUID.match(ref)
@@ -2852,7 +2935,7 @@ def _resume_start(ctx: Context, ref: str, options: _ResumeOptions) -> _ResumeSta
     detach, fork, trust = options.detach, options.fork, options.trust
     pacing, backend = options.pacing, options.backend
     reg = ctx.read(include_all=True, with_transcripts=True, with_subagents=False)
-    target = resolve_resumable(ref, reg)
+    target = resolve_resumable(ref, reg, ctx.only)
     owner = session_account(ctx, target, options.account)
     if fork is not None:
         if backend == sessions.TMUX:
@@ -2921,7 +3004,7 @@ def resume_held(
     It never takes the creation lock (issue #13 §4: creation, then uuid, never the other way).
     """
     reg = ctx.read(include_all=True, with_transcripts=True, with_subagents=False)
-    target = resolve_resumable(uuid, reg)
+    target = resolve_resumable(uuid, reg, ctx.only)
     owner = session_account(ctx, target, account)
     done = _resume_held(ctx, target, owner, detach=detach, trust=False, pacing=pacing)
     return done if isinstance(done, NewResult) else _finish(ctx, done, pacing)
@@ -3148,22 +3231,26 @@ def adopt_targets(reg: registry.Registry) -> list[AdoptTarget]:
     return targets
 
 
-def resolve_adoptable(ref: str, reg: registry.Registry) -> AdoptTarget:
-    """The one interactive session `ref` names (a name, a pid or a uuid)."""
-    targets = adopt_targets(reg)
-    matches = [
+def resolve_adoptable(ref: str, reg: registry.Registry, only: str = "") -> AdoptTarget:
+    """The one interactive session `ref` (a name, a pid or a uuid) names; `only` on that account."""
+    named = [
         t
-        for t in targets
+        for t in adopt_targets(reg)
         if ref in {t.session.name, t.session.session_id}
         or (ref.isdigit() and t.session.pid == int(ref))
     ]
+    matches = [t for t in named if not only or t.session.account == only]
     if len(matches) == 1:
         return matches[0]
     if matches:
         ids = ", ".join(f"pid {t.session.pid} ({t.where})" for t in matches)
         msg = f"{ref!r} names {len(matches)} interactive sessions ({ids}); use the pid"
         raise CcError(msg)
-    if any(ref in {s.name, s.id} for s in reg.sessions if s.background):
+    background = [s for s in reg.sessions if s.background and ref in {s.name, s.id}]
+    owners = {s.account for s in (*(t.session for t in named), *background)}
+    if only and owners and only not in owners:
+        raise elsewhere_error(ref, owners, only)
+    if background:
         msg = f"{ref!r} is already a background session; nothing to adopt"
         raise CcError(msg)
     msg = f"no interactive session {ref!r} (names, pids and uuids are accepted)"
@@ -3335,10 +3422,12 @@ def drain_legacy(  # ruff: ignore[too-many-arguments] one keyword per `adopt --a
     Mid-turn sessions are skipped (`--retry` later re-reads the manifest and takes the ones still
     pending). A session in a folder that is not approved is left running and recorded as
     `pending: …` with the reason, so `--retry` (after approving it, or with `--trust`) takes it.
-    Nothing that is not Claude is touched; the tmux sessions are left to close by hand.
+    Nothing that is not Claude is touched; the tmux sessions are left to close by hand. With
+    `ctx.only`, just that account's sessions are taken; a manifest's others stay as they are.
     """
     reg = ctx.read(with_subagents=False)
-    targets = {t.session.session_id: t for t in legacy_targets(reg)}
+    legacy = {t.session.session_id: t for t in legacy_targets(reg)}
+    targets = {k: t for k, t in legacy.items() if not ctx.only or t.session.account == ctx.only}
     if retry:
         loaded = json.loads(manifest.read_text(encoding="utf-8"))
         entries = [e for e in loaded if isinstance(e, dict)] if isinstance(loaded, list) else []
@@ -3349,7 +3438,10 @@ def drain_legacy(  # ruff: ignore[too-many-arguments] one keyword per `adopt --a
         result = entry.get("result")
         if isinstance(result, str) and result.startswith("adopted"):
             continue
-        target = targets.get(str(entry.get("uuid", "")))
+        uuid = str(entry.get("uuid", ""))
+        target = targets.get(uuid)
+        if target is None and uuid in legacy:
+            continue  # another account's
         if target is None:
             entry["result"] = "skipped: no longer in a legacy pane"
         elif target.session.state is State.BUSY and not force:
@@ -3930,7 +4022,12 @@ def peek(ctx: Context, ref: str, *, lines: int = 40) -> Peek:
 def _stopped_tmux(ctx: Context, ref: str) -> Session | None:
     """A stopped tmux session cc manages, by name, uuid or `agents-<hex>` (from sessions.json)."""
     rows = registry.record_sessions(_records_or_none(ctx.paths), [], _home_name(ctx))
-    found = [s for s in rows if ref in {s.name, s.session_id, tmux.session_name(s.session_id)}]
+    found = [
+        s
+        for s in rows
+        if ref in {s.name, s.session_id, tmux.session_name(s.session_id)}
+        and (not ctx.only or s.account == ctx.only)
+    ]
     return found[0] if len(found) == 1 else None
 
 
@@ -4595,7 +4692,7 @@ def move_session(
         msg = f"--to must be one of {', '.join(sessions.BACKENDS)}, not {to!r}"
         raise CcError(msg)
     reg = ctx.read(include_all=True, with_transcripts=True, with_subagents=False)
-    target = resolve_resumable(ref, reg)
+    target = resolve_resumable(ref, reg, ctx.only)
     owner = session_account(ctx, target, None)
     uuid = target.session_id
     who = target.name or target.ref
@@ -4728,6 +4825,9 @@ def keep(ctx: Context, ref: str, *, on: bool | None = None) -> KeepStatus:
         keys = ", ".join(e.key for e in ctx.config.keepalive) or "none configured"
         msg = f"no keepalive entry {ref!r} (keys: {keys})"
         raise CcError(msg)
+    account = keepalive_account(ctx, entry)
+    if ctx.only and account is not None and account.name != ctx.only:
+        raise elsewhere_error(ref, [account.name], ctx.only)
     if on is not None:
         keepalive.set_paused(ctx.paths, entry.key, paused=not on)
     binding = keepalive.read_bindings(ctx.paths).get(entry.key)
@@ -4851,9 +4951,10 @@ def mcp_install(
     return lines
 
 
-def _crew_tree_match(
+def _crew_named(
     session: str, records: dict[str, sessions.Record], rows: dict[str, Row]
 ) -> list[str]:
+    """The uuids `session` can mean: a uuid, else a short id, else a name."""
     matches = [key for key in records if session == key]
     if not matches:
         matches = [key for key, row in rows.items() if session == row.session.id]
@@ -4863,6 +4964,13 @@ def _crew_tree_match(
             for key, record in records.items()
             if session == (rows[key].session.name if key in rows else record.name)
         ]
+    return matches
+
+
+def _crew_tree_match(
+    session: str, records: dict[str, sessions.Record], rows: dict[str, Row]
+) -> list[str]:
+    matches = _crew_named(session, records, rows)
     if len(matches) != 1:
         msg = f"{session!r} does not identify one managed session; use its uuid"
         raise CcError(msg)
@@ -4870,17 +4978,30 @@ def _crew_tree_match(
 
 
 def crew_tree(ctx: Context, session: str | None = None) -> list[dict[str, object]]:
-    """Managed teams as nested session objects, including stopped conversations."""
+    """Managed teams as nested session objects, including stopped conversations.
+
+    With `ctx.only`, just that account's sessions, and only they can be the one named.
+    """
+    every = {key: record for key, record in sessions.read(ctx.paths).items() if not record.conflict}
+    home = _home_name(ctx)
     records = {
-        key: record for key, record in sessions.read(ctx.paths).items() if not record.conflict
+        key: record
+        for key, record in every.items()
+        if not ctx.only or record.owner(home) == ctx.only
     }
     listing = list_sessions(ctx, include_all=True, every_age=True)
-    rows = {
+    all_rows = {
         row.session.session_id: row
         for row in listing.rows
-        if row.managed and row.session.session_id in records
+        if row.managed and row.session.session_id in every
     }
+    rows = {key: row for key, row in all_rows.items() if key in records}
     if session:
+        here = _crew_named(session, records, rows)
+        elsewhere = _crew_named(session, every, all_rows)
+        if ctx.only and elsewhere and not here:
+            owners = {every[key].owner(home) for key in elsewhere}
+            raise elsewhere_error(session, owners, ctx.only)
         roots = _crew_tree_match(session, records, rows)
     else:
         roots = [key for key in records if lineage.parent_of(records, key) is None]
