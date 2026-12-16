@@ -60,6 +60,8 @@ class Record:
     conflict: tuple[str, ...] = field(default=())
     crew: Crew | None = None
     stopped_job: str = ""  # verified explicit stop of this particular background job
+    # When cc launched it, if it still had no process when cc stopped waiting for it.
+    starting_since: str = ""
 
     def as_json(self) -> dict[str, object]:
         data: dict[str, object] = {
@@ -78,6 +80,8 @@ class Record:
             data["crew"] = asdict(self.crew)
         if self.stopped_job:
             data["stopped_job"] = self.stopped_job
+        if self.starting_since:
+            data["starting_since"] = self.starting_since
         return data
 
     def owner(self, home_account: str) -> str:
@@ -99,7 +103,16 @@ def _problem(raw: object) -> str:
     """Why `raw` is not a record, or ""."""
     if not isinstance(raw, dict):
         return "not an object"
-    for key in ("backend", "dir", "name", "since", "account", "chosen_by", "stopped_job"):
+    for key in (
+        "backend",
+        "dir",
+        "name",
+        "since",
+        "account",
+        "chosen_by",
+        "stopped_job",
+        "starting_since",
+    ):
         if not isinstance(raw.get(key, ""), str):
             return f"{key} is not a string"
     if raw.get("backend") not in BACKENDS:
@@ -150,6 +163,7 @@ def _record(uuid: str, raw: object, path: Path) -> Record:
         conflict=_strings(raw.get("conflict", [])) or (),
         crew=crew,
         stopped_job=str(raw.get("stopped_job", "")),
+        starting_since=str(raw.get("starting_since", "")),
     )
 
 
@@ -294,6 +308,7 @@ def commit(
             argv=current.argv if keep_argv else seen.argv,
             crew=current.crew if current.crew is not None else seen.crew,
             stopped_job=current.stopped_job if preserve_stop else "",
+            starting_since=seen.starting_since,
         )
 
     written = update(paths, uuid, change)

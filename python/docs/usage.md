@@ -125,7 +125,7 @@ forms) are refused after `--`; use cc's own options for those.
 link once Remote Control's bridge reports connected. It waits up to `[new] rc_wait` seconds for
 that. On a slow machine a background session can also be **starting**: Claude has it, but lists no
 process for it after 30 seconds. ccs manages it already, so do not start it again; `ccs ls` shows
-when it runs.
+when it runs. `resume` and `adopt` report the same, and `stop` works on it too.
 
 ### A git worktree per session
 
@@ -196,6 +196,7 @@ of the three: how long ago anything cc can date happened to it. `ccs list --json
 | `busy`    | Working on a turn, or idle while its background subagents run (below). |
 | `waiting` | Stopped at a permission prompt or a question.                           |
 | `shell`   | In `!` shell mode.                                                      |
+| `starting` | Started in the last two minutes, and claude lists no process for it yet.  |
 | `stopped` | Not running; the conversation is kept.                                  |
 | `dead`    | Its process went away (a reboot, a crash).                              |
 | `failed`  | It exited with an error.                                                |

@@ -1042,7 +1042,7 @@ def test_mcp_crew_spawn_inherits_real_account_and_lineage(
     monkeypatch.setattr(
         core,
         "new_session_held",
-        lambda ctx, req: original(
+        lambda ctx, req, **_: original(
             ctx, req, core.Pacing(rc_wait=0, find_wait=0.3, poll=0.01, sleep=lambda _: None)
         ),
     )

@@ -449,6 +449,10 @@ class Supervisor:
             )
         except CcError as error:
             return f"resume of {binding.session_id} failed: {error}"
+        if result.outcome == core.STARTING:  # resumed just now, or found starting: let it come up
+            mem.next_restart_at = max(mem.next_restart_at, now + STARTUP_GRACE)
+            keepalive.bind(self.ctx.paths, entry.key, result.session)
+            return f"{result.session.id} is still starting; waiting for it"
         mem.started_at = now
         mem.healed_at = mem.unhealthy_since = 0.0
         mem.respawns = 0

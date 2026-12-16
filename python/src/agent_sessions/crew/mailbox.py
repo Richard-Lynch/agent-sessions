@@ -914,6 +914,14 @@ def audit_refusal(ctx: core.Context, who: identity.Caller | None, to: str, detai
             raise CcError(msg) from error
 
 
+def _stopped(ctx: core.Context, target: core.Session | None) -> bool:
+    """Whether the recipient has ended. One still starting has not: its mail waits for it."""
+    if target is None:
+        return True
+    state = core.settled_state(ctx, target, sessions.read(ctx.paths))
+    return state in (State.STOPPED, State.DEAD, State.FAILED)
+
+
 def _store_and_deliver(
     ctx: core.Context,
     uuid: str,
@@ -925,7 +933,7 @@ def _store_and_deliver(
     store_error = _store(ctx, sessions.read(ctx.paths), uuid, message, who)
     if store_error:
         return "stored", store_error, False
-    stopped = target is None or target.state in (State.STOPPED, State.DEAD, State.FAILED)
+    stopped = _stopped(ctx, target)
     status, detail = _safe_finish_delivery(ctx, uuid, message, on_stopped, stopped=stopped)
     return status, detail, stopped
 
@@ -1058,7 +1066,7 @@ def _send_room(
     results = []
     for target in targets:
         row = by_id.get(target)
-        stopped = row is None or row.state in (State.STOPPED, State.DEAD, State.FAILED)
+        stopped = _stopped(ctx, row)
         with keepalive.crew_delivery_lock(ctx.paths, target):
             message = next(m for m in _messages(ctx, target) if m.get("room_msg_id") == room_id)
             status = str(message.get("delivery_status") or "stored")
@@ -1182,7 +1190,7 @@ def _retry_recipient(
             # No wait: the next pass looks again, and one slow recipient must not hold up the rest.
             status, detail = _deliver(ctx, uuid, message, wait=0)
             count += 1
-        elif (target is None or target.state in (State.STOPPED, State.DEAD, State.FAILED)) and (
+        elif _stopped(ctx, target) and (
             message.get("delivery_status") in (None, "stored")
             or (
                 message.get("delivery_status") == "pending"
