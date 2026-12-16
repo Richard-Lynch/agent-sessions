@@ -27,6 +27,7 @@ from agent_sessions import (
     foreground,
     picker,
     picker_keys,
+    root_options,
     sessions,
     shell_init,
 )
@@ -47,28 +48,15 @@ def _looks_like_dir(word: str) -> bool:
     )
 
 
-# The callback's options, so `rewrite_argv` can step over them: flags take no value, these do.
-_TOP_LEVEL_VALUE_OPTIONS = frozenset({"-n", "--name"})
-
-
 def rewrite_argv(argv: list[str], commands: frozenset[str]) -> list[str]:
     """`ccs [top-level options] DIR …` becomes `ccs [options] new DIR …` when DIR is not a command.
 
     So `cc ~/code/x` opens a session there and `cc -d ~/code/x -n t1` starts one detached. Anything
     that already names a command, or starts with an unknown option, is left alone.
     """
-    i = 0
-    while i < len(argv):
-        word = argv[i]
-        if word in _TOP_LEVEL_VALUE_OPTIONS:
-            i += 2
-            continue
-        if word.startswith("-"):
-            i += 1
-            continue
-        if word not in commands and _looks_like_dir(word):
-            return [*argv[:i], "new", *argv[i:]]
-        return argv
+    at = root_options.scan(argv).command
+    if at < len(argv) and argv[at] not in commands and _looks_like_dir(argv[at]):
+        return [*argv[:at], "new", *argv[at:]]
     return argv
 
 
@@ -100,6 +88,16 @@ def _reporting() -> Generator[None]:
     except CcError as error:
         typer.echo(f"error: {error}", err=True)
         raise typer.Exit(EXIT_ERROR) from error
+
+
+def _load(own: str | None = None) -> core.Context:
+    """The Context of a command about sessions: with a root `--account`, only that account's.
+
+    `own` is the command's own `--account`, which wins over the root one.
+    """
+    context = core.Context.load()
+    account = root_options.current().account
+    return replace(context, only=own or account) if account else context
 
 
 def _has_tty() -> bool:
@@ -147,7 +145,12 @@ def _left_on_purpose(status: int) -> bool:
 
 
 def _attach_here(
-    argv: list[str], env: dict[str, str] | None, current: str, *, switch: bool = False
+    argv: list[str],
+    env: dict[str, str] | None,
+    current: str,
+    *,
+    switch: bool = False,
+    account: str = "",
 ) -> None:
     """Attach in this terminal. A detach then lands on the agents view, not the shell.
 
@@ -159,7 +162,9 @@ def _attach_here(
     Without fzf, or with `[attach] view = false`, ccs becomes the attach command as before. A
     `switch` (already inside cc's tmux) returns at once, so ccs runs it and is done: drawing the
     view would draw it in the pane just left.
+    With a root `--account` the view opens on `account`, the one the session is on.
     """
+    shown = account if root_options.current().account else ""
     fzf = _fzf()
     with _reporting():
         context = core.Context.load()
@@ -170,7 +175,7 @@ def _attach_here(
         status = _run_attached(argv, env)
         if not _left_on_purpose(status):
             typer.echo(f"`{Path(argv[0]).name} attach` exited {status}", err=True)
-        chosen = _agents_view(context, fzf, current)
+        chosen = _agents_view(context, fzf, current, shown)
         if chosen is None:
             return
         if chosen.switch:
@@ -179,7 +184,9 @@ def _attach_here(
         argv, env, current = chosen.argv, chosen.env, chosen.ref
 
 
-def _agents_view(ctx: core.Context, fzf: str, current: str) -> core.AttachTarget | None:
+def _agents_view(
+    ctx: core.Context, fzf: str, current: str, account: str = ""
+) -> core.AttachTarget | None:
     """The agents view: the next session's attach command and ref, or `None` to leave.
 
     The keys that keep the picker open (stop, heal, send…) run inside it; fork, adopt and new
@@ -189,7 +196,7 @@ def _agents_view(ctx: core.Context, fzf: str, current: str) -> core.AttachTarget
     while True:
         with _reporting():
             caller = identity.caller(ctx)
-            listing = core.list_sessions(ctx, caller=caller)
+            listing = core.list_sessions(ctx, account=account, caller=caller)
         for name, status in listing.sources.items():
             if status != "ok":
                 typer.echo(f"({name}) {status}", err=True)
@@ -200,7 +207,7 @@ def _agents_view(ctx: core.Context, fzf: str, current: str) -> core.AttachTarget
                 ctx.config.picker,
                 ccs=_ccs_command(),
                 view=current,
-                scope=replace(_scope(ctx), caller=caller),
+                scope=replace(_scope(ctx, account=account), caller=caller),
             )
         if picked is None:
             return None
@@ -247,7 +254,13 @@ def _start_picked(
         if not session.cwd:
             msg = f"{session.name or session.ref} has no folder recorded"
             raise CcError(msg)
-        return core.new_session(ctx, core.NewRequest(dir=session.cwd, worktree=None))
+        root = root_options.current()
+        request = core.NewRequest(
+            dir=session.cwd,
+            worktree="never" if root.no_worktree else None,
+            account=root.account or None,
+        )
+        return core.new_session(ctx, request)
     if picked.verb == "adopt":
         found = core.resolve_adoptable(
             str(session.pid or session.ref), ctx.read(with_subagents=False)
@@ -260,16 +273,28 @@ def _start_picked(
     return core.resume_session(ctx, picked.ref, detach=False)
 
 
-def _complete_live(incomplete: str) -> list[tuple[str, str]]:
-    return core.completion_candidates(core.CompletionKind.LIVE, incomplete)
+def _completing_on(ctx: typer.Context) -> str:
+    """The account a TAB is limited to: the root `--account`, or the command's own after one."""
+    root, own = ctx.find_root().params.get("account"), ctx.params.get("account")
+    return str(own or root) if root else ""
 
 
-def _complete_stopped(incomplete: str) -> list[tuple[str, str]]:
-    return core.completion_candidates(core.CompletionKind.RESUMABLE, incomplete)
+def _complete_live(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
+    return core.completion_candidates(
+        core.CompletionKind.LIVE, incomplete, account=_completing_on(ctx)
+    )
 
 
-def _complete_adoptable(incomplete: str) -> list[tuple[str, str]]:
-    return core.completion_candidates(core.CompletionKind.ADOPTABLE, incomplete)
+def _complete_stopped(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
+    return core.completion_candidates(
+        core.CompletionKind.RESUMABLE, incomplete, account=_completing_on(ctx)
+    )
+
+
+def _complete_adoptable(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
+    return core.completion_candidates(
+        core.CompletionKind.ADOPTABLE, incomplete, account=_completing_on(ctx)
+    )
 
 
 def _complete_account(incomplete: str) -> list[tuple[str, str]]:
@@ -284,8 +309,8 @@ def _complete_pool(incomplete: str) -> list[tuple[str, str]]:
     return [c for c in core.account_candidates(incomplete, pools=True) if c[1].startswith("pool")]
 
 
-def _complete_keepalive(incomplete: str) -> list[tuple[str, str]]:
-    return core.keepalive_candidates(incomplete)
+def _complete_keepalive(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
+    return core.keepalive_candidates(incomplete, only=_completing_on(ctx))
 
 
 def _complete_dir(incomplete: str) -> list[tuple[str, str]]:
@@ -326,6 +351,23 @@ def main(
     name: Annotated[
         str, typer.Option("--name", "-n", help="With no command: the new session's name.")
     ] = "",
+    account: Annotated[
+        str | None,
+        typer.Option(
+            "--account",
+            autocompletion=_complete_account,
+            help="Run COMMAND on this account, or only on its sessions ([accounts]).",
+        ),
+    ] = None,
+    worktree: Annotated[
+        str, typer.Option("--worktree", "-w", help="With no command: name its git worktree.")
+    ] = "",
+    no_worktree: Annotated[
+        bool,
+        typer.Option(
+            "--no-worktree", help="With no command: run here, not in a new worktree (-w wins)."
+        ),
+    ] = False,
     version: Annotated[
         bool,
         typer.Option(
@@ -338,9 +380,15 @@ def main(
 ) -> None:
     """Run, list, attach to and supervise Claude Code sessions."""
     del version
-    ctx.obj = {"detach": detach, "name": name}
+    if account is not None:
+        with _reporting():
+            core.check_account(account)
+    options = root_options.RootOptions(
+        account=account or "", worktree=worktree, no_worktree=no_worktree, name=name, detach=detach
+    )
+    ctx.with_resource(root_options.using(options))
     if ctx.invoked_subcommand is None:
-        new(ctx, None, None, name=name, detach=detach)
+        new(ctx, None, None)
 
 
 def _split_words(
@@ -438,9 +486,11 @@ def new(
 
     Raw `claude` arguments go after `--`; the ones cc sets itself are refused.
     """
-    top: dict[str, object] = ctx.find_root().obj or {}
-    detach = detach or bool(top.get("detach"))
-    name = name or str(top.get("name") or "")
+    root = root_options.current()
+    detach = detach or root.detach
+    name = name or root.name
+    if not account and not pool:
+        account = root.account or account
     if perm and danger:
         msg = "--perm and --danger cannot be combined; pass one"
         raise typer.BadParameter(msg)
@@ -451,6 +501,9 @@ def new(
     if worktree and no_worktree:
         msg = "--worktree and --no-worktree cannot be combined; pass one"
         raise typer.BadParameter(msg)
+    if not worktree and not no_worktree:  # before the command they are defaults, and -w wins
+        worktree = root.worktree
+        no_worktree = root.no_worktree and not worktree
     if worktree in {"auto", "never"}:
         msg = f"-w {worktree}: `auto` and `never` are reserved; name the worktree something else"
         raise typer.BadParameter(msg)
@@ -503,7 +556,11 @@ def _report_started(result: core.NewResult) -> None:
     _print_started(result)
     if result.attach:
         _attach_here(
-            result.attach, result.attach_env, result.session.ref, switch=result.attach_switch
+            result.attach,
+            result.attach_env,
+            result.session.ref,
+            switch=result.attach_switch,
+            account=result.account,
         )
 
 
@@ -571,10 +628,10 @@ def _resume(
         msg = "--tmux and --bg cannot be combined; pass one"
         raise typer.BadParameter(msg)
     backend = "tmux" if tmux else ("bg" if bg else None)
-    session = _pick_session(session, "resume it", stopped=True)
+    session = _pick_session(session, "resume it", stopped=True, account=account)
     request = core.NewRequest(name=name, detach=detach, permission=perm) if fork else None
     with _reporting():
-        context = core.Context.load()
+        context = _load(account)
         # `account` only when given, so the call is 0.1's exactly without accounts.
         result = core.resume_session(
             context,
@@ -603,7 +660,7 @@ def _move(
         raise typer.BadParameter(msg)
     session = _pick_session(session, f"move it to {to}")
     with _reporting():
-        result = core.move_session(core.Context.load(), session, to, force=force)
+        result = core.move_session(_load(), session, to, force=force)
     _print_started(result)
 
 
@@ -671,9 +728,7 @@ def adopt(
             msg = "--all-legacy and --retry need --manifest FILE"
             raise typer.BadParameter(msg)
         with _reporting():
-            entries = core.drain_legacy(
-                core.Context.load(), manifest, retry=retry, force=force, trust=trust
-            )
+            entries = core.drain_legacy(_load(), manifest, retry=retry, force=force, trust=trust)
         for entry in entries:
             typer.echo(f"{entry.get('name') or entry.get('pid')}: {entry.get('result')}")
         typer.echo(f"manifest: {manifest}")
@@ -684,9 +739,9 @@ def adopt(
     if not detach and not _has_tty():
         msg = "attaching needs a terminal; pass -d/--detach"
         raise typer.BadParameter(msg)
-    context = core.Context.load()
+    context = _load()
     with _reporting():
-        found = core.resolve_adoptable(target, context.read())
+        found = core.resolve_adoptable(target, context.read(), context.only)
     s = found.session
     typer.echo(
         f"adopt {s.name or s.pid}: pid {s.pid} in {found.where}, {s.state.value}, cwd {s.cwd}"
@@ -731,9 +786,10 @@ def _attach(
         raise typer.BadParameter(msg)
     session = _pick_session(session, "attach")
     with _reporting():
-        target = core.attach_target(core.Context.load(), session, nest=nest)
+        context = _load()
+        target = core.attach_target(context, session, nest=nest)
     # The ref it resolved to, for the view's cursor: a name can be shared.
-    _attach_here(target.argv, target.env, target.ref, switch=target.switch)
+    _attach_here(target.argv, target.env, target.ref, switch=target.switch, account=context.only)
 
 
 app.command("attach")(_attach)
@@ -757,7 +813,7 @@ def stop(
     stopped = None
     failure = None
     try:
-        stopped = core.stop_session(core.Context.load(), session, force=force, result=result)
+        stopped = core.stop_session(_load(), session, force=force, result=result)
     except CcError as error:
         failure = error
     for uuid in result.stopped[:-1] if stopped else result.stopped:
@@ -792,7 +848,7 @@ def heal(
     """
     session = _pick_session(session, "heal it")
     with _reporting():
-        result = core.heal_session(core.Context.load(), session, force=force)
+        result = core.heal_session(_load(), session, force=force)
     typer.echo(
         f"healed {result.session.name} ({result.session.id}): {result.step}, {result.evidence}"
     )
@@ -811,7 +867,7 @@ def restart(
     """`claude respawn <id>`: same conversation, current binary, Remote Control reconnects."""
     session = _pick_session(session, "restart it")
     with _reporting():
-        result = core.restart_session(core.Context.load(), session, force=force, fresh=fresh)
+        result = core.restart_session(_load(), session, force=force, fresh=fresh)
     if isinstance(result, core.NewResult):
         _report_started(result)
     else:
@@ -833,7 +889,7 @@ def keep(
         msg = "state must be `on` or `off`"
         raise typer.BadParameter(msg)
     with _reporting():
-        status = core.keep(core.Context.load(), entry, on=None if state is None else state == "on")
+        status = core.keep(_load(), entry, on=None if state is None else state == "on")
     bound = status.bound_to or "unbound"
     mode = "supervised" if status.supervised else "paused"
     typer.echo(f"{status.key} ({status.name or 'unnamed'}): {mode}, {bound}")
@@ -896,7 +952,13 @@ def _picked(
     if picked.verb == "attach" and row is not None and _attachable(row):
         with _reporting():
             target = core.attach_target(ctx, picked.ref)
-        _attach_here(target.argv, target.env, target.ref, switch=target.switch)
+        _attach_here(
+            target.argv,
+            target.env,
+            target.ref,
+            switch=target.switch,
+            account=row.session.account,
+        )
         return
     with _reporting():
         result = _start_picked(ctx, picked, row)
@@ -904,11 +966,14 @@ def _picked(
         _report_started(result)
 
 
-def _pick_session(session: str | None, action: str, *, stopped: bool = False) -> str:
+def _pick_session(
+    session: str | None, action: str, *, stopped: bool = False, account: str | None = None
+) -> str:
     """`session`, or (left out) one picked from the live (`stopped`: resumable) sessions.
 
     Picking needs a terminal and fzf; without them a missing session is a usage error. `action`
     is what enter does, for the picker's header. Every stopped session is offered, however old.
+    With a root `--account` only that account's are (or `account`'s, the command's own).
     """
     if session:
         return session
@@ -916,16 +981,19 @@ def _pick_session(session: str | None, action: str, *, stopped: bool = False) ->
     if fzf is None or not _has_tty():
         msg = "name a session (on a terminal with fzf installed, leaving it out opens a picker)"
         raise typer.BadParameter(msg, param_hint="SESSION")
-    scope = picker.Scope(pick="stopped" if stopped else "live", action=action)
     with _reporting():
-        context = core.Context.load()
+        context = _load(account)
+        scope = picker.Scope(
+            pick="stopped" if stopped else "live", action=action, account=context.only
+        )
         caller = identity.caller(context)
         listing = picker.relist(context, scope, caller)
     for name, status in listing.sources.items():
         if status != "ok":  # what could not be read may hold the session wanted
             typer.echo(f"({name}) {status}", err=True)
     if not listing.rows:
-        typer.echo(f"no {'stopped' if stopped else 'live'} session to pick", err=True)
+        on = f" on {context.only}" if context.only else ""
+        typer.echo(f"no {'stopped' if stopped else 'live'} session to pick{on}", err=True)
         raise typer.Exit(EXIT_ERROR)
     with _reporting():
         picked = picker.pick(
@@ -1074,8 +1142,9 @@ def _list(
 
     On a terminal with fzf installed this is a picker: enter attaches, ? lists its keys.
     """
+    account = account or root_options.current().account
     with _reporting():
-        context = core.Context.load()
+        context = core.Context.load()  # not limited: the picker's 1, 2… show other accounts
         caller = identity.caller(context)
         listing = core.list_sessions(
             context, include_all=include_all, account=account, caller=caller
@@ -1112,8 +1181,9 @@ app.command("ls", hidden=True)(_list)
 def claude_passthrough(ctx: typer.Context) -> None:
     """Run `claude ARGS…` unchanged (exec).
 
-    With `[accounts]`, a leading `--account NAME` or `--pool NAME` picks the account (else the
-    same rules as `new`, for this folder), and the identity check runs first.
+    With `[accounts]`, a leading `--account NAME` or `--pool NAME` picks the account (else the one
+    before `claude`, else the same rules as `new`, for this folder), and the identity check runs
+    first.
     """
     with _reporting():
         context = core.Context.load()
@@ -1121,7 +1191,9 @@ def claude_passthrough(ctx: typer.Context) -> None:
             argv = context.claude.passthrough_argv(tuple(ctx.args))
             _exec_in(argv, context.exec_env(None))
             return
-        argv, env = core.passthrough_command(context, list(ctx.args), Path.cwd())
+        argv, env = core.passthrough_command(
+            context, list(ctx.args), Path.cwd(), account=root_options.current().account or None
+        )
     _execve(argv, env)
 
 
@@ -1146,7 +1218,7 @@ def peek_command(
     """The session's screen without attaching: `claude logs`, rendered."""
     session = _pick_session(session, "show its screen")
     with _reporting():
-        ctx = core.Context.load()
+        ctx = _load()
         result = core.peek(ctx, session, lines=lines)
         read = (
             core.session_row(ctx, result.session, identity.caller(ctx))
@@ -1211,7 +1283,7 @@ def send(
         text=text.rstrip("\n"), enter=not no_enter, force=force, wait_idle=wait_idle, label=label
     )
     with _reporting():
-        result = core.send_message(core.Context.load(), session, request)
+        result = core.send_message(_load(), session, request)
     shown = _shown_id(result.session)
     typer.echo(f"delivered to {result.session.name} ({shown}): {result.confirmed_by}")
 
@@ -1220,7 +1292,7 @@ def send(
 def rename(session: SessionRef, new_name: Annotated[str, typer.Argument(metavar="NEW")]) -> None:
     """Rename a session by typing `/rename NEW` through the send gate (never a keepalive one)."""
     with _reporting():
-        result = core.rename_session(core.Context.load(), session, new_name)
+        result = core.rename_session(_load(), session, new_name)
     typer.echo(
         f"renamed {result.session.name} ({result.session.id}) -> {new_name}: {result.confirmed_by}"
     )
@@ -1436,6 +1508,7 @@ def crew_spawn_command(
         effort,
         agent,
         independent,
+        account=root_options.current().account,
     )
     with _reporting():
         ctx = core.Context.load()
@@ -1462,7 +1535,7 @@ def crew_tree_command(
 ) -> None:
     """Show every team, or one session and its descendants."""
     with _reporting():
-        trees = core.crew_tree(core.Context.load(), session)
+        trees = core.crew_tree(_load(), session)
         typer.echo(
             core.serialize_crew_tree(trees, indent=2)
             if json_output
@@ -1480,7 +1553,10 @@ def crew_send_command(
 ) -> None:
     """Send durable crew mail, reading stdin when TEXT is omitted."""
     with _reporting():
-        ctx = core.Context.load()
+        ctx = _load()
+        if ctx.only and (to in {"parent", "team"} or to.startswith("room:")):
+            msg = f"{to} is not a session on {ctx.only}; run it without --account {ctx.only}"
+            raise CcError(msg)
         modes: dict[str, Literal["refuse", "resume", "queue"]] = {
             "refuse": "refuse",
             "resume": "resume",
@@ -1546,8 +1622,10 @@ def crew_room_command(
 def crew_inbox_command(session: Annotated[str, typer.Argument()] = "") -> None:
     """Read a managed session's mail without marking it read."""
     with _reporting():
-        ctx = core.Context.load()
+        ctx = _load()
         who = identity.caller(ctx)
+        if ctx.only:  # a session's own inbox, only when it is on that account
+            session = session or who.uuid or ""
         if not session and not who.uuid:
             msg = "owner must specify a session"
             raise CcError(msg)
@@ -1574,7 +1652,7 @@ def crew_replies_command(
 ) -> None:
     """Show the last assistant replies."""
     with _reporting():
-        ctx = core.Context.load()
+        ctx = _load()
         who = identity.caller(ctx)
         data = results.replies(
             ctx, identity.Caller(None, "cli", "env") if who.origin == "unknown" else who, session, n
@@ -1640,6 +1718,8 @@ def mcp_install(
     Each account's `cc` registration is left alone when it already runs the PATH ccs
     (`~/.local/bin/ccs`, symlink kept), replaced when it runs anything else, added when missing.
     """
+    if not all_accounts:
+        account = account or root_options.current().account
     with _reporting():
         lines = core.mcp_install(core.Context.load(), account=account, all_accounts=all_accounts)
     typer.echo("\n".join(lines))
@@ -1798,6 +1878,8 @@ def shell_init_command() -> None:
     sys.stdout.write(text)
 
 
+root_options.enforce(app)
+
 # Every command name, hidden aliases included (a test keeps this equal to what is registered).
 COMMANDS = frozenset(
     {
@@ -1865,11 +1947,12 @@ def _refresh_init(run: aliases.Run) -> list[str]:
 
 def entry() -> None:
     """The `ccs` console script: `app`, after the `ccs DIR` rewrite, the shims and the zsh init."""
-    argv = rewrite_argv(sys.argv[1:], COMMANDS)
+    argv = root_options.name_the_account(rewrite_argv(sys.argv[1:], COMMANDS))
+    command = argv[root_options.scan(argv).command :]
     # `account aliases` shows its own sync. The cached zsh init file is kept in the same step, by
     # the same rules (`aliases.this_run`, which also skips a completion request).
-    if argv[:2] != ["account", "aliases"]:
-        if argv[:1] == ["mcp"]:
+    if command[:2] != ["account", "aliases"]:
+        if command[:1] == ["mcp"]:
             # stdout is the MCP server's JSON-RPC stream: nothing may reach it, and no error in
             # this housekeeping may keep the server from starting.
             try:
@@ -1878,6 +1961,10 @@ def entry() -> None:
                 sys.stderr.write(f"ccs: skipped the shim and zsh init sync: {error!r}\n")
         else:
             _sync_own_files()
+    unknown = "" if aliases.completing() else root_options.unknown_option(argv)
+    if unknown:
+        typer.echo(f"error: {unknown}", err=True)
+        sys.exit(root_options.EXIT_USAGE)
     app(argv)
 
 
