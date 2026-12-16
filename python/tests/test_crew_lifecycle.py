@@ -3,6 +3,7 @@
 import fcntl
 import json
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -57,6 +58,33 @@ def test_cascade_continues_after_stop_recording_fails(ctx, monkeypatch, operatio
             "reason": f"child stopped but recording the stop failed: {operation} failed",
         }
     ]
+
+
+def test_cascade_covers_children_still_starting(ctx, monkeypatch):
+    """One has no process, one got it since the first read, one is not even listed yet."""
+    for uuid, since in (("root", ""), ("new", ""), ("late", ""), ("gone", sessions.now_iso())):
+        crew = sessions.Crew(None if uuid == "root" else "root", "session", 1, False, "now", "t")
+        record = sessions.Record("bg", "/", uuid, crew=crew, starting_since=since)
+        sessions.update(ctx.paths, uuid, lambda _, r=record: r)
+
+    def row(uuid, pid):
+        now_ms = int(time.time() * 1000)
+        return Session("background", uuid, uuid, uuid, "/", pid, None, "blocked", now_ms)
+
+    root = row("root", 1)
+    monkeypatch.setattr(
+        core,
+        "read_sessions",
+        lambda _ctx, *, include_all: (
+            [root, row("new", None), row("late", 2)] if include_all else [root]
+        ),
+    )
+    stopped = []
+    monkeypatch.setattr(core, "_stop_one", lambda _ctx, s, **_: stopped.append(s.session_id))
+    outcome = core.StopResult()
+    core.stop_session(ctx, "root", result=outcome)
+    assert sorted(stopped) == ["late", "new", "root"]
+    assert [item["session"] for item in outcome.failed] == ["gone"]
 
 
 def test_cascade_and_no_cascade(ctx, monkeypatch):

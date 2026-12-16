@@ -10,6 +10,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 import time_machine
@@ -498,6 +499,39 @@ def test_dead_and_failed_recipients_queue(
     assert live[1].state.value == status
     result = mailbox.send(ctx, identity.Caller(ids[0], "session", "env"), ids[1], "hello", "queue")
     assert result["status"] == "pending"
+
+
+@pytest.mark.parametrize("policy", ["refuse", "resume"])
+def test_a_recipient_still_starting_is_neither_refused_nor_resumed(
+    policy: Literal["refuse", "resume"],
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """https://github.com/Richard-Lynch/agent-sessions/issues/182"""
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    now_ms = int(time.time() * 1000)
+    idle = live[1]
+    live[1] = replace(idle, kind="background", pid=None, raw_state="working", started_at_ms=now_ms)
+
+    def no_process(*_args: object) -> None:
+        msg = "no live session"
+        raise CcError(msg)
+
+    def resumed(*_args: object) -> None:
+        pytest.fail("a starting session was resumed")
+
+    monkeypatch.setattr(core, "send_message", no_process)
+    monkeypatch.setattr(core, "crew_send_resume", resumed)
+    caller = identity.Caller(None, "cli", "env")
+    result = mailbox.send(ctx, caller, ids[1], "hello", policy)
+    assert result["status"] == "pending"
+    mailbox.retry(ctx, time.time())  # still starting: left alone
+    live[1] = idle
+    sent: list[str] = []
+    monkeypatch.setattr(core, "send_message", landing(sent))
+    mailbox.retry(ctx, time.time())
+    assert len(sent) == 1
 
 
 def test_owner_inbox_does_not_mark_read(

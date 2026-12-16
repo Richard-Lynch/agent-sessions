@@ -92,7 +92,7 @@ def test_a_session_still_starting_is_never_reported_dead(
     assert isinstance(result, dict)
     assert result["outcome"] == "starting"
     row = result["session"]
-    assert (row["id"], row["state"], row["managed"]) == (ID, "unknown", True)
+    assert (row["id"], row["state"], row["managed"]) == (ID, "starting", True)
 
 
 def test_tool_list_is_the_agent_facing_set() -> None:
@@ -609,7 +609,9 @@ def test_crew_spawn_unidentified_caller_is_refused(
     monkeypatch.setattr(identity.os, "getppid", lambda: -1)
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
     started: list[core.NewRequest] = []
-    monkeypatch.setattr(core, "new_session_held", lambda _ctx, request: started.append(request))
+    monkeypatch.setattr(
+        core, "new_session_held", lambda _ctx, request, **_: started.append(request)
+    )
     arguments: dict[str, object] = {"task": "work"}
     if permission is not None:
         arguments["permission"] = permission
@@ -644,7 +646,7 @@ def test_crew_spawn_known_parent_is_capped_at_its_mode(
     monkeypatch.setattr(core, "saved_options", lambda *_args: core.SavedOptions(permission="plan"))
     started: list[core.NewRequest] = []
 
-    def start(_ctx: core.Context, request: core.NewRequest) -> core.NewResult:
+    def start(_ctx: core.Context, request: core.NewRequest, **_: object) -> core.NewResult:
         started.append(request)
         child = replace(parent, session_id=SID.replace("a", "b"), name=request.name, pid=456)
         return core.NewResult(child, tmp_path, tmp_path, "started", None, (), None)

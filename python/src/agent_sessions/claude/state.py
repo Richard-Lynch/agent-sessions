@@ -24,6 +24,7 @@ class State(StrEnum):
     BUSY = "busy"
     IDLE = "idle"
     SHELL = "shell"
+    STARTING = "starting"
     FAILED = "failed"
     DEAD = "dead"
     STOPPED = "stopped"
@@ -37,6 +38,7 @@ SORT_ORDER = {
     State.BUSY: 1,
     State.IDLE: 2,
     State.SHELL: 2,
+    State.STARTING: 2,
     State.FAILED: 3,
     State.DEAD: 4,
     State.STOPPED: 5,
@@ -45,6 +47,8 @@ SORT_ORDER = {
 # A `state` that ends a background session. `done` and `blocked` are NOT in it: a fresh idle
 # session reports `state: blocked`, one that finished a turn `state: done` (spike, Appendix A).
 ENDED_STATES = {"stopped": State.STOPPED, "failed": State.FAILED, "exited": State.FAILED}
+# The `state` cc gives a session that has no process YET (`core.effective_state`).
+STARTING_MARK = "starting"
 # A row cc builds from a transcript (spec §6): a stopped interactive session cc did not start.
 TRANSCRIPT_KIND = "transcript"
 # A row cc builds from sessions.json (issue #13 §1): a stopped tmux session claude no longer lists.
@@ -90,8 +94,8 @@ def normalise(session: Session) -> State:
     if session.kind == "background":
         if session.raw_state in ENDED_STATES:
             return ENDED_STATES[session.raw_state]
-        if session.pid is None:
-            return State.DEAD
+        if session.pid is None:  # `core.effective_state` marks one that is still starting
+            return State.STARTING if session.raw_state == STARTING_MARK else State.DEAD
         return _from_status(session.status)
     if session.kind == "interactive":
         return _from_status(session.status)

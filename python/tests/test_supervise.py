@@ -370,6 +370,24 @@ def test_a_fresh_session_still_starting_is_not_resumed_at_the_next_tick(
     assert len([a for a in fake_claude.argvs() if a[0] == "--bg"]) == 1
 
 
+def test_a_bound_session_still_starting_is_left_to_come_up(
+    home: Path, fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    ctx = configured(home, fake_claude, K1)
+    began = datetime.now(tz=UTC).timestamp()
+    starting = bg_record(
+        "demo", cwd=str(tmp_path), pid=None, status=None, startedAt=int(began * 1000)
+    )
+    fake_claude.agents([])
+    fake_claude.agents([starting], include_all=True)
+    keepalive.bind(ctx.paths, "k1", core.read_sessions(ctx, include_all=True)[0])
+    sup = supervisor(ctx)
+    assert "is still starting; waiting for it" in sup.tick(began)["k1"][1]
+    action, _ = sup.tick(began + supervise.STARTUP_GRACE - 1)["k1"]
+    assert action == "wait"
+    assert not [a for a in fake_claude.argvs() if a[0] == "--bg"]
+
+
 def test_respawn_never_happens_while_attached(home: Path, fake_claude: FakeClaude) -> None:
     ctx = configured(home, fake_claude, K1)
     fake_claude.agents([bg_record("demo")])

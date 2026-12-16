@@ -99,7 +99,7 @@ def _started(ctx: core.Context, result: core.NewResult) -> dict[str, object]:
         and isinstance(row, dict)
         and row["state"] == core.State.DEAD.value
     ):  # no process yet, which is not "went away"
-        about["session"] = {**row, "state": core.State.UNKNOWN.value}
+        about["session"] = {**row, "state": core.State.STARTING.value}
     return {
         **about,
         "outcome": result.outcome,
@@ -130,6 +130,7 @@ def list_sessions(*, include_all: bool = False) -> dict[str, object]:
     - `shell`: in `!` shell mode; a message would run as a command, so none is sent.
     - `stopped`: not running, conversation kept; `resume_session` brings it back.
     - `dead`: its process went away (a reboot, a crash); `resume_session` brings it back.
+    - `starting`: started in the last two minutes, with no process yet. Wait; do not start it again.
     - `failed`: it exited with an error; `resume_session` retries.
     - `unknown`: Claude reported something cc does not recognise; `ccs doctor` lists it.
 
@@ -252,7 +253,7 @@ def stop_session(session: str) -> dict[str, object]:
     ctx = core.Context.load()
     by = core.caller_label(_crew_caller())
     with core.audit_lifecycle_failure(ctx, "stop-failed", session, by):
-        target = core.resolve_session(ctx, session, core.read_sessions(ctx, include_all=False))
+        target = core.resolve_stoppable(ctx, session, core.read_sessions(ctx, include_all=False))
         entry = core.keepalive_entry(ctx, target)
     if entry is not None:
         who = target.name or target.ref

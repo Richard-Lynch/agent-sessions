@@ -52,6 +52,7 @@ from agent_sessions.claude.state import (
     RECORD_KIND,
     SHORT_ID,
     SORT_ORDER,
+    STARTING_MARK,
     TRANSCRIPT_KIND,
     UUID,
     Session,
@@ -94,6 +95,8 @@ FIND_WAIT = 5.0  # seconds for the new record to appear in `claude agents --json
 # (https://github.com/Richard-Lynch/agent-sessions/issues/157). While claude has printed its id and
 # not said it ended, the wait is this many times longer.
 SLOW_START = 6
+# How long after its start a background session with no process is taken to be starting, not dead.
+START_GRACE = 120.0
 STARTING = "starting"  # the outcome of a start whose process is still not listed after that
 NOT_APPLICABLE = "—"  # an em dash: the RC column for a session with no bridge to read
 SESSIONS_SOURCE = "sessions.json"
@@ -571,10 +574,71 @@ def _backend_of(
 
 
 def effective_state(session: Session, record: sessions.Record | None) -> Session:
-    """Apply verified stop evidence to the matching background job."""
-    if record and session.id and record.stopped_job == session.id and session.state is State.DEAD:
+    """`session` with what cc knows about a background job claude lists without a process.
+
+    The one place that tells stopped, starting and dead apart: stopped when cc verifiably stopped
+    this job, starting when it was started moments ago (claude lists a session before its process:
+    https://github.com/Richard-Lynch/agent-sessions/issues/182), else dead.
+    """
+    if session.state is not State.DEAD:
+        return session
+    if record and session.id and record.stopped_job == session.id:
         return replace(session, raw_state="stopped")
+    if _started_just_now(session, record):
+        return replace(session, raw_state=STARTING_MARK)
     return session
+
+
+def _started_just_now(session: Session, record: sessions.Record | None) -> bool:
+    """Within `START_GRACE` of its start, by claude's record or cc's own note of the launch.
+
+    Both are needed: a resumed job can keep the `startedAt` of its first start. A job that is
+    `done` has finished a turn, so only cc's note can say that it is starting again.
+    """
+    if session.started_at_ms and session.raw_state != "done":
+        return _within_grace(session.started_at_ms / 1000) or _launch_noted(record)
+    return _launch_noted(record)
+
+
+def _within_grace(began: float) -> bool:
+    now = time.time()
+    return now - START_GRACE < began <= now + 5
+
+
+def _launch_noted(record: sessions.Record | None) -> bool:
+    """Whether cc launched it moments ago and had not seen a process when it stopped waiting."""
+    if record is None or record.stopped_job or not record.starting_since:
+        return False
+    try:
+        return _within_grace(datetime.fromisoformat(record.starting_since).timestamp())
+    except ValueError:
+        return False
+
+
+def settled_state(ctx: Context, session: Session, records: dict[str, sessions.Record]) -> State:
+    """Its `effective_state`, by its record only when cc manages it on this account."""
+    managed = sessions.managed(records, session.session_id, session.account, _home_name(ctx))
+    return effective_state(session, records[session.session_id] if managed else None).state
+
+
+def _running_or_starting(ctx: Context) -> list[Session]:
+    """Every session with a process, or still to get one: the live listing can leave those out."""
+    records = _records_or_none(ctx.paths)
+    return [
+        s
+        for s in read_sessions(ctx, include_all=True)
+        if s.live or settled_state(ctx, s, records) is State.STARTING
+    ]
+
+
+def resolve_stoppable(ctx: Context, ref: str, found: list[Session]) -> Session:
+    """`resolve_session` among the live sessions `found` and those still starting, together.
+
+    Together, so that a name a live and a starting session share is refused, never guessed.
+    """
+    ids = {s.id for s in found if s.id}
+    starting = [s for s in _running_or_starting(ctx) if not s.live and s.id not in ids]
+    return resolve_session(ctx, ref, [*found, *starting])
 
 
 def _row(
@@ -1047,7 +1111,7 @@ def _stop_session_locked(
     with audit_lifecycle_failure(ctx, "stop-failed", ref, outcome.by):
         found = read_sessions(ctx, include_all=False)
         try:
-            target = resolve_session(ctx, ref, found)
+            target = resolve_stoppable(ctx, ref, found)
         except CcError:
             target = _stopped_tmux(ctx, ref)
             if target is None:
@@ -1085,10 +1149,12 @@ def _cascade(
     ordered = _cascade_order(ctx, root, outcome)
     records = sessions.read(ctx.paths)
     home = ctx.config.accounts.home.name if ctx.config.accounts else ""
+    # Read again: a child can have got its process, or have been started, since `found`.
+    fresh = _running_or_starting(ctx) if ordered else []
     live = {
         s.session_id: s
-        for s in found
-        if s.session_id and s.live and sessions.managed(records, s.session_id, s.account, home)
+        for s in (*(s for s in found if s.live), *fresh)
+        if s.session_id and sessions.managed(records, s.session_id, s.account, home)
     }
     for child in ordered:
         session = live.get(child)
@@ -1097,6 +1163,10 @@ def _cascade(
                 reason = "session is not managed on this account"
                 outcome.skipped.append({"session": child, "reason": reason})
                 lifecycle_event(ctx, "stop-skipped", child, outcome.by, root, reason)
+            elif _launch_noted(records[child]):
+                reason = "still starting and not listed by claude yet; stop it again shortly"
+                outcome.failed.append({"session": child, "reason": reason})
+                lifecycle_event(ctx, "stop-failed", child, outcome.by, root, reason)
             continue
         entry = keepalive_entry(ctx, session)
         if entry is not None:
@@ -1152,6 +1222,9 @@ def _stop_one(ctx: Context, session: Session, *, force: bool, pacing: Pacing | N
             )
             raise CcError(msg)
         keepalive.set_paused(ctx.paths, entry.key, paused=True)
+    if not session.live and not session.session_id:  # nothing to observe it by
+        msg = f"{session.name or session.ref} has no conversation id yet; stop it again shortly"
+        raise CcError(msg)
     with keepalive.session_lock(ctx.paths, session.session_id or session.id):
         stop_held(ctx, session.session_id, ctx.account(session.account), pacing or Pacing())
 
@@ -1567,6 +1640,7 @@ class _Expected:
     session_id: str = ""  # the conversation being resumed, if any
     since: float = 0.0  # when `--bg` ran: a copy of a resumed conversation starts after it
     cwd: str = ""  # where it runs: a copy runs there too
+    before: Session | None = None  # the job being resumed, as it was listed before the launch
 
     def matches(self, s: Session, short_id: str | None) -> bool:
         # By the id claude printed; else by the uuid being resumed; else by the name (unique
@@ -1599,6 +1673,10 @@ def _ended_at_once(claude: Claude, ended: Session, name: str) -> CcError:
     return CcError(f"session {ended.id} ({name}) is {what}\n{tail}")
 
 
+class _NotListedError(CcError):
+    """claude said it started the session, but nothing shows it yet: it may still come up."""
+
+
 def _find_started(
     ctx: Context,
     output: Output,
@@ -1612,14 +1690,19 @@ def _find_started(
     copy of the resumed conversation is the session: calling it a failure would leave it running
     unbound (#35).
 
-    A NEW session whose id claude printed has started unless claude says it ended: with no process
+    A session whose id claude printed has started unless claude says it ended since: with no process
     listed yet it is waited for longer, then returned as it is (not `live`), never called dead. A
     caller told that starts a second one (https://github.com/Richard-Lynch/agent-sessions/issues/157).
+
+    Raises:
+        _NotListedError: claude printed an id, but the session is not listed, or a resumed job is
+            still listed as it was before.
+        CcError: it ended as it started, or claude printed no id and nothing appeared.
     """
     match = BACKGROUNDED_RE.search(output.stdout)
     short_id = match["id"] if match else None
     began = time.monotonic()
-    started = bool(short_id) and not expected.session_id
+    started = bool(short_id)
     ended: Session | None = None
     claude = ctx.claude_for(account)
     while True:
@@ -1628,9 +1711,10 @@ def _find_started(
         live = [s for s in matched if s.live]
         if live:
             return live[0]
-        if matched or started:  # a new session whose record went away is not listed, not starting
+        if matched or started:  # a session whose record went away is not listed, not starting
             ended = matched[-1] if matched else None
-        if started and (ended is None or ended.state is State.DEAD):
+        unchanged = ended is None or ended == expected.before
+        if started and (unchanged or (ended is not None and ended.state is State.DEAD)):
             deadline = began + pacing.find_wait * SLOW_START
         else:
             deadline = began + pacing.find_wait
@@ -1642,17 +1726,18 @@ def _find_started(
         pacing.sleep(pacing.poll)
     if started and ended is not None and ended.state is State.DEAD:
         return ended
-    if ended is not None:
+    if ended is not None and not (started and ended == expected.before):
         raise _ended_at_once(claude, ended, expected.name)
     printed = output.stdout.strip() or "(nothing)"
     who = short_id or repr(expected.name)
     msg = f"`claude --bg` exited 0 but no session {who} appeared; it printed: {printed}"
-    if started:
-        msg += (
-            f"\nIt may still be starting, and cc has not recorded it: look for {who} in `ccs ls` "
-            "before starting it again"
-        )
-    raise CcError(msg)
+    if not started:
+        raise CcError(msg)
+    recorded = "" if expected.session_id else ", and cc has not recorded it"
+    msg += (
+        f"\nIt may still be starting{recorded}: look for {who} in `ccs ls` before starting it again"
+    )
+    raise _NotListedError(msg)
 
 
 def _wait_for_rc(
@@ -1834,8 +1919,11 @@ def crew_spawn(
         if callable(caller):
             caller = caller()
             event["parent"] = caller.uuid
-        with keepalive.crew_lifecycle_lock(ctx.paths), keepalive.creation_lock(ctx.paths):
-            result = _crew_spawn(ctx, caller, request, event)
+        with contextlib.ExitStack() as locks:
+            locks.enter_context(keepalive.crew_lifecycle_lock(ctx.paths))
+            locks.enter_context(keepalive.creation_lock(ctx.paths))
+            # Released once the child is recorded: the finish waits for Remote Control.
+            result = _crew_spawn(ctx, caller, request, event, locks.close)
     except CcError as error:
         event["error"] = str(error)
         try:
@@ -1885,8 +1973,13 @@ def _crew_parent(
         {
             s.session_id
             for s in listed
-            if s.session_id in children and s.live and s.state != State.STOPPED
+            if s.session_id in children
+            and (
+                (s.live and s.state != State.STOPPED)
+                or settled_state(ctx, s, records) is State.STARTING
+            )
         }
+        | {key for key in children if _launch_noted(records[key])}
     )
     if count >= ctx.config.crew.max_children:
         msg = (
@@ -1949,7 +2042,11 @@ def _crew_account(parent: Session | None, request: CrewSpawnRequest) -> str:
 
 
 def _crew_spawn(
-    ctx: Context, caller: Caller, request: CrewSpawnRequest, event: dict[str, object]
+    ctx: Context,
+    caller: Caller,
+    request: CrewSpawnRequest,
+    event: dict[str, object],
+    release: Callable[[], None],
 ) -> CrewSpawnResult:
     _records, parent_record, parent, depth = _crew_parent(ctx, caller, event)
     event["depth"] = depth
@@ -2021,6 +2118,7 @@ def _crew_spawn(
             crew=crew,
             backend=sessions.BG,
         ),
+        launched=release,
     )
     event["child"] = result.session.session_id
     path: Path | None = None
@@ -2060,14 +2158,22 @@ def new_session(ctx: Context, request: NewRequest, pacing: Pacing = Pacing()) ->
     return _finish(ctx, started, pacing)
 
 
-def new_session_held(ctx: Context, request: NewRequest, pacing: Pacing = Pacing()) -> NewResult:
+def new_session_held(
+    ctx: Context,
+    request: NewRequest,
+    pacing: Pacing = Pacing(),
+    launched: Callable[[], None] = lambda: None,
+) -> NewResult:
     """`new_session` for a caller holding a lifecycle lock (`restart --fresh`, the supervisor).
 
     It never takes the creation lock (issue #13 §4: creation, then uuid, never the other way),
     and keeps `request.name` as it is: the caller is replacing the session that had it.
+    `launched` is called once the session is recorded, before the wait for Remote Control.
     """
     launch, notes = _plan_new(ctx, request, unique=False)
-    return _finish(ctx, _launch(ctx, launch, notes, pacing), pacing)
+    started = _launch(ctx, launch, notes, pacing)
+    launched()
+    return _finish(ctx, started, pacing)
 
 
 def _plan_new(ctx: Context, request: NewRequest, *, unique: bool) -> tuple[Launch, list[str]]:
@@ -2307,6 +2413,48 @@ def _stop_job(ctx: Context, account: Account | None, job: Session, pacing: Pacin
     _wait_job_stopped(ctx, account, job, started, pacing)
 
 
+def _is_starting(job: Session | None, record: sessions.Record | None) -> bool:
+    return job is not None and effective_state(job, record).state is State.STARTING
+
+
+def _stop_starting(
+    ctx: Context, seen: Observed, account: Account | None, who: str, pacing: Pacing
+) -> Observed:
+    """Ask claude to stop a session with no process yet, and observe what became of it.
+
+    Either it has a process by now, for the caller to stop as any other, or claude's own record
+    says that it ended (read twice: it was stopped, and nothing brought it up since).
+
+    Raises:
+        NotConfirmedError: claude's record said neither in time.
+    """
+    job = seen.job
+    if job is None:
+        return seen
+    ctx.claude_for(account).stop(job.id)
+    deadline = time.monotonic() + pacing.stop_wait
+    ended = 0
+    while ended < ENDED_READS:
+        if time.monotonic() >= deadline:
+            msg = (
+                f"{who} was still starting, with no process to stop: claude was asked to stop "
+                f"{job.id}, but does not list it as stopped. Look for it in `ccs ls`, and stop it "
+                f"again if it came up"
+            )
+            raise NotConfirmedError(msg)
+        pacing.sleep(pacing.poll)
+        seen = observe(ctx, seen.uuid, account)
+        seen.refuse_unsure(who)
+        if seen.running:
+            return seen
+        over = seen.job is not None and seen.job.state in {State.STOPPED, State.FAILED}
+        ended = ended + 1 if over else 0
+    return seen
+
+
+ENDED_READS = 2
+
+
 def stop_held(ctx: Context, uuid: str, account: Account | None, pacing: Pacing = Pacing()) -> str:
     """`stop(uuid)` (issue #13 §4) for a caller holding the uuid's lock; returns the evidence.
 
@@ -2316,8 +2464,14 @@ def stop_held(ctx: Context, uuid: str, account: Account | None, pacing: Pacing =
     seen = observe(ctx, uuid, account)
     shown = seen.live or seen.job
     who = (shown.name or shown.ref) if shown else uuid
-    _record_of(ctx, uuid, who)  # unreadable or a conflict: refused
+    record = _record_of(ctx, uuid, who)  # unreadable or a conflict: refused
     seen.refuse_unsure(who)
+    if seen.where is Where.STOPPED and _is_starting(seen.job, record):
+        starting = seen.job
+        seen = _stop_starting(ctx, seen, account, who, pacing)
+        if not seen.running and starting is not None:
+            _mark_stopped(ctx, uuid, starting, who)
+            return f"stopped {who} ({starting.id}) before it had a process"
     if seen.where is Where.STOPPED or seen.live is None:
         if seen.pane is not None and seen.pane.dead:  # a crashed claude's kept pane: cleared
             agents_server(ctx).kill_if_dead(seen.pane.id)
@@ -2330,16 +2484,19 @@ def stop_held(ctx: Context, uuid: str, account: Account | None, pacing: Pacing =
     if seen.where is Where.TMUX:
         return _stop_pane(ctx, live, seen.pane, who, pacing)
     _stop_job(ctx, account, live, pacing)
+    _mark_stopped(ctx, uuid, live, who)
+    return f"stopped {who} ({live.id}): pid {live.pid} is gone"
 
-    def mark_stopped(record: sessions.Record | None) -> sessions.Record | None:
-        return replace(record, stopped_job=live.id) if record is not None else None
+
+def _mark_stopped(ctx: Context, uuid: str, job: Session, who: str) -> None:
+    def mark(record: sessions.Record | None) -> sessions.Record | None:
+        return replace(record, stopped_job=job.id) if record is not None else None
 
     try:
-        sessions.update(ctx.paths, uuid, mark_stopped)
+        sessions.update(ctx.paths, uuid, mark)
     except OSError as error:
         msg = f"{who} stopped but recording the stop failed: {error}"
         raise CcError(msg) from error
-    return f"stopped {who} ({live.id}): pid {live.pid} is gone"
 
 
 def _stop_pane(
@@ -2444,18 +2601,20 @@ def _launch(
     claude = ctx.claude_for(launch.account)
     since = time.time()
     output = claude.start_background(args, launch.work_dir)
-    expected = _Expected(launch.name, launch.uuid if resuming else "", since, str(launch.work_dir))
-    try:
-        session = _find_started(ctx, output, expected, pacing, launch.account)
-    except CcError:
-        session = _started_slowly(ctx, launch) if resuming else None
-        if session is None:
-            raise
-        notes.append("started slowly: its record appeared after the wait")
+    running = _Running(launch, output, since, seen.job if seen else None, pending is None)
+    session = _await_start(ctx, running, notes, pacing)
     copied = "started a copy" in output.stdout + output.stderr
     if resuming and (copied or session.session_id != launch.uuid):
         # Issue #13 §4 step 4: never a second writer. The copy is stopped by its own id, both
         # transcripts are kept, and the next resume (the supervisor's backoff) tries again.
+        if not session.live:
+            ctx.claude_for(launch.account).stop(session.id)
+            msg = (
+                f"claude is starting a COPY of {who} ({session.id}) instead of resuming "
+                f"{launch.uuid}; cc asked claude to stop it, but with no process yet cannot verify "
+                f"that: look for {session.id} in `ccs ls` before resuming {launch.uuid} again"
+            )
+            raise NotConfirmedError(msg)
         _stop_job(ctx, launch.account, session, pacing)
         msg = (
             f"claude started a COPY of {who} as conversation {session.session_id} "
@@ -2469,19 +2628,87 @@ def _launch(
     else:
         debug_log = debug_log_of(ctx.paths, session)
     if session.session_id:
-        seen_record = sessions.Record(
-            backend=launch.backend,
-            dir=session.cwd or str(launch.work_dir),
-            name=session.name or launch.name,
-            argv=launch.options,
-            account=launch.account.name if launch.account else "",
-            chosen_by=launch.chosen_by,
-            crew=launch.crew,
-        )
         # A resume's caller holds the uuid's lock. A new conversation's uuid was unknown to
         # anyone until claude printed it, so there is nothing to exclude yet: no lock to take.
-        sessions.commit(ctx.paths, session.session_id, seen_record, keep_argv=pending is None)
+        _record_launch(
+            ctx,
+            launch,
+            session.session_id,
+            session,
+            keep_argv=pending is None,
+            starting_since=None if session.live else since,
+        )
     return Started(launch, session, debug_log, since, tuple(notes))
+
+
+@dataclass(frozen=True)
+class _Running:
+    """A `claude --bg` that exited 0: what it was asked, what it printed, and when."""
+
+    launch: Launch
+    output: Output
+    since: float
+    before: Session | None  # the job being resumed, as it was listed before the launch
+    keep_argv: bool
+
+
+def _await_start(ctx: Context, running: _Running, notes: list[str], pacing: Pacing) -> Session:
+    """The session a launch started; a resume is looked for once more before it is an error."""
+    launch = running.launch
+    uuid = "" if launch.fork else launch.uuid  # the conversation being resumed
+    expected = _Expected(
+        launch.name, uuid, running.since, str(launch.work_dir), before=running.before
+    )
+    try:
+        session = _find_started(ctx, running.output, expected, pacing, launch.account)
+    except CcError as error:
+        if uuid and (isinstance(error, _NotListedError) or sessions.get(ctx.paths, uuid) is None):
+            # Adopt has ended the original by now: never leave the conversation unrecorded.
+            _record_launch(
+                ctx,
+                launch,
+                uuid,
+                None,
+                keep_argv=running.keep_argv,
+                starting_since=running.since if isinstance(error, _NotListedError) else None,
+            )
+        late = _started_slowly(ctx, launch) if uuid else None
+        if late is None:
+            raise
+        notes.append("started slowly: its record appeared after the wait")
+        return late
+    if uuid and not session.live and not session.session_id:
+        return replace(session, session_id=uuid)  # its record is not filled in yet
+    return session
+
+
+def _record_launch(
+    ctx: Context,
+    launch: Launch,
+    uuid: str,
+    session: Session | None,
+    *,
+    keep_argv: bool,
+    starting_since: float | None,
+) -> None:
+    """Record what `launch` started; `session` is None when claude does not list it yet.
+
+    `starting_since` is when it was launched, if it has no process yet.
+    """
+    noted = ""
+    if starting_since is not None:
+        noted = datetime.fromtimestamp(starting_since, tz=UTC).isoformat(timespec="seconds")
+    record = sessions.Record(
+        backend=launch.backend,
+        dir=(session.cwd if session else "") or str(launch.work_dir),
+        name=(session.name if session else "") or launch.name,
+        argv=launch.options,
+        account=launch.account.name if launch.account else "",
+        chosen_by=launch.chosen_by,
+        crew=launch.crew,
+        starting_since=noted,
+    )
+    sessions.commit(ctx.paths, uuid, record, keep_argv=keep_argv)
 
 
 def _launch_tmux(
@@ -2588,7 +2815,8 @@ def _launch_tmux(
         chosen_by=launch.chosen_by,
         crew=launch.crew,
     )
-    sessions.commit(ctx.paths, uuid, record)
+    # The background job it was moved from stays stopped: see `effective_state`.
+    sessions.commit(ctx.paths, uuid, record, preserve_stop=True)
     return Started(launch, session, debug_log, since, tuple(notes), pane=pane)
 
 
@@ -3151,6 +3379,20 @@ def _resume_held(
     seen.refuse_unsure(who)
     if seen.running:
         return _already_running(ctx, target, seen, owner, detach=detach)
+    # cc's note counts whatever claude lists: it can still show the job as it was before.
+    failed = seen.job is not None and seen.job.state is State.FAILED
+    if _is_starting(seen.job, record) or (_launch_noted(record) and not failed):
+        starting = seen.job or target
+        return NewResult(
+            session=starting,
+            work_dir=Path(starting.cwd),
+            debug_log=debug_log_of(ctx.paths, starting),
+            outcome=STARTING,
+            link=None,
+            notes=(f"{who} is still starting; not started a second time",),
+            attach=None,
+            account=owner.name if owner else "",
+        )
     work_dir = _work_dir(record.dir if record and record.dir else target.cwd, who)
     notes: list[str] = []
     trust_note = ensure_trusted(
