@@ -1012,7 +1012,9 @@ ccs<span class="w"> </span>new<span class="w"> </span>~/code/my-repo<span class=
 forms) are refused after <code>--</code>; use cc's own options for those.</p>
 <p><code>new</code> reports an honest outcome: <strong>started</strong>, <strong>RC pending</strong>, or <strong>RC connected</strong> with the phone
 link once Remote Control's bridge reports connected. It waits up to <code>[new] rc_wait</code> seconds for
-that.</p>
+that. On a slow machine a background session can also be <strong>starting</strong>: Claude has it, but lists no
+process for it after 30 seconds. ccs manages it already, so do not start it again; <code>ccs ls</code> shows
+when it runs.</p>
 <h3 id="a-git-worktree-per-session">A git worktree per session</h3>
 <p>In a git repository, <code>new</code> starts each session <strong>in its own git worktree</strong>, so parallel sessions
 in one repo never edit the same checkout. ccs passes Claude's own <code>--worktree NAME</code>: Claude
