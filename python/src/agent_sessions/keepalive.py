@@ -18,7 +18,7 @@ import os
 import time
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -119,6 +119,15 @@ def bind(paths: Paths, key: str, session: Session) -> Binding:
         bindings[key] = binding
         write_bindings(paths, bindings)
     return binding
+
+
+def rebind(paths: Paths, old: str, new: str) -> None:
+    """Every key bound to the conversation `old` is bound to `new`: the same job runs it now."""
+    with bindings_lock(paths):
+        bindings = read_bindings(paths)
+        moved = {k: replace(b, session_id=new) for k, b in bindings.items() if b.session_id == old}
+        if moved:
+            write_bindings(paths, {**bindings, **moved})
 
 
 def unbind(paths: Paths, key: str) -> bool:

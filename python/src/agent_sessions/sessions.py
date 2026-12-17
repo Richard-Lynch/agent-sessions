@@ -62,6 +62,10 @@ class Record:
     stopped_job: str = ""  # verified explicit stop of this particular background job
     # When cc launched it, if it still had no process when cc stopped waiting for it.
     starting_since: str = ""
+    # The conversation its process went on to (`/clear`, `/resume`): that one is the session now,
+    # this one is history. Cleared when this one is started again. Only `move` writes it, and only
+    # between conversations of one session.
+    continued: str = ""
 
     def as_json(self) -> dict[str, object]:
         data: dict[str, object] = {
@@ -82,6 +86,8 @@ class Record:
             data["stopped_job"] = self.stopped_job
         if self.starting_since:
             data["starting_since"] = self.starting_since
+        if self.continued:
+            data["continued"] = self.continued
         return data
 
     def owner(self, home_account: str) -> str:
@@ -112,6 +118,7 @@ def _problem(raw: object) -> str:
         "chosen_by",
         "stopped_job",
         "starting_since",
+        "continued",
     ):
         if not isinstance(raw.get(key, ""), str):
             return f"{key} is not a string"
@@ -164,6 +171,7 @@ def _record(uuid: str, raw: object, path: Path) -> Record:
         crew=crew,
         stopped_job=str(raw.get("stopped_job", "")),
         starting_since=str(raw.get("starting_since", "")),
+        continued=str(raw.get("continued", "")),
     )
 
 
@@ -309,6 +317,7 @@ def commit(
             crew=current.crew if current.crew is not None else seen.crew,
             stopped_job=current.stopped_job if preserve_stop else "",
             starting_since=seen.starting_since,
+            continued="",
         )
 
     written = update(paths, uuid, change)
@@ -316,6 +325,52 @@ def commit(
         msg = f"cannot record session {uuid}"
         raise SourceUnreadableError(msg)
     return written
+
+
+def _went_on_to(records: dict[str, Record], start: str, end: str) -> bool:
+    """Is `end` reached from `start` by `continued`: one session, at two times?"""
+    seen: set[str] = set()
+    at = start
+    while at in records and at not in seen:
+        seen.add(at)
+        at = records[at].continued
+        if at == end:
+            return True
+    return False
+
+
+def is_same_session(records: dict[str, Record], old: str, new: str) -> bool:
+    """May the process that ran `old` take its record along to `new`?
+
+    Yes to a conversation cc does not know, and to an earlier one of this same session. No to one
+    with a record of its own: it is another session's, whose options and crew place (who may
+    approve what) must not change hands because somebody opened its conversation.
+    """
+    return new not in records or records[old].continued == new or _went_on_to(records, new, old)
+
+
+def move(paths: Paths, old: str, new: str, name: str) -> None:
+    """The process that ran `old` runs `new` now: `new` gets its record, options and crew place.
+
+    `old` keeps a record, so it can still be resumed with its options; `continued` says where its
+    process went. A child's `parent` follows too. Nothing moves unless `is_same_session`.
+    """
+    with keepalive.sessions_lock(paths):
+        records = _migrated(paths)
+        was = records.get(old)
+        if was is None or old == new or not is_same_session(records, old, new):
+            return
+        known = records.get(new)
+        if known is not None and was.continued == new:
+            return  # done by an earlier read; only its tmux session still had to be renamed
+        ended = replace(was, stopped_job="", starting_since="", continued="")
+        since = known.since if known is not None else now_iso()
+        records[new] = replace(ended, name=name or was.name, since=since)
+        records[old] = replace(ended, crew=None, continued=new)
+        for uuid, record in records.items():
+            if record.crew is not None and record.crew.parent == old:
+                records[uuid] = replace(record, crew=replace(record.crew, parent=new))
+        _write(paths.sessions_file, records)
 
 
 def managed(records: dict[str, Record], uuid: str, account: str, home_account: str = "") -> bool:
