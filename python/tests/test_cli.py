@@ -457,6 +457,7 @@ def test_resume_bare_then_attach(
     result = runner.invoke(app, ["r", "t1"])
     assert result.exit_code == 0, result.output
     assert f"RC connected: t1 ({ID})" in result.output
+    assert f"  phone:  {LINK}\n" in result.output
     assert execs == [[str(fake_claude.bin_dir / "claude"), "attach", ID]]
     assert ["--bg", "--resume", "00000000-0000-4000-8000-00000000000a"] in fake_claude.argvs()
 
