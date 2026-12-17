@@ -65,6 +65,9 @@ class Record:
     # The conversation its process went on to (`/clear`, `/resume`): that one is the session now,
     # this one is history. Cleared when this one is started again.
     continued: str = ""
+    # A bg job's process went to ANOTHER session's conversation (`/resume` of it): only where to
+    # find the job. Never "the same session", so it carries no crew place (`move`).
+    left_for: str = ""
 
     def as_json(self) -> dict[str, object]:
         data: dict[str, object] = {
@@ -87,6 +90,8 @@ class Record:
             data["starting_since"] = self.starting_since
         if self.continued:
             data["continued"] = self.continued
+        if self.left_for:
+            data["left_for"] = self.left_for
         return data
 
     def owner(self, home_account: str) -> str:
@@ -118,6 +123,7 @@ def _problem(raw: object) -> str:
         "stopped_job",
         "starting_since",
         "continued",
+        "left_for",
     ):
         if not isinstance(raw.get(key, ""), str):
             return f"{key} is not a string"
@@ -171,6 +177,7 @@ def _record(uuid: str, raw: object, path: Path) -> Record:
         stopped_job=str(raw.get("stopped_job", "")),
         starting_since=str(raw.get("starting_since", "")),
         continued=str(raw.get("continued", "")),
+        left_for=str(raw.get("left_for", "")),
     )
 
 
@@ -317,6 +324,7 @@ def commit(
             stopped_job=current.stopped_job if preserve_stop else "",
             starting_since=seen.starting_since,
             continued="",
+            left_for="",
         )
 
     written = update(paths, uuid, change)
@@ -344,7 +352,8 @@ def move(paths: Paths, old: str, new: str, name: str) -> None:
     `old` keeps a record, so it can still be resumed with its options; `continued` says where its
     process went. The crew place and the children go along to a conversation that is new, or an
     earlier one of this same session. A conversation with a record of its own (`/resume` of another
-    session) keeps its own place, and `old` its: who may approve what never changes hands that way.
+    session) keeps its own place and options, and `old` its: who may approve what never changes
+    hands that way, nor on the way back.
     """
     with keepalive.sessions_lock(paths):
         records = _migrated(paths)
@@ -355,24 +364,14 @@ def move(paths: Paths, old: str, new: str, name: str) -> None:
         if known is not None and was.continued == new:
             return  # done by an earlier read; only its tmux session still had to be renamed
         same = known is None or _went_on_to(records, new, old)
-        records[new] = replace(
-            was,
-            name=name or was.name,
-            since=known.since if known is not None else now_iso(),
-            crew=was.crew if same or known is None else known.crew,
-            stopped_job="",
-            starting_since="",
-            continued="",
-        )
-        # On tmux `continued` takes a conversation out of the stopped rows: right after `/clear`,
-        # wrong after a `/resume` of one that had its own row. A bg job needs it to be found.
-        records[old] = replace(
-            was,
-            crew=None if same else was.crew,
-            stopped_job="",
-            starting_since="",
-            continued=new if known is None or was.backend == BG else "",
-        )
+        fresh = {"stopped_job": "", "starting_since": "", "continued": "", "left_for": ""}
+        if known is None or same:
+            since = known.since if known is not None else now_iso()
+            records[new] = replace(was, name=name or was.name, since=since, **fresh)
+            records[old] = replace(was, crew=None, **{**fresh, "continued": new})
+        else:
+            records[new] = replace(known, name=name or known.name, backend=was.backend, **fresh)
+            records[old] = replace(was, **{**fresh, "left_for": new if was.backend == BG else ""})
         for uuid, record in records.items():
             if same and record.crew is not None and record.crew.parent == old:
                 records[uuid] = replace(record, crew=replace(record.crew, parent=new))

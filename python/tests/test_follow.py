@@ -198,19 +198,37 @@ def test_resuming_the_first_conversation_is_a_start_not_a_move(
     assert sessions.read(ctx.paths)[JOB_UUID].crew is None
 
 
-def test_a_resume_of_another_session_takes_over_no_crew_place(
+def test_a_resume_of_another_session_and_back_takes_over_no_crew_place(
     ctx: core.Context, fake_claude: FakeClaude
 ) -> None:
-    """A child that resumes its parent's conversation must not become its own parent."""
+    """A child that resumes its parent's conversation, then its own, stays the child."""
     lead = sessions.Crew(None, "cli", 0, independent=False, spawned_at="", task="lead")
     child = sessions.Crew(CHILD, "session", 1, independent=False, spawned_at="", task="child")
-    keep(ctx, CHILD, record(crew=lead))
-    keep(ctx, JOB_UUID, record(crew=child))
-    fake_claude.agents([job(CHILD)])
-    core.read_sessions(ctx, include_all=False)
-    found = sessions.read(ctx.paths)
-    assert found[JOB_UUID].continued == CHILD
-    assert (found[CHILD].crew, found[JOB_UUID].crew) == (lead, child)
+    places = {CHILD: lead, JOB_UUID: child, AGAIN: child}  # CHILD is the lead here
+    for uuid, crew in places.items():
+        keep(ctx, uuid, record(crew=crew, argv=(uuid,)))
+    for uuid in (CHILD, JOB_UUID, CHILD, JOB_UUID):
+        fake_claude.agents([job(uuid)])
+        core.read_sessions(ctx, include_all=False)
+        found = sessions.read(ctx.paths)
+        assert {u: r.crew for u, r in found.items()} == places
+        assert {u: r.argv for u, r in found.items()} == {u: (u,) for u in places}
+        assert found[uuid].left_for == ""
+    assert found[CHILD].left_for == JOB_UUID
+
+
+def test_a_session_keeps_its_crew_place_back_and_forth_between_its_own_conversations(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    lead = sessions.Crew(None, "cli", 0, independent=False, spawned_at="", task="lead")
+    made = sessions.read(ctx.paths)[UUID]
+    keep(ctx, UUID, core.replace(made, crew=lead))
+    for uuid in (CLEARED, UUID, CLEARED, AGAIN, UUID):
+        becomes(fake_claude, uuid)
+        core.read_sessions(ctx, include_all=False)
+        held = {u: r.crew for u, r in sessions.read(ctx.paths).items() if r.crew is not None}
+        assert held == {uuid: lead}
 
 
 def test_a_conversation_another_process_runs_is_not_taken(

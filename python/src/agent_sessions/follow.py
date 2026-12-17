@@ -105,7 +105,7 @@ def _job_before(session: Session, records: Records) -> str:
     """The conversation cc last knew a background job by.
 
     A job's id is the start of the conversation it was started with, and stays when the job moves
-    on; from there the records' `continued` leads to the last one seen.
+    on; from there the records' `continued` and `left_for` lead to the last one seen.
     """
     if not session.id:
         return ""
@@ -113,7 +113,7 @@ def _job_before(session: Session, records: Records) -> str:
     if len(first) != 1:
         return ""
     at, seen = first[0], {first[0]}
-    while (after := records[at].continued) in records and after not in seen:
+    while (after := records[at].continued or records[at].left_for) in records and after not in seen:
         at = after
         seen.add(at)
     return at
