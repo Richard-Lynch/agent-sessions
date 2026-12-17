@@ -63,11 +63,9 @@ class Record:
     # When cc launched it, if it still had no process when cc stopped waiting for it.
     starting_since: str = ""
     # The conversation its process went on to (`/clear`, `/resume`): that one is the session now,
-    # this one is history. Cleared when this one is started again.
+    # this one is history. Cleared when this one is started again. Only `move` writes it, and only
+    # between conversations of one session.
     continued: str = ""
-    # A bg job's process went to ANOTHER session's conversation (`/resume` of it): only where to
-    # find the job. Never "the same session", so it carries no crew place (`move`).
-    left_for: str = ""
 
     def as_json(self) -> dict[str, object]:
         data: dict[str, object] = {
@@ -90,8 +88,6 @@ class Record:
             data["starting_since"] = self.starting_since
         if self.continued:
             data["continued"] = self.continued
-        if self.left_for:
-            data["left_for"] = self.left_for
         return data
 
     def owner(self, home_account: str) -> str:
@@ -123,7 +119,6 @@ def _problem(raw: object) -> str:
         "stopped_job",
         "starting_since",
         "continued",
-        "left_for",
     ):
         if not isinstance(raw.get(key, ""), str):
             return f"{key} is not a string"
@@ -177,7 +172,6 @@ def _record(uuid: str, raw: object, path: Path) -> Record:
         stopped_job=str(raw.get("stopped_job", "")),
         starting_since=str(raw.get("starting_since", "")),
         continued=str(raw.get("continued", "")),
-        left_for=str(raw.get("left_for", "")),
     )
 
 
@@ -324,7 +318,6 @@ def commit(
             stopped_job=current.stopped_job if preserve_stop else "",
             starting_since=seen.starting_since,
             continued="",
-            left_for="",
         )
 
     written = update(paths, uuid, change)
@@ -346,34 +339,36 @@ def _went_on_to(records: dict[str, Record], start: str, end: str) -> bool:
     return False
 
 
+def is_same_session(records: dict[str, Record], old: str, new: str) -> bool:
+    """May the process that ran `old` take its record along to `new`?
+
+    Yes to a conversation cc does not know, and to an earlier one of this same session. No to one
+    with a record of its own: it is another session's, whose options and crew place (who may
+    approve what) must not change hands because somebody opened its conversation.
+    """
+    return new not in records or records[old].continued == new or _went_on_to(records, new, old)
+
+
 def move(paths: Paths, old: str, new: str, name: str) -> None:
-    """The process that ran `old` runs `new` now: `new` gets its record and launch options.
+    """The process that ran `old` runs `new` now: `new` gets its record, options and crew place.
 
     `old` keeps a record, so it can still be resumed with its options; `continued` says where its
-    process went. The crew place and the children go along to a conversation that is new, or an
-    earlier one of this same session. A conversation with a record of its own (`/resume` of another
-    session) keeps its own place and options, and `old` its: who may approve what never changes
-    hands that way, nor on the way back.
+    process went. A child's `parent` follows too. Nothing moves unless `is_same_session`.
     """
     with keepalive.sessions_lock(paths):
         records = _migrated(paths)
         was = records.get(old)
-        if was is None or old == new:
+        if was is None or old == new or not is_same_session(records, old, new):
             return
         known = records.get(new)
         if known is not None and was.continued == new:
             return  # done by an earlier read; only its tmux session still had to be renamed
-        same = known is None or _went_on_to(records, new, old)
-        fresh = {"stopped_job": "", "starting_since": "", "continued": "", "left_for": ""}
-        if known is None or same:
-            since = known.since if known is not None else now_iso()
-            records[new] = replace(was, name=name or was.name, since=since, **fresh)
-            records[old] = replace(was, crew=None, **{**fresh, "continued": new})
-        else:
-            records[new] = replace(known, name=name or known.name, backend=was.backend, **fresh)
-            records[old] = replace(was, **{**fresh, "left_for": new if was.backend == BG else ""})
+        ended = replace(was, stopped_job="", starting_since="", continued="")
+        since = known.since if known is not None else now_iso()
+        records[new] = replace(ended, name=name or was.name, since=since)
+        records[old] = replace(ended, crew=None, continued=new)
         for uuid, record in records.items():
-            if same and record.crew is not None and record.crew.parent == old:
+            if record.crew is not None and record.crew.parent == old:
                 records[uuid] = replace(record, crew=replace(record.crew, parent=new))
         _write(paths.sessions_file, records)
 

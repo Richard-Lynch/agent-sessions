@@ -198,23 +198,43 @@ def test_resuming_the_first_conversation_is_a_start_not_a_move(
     assert sessions.read(ctx.paths)[JOB_UUID].crew is None
 
 
-def test_a_resume_of_another_session_and_back_takes_over_no_crew_place(
+def test_a_visit_to_another_sessions_conversation_moves_nothing(
     ctx: core.Context, fake_claude: FakeClaude
 ) -> None:
-    """A child that resumes its parent's conversation, then its own, stays the child."""
+    """A child that opens its parent's conversation, or a sibling's, takes nothing from it."""
     lead = sessions.Crew(None, "cli", 0, independent=False, spawned_at="", task="lead")
     child = sessions.Crew(CHILD, "session", 1, independent=False, spawned_at="", task="child")
-    places = {CHILD: lead, JOB_UUID: child, AGAIN: child}  # CHILD is the lead here
-    for uuid, crew in places.items():
+    for uuid, crew in {CHILD: lead, JOB_UUID: child, AGAIN: child}.items():  # CHILD leads here
         keep(ctx, uuid, record(crew=crew, argv=(uuid,)))
-    for uuid in (CHILD, JOB_UUID, CHILD, JOB_UUID):
+    before = sessions.read(ctx.paths)
+    for uuid in (CHILD, JOB_UUID, AGAIN, CHILD, JOB_UUID):
         fake_claude.agents([job(uuid)])
         core.read_sessions(ctx, include_all=False)
-        found = sessions.read(ctx.paths)
-        assert {u: r.crew for u, r in found.items()} == places
-        assert {u: r.argv for u, r in found.items()} == {u: (u,) for u in places}
-        assert found[uuid].left_for == ""
-    assert found[CHILD].left_for == JOB_UUID
+        assert sessions.read(ctx.paths) == before
+    fake_claude.agents([job(CLEARED)])  # its own `/clear` after the visits is still followed
+    core.read_sessions(ctx, include_all=False)
+    found = sessions.read(ctx.paths)
+    assert (found[CLEARED].crew, found[CLEARED].argv) == (child, (JOB_UUID,))
+    assert {u: found[u] for u in (CHILD, AGAIN)} == {u: before[u] for u in (CHILD, AGAIN)}
+
+
+def test_a_job_whose_first_conversation_was_visited_keeps_its_own_record(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    """Y clears, X opens Y's first conversation and goes back, Y clears again."""
+    lead = sessions.Crew(None, "cli", 0, independent=False, spawned_at="", task="lead")
+    visitor = "22222222"
+    x0 = f"{visitor}-0000-4000-8000-0000000000b2"
+    keep(ctx, JOB_UUID, record())
+    keep(ctx, x0, record(crew=lead))
+    y, x = job(CLEARED), {**job(x0, pid=4343), "id": visitor}
+    for listed in ([y, x], [y, {**x, "sessionId": JOB_UUID}], [y, x], [job(AGAIN)]):
+        fake_claude.agents(listed)
+        core.read_sessions(ctx, include_all=False)
+    found = sessions.read(ctx.paths)
+    assert found[AGAIN].crew is None
+    assert (found[x0].crew, found[x0].continued) == (lead, "")
+    assert [found[JOB_UUID].continued, found[CLEARED].continued] == [CLEARED, AGAIN]
 
 
 def test_a_session_keeps_its_crew_place_back_and_forth_between_its_own_conversations(
@@ -235,29 +255,27 @@ def test_a_conversation_another_process_runs_is_not_taken(
     ctx: core.Context, fake_claude: FakeClaude
 ) -> None:
     keep(ctx, JOB_UUID, record())
-    other = {**job(CLEARED, pid=4343), "id": "00000002"}
-    keep(ctx, CLEARED, record(name="other"))
-    before = sessions.read(ctx.paths)
-    fake_claude.agents([job(CLEARED), other])
+    fake_claude.agents([job(CLEARED), {**job(CLEARED, pid=4343), "id": "00000002"}])
     core.read_sessions(ctx, include_all=False)
-    assert sessions.read(ctx.paths) == before
+    assert list(sessions.read(ctx.paths)) == [JOB_UUID]
 
 
-def test_a_dead_pane_of_the_resumed_conversation_does_not_keep_its_name(
+def test_a_dead_pane_of_the_earlier_conversation_does_not_keep_its_name(
     ctx: core.Context, fake_claude: FakeClaude, agents: Path
 ) -> None:
     start(ctx, agents)
+    becomes(fake_claude, CLEARED)
+    core.read_sessions(ctx, include_all=False)
     path = fake_claude.tools.root / "tmuxstate.json"
     now = json.loads(path.read_text())
-    name = tmux.session_name(CLEARED)
-    now["panes"].append({"id": "%9", "pid": 1, "session": name, "argv": [], "dead": True,
-                         "status": 1, "options": {}})  # fmt: skip
+    name = tmux.session_name(UUID)
+    dead = {"id": "%9", "pid": 1, "session": name, "argv": [], "dead": True, "status": 1}
+    now["panes"].append({**dead, "options": {}})
     now["sessions"][name] = {"attached": 0, "options": {}}
     path.write_text(json.dumps(now))
-    keep(ctx, CLEARED, record(sessions.TMUX))
-    becomes(fake_claude, CLEARED)
-    assert core.peek(ctx, "t1").session.session_id == CLEARED
-    assert core.observe(ctx, CLEARED).where is core.Where.TMUX
+    becomes(fake_claude, UUID)
+    assert core.peek(ctx, "t1").session.session_id == UUID
+    assert core.observe(ctx, UUID).where is core.Where.TMUX
 
 
 def test_a_claude_of_the_users_in_ccs_tmux_session_is_not_taken(

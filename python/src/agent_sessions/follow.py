@@ -5,6 +5,9 @@ process, its tmux pane and its background job stay; the conversation id, which c
 by, does not. So whenever cc reads claude's listing, it looks for its own sessions that now run
 another id, and moves what is kept by id: the record, the keepalive binding, the debug log's name,
 and the tmux session's name and tag.
+
+A `/resume` into a conversation that is another session's is not followed: see
+`sessions.is_same_session`.
 """
 
 import contextlib
@@ -45,6 +48,8 @@ def follow(
             continue
         if not _same_owner(records, old, session, home_account):
             continue
+        if not sessions.is_same_session(records, old, new):
+            continue  # a `/resume` into another session's conversation: left as it is
         moved = True
         # Neither is waited for: a command that holds one is acting on the session right now. A
         # `resume` of `new` holds it until its record says so: that is a start, not a move.
@@ -53,6 +58,9 @@ def follow(
             keepalive.session_lock(paths, old, wait=0),
             keepalive.session_lock(paths, new, wait=0),
         ):
+            # Read again: a command may have finished between the first read and the locks.
+            if not sessions.is_same_session(sessions.read(paths), old, new):
+                continue
             _move(paths, old, session)
             if pane is not None:
                 _rename(server, panes, pane, new)
@@ -105,7 +113,7 @@ def _job_before(session: Session, records: Records) -> str:
     """The conversation cc last knew a background job by.
 
     A job's id is the start of the conversation it was started with, and stays when the job moves
-    on; from there the records' `continued` and `left_for` lead to the last one seen.
+    on; from there the records' `continued` leads to the last one seen.
     """
     if not session.id:
         return ""
@@ -113,7 +121,7 @@ def _job_before(session: Session, records: Records) -> str:
     if len(first) != 1:
         return ""
     at, seen = first[0], {first[0]}
-    while (after := records[at].continued or records[at].left_for) in records and after not in seen:
+    while (after := records[at].continued) in records and after not in seen:
         at = after
         seen.add(at)
     return at
