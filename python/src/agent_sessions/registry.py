@@ -406,7 +406,9 @@ def record_sessions(
         account = record.owner(home_account)
         if record.backend != records_.TMUX or record.conflict or (account, uuid) in seen:
             continue
-        if record.continued:  # its session runs another conversation now (`/clear`): history
+        if (
+            record.continued in records
+        ):  # its session runs another conversation now (`/clear`): history
             continue
         rows.append(
             Session(
@@ -536,7 +538,9 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
         attached=attached,
         tmux_attached=tmux_attached,
         managed=frozenset(records or ()),
-        continued=frozenset(u for u, r in (records or {}).items() if r.continued),
+        continued=frozenset(
+            u for u, r in (records or {}).items() if r.continued in (records or {})
+        ),
         agents=agents_running,
         messages=messages,
     )

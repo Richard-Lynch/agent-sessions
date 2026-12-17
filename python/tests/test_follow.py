@@ -178,6 +178,83 @@ def test_a_cleared_job_takes_its_record_options_binding_and_children_along(
     assert [found[JOB_UUID].continued, found[CLEARED].continued] == [CLEARED, AGAIN]
 
 
+def test_resuming_the_first_conversation_is_a_start_not_a_move(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    """Its new job has the first job's id again; a read before its record is written moves nothing.
+
+    The resume holds its lock until then."""
+    lead = sessions.Crew(None, "cli", 0, independent=False, spawned_at="", task="lead")
+    keep(ctx, JOB_UUID, record(continued=CLEARED))
+    keep(ctx, CLEARED, record(crew=lead))
+    fake_claude.agents([job(JOB_UUID)])
+    before = sessions.read(ctx.paths)
+    with keepalive.session_lock(ctx.paths, JOB_UUID):
+        core.read_sessions(ctx, include_all=False)
+        assert sessions.read(ctx.paths) == before
+        sessions.commit(ctx.paths, JOB_UUID, record())
+    core.read_sessions(ctx, include_all=False)
+    assert sessions.read(ctx.paths)[CLEARED].crew == lead
+    assert sessions.read(ctx.paths)[JOB_UUID].crew is None
+
+
+def test_a_resume_of_another_session_takes_over_no_crew_place(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    """A child that resumes its parent's conversation must not become its own parent."""
+    lead = sessions.Crew(None, "cli", 0, independent=False, spawned_at="", task="lead")
+    child = sessions.Crew(CHILD, "session", 1, independent=False, spawned_at="", task="child")
+    keep(ctx, CHILD, record(crew=lead))
+    keep(ctx, JOB_UUID, record(crew=child))
+    fake_claude.agents([job(CHILD)])
+    core.read_sessions(ctx, include_all=False)
+    found = sessions.read(ctx.paths)
+    assert found[JOB_UUID].continued == CHILD
+    assert (found[CHILD].crew, found[JOB_UUID].crew) == (lead, child)
+
+
+def test_a_conversation_another_process_runs_is_not_taken(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    keep(ctx, JOB_UUID, record())
+    other = {**job(CLEARED, pid=4343), "id": "00000002"}
+    keep(ctx, CLEARED, record(name="other"))
+    before = sessions.read(ctx.paths)
+    fake_claude.agents([job(CLEARED), other])
+    core.read_sessions(ctx, include_all=False)
+    assert sessions.read(ctx.paths) == before
+
+
+def test_a_dead_pane_of_the_resumed_conversation_does_not_keep_its_name(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    path = fake_claude.tools.root / "tmuxstate.json"
+    now = json.loads(path.read_text())
+    name = tmux.session_name(CLEARED)
+    now["panes"].append({"id": "%9", "pid": 1, "session": name, "argv": [], "dead": True,
+                         "status": 1, "options": {}})  # fmt: skip
+    now["sessions"][name] = {"attached": 0, "options": {}}
+    path.write_text(json.dumps(now))
+    keep(ctx, CLEARED, record(sessions.TMUX))
+    becomes(fake_claude, CLEARED)
+    assert core.peek(ctx, "t1").session.session_id == CLEARED
+    assert core.observe(ctx, CLEARED).where is core.Where.TMUX
+
+
+def test_a_claude_of_the_users_in_ccs_tmux_session_is_not_taken(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    path = fake_claude.tools.root / "tmuxstate.json"
+    now = json.loads(path.read_text())
+    now["panes"][0]["options"].pop("@agents_uuid")  # a window the user opened has no tag
+    path.write_text(json.dumps(now))
+    becomes(fake_claude, CLEARED)
+    core.read_sessions(ctx, include_all=False)
+    assert list(sessions.read(ctx.paths)) == [UUID]
+
+
 def test_the_old_conversation_started_again_is_a_session_of_its_own(ctx: core.Context) -> None:
     keep(ctx, JOB_UUID, record(continued=CLEARED))
     assert sessions.commit(ctx.paths, JOB_UUID, record()).continued == ""

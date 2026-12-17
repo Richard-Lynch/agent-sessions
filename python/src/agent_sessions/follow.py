@@ -8,6 +8,7 @@ and the tmux session's name and tag.
 """
 
 import contextlib
+from collections import Counter
 
 from agent_sessions import keepalive, sessions
 from agent_sessions.claude import tmux
@@ -32,21 +33,29 @@ def follow(
     except SourceUnreadableError:
         return None
     live = [s for s in found if s.live and s.session_id]
-    running = {s.session_id for s in live}
+    running = Counter(s.session_id for s in live)
     panes = _panes(server, live, records)
     moved = False
     for session in live:
-        pane = panes.get(session.pid) if session.pid is not None else None
+        new = session.session_id
+        pane = _live_pane(panes, session.pid)
         old = _job_before(session, records) if session.background else _pane_before(pane, records)
-        if not old or old == session.session_id or old in running:
+        # `old` runs: this is another process. `new` runs twice: it is not this one's alone.
+        if not old or old == new or old in running or running[new] > 1:
             continue
         if not _same_owner(records, old, session, home_account):
             continue
-        with contextlib.suppress(CcError, OSError):
-            # Not waited for: a command that holds it is acting on the session right now.
-            with keepalive.session_lock(paths, old, wait=0):
-                _move(paths, server, old, session, pane)
-            moved = True
+        moved = True
+        # Neither is waited for: a command that holds one is acting on the session right now. A
+        # `resume` of `new` holds it until its record says so: that is a start, not a move.
+        with (
+            contextlib.suppress(CcError, OSError),
+            keepalive.session_lock(paths, old, wait=0),
+            keepalive.session_lock(paths, new, wait=0),
+        ):
+            _move(paths, old, session)
+            if pane is not None:
+                _rename(server, panes, pane, new)
     if not moved:
         return records
     try:
@@ -64,24 +73,32 @@ def _same_owner(records: Records, old: str, session: Session, home_account: str)
     )
 
 
-def _panes(server: tmux.Server, live: list[Session], records: Records) -> dict[int, tmux.Pane]:
-    """Cc's live panes by pid; not read when no live session could be in a pane of cc's."""
+def _panes(server: tmux.Server, live: list[Session], records: Records) -> tuple[tmux.Pane, ...]:
+    """The agents server's panes; not read when no live session could be in one of cc's."""
     if not any(r.backend == sessions.TMUX for r in records.values()):
-        return {}
+        return ()
     if all(s.background for s in live):
-        return {}
+        return ()
     try:
-        return {p.pid: p for p in server.panes() or () if not p.dead}
+        return server.panes() or ()
     except SourceUnreadableError:
-        return {}
+        return ()
+
+
+def _live_pane(panes: tuple[tmux.Pane, ...], pid: int | None) -> tmux.Pane | None:
+    return next((p for p in panes if not p.dead and p.pid == pid), None)
 
 
 def _pane_before(pane: tmux.Pane | None, records: Records) -> str:
-    """The conversation the pane's tmux session is named for, when cc started it there."""
-    if pane is None:
+    """The conversation cc started the pane for: by its tag, in the tmux session named for it.
+
+    Both, so that a claude the user runs in another window of that tmux session is never taken
+    for cc's.
+    """
+    if pane is None or pane.session != tmux.session_name(pane.uuid):
         return ""
-    named = (u for u, r in records.items() if r.backend == sessions.TMUX)
-    return next((u for u in named if tmux.session_name(u) == pane.session), "")
+    record = records.get(pane.uuid)
+    return pane.uuid if record is not None and record.backend == sessions.TMUX else ""
 
 
 def _job_before(session: Session, records: Records) -> str:
@@ -102,15 +119,22 @@ def _job_before(session: Session, records: Records) -> str:
     return at
 
 
-def _move(
-    paths: Paths, server: tmux.Server, old: str, session: Session, pane: tmux.Pane | None
-) -> None:
-    """The record first: a tmux rename that fails is tried again by the next read."""
+def _move(paths: Paths, old: str, session: Session) -> None:
+    """The record last: while it has not moved, the next read does all of this again."""
     new = session.session_id
-    sessions.move(paths, old, new, session.name)
     keepalive.rebind(paths, old, new)
     log = paths.debug_log(new)
     if paths.debug_log(old).exists() and not log.exists():
         log.symlink_to(paths.debug_log(old).name)  # claude keeps writing to the one it was given
-    if pane is not None:
-        server.rename(pane.id, pane.session, new)
+    sessions.move(paths, old, new, session.name)
+
+
+def _rename(server: tmux.Server, panes: tuple[tmux.Pane, ...], pane: tmux.Pane, uuid: str) -> None:
+    """Name the pane's tmux session for `uuid`; a failure is tried again by the next read.
+
+    A dead pane `uuid` left behind when it last ran would keep the name: it goes first.
+    """
+    for other in panes:
+        if other.session == tmux.session_name(uuid) and other.dead:
+            server.kill_if_dead(other.id)
+    server.rename(pane.id, pane.session, uuid)

@@ -326,12 +326,25 @@ def commit(
     return written
 
 
+def _went_on_to(records: dict[str, Record], start: str, end: str) -> bool:
+    """Is `end` reached from `start` by `continued`: one session, at two times?"""
+    seen: set[str] = set()
+    at = start
+    while at in records and at not in seen:
+        seen.add(at)
+        at = records[at].continued
+        if at == end:
+            return True
+    return False
+
+
 def move(paths: Paths, old: str, new: str, name: str) -> None:
-    """The process that ran `old` runs `new` now: `new` gets its record, options and crew place.
+    """The process that ran `old` runs `new` now: `new` gets its record and launch options.
 
     `old` keeps a record, so it can still be resumed with its options; `continued` says where its
-    process went. A child's `parent` follows too. A record `new` already had (a `/resume` back to
-    a conversation cc knows) keeps its `since`.
+    process went. The crew place and the children go along to a conversation that is new, or an
+    earlier one of this same session. A conversation with a record of its own (`/resume` of another
+    session) keeps its own place, and `old` its: who may approve what never changes hands that way.
     """
     with keepalive.sessions_lock(paths):
         records = _migrated(paths)
@@ -339,22 +352,29 @@ def move(paths: Paths, old: str, new: str, name: str) -> None:
         if was is None or old == new:
             return
         known = records.get(new)
+        if known is not None and was.continued == new:
+            return  # done by an earlier read; only its tmux session still had to be renamed
+        same = known is None or _went_on_to(records, new, old)
         records[new] = replace(
             was,
             name=name or was.name,
             since=known.since if known is not None else now_iso(),
-            crew=was.crew if was.crew is not None or known is None else known.crew,
+            crew=was.crew if same or known is None else known.crew,
             stopped_job="",
             starting_since="",
             continued="",
         )
         # On tmux `continued` takes a conversation out of the stopped rows: right after `/clear`,
         # wrong after a `/resume` of one that had its own row. A bg job needs it to be found.
-        linked = known is None or was.backend == BG or was.continued == new
-        link = new if linked else ""
-        records[old] = replace(was, crew=None, stopped_job="", starting_since="", continued=link)
+        records[old] = replace(
+            was,
+            crew=None if same else was.crew,
+            stopped_job="",
+            starting_since="",
+            continued=new if known is None or was.backend == BG else "",
+        )
         for uuid, record in records.items():
-            if record.crew is not None and record.crew.parent == old:
+            if same and record.crew is not None and record.crew.parent == old:
                 records[uuid] = replace(record, crew=replace(record.crew, parent=new))
         _write(paths.sessions_file, records)
 
