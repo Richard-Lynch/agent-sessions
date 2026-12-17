@@ -1,0 +1,1 @@
+An alias's command file is never overwritten or removed when another program puts its own file there at the very moment ccs updates it: that file is left alone and reported as a collision. Two ccs runs updating the same commands at once no longer trip over each other's temporary files.
