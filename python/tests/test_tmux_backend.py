@@ -21,7 +21,7 @@ from agent_sessions.config import NewDefaults, config_path
 from agent_sessions.errors import AttachUnknownError, CcError, SourceUnreadableError
 from tests.conftest import FIXTURES, FakeClaude, fixture_json, screen_fixture
 from tests.test_cli import runner
-from tests.test_core_new import CONNECTED, LINK
+from tests.test_core_new import CONNECTED, LINK, OTHER_LINK
 from tests.test_mcp import about, call, rows_of, same_row
 
 UUID = "00000000-0000-4000-8000-0000000000e1"
@@ -51,7 +51,7 @@ def agents(
     fake_claude.set("interactive", debug_lines=CONNECTED)
     screens = fake_claude.root / "screens"
     screens.mkdir()
-    (screens / f"{UUID}.txt").write_text(capture_of("real_idle", f"{LINK}\n"))
+    (screens / f"{UUID}.txt").write_text(capture_of("real_idle", f"{OTHER_LINK}\n"))
     (screens / f"{UUID}.after.txt").write_text(capture_of("real_midturn_bash"))
     work = tmp_path / "work"
     work.mkdir()
@@ -94,6 +94,20 @@ def pane_pid(fake: FakeClaude) -> int:
 
 
 # --- new, observe, list ---------------------------------------------------------------------------
+
+
+def test_a_session_cannot_restart_itself(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    """Even with --force: closing its pane would kill the ccs that has yet to start it again."""
+    start(ctx, agents)
+    pid = pane_pid(fake_claude)
+    fake_claude.tools.ps_table(
+        f"    1     0 launchd\n {pid}     1 claude\n {os.getpid()}  {pid} sh\n"
+    )
+    with pytest.raises(CcError, match="this ccs runs inside t1"):
+        core.restart_session(ctx, "t1", force=True, pacing=PACE)
+    assert pane_pid(fake_claude) == pid
 
 
 def test_new_tmux_runs_claude_in_a_pane_as_its_own_process(

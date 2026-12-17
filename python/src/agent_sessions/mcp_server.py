@@ -175,9 +175,10 @@ def new_session(
 
     `directory` is a path, a repo name under `[new] code_dir`, `owner/repo` or a git URL (the
     config's detached default when omitted). The outcome is `RC connected` only when the bridge
-    reported connected AND the phone link was printed; otherwise `RC pending`, with notes. The
-    outcome `starting` means Claude has the session but no process for it yet (a slow machine): it
-    exists and cc manages it, so never start it again; check it with `list_sessions`. Pass
+    reported connected AND Claude has recorded the session's phone link; otherwise
+    `RC pending`, with notes. The outcome `starting` means Claude has the session but no process
+    for it yet (a slow machine): it exists and cc manages it, so never start it again; check it
+    with `list_sessions`. Pass
     `trust=true` only when the user asked for a session in that directory: it pre-accepts
     Claude's workspace trust and records the folder in `~/.config/cc/trusted-dirs`. With
     `[trust] auto = true` in the config, every folder is trusted without it.
@@ -367,7 +368,7 @@ def peek(session: str, lines: int = 40) -> dict[str, object]:
     """A session's screen without attaching: the last `lines` rows and what the parser saw.
 
     Also its `list_sessions` row (`session`) and the Remote Control `phone_link` (null when
-    `claude logs` has not printed one).
+    it has none now: Remote Control is off or not connected yet).
     """
     ctx = core.Context.load()
     peeked = core.peek(ctx, session, lines=lines)

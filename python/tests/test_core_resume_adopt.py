@@ -622,7 +622,7 @@ def test_drain_writes_the_manifest_first_then_adopts_and_retries(
     manifest = tmp_path / "state" / "drain.json"
     entries = core.drain_legacy(ctx, manifest, pacing=FAST)
     assert [e["name"] for e in entries] == ["ext", "busy-ext"]  # vscode-one is not in a pane
-    assert entries[0]["result"] == f"adopted {ID} (RC pending)"
+    assert entries[0]["result"] == f"adopted {ID} (RC connected)"
     assert entries[1]["result"] == "skipped: busy"
     assert json.loads(manifest.read_text()) == entries
     assert victim.wait(timeout=5) == -signal.SIGTERM

@@ -42,6 +42,7 @@ from agent_sessions.claude import (
     attach_pty,
     jobs,
     legacy_tmux,
+    process_file,
     process_tree,
     screen,
     tmux,
@@ -51,10 +52,7 @@ from agent_sessions.claude.argv import NewArgv, launch_options, permission_args
 from agent_sessions.claude.debug_log import (
     CONNECTED,
     HEARTBEAT_STALE,
-    PHONE_LINK_RE,
-    Bridge,
     follow_rotation,
-    phone_link,
     read_bridge,
 )
 from agent_sessions.claude.process import Claude, Output, clean_env
@@ -90,7 +88,6 @@ from agent_sessions.dirs import resolve_dir
 from agent_sessions.errors import (
     AttachUnknownError,
     CcError,
-    ClaudeFailedError,
     NotConfirmedError,
     NotTypedError,
     SourceUnreadableError,
@@ -1756,40 +1753,51 @@ def _find_started(
     raise _NotListedError(msg)
 
 
+def phone_link(ctx: Context, session: Session) -> str | None:
+    """A running session's own Remote Control link; None while it has none (`process_file`)."""
+    if session.pid is None:
+        return None
+    return process_file.phone_link(_claude_dir(ctx, session), session.pid, session.session_id)
+
+
+def _claude_dir(ctx: Context, session: Session) -> Path:
+    """The claude directory of the session's account: `~/.claude`, or the account's own."""
+    account = ctx.account(session.account)
+    if account is None:
+        return ctx.paths.home / ".claude"
+    return accounts.claude_paths(ctx.config, account, ctx.paths.home).jobs.parent
+
+
+def _listed_again(ctx: Context, session: Session, account: Account | None) -> Session:
+    """A background session as claude lists it now; as it was when it is not listed."""
+    listed = read_account_sessions(ctx, account, include_all=True)
+    return next((s for s in listed if s.background and s.id == session.id), session)
+
+
 def _wait_for_rc(
-    ctx: Context,
-    session: Session,
-    debug_log: Path,
-    since: float,
-    pacing: Pacing,
-    claude: Claude | None = None,
+    ctx: Context, started: Started, pacing: Pacing
 ) -> tuple[str, str | None, list[str]]:
-    """Spec §4.3: `RC connected` needs a `state=connected` line AND the link in `claude logs`."""
-    notes: list[str] = []
-    link: str | None = None
-    bridge: Bridge | None = None
+    """Spec §4.3: `RC connected` needs this launch's `state=connected` line AND its phone link."""
+    session = started.session
     wait = ctx.config.new.rc_wait if pacing.rc_wait is None else pacing.rc_wait
     deadline = time.monotonic() + wait
-    claude = claude or ctx.claude
     while True:
-        bridge = read_bridge(debug_log, since)
-        try:
-            link = link or phone_link(claude.logs(session.id))
-        except (ClaudeFailedError, SourceUnreadableError) as error:
-            notes.append(f"claude logs: {error}")
-            break
+        if not session.live:  # it has no process yet: the link comes with one
+            session = _listed_again(ctx, session, started.launch.account)
+        bridge = read_bridge(started.debug_log, started.since)
+        link = phone_link(ctx, session)
         if bridge is not None and bridge.state == CONNECTED and link:
-            return "RC connected", link, notes
+            return "RC connected", link, []
         if time.monotonic() >= deadline:
             break
         pacing.sleep(pacing.poll)
     if bridge is not None and bridge.state == CONNECTED:
-        notes.append("bridge connected, no link in `claude logs` yet")
+        note = "bridge connected, but claude has not recorded the session's phone link yet"
     elif bridge is not None and bridge.connected:
-        notes.append(f"bridge connected then went {bridge.state}; not reporting connected")
-    elif link:
-        notes.append("link printed, no `state=connected` in the debug log yet")
-    return "RC pending", link, notes
+        note = f"bridge connected then went {bridge.state}; not reporting connected"
+    else:
+        note = "no `state=connected` in the debug log yet"
+    return "RC pending", link, [note]
 
 
 def _with_pane_attach(ctx: Context, result: NewResult) -> NewResult:
@@ -1799,33 +1807,6 @@ def _with_pane_attach(ctx: Context, result: NewResult) -> NewResult:
     if isinstance(target, str):
         return replace(result, notes=(*result.notes, f"not attaching: {target}"))
     return replace(result, attach=target.argv, attach_env=target.env, attach_switch=target.switch)
-
-
-def _wait_for_rc_pane(
-    ctx: Context, started: Started, pacing: Pacing
-) -> tuple[str, str | None, list[str]]:
-    """RC on tmux (§3): the link from this pane's screen, connected from this launch's lines.
-
-    The pane was created for this launch, so its scrollback is this launch's alone. A link counts
-    only when exactly one distinct one is on screen; anything else stays `RC pending`.
-    """
-    server = agents_server(ctx)
-    wait = ctx.config.new.rc_wait if pacing.rc_wait is None else pacing.rc_wait
-    deadline = time.monotonic() + wait
-    link: str | None = None
-    bridge: Bridge | None = None
-    while True:
-        bridge = read_bridge(started.debug_log, started.since)
-        links = set(PHONE_LINK_RE.findall(server.capture(started.pane)))
-        link = links.pop() if len(links) == 1 else None
-        if bridge is not None and bridge.state == CONNECTED and link:
-            return "RC connected", link, []
-        if time.monotonic() >= deadline:
-            break
-        pacing.sleep(pacing.poll)
-    if bridge is not None and bridge.state == CONNECTED:
-        return "RC pending", link, ["bridge connected, no single link on the pane's screen yet"]
-    return "RC pending", link, ["no `state=connected` in the debug log yet"]
 
 
 def _live_names(ctx: Context) -> set[str]:
@@ -2969,8 +2950,8 @@ def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
     """The RC evidence for what `_launch` started, and what `new`/`resume`/`adopt` report."""
     launch, session = started.launch, started.session
     claude = ctx.claude_for(launch.account)
+    outcome, link, rc_notes = _wait_for_rc(ctx, started, pacing)
     if launch.backend == sessions.TMUX:
-        outcome, link, rc_notes = _wait_for_rc_pane(ctx, started, pacing)
         result = NewResult(
             session=session,
             work_dir=launch.work_dir,
@@ -2982,12 +2963,8 @@ def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
             account=launch.account.name if launch.account else "",
         )
         return result if launch.detach else _with_pane_attach(ctx, result)
-    outcome, link, rc_notes = _wait_for_rc(
-        ctx, session, started.debug_log, started.since, pacing, claude
-    )
     if not session.live:  # it was still starting: look once more
-        listed = read_account_sessions(ctx, launch.account, include_all=True)
-        session = next((s for s in listed if s.background and s.id == session.id), session)
+        session = _listed_again(ctx, session, launch.account)
         if not session.live and session.state is not State.DEAD:
             raise _ended_at_once(claude, session, launch.name)
     if session.state is State.DEAD:
@@ -4090,17 +4067,7 @@ def _version_lines(ctx: Context, reg: registry.Registry) -> list[tuple[str, bool
     for s in reg.sessions:
         if s.pid is None or s.kind not in {"background", "interactive"}:
             continue
-        account = ctx.account(s.account)
-        folder = (
-            accounts.claude_paths(ctx.config, account, ctx.paths.home).jobs.parent
-            if account is not None
-            else ctx.paths.home / ".claude"
-        )
-        try:
-            data = json.loads((folder / "sessions" / f"{s.pid}.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = {}
-        version = data.get("version") if isinstance(data, dict) else None
+        version = process_file.read_process(_claude_dir(ctx, s), s.pid).get("version")
         versions[version if isinstance(version, str) else "unknown"] += 1
     if not versions:
         return []
@@ -4274,11 +4241,7 @@ class Peek:
     # The rendered screen itself (its cells' colours): what `ccs peek --color` and the picker's
     # preview draw. Not part of any JSON shape.
     rendered: screen.Screen | None = field(default=None, repr=False, compare=False)
-
-    @property
-    def phone_link(self) -> str | None:
-        """The Remote Control link `claude logs` printed, if it did."""
-        return phone_link(self.raw)
+    phone_link: str | None = None  # the session's own Remote Control link (`phone_link`)
 
     def as_dict(self) -> dict[str, object]:
         """Deprecated: 0.10's shape, kept one release for API compatibility; use `result`.
@@ -4325,7 +4288,7 @@ def peek(ctx: Context, ref: str, *, lines: int = 40) -> Peek:
     rendered = screen.render_logs(raw.encode("utf-8", errors="replace"))
     rows = rendered.rows()
     parsed = view.parse_view(rows, rendered.faint())
-    return Peek(session=session, rows=tuple(rows[-lines:]), raw=raw, view=parsed, rendered=rendered)
+    return Peek(session, tuple(rows[-lines:]), raw, parsed, rendered, phone_link(ctx, session))
 
 
 def _stopped_tmux(ctx: Context, ref: str) -> Session | None:
@@ -4362,7 +4325,7 @@ def _peek_pane(ctx: Context, session: Session, lines: int) -> Peek:
     rendered, raw = _pane_view(ctx, _pane_of(ctx, session), lines)
     rows = rendered.rows()
     parsed = view.parse_view(rows, rendered.faint())
-    return Peek(session=session, rows=tuple(rows[-lines:]), raw=raw, view=parsed, rendered=rendered)
+    return Peek(session, tuple(rows[-lines:]), raw, parsed, rendered, phone_link(ctx, session))
 
 
 def keepalive_entry(ctx: Context, session: Session) -> Keepalive | None:
@@ -5075,6 +5038,9 @@ def restart_session(
 
     Refused while busy or attached unless `force`. On tmux a restart is a stop and a start of
     the same conversation in a new pane (issue #13 §4); `fresh` starts a new one there.
+
+    A restart that is a stop and a start is refused from inside the session, also with `force`
+    (`_refuse_from_inside`); a respawn is claude's own to finish.
     """
     session = resolve_session(ctx, ref, read_sessions(ctx, include_all=False))
     if not session.background:
@@ -5096,6 +5062,7 @@ def restart_session(
         if not fresh:
             job = _jobs_of(ctx, account).jobs.get(session.id)
             if entry is not None and job is not None and _entry_applies(ctx, entry, session, job):
+                _refuse_from_inside(session)
                 return _apply_entry(ctx, session, entry, job, pacing)
             check_session_account(ctx, session)
             ctx.claude_for(account).respawn(session.id)
@@ -5103,6 +5070,7 @@ def restart_session(
         # Stop, replace and rebind under the one lock: a supervisor tick must not resume the old
         # conversation while the replacement is starting. The replacement's account is checked
         # BEFORE the stop, so a refusal leaves the session running.
+        _refuse_from_inside(session)
         request = _replacement(ctx, session, entry)
         replacement_dir = expand(entry.dir, ctx.paths.home) if entry else Path(session.cwd)
         check_session_account(ctx, session, replacement_dir)
@@ -5113,12 +5081,28 @@ def restart_session(
     return result
 
 
+def _refuse_from_inside(session: Session) -> None:
+    """Refuse to stop the session ccs itself runs in: that kills ccs before it starts it again."""
+    if session.pid is None:
+        return
+    above = process_tree.read_process_table().ancestors(os.getpid())
+    if any(process.pid == session.pid for process in above):
+        msg = (
+            f"this ccs runs inside {session.name or session.ref}: stopping the session would kill "
+            f"ccs before it starts it again; run it from another terminal or session"
+        )
+        raise CcError(msg)
+
+
 def _drift_fix(ctx: Context, session: Session, job: jobs.JobState) -> str:
     """The command that gives a drifted keepalive session its entry's flags."""
-    command = f"`ccs restart {shlex.quote(session.name or session.id)}"
     if _flags_replaceable(ctx, session, job):
-        return f"{command}` applies the entry and keeps the conversation"
-    return f"{command} --fresh` applies the entry in a NEW conversation"
+        return f"{_restart_command(session)} applies the entry and keeps the conversation"
+    return f"{_restart_command(session, ' --fresh')} applies the entry in a NEW conversation"
+
+
+def _restart_command(session: Session, option: str = "") -> str:
+    return f"`ccs restart {shlex.quote(session.name or session.id)}{option}`"
 
 
 def _flags_replaceable(ctx: Context, session: Session, job: jobs.JobState) -> bool:
@@ -5164,19 +5148,28 @@ def _apply_entry(
         account=session.account,
     )
     sessions.update(ctx.paths, uuid, lambda r: replace(r or found, argv=options))
-    stop_held(ctx, uuid, account, pacing)
-    failed = _drop_job(ctx, uuid, account, job, pacing)
-    # With the job still there this is the bare resume: it runs again as it was.
     try:
-        done = _resume_held(ctx, session, account, detach=True, trust=False, pacing=pacing)
-    except CcError as error:
+        stop_held(ctx, uuid, account, pacing)
+        failed = _drop_job(ctx, uuid, account, job, pacing)
+        try:
+            done = _resume_held(ctx, session, account, detach=True, trust=False, pacing=pacing)
+        except CcError as error:
+            msg = (
+                f"restarting {who} with its entry's flags failed: {error}; its conversation is "
+                f"kept, and `ccs resume {uuid}` (or the supervisor) starts it with them"
+            )
+            raise CcError(msg) from error
+        result = done if isinstance(done, NewResult) else _finish(ctx, done, pacing)
+    except KeyboardInterrupt as error:
         msg = (
-            f"restarting {who} with its entry's flags failed: {error}; its conversation is kept, "
-            f"and `ccs resume {uuid}` (or the supervisor) starts it with them"
+            f"interrupted while restarting {who}; its conversation is kept. If it is stopped, "
+            f"`ccs resume {uuid}` (or the supervisor) starts it. If `ccs doctor` then still says "
+            f"its flags differ, run {_restart_command(session)} again"
         )
         raise CcError(msg) from error
-    result = done if isinstance(done, NewResult) else _finish(ctx, done, pacing)
-    if failed:
+    # What counts is what the resume found: with the job still there it was a bare one, which runs
+    # it again as it was. `claude rm` can fail and have dropped the job all the same.
+    if failed and (isinstance(done, NewResult) or done.launch.pending is None):
         msg = f"{who} runs again, but with its old flags: {failed}"
         raise CcError(msg)
     keepalive.bind(ctx.paths, entry.key, result.session)
@@ -5213,6 +5206,7 @@ def _restart_pane(
         if seen.pane is not None and seen.pane.attached and not force:
             msg = f"a terminal is attached to {who} in tmux; a restart closes its pane. --force"
             raise CcError(msg)
+        _refuse_from_inside(session)
         check_session_account(ctx, session)  # before the stop: a refusal leaves it running
         stop_held(ctx, session.session_id, account, pacing)
         if fresh:

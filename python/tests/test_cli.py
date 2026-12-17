@@ -568,7 +568,7 @@ def test_adopt_asks_then_stops_and_resumes(
     assert accepted.exit_code == 0, accepted.output
     assert signalled[:2] == [(pid, core.signal.SIGCONT), (pid, core.signal.SIGTERM)]
     assert "Unknown (external)" in accepted.output
-    assert f"RC pending: ext ({ID})" in accepted.output
+    assert f"RC connected: ext ({ID})" in accepted.output
 
 
 def test_adopt_argument_errors(fake_claude: FakeClaude) -> None:

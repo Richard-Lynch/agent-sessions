@@ -22,7 +22,7 @@ from agent_sessions.mcp_server import server
 from tests.conftest import FakeClaude, fixture_json
 from tests.test_cli import runner
 from tests.test_core_list import write_messages
-from tests.test_core_new import CONNECTED, ID, LINK, SID, record
+from tests.test_core_new import CONNECTED, ID, LINK, OTHER_LINK, SID, record
 
 RAW_CLAUDE_KEYS = {"raw_state", "status"}
 
@@ -195,16 +195,14 @@ def test_new_session_returns_the_link_and_never_attaches(
     fake_claude.set("bg", stdout=f"backgrounded · {ID} · t1 (idle)\n", debug_lines=CONNECTED)
     fake_claude.agents([])
     fake_claude.agents([record("t1", cwd=str(work))], include_all=True)
-    fake_claude.logs(
-        ID, "/remote-control is active https://claude.ai/code/session_0000000000000000\n"
-    )
+    fake_claude.logs(ID, f"The launcher is at {OTHER_LINK}\nThis session is at {LINK}\n")
     # An untrusted directory without trust=true is refused before claude runs.
     assert "isn't a trusted folder" in refused("new_session", directory=str(work), name="t1")
     assert not any(a[0] == "--bg" for a in fake_claude.argvs())
     data = call("new_session", directory=str(work), name="t1", trust=True, permission="plan")
     assert isinstance(data, dict)
     assert data["outcome"] == "RC connected"
-    assert data["phone_link"] == "https://claude.ai/code/session_0000000000000000"
+    assert data["phone_link"] == LINK
     assert data["id"] == ID
     bg = next(a for a in fake_claude.argvs() if a[0] == "--bg")
     assert bg[bg.index("--permission-mode") + 1] == "plan"
@@ -854,10 +852,10 @@ def test_every_per_session_result_carries_the_listed_row(
 
 def test_peek_carries_the_phone_link(fake_claude: FakeClaude) -> None:
     fake_claude.agents(fixture_json("agents_live.json"))
-    fake_claude.logs(ID, "idle\n")
+    fake_claude.logs(ID, f"The launcher is at {OTHER_LINK}\n")
     rest, _ = about(call("peek", session="demo"))
     assert rest["phone_link"] is None
-    fake_claude.logs(ID, f"Remote Control: {LINK}\n")
+    fake_claude.process(SID, "session_0000000000000000")
     rest, _ = about(call("peek", session="demo"))
     assert rest["phone_link"] == LINK
 

@@ -1,4 +1,4 @@
-"""Remote Control evidence from a session's debug file, and the phone link in `claude logs`."""
+"""Remote Control evidence from a session's debug file."""
 
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,7 +10,6 @@ from agent_sessions.claude.debug_log import (
     Bridge,
     follow_rotation,
     parse_bridge,
-    phone_link,
     read_bridge,
 )
 from agent_sessions.errors import SourceUnreadableError
@@ -57,12 +56,6 @@ def test_read_bridge(tmp_path: Path) -> None:
     assert read.connected
     with pytest.raises(SourceUnreadableError, match="cannot read"):
         read_bridge(tmp_path)  # a directory
-
-
-def test_phone_link() -> None:
-    text = (FIXTURES / "logs_with_link.txt").read_text()
-    assert phone_link(text) == "https://claude.ai/code/session_0000000000000000"
-    assert phone_link("idle — send a prompt to start") is None
 
 
 def test_follow_rotation_puts_the_live_file_back_under_the_id(tmp_path: Path) -> None:
