@@ -1793,14 +1793,18 @@ started with, and a respawn reuses them, so an entry changed later does not reac
 already runs. <code>ccs doctor</code> then says which flags differ and names the command: <code>ccs restart SESSION</code>.
 For such a session it stops it, has claude drop the saved job (<code>claude rm</code>, which keeps the
 conversation) and resumes the same conversation with the entry's flags; the other saved flags, the
-pin and the phone's Remote Control link stay. The supervisor never does this by itself. A session in
+pin and the phone's Remote Control link stay. Dropping the job also deletes the job's own folder,
+<code>~/.claude/jobs/&lt;id&gt;</code>, with the session's <code>tmp</code> folder in it: move files you want to keep out of
+there first. The supervisor never does this by itself. A session in
 a git worktree under <code>.claude/worktrees</code>, or one with no transcript yet, is only respawned, and
 doctor names <code>--fresh</code> instead: dropping its job could delete the worktree.</p>
 <p><code>heal</code> respawns when the session is idle and unattached, otherwise types <code>/remote-control</code>. It
 reports healed only on a fresh heartbeat; otherwise it says "cannot verify" and exits 3. When <code>ps</code>
 cannot say whether a terminal is attached, <code>heal</code> refuses unless <code>--force</code>, which types
 <code>/remote-control</code> (it disconnects no one). <code>restart</code>
-refuses a session mid-turn or attached unless <code>--force</code>. <code>ccs stop --force</code> writes the pause flag
+refuses a session mid-turn or attached unless <code>--force</code>. A restart that stops the session and starts
+it again (new flags, <code>--fresh</code>, or on tmux) is also refused when it is run from inside that session,
+even with <code>--force</code>: the stop would kill <code>ccs</code> before the start. <code>ccs stop --force</code> writes the pause flag
 before it stops a keepalive session, so the supervisor does not bring it straight back; <code>ccs keep
 NAME on</code> hands it back to the supervisor.</p>
 <p><strong>After upgrading <code>ccs</code></strong>, a supervisor or MCP server that is already running keeps the old code
@@ -1869,8 +1873,8 @@ in the <code>permissions.allow</code> list of <code>~/.claude/settings.json</cod
 tool error with its reason. Every tool that acts on one session (<code>stop_session</code>, <code>peek</code>,
 <code>send_message</code>, <code>heal_session</code>, <code>resume_session</code>, <code>new_session</code>, <code>move_session</code>) returns
 that session's <code>list_sessions</code> row, read after the action, as <code>session</code>; <code>peek</code> adds the
-<code>phone_link</code> (or
-<code>null</code>), and <code>sources</code> lists any source the re-read could not read (<code>{}</code> when all answered).
+<code>phone_link</code> (<code>null</code> while Remote Control is off or not connected yet), and <code>sources</code> lists any
+source the re-read could not read (<code>{}</code> when all answered).
 Their top-level <code>id</code>, <code>session_id</code>, <code>name</code>, <code>cwd</code>, <code>account</code> and <code>backend</code> are deprecated
 copies of <code>session.*</code>.</p>
 <table>
