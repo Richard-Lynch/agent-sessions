@@ -311,18 +311,23 @@ def test_a_key_that_shows_a_session_shows_the_rows(
     tmp_path: Path,
     row: Reach,
 ) -> None:
-    """Peek, copy (the phone link is on the screen), open, and the preview."""
+    """Peek, copy (the phone link), open, and the preview."""
     fake_claude.logs(LIVE, "hello\n")
+    fake_claude.process(UUID(901), "session_0000", pid=901)
+    fake_claude.process(UUID(902), "session_00000000", pid=902, folder=SUB2_DIR)
     screen = Screen(monkeypatch, tmp_path / "tty.txt")
-    for count, verb in enumerate(("peek", "copy"), start=1):
-        row.press(fake_claude, PICKER_KEYS[verb])
-        run_bound(fake_claude, "fzf_executed.txt")
-        assert logs_read(fake_claude) == [row.directory] * count, screen.shown
+    row.press(fake_claude, PICKER_KEYS["peek"])
+    run_bound(fake_claude, "fzf_executed.txt")
+    assert logs_read(fake_claude) == [row.directory], screen.shown
+    row.press(fake_claude, PICKER_KEYS["copy"])
+    run_bound(fake_claude, "fzf_executed.txt")
+    token = "session_00000000" if row.directory else "session_0000"
+    assert f"https://claude.ai/code/{token}\n" in screen.shown
     row.press(fake_claude, PICKER_KEYS["open"])
     run_bound(fake_claude, "fzf_executed.txt")
     assert f"/work/{row.name}" in screen.shown
     assert "hello" in run_bound(fake_claude, "fzf_preview.txt")
-    assert logs_read(fake_claude) == [row.directory] * 3
+    assert logs_read(fake_claude) == [row.directory] * 2
 
 
 def test_keep_is_for_the_rows_session(

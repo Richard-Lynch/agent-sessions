@@ -12,11 +12,12 @@ from agent_sessions import core
 from agent_sessions.claude import process
 from agent_sessions.config import config_path
 from agent_sessions.errors import CcError, ClaudeFailedError
-from tests.conftest import FIXTURES, FakeClaude
+from tests.conftest import FakeClaude
 
 ID = "0a0a0a0a"
 SID = "00000000-0000-4000-8000-00000000000a"
 LINK = "https://claude.ai/code/session_0000000000000000"
+OTHER_LINK = "https://claude.ai/code/session_000000000000"  # another session's, on the screen
 CONNECTED = [
     "{ts} [DEBUG] [bridge:repl] handleStateChange state=ready",
     "{ts} [DEBUG] [bridge:repl] handleStateChange state=connected",
@@ -53,10 +54,11 @@ def arm(fake: FakeClaude, name: str = "t1", *, link: bool = True, connected: boo
         "bg",
         stdout=f"backgrounded · {ID} · t1 (idle — send a prompt to start)\nclaude attach {ID}\n",
         debug_lines=CONNECTED if connected else CONNECTED[:1],
+        **({} if link else {"bridge": None}),
     )
     fake.agents([])
     fake.agents([record(name)], include_all=True)
-    fake.logs(ID, (FIXTURES / "logs_with_link.txt").read_text() if link else "idle\n")
+    fake.logs(ID, f"The launcher is at {OTHER_LINK}\nThis session is at {LINK}\n")
 
 
 def test_detached_session_rc_connected(
@@ -98,7 +100,7 @@ def test_child_environment_drops_the_callers_session_identity(
 ) -> None:
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "parent")
     monkeypatch.setenv("CLAUDECODE", "1")
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/home/user/.claude")  # not an identity: kept
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(work / ".claude"))  # not an identity: kept
     arm(fake_claude)
     core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
     bg_call = fake_claude.bg_call()
@@ -128,8 +130,8 @@ def test_rc_pending_without_a_connected_line(
     arm(fake_claude, connected=False)
     result = core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
     assert result.outcome == "RC pending"
-    assert result.link == LINK
-    assert result.notes[-1] == "link printed, no `state=connected` in the debug log yet"
+    assert result.link is None  # the links on its screen say nothing about its own
+    assert result.notes[-1] == "no `state=connected` in the debug log yet"
 
 
 def test_rc_pending_without_a_link(ctx: core.Context, fake_claude: FakeClaude, work: Path) -> None:
@@ -137,17 +139,16 @@ def test_rc_pending_without_a_link(ctx: core.Context, fake_claude: FakeClaude, w
     result = core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
     assert result.outcome == "RC pending"
     assert result.link is None
-    assert result.notes[-1] == "bridge connected, no link in `claude logs` yet"
+    assert "claude has not recorded the session's phone link" in result.notes[-1]
 
 
-def test_rc_pending_when_logs_cannot_be_read(
+def test_rc_connects_when_logs_cannot_be_read(
     ctx: core.Context, fake_claude: FakeClaude, work: Path
 ) -> None:
     arm(fake_claude)
     fake_claude.set("logs_cmd", rc=1, stderr="gone")
     result = core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
-    assert result.outcome == "RC pending"
-    assert any(note.startswith("claude logs: `claude logs") for note in result.notes)
+    assert (result.outcome, result.link) == ("RC connected", LINK)
 
 
 def test_claude_refusing_to_start_is_loud(

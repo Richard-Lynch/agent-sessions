@@ -153,7 +153,8 @@ class Claude:
     def remove(self, session_id: str) -> Output:
         """`claude rm <id>`: forget a stopped job and its saved flags; the conversation is kept.
 
-        It also deletes a worktree claude made for the job: never call it for such a one.
+        It also deletes the job's own folder, with the session's `tmp` in it, and a worktree claude
+        made for the job: never call it for a job with a worktree.
         """
         return self.checked("rm", session_id, timeout=STOP_TIMEOUT)
 

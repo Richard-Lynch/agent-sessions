@@ -1,5 +1,6 @@
 ╭──────────────────────────────────────────╮
 │ demo                                       │
 ╰──────────────────────────────────────────╯
+Another session is at https://claude.ai/code/session_000000000000.
 /remote-control is active. Open https://claude.ai/code/session_0000000000000000 on your phone.
 >

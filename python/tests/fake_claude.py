@@ -8,6 +8,8 @@ appends a line to `calls.jsonl` (argv, cwd, the CLAUDE* variables it saw). An op
 answers the n-th call instead, when present) and `logs/<id>.txt`.
 `--bg` also writes `bg.json`'s `debug_lines` into the `--debug-file` it was given, as claude would
 (`{ts}` in a line becomes the current timestamp, so the lines belong to this generation).
+A start that connects (`state=connected`) also gives each process its `sessions/<pid>.json` with the
+Remote Control session `BRIDGE`, or the spec's `bridge` (null: turned off); `stop` removes it.
 `mcp add` / `mcp remove` keep `mcpServers` in the global config file, as claude does (`_mcp`).
 
 Accounts: each call also logs `config_dir`, the `CLAUDE_CONFIG_DIR` it saw (`null` when unset).
@@ -46,6 +48,8 @@ def _answer(spec: dict[str, object], default_stdout: str = "") -> None:
     rc = spec.get("rc", 0)
     sys.exit(rc if isinstance(rc, int) else 0)
 
+
+BRIDGE = "session_0000000000000000"
 
 # The prompts typed while recording `fixtures/screens/real_*.bin`; an after-screen shows the
 # text the test typed in their place.
@@ -154,6 +158,27 @@ def _agents(root: Path, data_root: Path, argv: list[str]) -> None:
     )
 
 
+def _account_dir() -> Path:
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR")  # ruff: ignore[banned-api] this is the fake
+    return Path(config_dir) if config_dir else Path.home() / ".claude"
+
+
+def _process_file(pid: int) -> Path:
+    """`<account dir>/sessions/<pid>.json`, as every real claude process keeps one."""
+    return _account_dir() / "sessions" / f"{pid}.json"
+
+
+def _write_process(spec: dict[str, object], pid: int, session_id: object) -> None:
+    lines = spec.get("debug_lines")
+    if not isinstance(lines, list) or not any("state=connected" in str(x) for x in lines):
+        return
+    path = _process_file(pid)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    bridge = spec.get("bridge", BRIDGE)
+    record = {"pid": pid, "sessionId": session_id, "bridgeSessionId": bridge}
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+
 def _running(pid: int) -> bool:
     stat = Path(f"/proc/{pid}/stat")
     if stat.exists():
@@ -213,10 +238,12 @@ def _interactive(root: Path, data_root: Path, argv: list[str]) -> None:
         "status": spec.get("status", "idle"),
         "startedAt": int(time.time() * 1000),
     }
+    _write_process(spec, os.getpid(), record["sessionId"])
     listed.write_text(json.dumps(record), encoding="utf-8")
 
     def on_term(signum: int, frame: object) -> None:
         del signum, frame
+        _process_file(os.getpid()).unlink(missing_ok=True)
         listed.unlink(missing_ok=True)
         (tools / f"exit-{os.getpid()}").write_text("143")
         sys.exit(143)
@@ -269,6 +296,7 @@ def _stop(root: Path, data_root: Path, job_id: str) -> None:
                 pid = record.get("pid") if isinstance(record, dict) else None
                 if record.get("id") == job_id and isinstance(pid, int):
                     (tools / f"gone-{pid}").touch()
+                    _process_file(pid).unlink(missing_ok=True)
                     pids.append(pid)
         gone.write_text(json.dumps(pids), encoding="utf-8")
     _answer(spec, f"stopped {job_id}\n")
@@ -284,12 +312,13 @@ def _end(root: Path, data_root: Path, argv: list[str]) -> None:
 def _rm(root: Path, job_id: str) -> None:
     """`rm <id>` as claude does it: the job and its saved flags go; the transcript stays.
 
-    It is listed again after the next `--bg`.
+    It is listed again after the next `--bg` that starts. `rm.json` may set `ignored` (says it did,
+    and did not) or `dropped` (did, whatever its `rc` says).
     """
     spec = _spec(root, "rm")
-    if spec.get("rc", 0) == 0 and not spec.get("ignored"):
+    if spec.get("dropped") or (spec.get("rc", 0) == 0 and not spec.get("ignored")):
         (root / "removed.json").write_text(json.dumps([job_id]), encoding="utf-8")
-        shutil.rmtree(Path.home() / ".claude" / "jobs" / job_id, ignore_errors=True)
+        shutil.rmtree(_account_dir() / "jobs" / job_id, ignore_errors=True)
     _answer(spec, f"removed {job_id}\n")
 
 
@@ -349,11 +378,12 @@ def _mcp(root: Path, argv: list[str], config_dir: str | None) -> None:
     _answer({}, f"{verb} user config\n")
 
 
-def _background(root: Path, argv: list[str]) -> None:
+def _background(root: Path, data_root: Path, argv: list[str]) -> None:
     """`--bg`: what `stop` made gone comes back; `bg.json`'s debug lines go to the debug file."""
-    _revive(root)
-    (root / "bg.started").touch()
     spec = _spec(root, "bg")
+    if spec.get("rc", 0) == 0:
+        _revive(root)
+    (root / "bg.started").touch()
     lines = spec.get("debug_lines")
     # A bare `--resume` passes no --debug-file: claude writes to the path it saved, which the
     # test names in CCS_FAKE_RESUME_DEBUG_FILE.
@@ -365,6 +395,12 @@ def _background(root: Path, argv: list[str]) -> None:
         now = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
         text = "".join(f"{str(line).replace('{ts}', now)}\n" for line in lines)
         debug.write_text(text, encoding="utf-8")
+    listing = data_root / "agents_all.json"
+    if not listing.exists():
+        listing = data_root / "agents.json"
+    for record in json.loads(listing.read_text(encoding="utf-8")) if listing.exists() else []:
+        if isinstance(record.get("pid"), int):
+            _write_process(spec, record["pid"], record["sessionId"])
     _answer(spec)
 
 
@@ -382,7 +418,7 @@ def main(argv: list[str]) -> None:
     if argv[:1] in (["--session-id"], ["--resume"]):  # interactive, as a tmux pane runs it
         _interactive(root, data_root, argv)
     if argv[:1] == ["--bg"]:
-        _background(root, argv)
+        _background(root, data_root, argv)
     if argv[:2] == ["agents", "--json"]:
         _agents(root, data_root, argv)
     if argv[:1] == ["logs"] and len(argv) > 1:

@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import TextIO
 
 from agent_sessions import core
-from agent_sessions.claude.debug_log import phone_link
 from agent_sessions.claude.state import Session
 
 # Tried in order; the first one installed takes the text on stdin.
@@ -159,12 +158,7 @@ def _peek(ctx: core.Context, session: Session, term: Terminal) -> bool:
 
 
 def _copy(ctx: core.Context, session: Session, term: Terminal) -> bool:
-    link = None
-    if session.live:  # a bg session's `claude logs`, or a tmux pane's screen
-        try:
-            link = phone_link(core.peek(ctx, session.ref, lines=PEEK_ROWS).raw)
-        except core.CcError:
-            link = None
+    link = core.phone_link(ctx, session)
     text = link or session.id or session.session_id
     for tool in CLIPBOARDS:
         found = shutil.which(tool[0])

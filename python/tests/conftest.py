@@ -200,6 +200,7 @@ class FakeClaude:
     root: Path
     bin_dir: Path
     tools: FakeTools
+    home: Path
 
     def set(self, command: str, **spec: object) -> None:
         """`stdout`, `stderr`, `rc`, `sleep` (and `debug_lines` for `bg`) for one command."""
@@ -244,6 +245,15 @@ class FakeClaude:
         (self.root / "logs").mkdir(exist_ok=True)
         (self.root / "logs" / f"{session_id}.txt").write_bytes(text.encode("utf-8"))
 
+    def process(
+        self, session_id: str, bridge: object, *, pid: int = 1001, folder: str = ".claude"
+    ) -> None:
+        """What the running process says about itself (`~/<folder>/sessions/<pid>.json`)."""
+        path = self.home / folder / "sessions" / f"{pid}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        record = {"pid": pid, "sessionId": session_id, "bridgeSessionId": bridge}
+        path.write_text(json.dumps(record), encoding="utf-8")
+
     def calls(self) -> list[dict[str, object]]:
         path = self.root / "calls.jsonl"
         if not path.exists():
@@ -270,7 +280,6 @@ class FakeClaude:
 @pytest.fixture
 def fake_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, home: Path) -> FakeClaude:
     """The fake `claude` first on PATH, answering from `tmp_path/fake-claude`."""
-    del home
     root = tmp_path / "fake-claude"
     root.mkdir()
     bin_dir = tmp_path / "bin"
@@ -293,7 +302,7 @@ def fake_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, home: Path) -> 
     tools = FakeTools(
         root=tools_dir, bin_dir=bin_dir, tmux_dir=tmp_path / "tmux-tmp" / f"tmux-{os.getuid()}"
     )
-    return FakeClaude(root=root, bin_dir=bin_dir, tools=tools)
+    return FakeClaude(root=root, bin_dir=bin_dir, tools=tools, home=home)
 
 
 @pytest.fixture

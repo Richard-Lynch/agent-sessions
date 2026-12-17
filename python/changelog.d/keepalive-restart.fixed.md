@@ -1,0 +1,1 @@
+`ccs restart` on a keepalive session whose flags differ from its entry no longer says "its old flags" when `claude rm` reported an error but had dropped the job; Ctrl-C during it says how to recover; and a restart that stops the session and starts it again is refused from inside that session, where it would kill `ccs` half way.

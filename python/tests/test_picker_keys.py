@@ -538,7 +538,7 @@ def test_copy_puts_the_id_or_phone_link_on_the_clipboard(
     assert key("copy", screen=screen) == f"copied the id: {ID}\n"
     assert record.read_text() == f"|{ID}"
     link = "https://claude.ai/code/session_0000000000000000"
-    fake_claude.logs(ID, f"Remote Control: {link}\n")
+    fake_claude.process("00000000-0000-4000-8000-00000000000a", "session_0000000000000000")
     assert key("copy", screen=screen) == f"copied the phone link: {link}\n"
     assert record.read_text() == f"|{link}"
 

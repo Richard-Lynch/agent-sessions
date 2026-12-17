@@ -1,4 +1,4 @@
-"""Remote Control evidence: the bridge lines in a session's `--debug-file`, and the phone link.
+"""Remote Control evidence: the bridge lines in a session's `--debug-file`.
 
 The regexes are the launcher watchdog's, which has parsed this format since 2026-10. A
 generation starts when the session's process starts; lines older than that belong to a previous
@@ -20,7 +20,6 @@ _TS = r"(?P<ts>\d{4}-\d\d-\d\dT[\d:.]+Z)"
 _STATE_RE = re.compile(_TS + r" .*\[bridge:repl\] handleStateChange state=(?P<state>\w+)")
 _TEARDOWN_RE = re.compile(_TS + r" .*(\[remote-bridge\] Torn down|\[bridge:repl\] Hook cleanup)")
 _HEARTBEAT_RE = re.compile(_TS + r" .*CCRClient: Heartbeat sent")
-PHONE_LINK_RE = re.compile(r"https://claude\.ai/code/session_\w+")
 
 TORN_DOWN = "torn_down"
 CONNECTED = "connected"
@@ -130,9 +129,3 @@ def read_bridge(path: Path, since: float = 0.0) -> Bridge | None:
         msg = f"cannot read: {path}: {error}"
         raise SourceUnreadableError(msg) from error
     return parse_bridge(text, since)
-
-
-def phone_link(logs_text: str) -> str | None:
-    """The Remote Control link in `claude logs` output, if it has been printed."""
-    match = PHONE_LINK_RE.search(logs_text)
-    return match.group(0) if match else None

@@ -649,7 +649,9 @@ started with, and a respawn reuses them, so an entry changed later does not reac
 already runs. `ccs doctor` then says which flags differ and names the command: `ccs restart SESSION`.
 For such a session it stops it, has claude drop the saved job (`claude rm`, which keeps the
 conversation) and resumes the same conversation with the entry's flags; the other saved flags, the
-pin and the phone's Remote Control link stay. The supervisor never does this by itself. A session in
+pin and the phone's Remote Control link stay. Dropping the job also deletes the job's own folder,
+`~/.claude/jobs/<id>`, with the session's `tmp` folder in it: move files you want to keep out of
+there first. The supervisor never does this by itself. A session in
 a git worktree under `.claude/worktrees`, or one with no transcript yet, is only respawned, and
 doctor names `--fresh` instead: dropping its job could delete the worktree.
 
@@ -657,7 +659,9 @@ doctor names `--fresh` instead: dropping its job could delete the worktree.
 reports healed only on a fresh heartbeat; otherwise it says "cannot verify" and exits 3. When `ps`
 cannot say whether a terminal is attached, `heal` refuses unless `--force`, which types
 `/remote-control` (it disconnects no one). `restart`
-refuses a session mid-turn or attached unless `--force`. `ccs stop --force` writes the pause flag
+refuses a session mid-turn or attached unless `--force`. A restart that stops the session and starts
+it again (new flags, `--fresh`, or on tmux) is also refused when it is run from inside that session,
+even with `--force`: the stop would kill `ccs` before the start. `ccs stop --force` writes the pause flag
 before it stops a keepalive session, so the supervisor does not bring it straight back; `ccs keep
 NAME on` hands it back to the supervisor.
 
@@ -745,8 +749,8 @@ Each tool is a thin layer over the same function the CLI calls. A refusal reache
 tool error with its reason. Every tool that acts on one session (`stop_session`, `peek`,
 `send_message`, `heal_session`, `resume_session`, `new_session`, `move_session`) returns
 that session's `list_sessions` row, read after the action, as `session`; `peek` adds the
-`phone_link` (or
-`null`), and `sources` lists any source the re-read could not read (`{}` when all answered).
+`phone_link` (`null` while Remote Control is off or not connected yet), and `sources` lists any
+source the re-read could not read (`{}` when all answered).
 Their top-level `id`, `session_id`, `name`, `cwd`, `account` and `backend` are deprecated
 copies of `session.*`.
 
