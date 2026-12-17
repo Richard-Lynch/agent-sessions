@@ -1,10 +1,14 @@
 """`[aliases]` and `cli_alias`: the config, the shims and their sync, and `ccs account aliases`."""
 
 import json
+import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import tempfile
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -421,11 +425,219 @@ def test_sync_leaves_another_installs_and_another_homes_shims(
     assert [(s.alias, s.status) for s in shims][2:] == [("theirs", "removed")]
 
 
+SEEN = aliases.Written(("x",), Path("/x/ccs"), "/x/config.toml")
+
+
+def put_text(path: Path) -> None:
+    path.write_text("mine\n", encoding="utf-8")
+
+
+def put_link(path: Path) -> None:
+    path.symlink_to("/somewhere/else")
+
+
+def put_folder(path: Path) -> None:
+    path.mkdir()
+
+
+def put_edited_shim(path: Path) -> None:
+    path.write_text(f"#!/bin/sh\n{aliases.MARKER} (mine now)\nexec something\n", encoding="utf-8")
+
+
+Put = Callable[[Path], None]
+by_kind = pytest.mark.parametrize(
+    "put", [put_text, put_link, put_folder, put_edited_shim], ids=lambda put: put.__name__
+)
+
+
+class Swap:
+    """Puts another program's file at `path`, once: between ccs's check and its change."""
+
+    def __init__(self, path: Path, put: Put) -> None:
+        self.path, self.put = path, put
+        self.inode = 0
+
+    def __call__(self) -> None:
+        if self.inode:
+            return
+        self.path.unlink(missing_ok=True)
+        self.put(self.path)
+        self.inode = self.path.lstat().st_ino
+
+    def assert_untouched(self) -> None:
+        assert self.path.lstat().st_ino == self.inode  # the very file, not a copy
+        assert not [p.name for p in self.path.parent.iterdir() if p.name.startswith(".")]
+
+
+def swap_before_the_write(monkeypatch: pytest.MonkeyPatch, swap: Swap) -> None:
+    """The temp file is made after the check and before the change."""
+    original = tempfile.mkstemp
+
+    def mkstemp(**kwargs: object) -> tuple[int, str]:
+        swap()
+        return original(**kwargs)  # pyrefly: ignore[no-matching-overload] passed through
+
+    monkeypatch.setattr(tempfile, "mkstemp", mkstemp)
+
+
+@by_kind
+@pytest.mark.parametrize("there", [True, False], ids=["outdated", "missing"])
+def test_a_file_swapped_in_before_the_write_is_left_alone(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, put: Put, there: bool
+) -> None:
+    """https://github.com/Richard-Lynch/agent-sessions/issues/175"""
+    path = ccs.parent / "cc1"
+    if there:
+        path.write_text(old_shim("sub1", ccs, home), encoding="utf-8")
+    swap = Swap(path, put)
+    swap_before_the_write(monkeypatch, swap)
+    shims = aliases.sync(config(), home, ccs)
+    assert [(s.alias, s.status) for s in shims] == [("cc1", "collision"), ("cc2", "written")]
+    swap.assert_untouched()
+
+
+@by_kind
+def test_a_file_swapped_in_before_the_removal_is_left_alone(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, put: Put
+) -> None:
+    aliases.sync(config(), home, ccs)
+    swap = Swap(ccs.parent / "cc1", put)
+    read = aliases.read_shim
+
+    def read_then_swap(path: Path) -> aliases.Written | None:
+        found = read(path)
+        if path == swap.path:
+            swap()
+        return found
+
+    monkeypatch.setattr(aliases, "read_shim", read_then_swap)
+    shims = aliases.sync(parse_config(""), home, ccs)
+    assert [(s.alias, s.status) for s in shims] == [("cc1", "collision"), ("cc2", "removed")]
+    swap.assert_untouched()
+
+
+def test_a_file_that_cannot_be_hard_linked_goes_back_too(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = ccs.parent / "cc1"
+    put_text(path)
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", refuse)
+    assert not aliases._remove(path, SEEN)
+    assert path.read_text(encoding="utf-8") == "mine\n"
+    assert sorted(p.name for p in path.parent.iterdir()) == ["cc1", "ccs"]
+
+
+def test_two_files_for_one_name_are_both_kept(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Yet another file takes the name before the first is back: ccs says where that one is."""
+    path = ccs.parent / "cc1"
+    put_text(path)
+    read = aliases.read_shim
+
+    def read_then_put(asked: Path) -> aliases.Written | None:
+        path.write_text("theirs\n", encoding="utf-8")
+        return read(asked)
+
+    monkeypatch.setattr(aliases, "read_shim", read_then_put)
+    with pytest.raises(OSError, match="another file took its place") as caught:
+        aliases._remove(path, SEEN)
+    assert path.read_text(encoding="utf-8") == "theirs\n"
+    assert Path(str(caught.value.strerror).rsplit(" ", 1)[1]).read_text() == "mine\n"
+
+
+def test_of_two_shims_for_one_name_the_later_stands(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two other ccs runs wrote one each meanwhile: nothing to keep or to report."""
+    path = ccs.parent / "cc1"
+    earlier, later = (aliases.shim_text([word], ccs, home) for word in ("earlier", "later"))
+    path.write_text(earlier, encoding="utf-8")
+    read = aliases.read_shim
+
+    def read_then_put(asked: Path) -> aliases.Written | None:
+        path.write_text(later, encoding="utf-8")
+        return read(asked)
+
+    monkeypatch.setattr(aliases, "read_shim", read_then_put)
+    assert not aliases._remove(path, SEEN)
+    assert path.read_text(encoding="utf-8") == later
+    assert sorted(p.name for p in path.parent.iterdir()) == ["cc1", "ccs"]
+
+
+def test_a_temp_file_is_left_to_its_run_and_an_old_one_is_removed(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    temp = ccs.parent / ".cc1.abcd"
+    temp.write_text(aliases.shim_text(ON["sub1"], ccs, home), encoding="utf-8")
+    aliases.sync(config(), home, ccs)
+    assert temp.exists()
+    monkeypatch.setattr(aliases, "_TEMP_AGE", 0.0)
+    aliases.sync(config(), home, ccs)
+    assert not temp.exists()
+
+
+SYNCING = """
+import sys
+from pathlib import Path
+from agent_sessions import aliases
+from agent_sessions.config import load_config
+
+home, ccs = Path(sys.argv[1]), Path(sys.argv[2])
+config = load_config(home)
+bad = set()
+sys.stdin.readline()  # both start together
+for n in range(300):
+    if n % 3 == 0:  # something to do: one shim goes, one is outdated, one is stale
+        (ccs.parent / "cc1").unlink(missing_ok=True)
+        for name in ("cc2", "cc9"):
+            new = home / f"{name}.{sys.argv[3]}"
+            new.write_text(aliases.shim_text([name], ccs, home), encoding="utf-8")
+            new.replace(ccs.parent / name)
+    shims = aliases.sync(config, home, ccs)
+    bad |= {s.status for s in shims if not s.in_sync}
+print(sorted(bad))
+"""
+
+
+def test_concurrent_syncs_leave_every_shim_right(home: Path, ccs: Path) -> None:
+    write_config(home)
+    argv = [sys.executable, "-c", SYNCING, str(home), str(ccs)]
+    runs = [
+        subprocess.Popen(
+            [*argv, str(n)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        for n in range(2)
+    ]
+    try:
+        for run in runs:
+            assert run.stdin is not None
+            run.stdin.write("go\n")
+            run.stdin.flush()
+        said = [run.communicate(timeout=60)[0].strip() for run in runs]
+    finally:
+        for run in runs:
+            if run.poll() is None:
+                os.killpg(run.pid, signal.SIGKILL)
+            run.wait(10)
+    assert said == ["[]", "[]"]
+    assert sorted(p.name for p in ccs.parent.iterdir()) == ["cc1", "cc2", "ccs"]
+    assert [s.status for s in aliases.sync(config(), home, ccs, write=False)] == ["ok", "ok"]
+
+
 def test_sync_survives_a_shim_removed_under_it(
     home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     gone = ccs.parent / "cc9"
-    monkeypatch.setattr(aliases, "_stale", lambda *_args: [gone])  # another run removed it first
+    monkeypatch.setattr(aliases, "_stale", lambda *_args: [(gone, SEEN)])  # another run was first
     assert [(s.alias, s.status) for s in aliases.sync(parse_config(""), home, ccs)] == [
         ("cc9", "removed")
     ]

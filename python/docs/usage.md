@@ -833,6 +833,11 @@ line on stderr. A shim no longer configured is removed only when it came from th
 execs this ccs (or a ccs that no longer exists), so another install's shims, or a run with another
 `HOME`, leave yours alone. A problem never stops the command you ran.
 
+This holds too when a file changes while ccs looks at it: ccs moves the old shim aside, looks at
+what it moved, and puts back anything that is not its own. A command of that name is missing for that
+instant, and only when its shim changes. What ccs cannot see is a program that already has
+the shim open and writes into it at that very moment.
+
 Two things follow from this. Changing `shim_dir` leaves the shims in the old folder: ccs writes
 the new ones but never sweeps the old folder, so delete the old shims by hand. And an exact,
 unedited copy of a shim counts as ccs's own, wherever it is: copy and edit it if you want to keep

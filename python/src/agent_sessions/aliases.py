@@ -19,6 +19,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +31,7 @@ from agent_sessions.errors import CcError
 MARKER = "# managed by ccs: cli_alias"
 SHIM_MODE = 0o755
 _HEAD = f"#!/bin/sh\n{MARKER} "  # how every shim starts: anything else is not read further
+_TEMP_AGE = 60.0  # seconds: a run is done with its temp files long before
 _MAX_SIZE = 64 * 1024  # room for the longest arguments the config takes, and two long paths
 _COMMENT = re.compile(
     rf"\A{re.escape(MARKER)} \(from (.+)\); edit the config, not this file \[[0-9a-f]+\]\Z"
@@ -173,38 +175,142 @@ def _current(path: Path, text: str) -> bool:
         return False
 
 
-def _write(path: Path, text: str) -> None:
-    """Mode 0755, written to a temp file beside it and renamed: never torn."""
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+def _file_id(path: Path) -> tuple[int, int] | None:
+    """Which file is at `path` (a link itself, not what it points to); None when there is none."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _temp_beside(path: Path) -> tuple[int, Path]:
+    """A new file in the same folder, open; its name starts with a dot, as no alias's can."""
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    return fd, Path(name)
+
+
+def _write(path: Path, text: str, seen: Written | None) -> bool:
+    """Put a shim at `path` in place of the one `seen` there, or where nothing was (None).
+
+    False when something else is there by now: it is left alone. The text goes to a temp file first
+    and is hard-linked into place, which never replaces a file and never shows half a one.
+    """
+    fd, temp = _temp_beside(path)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as out:
             out.write(text)
-        Path(tmp).chmod(SHIM_MODE)
-        Path(tmp).replace(path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
+        temp.chmod(SHIM_MODE)
+        if seen is not None and not _remove(path, seen):
+            return False
+        try:
+            path.hardlink_to(temp)
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _remove(path: Path, seen: Written) -> bool:
+    """Remove the shim `seen` at `path`; False when something else is there by now.
+
+    No system call removes a file only if it is still the one that was read. So whatever is there
+    is first renamed to a name only this run knows, then read: the shim is deleted, anything else
+    goes back.
+    """
+    fd, aside = _temp_beside(path)
+    os.close(fd)
+    try:
+        path.replace(aside)
+    except OSError as error:
+        aside.unlink()
+        if isinstance(error, FileNotFoundError):  # another ccs run was first
+            return True
+        if isinstance(error, NotADirectoryError):  # a directory is there now: it did not move
+            return False
         raise
+    if read_shim(aside) == seen:
+        aside.unlink(missing_ok=True)
+        return True
+    _put_back(aside, path)
+    return False
 
 
-def _stale(directory: Path, wanted: set[str], executable: Path, home: Path) -> Iterable[Path]:
+def _put_back(aside: Path, path: Path) -> None:
+    """Return what is not the shim `_remove` was after, unless another file has the name by now."""
+    try:
+        os.link(aside, path, follow_symlinks=False)
+    except OSError as error:
+        if _file_id(path) is not None:
+            if read_shim(aside) is not None:  # two other ccs runs: the later one's shim stands
+                aside.unlink(missing_ok=True)
+                return
+            msg = f"another file took its place; the one found there is kept as {aside}"
+            raise OSError(error.errno, msg) from error
+        aside.rename(path)  # it cannot be hard-linked (another user's file, say)
+    else:
+        aside.unlink()
+
+
+_TRIES = 10  # looks at one path that other programs keep changing, before saying so
+
+
+def _reconcile(path: Path, text: str, *, write: bool) -> str:
+    """Make `path` the shim `text`, if what is there is ccs's own or nothing; its status.
+
+    Every change is made only to the file that was read (`_write`). When that is no longer there,
+    such as while another ccs run does the same, it looks again.
+    """
+    for _ in range(_TRIES):
+        before = _file_id(path)
+        shim = read_shim(path)
+        if _current(path, text) and shim is not None:
+            return "ok"
+        if _file_id(path) != before:
+            continue
+        if before is not None and shim is None:
+            return "collision"
+        if not write:
+            return "outdated" if before else "missing"
+        try:
+            if _write(path, text, shim):
+                return "written"
+        except OSError as error:
+            return f"error: {error.strerror or error}"
+    return "error: it keeps changing"
+
+
+def _stale(
+    directory: Path, wanted: set[str], executable: Path, home: Path
+) -> list[tuple[Path, Written]]:
     """Shims in `directory` no alias names any more, written by this ccs from this config.
 
     Another install's shims, or ones from another HOME's config (`HOME=/tmp/x ccs …`), are
     theirs to remove. A shim whose ccs is gone is broken anyway, so it goes whoever wrote it.
+    A temp file (`_temp_beside`) is left to the run that is using it; an old one was left behind.
     """
     try:
         entries = sorted(directory.iterdir())
     except OSError:
         return []
     source = _source(home)
-    found: list[Path] = []
+    found: list[tuple[Path, Written]] = []
     for path in entries:
         shim = read_shim(path) if path.name not in wanted else None
-        if shim is None or shim.config != source:
+        if shim is None or shim.config != source or _in_use(path):
             continue
         if shim.executable == executable or not shim.executable.exists():
-            found.append(path)
+            found.append((path, shim))
     return found
+
+
+def _in_use(path: Path) -> bool:
+    """Whether this is a temp file so new that a ccs run may be working with it."""
+    try:
+        return path.name.startswith(".") and time.time() - path.lstat().st_ctime < _TEMP_AGE
+    except OSError:
+        return True
 
 
 def sync(config: Config, home: Path, executable: Path, *, write: bool = True) -> list[Shim]:
@@ -215,26 +321,17 @@ def sync(config: Config, home: Path, executable: Path, *, write: bool = True) ->
     for alias, arguments in wanted.items():
         path = directory / alias
         text = shim_text(arguments, executable, home)
-        exists = path.exists() or path.is_symlink()
-        if exists and read_shim(path) is None:
-            status = "collision"
-        elif _current(path, text):
-            status = "ok"
-        elif not write:
-            status = "outdated" if exists else "missing"
-        else:
-            try:
-                _write(path, text)
-                status = "written"
-            except OSError as error:
-                status = f"error: {error.strerror or error}"
-        shims.append(Shim(alias, arguments, path, status))
-    for path in _stale(directory, set(wanted), executable, home):
+        shims.append(Shim(alias, arguments, path, _reconcile(path, text, write=write)))
+    for path, seen in _stale(directory, set(wanted), executable, home):
         status = "stale"
         if write:
             try:
-                path.unlink(missing_ok=True)  # another ccs run may have removed it first
-                status = "removed"
+                if _remove(path, seen):
+                    status = "removed"
+                elif read_shim(path) is None:
+                    status = "collision"
+                else:  # another ccs run wrote this one just now
+                    continue
             except OSError as error:
                 status = f"error: {error.strerror or error}"
         shims.append(Shim(path.name, (), path, status))
