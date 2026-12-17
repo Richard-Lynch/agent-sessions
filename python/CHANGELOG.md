@@ -7,6 +7,16 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.39.1] - 2026-12-17
+
+### Fixed
+
+- A session stays reachable by name after `/clear` inside it: `send`, `peek`, `attach`, `stop`, `resume` and `restart` follow it to its new conversation, with its options, keepalive entry and crew. (#199)
+- With tmux 3.8, `ccs stop` removes the stopped session's pane again, so `ccs resume` no longer fails with "duplicate session". (#199)
+- `ccs restart` on a keepalive session whose flags differ from its entry no longer says "its old flags" when `claude rm` reported an error but had dropped the job; Ctrl-C during it says how to recover; and a restart that stops the session and starts it again is refused from inside that session, where it would kill `ccs` half way. (#200)
+- `new`, `resume`, `adopt`, `restart`, `peek`, the picker's copy key and the MCP tools give the session's own phone link. They used to take the first link on its screen, which could be another session's. While Remote Control is off or not connected yet, they give none. (#200)
+- An alias's command file is never overwritten or removed when another program puts its own file there at the very moment ccs updates it: that file is left alone and reported as a collision. Two ccs runs updating the same commands at once no longer trip over each other's temporary files. (#201)
+
 ## [0.39.0] - 2026-12-16
 
 ### Added

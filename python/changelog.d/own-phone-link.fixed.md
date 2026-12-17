@@ -1,1 +1,0 @@
-`new`, `resume`, `adopt`, `restart`, `peek`, the picker's copy key and the MCP tools give the session's own phone link. They used to take the first link on its screen, which could be another session's. While Remote Control is off or not connected yet, they give none.
