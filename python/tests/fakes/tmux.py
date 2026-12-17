@@ -56,7 +56,7 @@ class State(TypedDict):
 ENV = os.environ  # ruff: ignore[banned-api] this is the fake: its env is its input
 FIELDS: dict[str, Callable[["State", "Pane"], str]] = {
     "pane_id": lambda s, p: p["id"],
-    "pane_pid": lambda s, p: str(p["pid"]),
+    "pane_pid": lambda s, p: "" if p.get("dead") else str(p["pid"]),  # as tmux 3.8 prints it
     "pane_dead": lambda s, p: "1" if p.get("dead") else "0",
     "pane_dead_status": lambda s, p: str(p["status"]) if p.get("dead") else "",
     "session_attached": lambda s, p: str(s["sessions"][p["session"]].get("attached", 0)),
@@ -201,6 +201,18 @@ def _set_option(socket_path: Path, root: Path, state: State, rest: list[str]) ->
         _pane(state, target)["options"][name] = value
 
 
+def _rename(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:
+    del socket_path
+    old, new = _option(rest, "-t").removeprefix("="), rest[-1]
+    if new in state["sessions"] or (root / "tmux_rename_fails").exists():
+        sys.stderr.write(f"duplicate session: {new}\n")
+        sys.exit(1)
+    state["sessions"][new] = state["sessions"].pop(old)
+    for pane in state["panes"]:
+        if pane["session"] == old:
+            pane["session"] = new
+
+
 def _if_shell(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:
     del socket_path, root
     pane = _pane(state, _option(rest, "-t"))
@@ -271,6 +283,7 @@ COMMANDS = {
     "new-session": _new_session,
     "new-window": _new_window,
     "set-option": _set_option,
+    "rename-session": _rename,
     "if-shell": _if_shell,
     "capture-pane": _capture,
     "load-buffer": _load_buffer,

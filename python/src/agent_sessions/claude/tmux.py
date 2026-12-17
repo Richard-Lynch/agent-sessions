@@ -99,13 +99,16 @@ def parse_panes(text: str) -> tuple[Pane, ...]:
     panes: list[Pane] = []
     for line in text.splitlines():
         parts = line.split("\t")
-        if len(parts) != len(PANE_FIELDS) or not parts[1].isdigit():
+        if len(parts) != len(PANE_FIELDS):
+            continue
+        dead = parts[2] == "1"
+        if not parts[1].isdigit() and not (dead and not parts[1]):  # tmux 3.8: a dead one has none
             continue
         panes.append(
             Pane(
                 id=parts[0],
-                pid=int(parts[1]),
-                dead=parts[2] == "1",
+                pid=int(parts[1] or 0),
+                dead=dead,
                 dead_status=_int(parts[3]),
                 attached=_int(parts[4]) or 0,
                 uuid=parts[5],
@@ -288,6 +291,14 @@ class Server:
                 self.run("set-option", "-t", window_of(name), ACCOUNT_OPTION, account)
             self.run(*CTRL_Z_BINDING)
         return pane
+
+    def rename(self, pane: str, old: str, uuid: str) -> None:
+        """Name `pane`'s session, now `old`, for the conversation its claude runs now.
+
+        Attached terminals stay attached. Fails when a session has that name already.
+        """
+        tag = (";", "set-option", "-p", "-t", pane, UUID_OPTION, uuid)
+        self.run("rename-session", "-t", f"={old}", session_name(uuid), *tag)
 
     def kill_if_dead(self, pane: str) -> None:
         """Remove `pane` only if it is still dead when tmux evaluates it (never a live pane)."""

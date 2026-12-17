@@ -32,6 +32,7 @@ from agent_sessions import (
     accounts,
     aliases,
     claims,
+    follow,
     keepalive,
     registry,
     sessions,
@@ -202,7 +203,14 @@ class Context:
             records=records,
             home_account=self.config.accounts.home.name if self.config.accounts else "",
             with_subagents=with_subagents,
+            follow=self.follow,
         )
+
+    def follow(self, found: list[Session]) -> dict[str, sessions.Record] | None:
+        """The records, once each session in `found` that changed conversation has its own."""
+        home = self.config.accounts.home.name if self.config.accounts else ""
+        server = tmux.Server.named(self.config.tmux.socket, self.tmux_dir)
+        return follow.follow(self.paths, server, found, home)
 
 
 # --- listing --------------------------------------------------------------------------------------
@@ -468,7 +476,9 @@ def read_sessions(ctx: Context, *, include_all: bool) -> list[Session]:
     session there could be the one asked for, and "not found" would be a guess.
     """
     if not ctx.multi:
-        return parse_agents(ctx.claude.agents_json(include_all=include_all))
+        found = parse_agents(ctx.claude.agents_json(include_all=include_all))
+        ctx.follow(found)
+        return found
     sessions, unreadable = read_sessions_tolerant(ctx, include_all=include_all)
     if unreadable:
         reasons = "; ".join(f"{name}: {why}" for name, why in unreadable.items())
@@ -489,6 +499,7 @@ def read_sessions_tolerant(
         for lister in listers
         if sources[lister.source(AGENTS_SOURCE)] != "ok"
     }
+    ctx.follow(found)
     return found, unreadable
 
 
@@ -3144,6 +3155,8 @@ def resolve_resumable(ref: str, reg: registry.Registry, only: str = "") -> Sessi
     if exact:
         return exact[0]
     by_name = [s for s in candidates if s.name == ref]
+    # After a `/clear` the conversation before it has the same name: the session is the later one.
+    by_name = [s for s in by_name if s.session_id not in reg.continued] or by_name
     live = [s for s in by_name if s.live]
     if len(live) == 1:
         return live[0]

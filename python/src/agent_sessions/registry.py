@@ -9,6 +9,7 @@ shown as an empty set because a read failed.
 """
 
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -60,6 +61,9 @@ class Registry:
     aliases: dict[tuple[str, str], str] = field(default_factory=dict)
     bg_ids: dict[str, str] = field(default_factory=dict)  # kept ref → its conversation's job id
     managed: frozenset[str] = frozenset()  # the uuids sessions.json records (issue #13 §1)
+    # Those whose session runs another conversation now (`Record.continued`): its name is theirs
+    # only when nothing else has it.
+    continued: frozenset[str] = frozenset()
     # A live background session's ref → its attach clients (none: absent); None when they could
     # not be read, which must never look like "nobody attached".
     attached: dict[str, tuple[Client, ...]] | None = field(default_factory=dict)
@@ -402,6 +406,8 @@ def record_sessions(
         account = record.owner(home_account)
         if record.backend != records_.TMUX or record.conflict or (account, uuid) in seen:
             continue
+        if record.continued:  # its session runs another conversation now (`/clear`): history
+            continue
         rows.append(
             Session(
                 kind=RECORD_KIND,
@@ -465,11 +471,15 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
     records: dict[str, records_.Record] | None = None,
     home_account: str = "",
     with_subagents: bool = True,
+    follow: Callable[[list[Session]], dict[str, records_.Record] | None] | None = None,
 ) -> Registry:
     """Read every source once. Transcripts are read only with `--all` (or when asked for).
 
     `with_subagents=False` skips counting background subagents (`agents` stays empty): for an
     action that needs only Claude's own state, never for a listing or a row an agent is shown.
+
+    `follow` is told what claude lists before anything is placed, and returns the records as they
+    are once each session's has moved to the conversation it runs now (`follow.follow`).
 
     `listers` gives one per account (multi-account mode); by default the one `claude` and the
     fixed `~/.claude/projects`. A transcript read joins with its message times (`messages`);
@@ -481,6 +491,8 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
     sessions, aliases, bg_ids = by_conversation(
         _agents(listers, include_all=include_all, sources=sources)
     )
+    if follow is not None:
+        records = follow(sessions)
     table = _table(sources)
     tmux = _tmux(sources, tmux_dir, frozenset({agents.name}) if agents else frozenset())
     panes = legacy_tmux.pane_pids(tmux)
@@ -524,6 +536,7 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
         attached=attached,
         tmux_attached=tmux_attached,
         managed=frozenset(records or ()),
+        continued=frozenset(u for u, r in (records or {}).items() if r.continued),
         agents=agents_running,
         messages=messages,
     )

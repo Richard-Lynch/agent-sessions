@@ -31,6 +31,13 @@ def test_pane_lines_that_are_not_panes_are_skipped() -> None:
     )  # fmt: skip
 
 
+def test_a_dead_pane_without_a_pid_is_still_a_pane() -> None:
+    """tmux 3.8 prints no pid for one; unseen, it blocked the next start under its name."""
+    (pane,) = tmux.parse_panes("%2\t\t1\t143\t0\tu\t120\t40\tagents-x\n")
+    assert (pane.id, pane.pid, pane.dead, pane.session) == ("%2", 0, True, "agents-x")
+    assert tmux.parse_panes("%2\t\t0\t\t0\tu\t120\t40\tagents-x\n") == ()
+
+
 def test_no_socket_is_no_server_and_a_dead_one_too(fake_claude: FakeClaude) -> None:
     server = server_in(fake_claude)
     assert not server.present

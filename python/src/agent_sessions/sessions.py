@@ -62,6 +62,9 @@ class Record:
     stopped_job: str = ""  # verified explicit stop of this particular background job
     # When cc launched it, if it still had no process when cc stopped waiting for it.
     starting_since: str = ""
+    # The conversation its process went on to (`/clear`, `/resume`): that one is the session now,
+    # this one is history. Cleared when this one is started again.
+    continued: str = ""
 
     def as_json(self) -> dict[str, object]:
         data: dict[str, object] = {
@@ -82,6 +85,8 @@ class Record:
             data["stopped_job"] = self.stopped_job
         if self.starting_since:
             data["starting_since"] = self.starting_since
+        if self.continued:
+            data["continued"] = self.continued
         return data
 
     def owner(self, home_account: str) -> str:
@@ -112,6 +117,7 @@ def _problem(raw: object) -> str:
         "chosen_by",
         "stopped_job",
         "starting_since",
+        "continued",
     ):
         if not isinstance(raw.get(key, ""), str):
             return f"{key} is not a string"
@@ -164,6 +170,7 @@ def _record(uuid: str, raw: object, path: Path) -> Record:
         crew=crew,
         stopped_job=str(raw.get("stopped_job", "")),
         starting_since=str(raw.get("starting_since", "")),
+        continued=str(raw.get("continued", "")),
     )
 
 
@@ -309,6 +316,7 @@ def commit(
             crew=current.crew if current.crew is not None else seen.crew,
             stopped_job=current.stopped_job if preserve_stop else "",
             starting_since=seen.starting_since,
+            continued="",
         )
 
     written = update(paths, uuid, change)
@@ -316,6 +324,39 @@ def commit(
         msg = f"cannot record session {uuid}"
         raise SourceUnreadableError(msg)
     return written
+
+
+def move(paths: Paths, old: str, new: str, name: str) -> None:
+    """The process that ran `old` runs `new` now: `new` gets its record, options and crew place.
+
+    `old` keeps a record, so it can still be resumed with its options; `continued` says where its
+    process went. A child's `parent` follows too. A record `new` already had (a `/resume` back to
+    a conversation cc knows) keeps its `since`.
+    """
+    with keepalive.sessions_lock(paths):
+        records = _migrated(paths)
+        was = records.get(old)
+        if was is None or old == new:
+            return
+        known = records.get(new)
+        records[new] = replace(
+            was,
+            name=name or was.name,
+            since=known.since if known is not None else now_iso(),
+            crew=was.crew if was.crew is not None or known is None else known.crew,
+            stopped_job="",
+            starting_since="",
+            continued="",
+        )
+        # On tmux `continued` takes a conversation out of the stopped rows: right after `/clear`,
+        # wrong after a `/resume` of one that had its own row. A bg job needs it to be found.
+        linked = known is None or was.backend == BG or was.continued == new
+        link = new if linked else ""
+        records[old] = replace(was, crew=None, stopped_job="", starting_since="", continued=link)
+        for uuid, record in records.items():
+            if record.crew is not None and record.crew.parent == old:
+                records[uuid] = replace(record, crew=replace(record.crew, parent=new))
+        _write(paths.sessions_file, records)
 
 
 def managed(records: dict[str, Record], uuid: str, account: str, home_account: str = "") -> bool:
