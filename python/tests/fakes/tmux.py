@@ -180,6 +180,13 @@ def _list_panes(socket_path: Path, root: Path, state: State, rest: list[str]) ->
         sys.stdout.write(_render(fmt, state, pane) + "\n")
 
 
+def _list_sessions(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:
+    del socket_path, root
+    fmt = _option(rest, "-F")
+    for name in state["sessions"]:
+        sys.stdout.write(fmt.replace("#{session_name}", name) + "\n")
+
+
 def _new_session(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:
     _spawn(socket_path, root, state, rest, _option(rest, "-s"))
 
@@ -270,7 +277,12 @@ def _list_clients(socket_path: Path, root: Path, state: State, rest: list[str]) 
 
 
 def _display(socket_path: Path, root: Path, state: State, rest: list[str]) -> None:
-    del socket_path, state, rest
+    del socket_path, state
+    if "#{pid}" in rest[-1]:  # the server's identity: `tmux_server.txt` is "pid start"
+        recorded = root / "tmux_server.txt"
+        pid, started = recorded.read_text().split() if recorded.exists() else ("4242", "1800000000")
+        sys.stdout.write(rest[-1].replace("#{pid}", pid).replace("#{start_time}", started) + "\n")
+        return
     sys.stdout.write("1\n" if (root / "tmux_scrolled").exists() else "0\n")
 
 
@@ -280,6 +292,7 @@ def _nothing(socket_path: Path, root: Path, state: State, rest: list[str]) -> No
 
 COMMANDS = {
     "list-panes": _list_panes,
+    "list-sessions": _list_sessions,
     "list-clients": _list_clients,
     "new-session": _new_session,
     "new-window": _new_window,

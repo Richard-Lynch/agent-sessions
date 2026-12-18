@@ -58,6 +58,10 @@ NO_SERVER = ("no server running", "No such file or directory", "error connecting
 CLIENT_FORMAT = "#{session_name} #{client_pid} #{client_tty}"
 
 
+# The server's own identity (`display-message -p`): its pid and start time (epoch seconds).
+SERVER_FORMAT = "#{pid} #{start_time}"
+
+
 class TmuxFailedError(SourceUnreadableError):
     """tmux ran and exited non-zero: its own words are in the message (never a timeout)."""
 
@@ -118,6 +122,29 @@ def parse_panes(text: str) -> tuple[Pane, ...]:
             )
         )
     return tuple(panes)
+
+
+@dataclass(frozen=True)
+class ServerInfo:
+    """Which server process this is: a changed `pid` or `started` is a different server."""
+
+    pid: int
+    started: int  # epoch seconds
+    sessions: tuple[str, ...]  # tmux session names
+
+
+def parse_server_info(ident: str, names: str) -> ServerInfo:
+    """`display-message -p SERVER_FORMAT` and `list-sessions -F #{session_name}` output.
+
+    Output that does not hold a pid and a start time is unreadable, never "no server": a live
+    server must not read as gone.
+    """
+    parts = ident.split()
+    if len(parts) != len(SERVER_FORMAT.split()) or not all(p.isdigit() for p in parts):
+        msg = f"cannot read: tmux server answered {ident.strip()[:80]!r}, not a pid and start time"
+        raise SourceUnreadableError(msg)
+    sessions = tuple(line for line in names.splitlines() if line)
+    return ServerInfo(int(parts[0]), int(parts[1]), sessions)
 
 
 @dataclass(frozen=True)
@@ -236,6 +263,24 @@ class Server:
         try:
             return parse_panes(self.run("list-panes", "-a", "-F", PANE_FORMAT))
         except TmuxFailedError as error:  # tmux's own answer: a socket with no server behind it
+            if any(words in str(error) for words in NO_SERVER):
+                return None
+            raise
+
+    def info(self) -> "ServerInfo | None":
+        """The running server's pid, start time and session names; None when no server runs.
+
+        The identity comes from `display-message`, which answers on any live server (even one with
+        no sessions); the names from `list-sessions`. Unreadable (a timeout, an odd failure, an
+        unparsable answer) raises: that is not "the server is gone".
+        """
+        if not self.present:
+            return None
+        try:
+            ident = self.run("display-message", "-p", SERVER_FORMAT)
+            names = self.run("list-sessions", "-F", "#{session_name}")
+            return parse_server_info(ident, names)
+        except TmuxFailedError as error:
             if any(words in str(error) for words in NO_SERVER):
                 return None
             raise

@@ -14,6 +14,10 @@ The heal ladder, one step per tick, re-checking identity and the pause flag befo
 Backstop: an entry whose session is stopped, retired or dead is resumed (bare `--resume`), with the
 restart backoff. The supervisor never keeps the Mac awake.
 
+Every tick it also records the ccs tmux server's pid and start time (`supervise-state.json`, key
+`tmux`): when the server is gone or replaced, one line in `supervise.log` says when, the old and new
+pid and start, and which sessions were lost, even with no keepalive entry affected (https://github.com/Richard-Lynch/agent-sessions/issues/214).
+
 Every tick it also watches the OTHER sessions (#72): one that has sat at a prompt (`waiting`) for
 longer than `[supervise] waiting_alert` minutes gets one macOS notification per stall.
 """
@@ -30,6 +34,7 @@ from pathlib import Path
 
 from agent_sessions import core, keepalive
 from agent_sessions import sessions as session_records
+from agent_sessions.claude import tmux
 from agent_sessions.claude.debug_log import (
     HEARTBEAT_STALE,
     TORN_DOWN,
@@ -54,6 +59,7 @@ BACKOFF_MAX = 900.0
 RESPAWN_ATTEMPTS = 2  # failed respawns before a restart
 ONLINE_HOST = ("api.anthropic.com", 443)
 
+TMUX_KEY = "\0tmux"  # `_last_line`'s key for the server watch: no keepalive key holds a NUL
 OK = "ok"
 WAIT = "wait"
 RESPAWN = "respawn"
@@ -218,6 +224,46 @@ def read_stalls(path: Path) -> dict[str, Stall]:
     return stalls
 
 
+@dataclass
+class TmuxSeen:
+    """The agents server as the last tick saw it, and what ran in it (tmux name -> label)."""
+
+    pid: int
+    started: int  # epoch seconds
+    sessions: dict[str, str] = field(default_factory=dict)
+    gone: bool = False  # the server stopped answering and has not come back
+
+
+def read_tmux_seen(path: Path) -> TmuxSeen | None:
+    """The server a previous supervisor saw, from its state file; None when it recorded none."""
+    try:
+        data: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    raw = data.get("tmux") if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        return None
+    pid, started, names, gone = (
+        raw.get("pid"),
+        raw.get("started"),
+        raw.get("sessions"),
+        raw.get("gone"),
+    )
+    if not (isinstance(pid, int) and isinstance(started, int) and isinstance(names, dict)):
+        return None
+    labels = {k: v for k, v in names.items() if isinstance(k, str) and isinstance(v, str)}
+    return TmuxSeen(pid, started, labels, gone is True)
+
+
+def _marked_back(label: str) -> str:
+    """`alerting (5eb64408)` -> `alerting (5eb64408, back)`: running again in the new server."""
+    return f"{label[:-1]}, back)" if label.endswith(")") else f"{label} (back)"
+
+
+def _stamp(pid: int, started: int) -> str:
+    return f"pid {pid} (up since {datetime.fromtimestamp(started, tz=UTC):%Y-%m-%dT%H:%M:%SZ})"
+
+
 def is_online(timeout: float = 5.0) -> bool:
     """Can the bridge's host be reached at all? Any TCP answer counts."""
     try:
@@ -241,6 +287,8 @@ class Supervisor:
     pacing: core.Pacing = field(default_factory=core.Pacing)
     log_lines: list[str] = field(default_factory=list)
     stalls: dict[str, Stall] = field(default_factory=dict)  # by conversation id
+    tmux_seen: TmuxSeen | None = None  # the agents server at the last tick
+    tmux_info: Callable[[], tmux.ServerInfo | None] | None = None  # None: ask the real server
     notifier: Notifier | None = None  # None: `notify_macos`, looked up when a stall is told
     _last_line: dict[str, str] = field(default_factory=dict)
     _wall: float = field(default_factory=time.time)
@@ -264,6 +312,7 @@ class Supervisor:
             "decisions": {k: {"action": a, "reason": r} for k, (a, r) in decisions.items()},
             "memory": {k: asdict(m) for k, m in self.memories.items()},
             "waiting": {k: asdict(s) for k, s in self.stalls.items()},
+            "tmux": asdict(self.tmux_seen) if self.tmux_seen else None,
         }
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, indent=1) + "\n", encoding="utf-8")
@@ -503,7 +552,10 @@ class Supervisor:
                 sessions = core.read_sessions(self.ctx, include_all=True)
         except CcError as error:
             self.log(f"cannot read sessions: {error}")
+            self.watch_tmux([])
+            self.write_state(now, {})
             return {}
+        self.watch_tmux(sessions)
         decisions: dict[str, tuple[str, str]] = {}
         for entry in self.ctx.config.keepalive:
             mine = self.account_of(entry)
@@ -519,6 +571,53 @@ class Supervisor:
         self._other_passes(sessions, now, unreadable)
         self.write_state(now, decisions)
         return decisions
+
+    def watch_tmux(self, sessions: list[Session]) -> None:
+        """Log the agents server gone, or replaced by another process, and the sessions lost (https://github.com/Richard-Lynch/agent-sessions/issues/214).
+
+        Runs every tick whatever the keepalive entries are. An unreadable server (it did not
+        answer) is not "gone": it is told once and the last sighting is kept.
+        """
+        name = core.agents_server(self.ctx).name
+        head = f"tmux server {name}"
+        probe = self.tmux_info or core.agents_server(self.ctx).info
+        try:
+            info = probe()
+        except CcError as error:
+            line = f"{head}: {error}"
+            if self._last_line.get(TMUX_KEY) != line:
+                self.log(line)
+            self._last_line[TMUX_KEY] = line
+            return
+        self._last_line.pop(TMUX_KEY, None)
+        prev = self.tmux_seen
+        if info is None:
+            if prev is not None and not prev.gone:
+                lost = ", ".join(prev.sessions.values()) or "none"
+                self.log(f"{head}: {_stamp(prev.pid, prev.started)} gone; lost: {lost}")
+                self.tmux_seen = TmuxSeen(prev.pid, prev.started, prev.sessions, gone=True)
+            return
+        labels = {n: self._tmux_label(n, sessions, prev) for n in info.sessions}
+        now_seen = TmuxSeen(info.pid, info.started, labels)
+        new = _stamp(info.pid, info.started)
+        if prev is not None and prev.gone:
+            self.log(f"{head}: {new} started; it was gone since {_stamp(prev.pid, prev.started)}")
+        elif prev is not None and (prev.pid, prev.started) != (info.pid, info.started):
+            # A new pid means every old session died, even one resumed into the new server since.
+            lost = ", ".join(
+                _marked_back(label) if n in labels else label for n, label in prev.sessions.items()
+            )
+            old = _stamp(prev.pid, prev.started)
+            self.log(f"{head}: {old} replaced by {new}; lost: {lost or 'none'}")
+        self.tmux_seen = now_seen
+
+    @staticmethod
+    def _tmux_label(name: str, sessions: list[Session], prev: TmuxSeen | None) -> str:
+        """`name (id)` of the session running in tmux session `name`; the old label, else `name`."""
+        for s in sessions:
+            if s.session_id and tmux.session_name(s.session_id) == name:
+                return f"{s.name} ({s.id})" if s.name else s.id
+        return prev.sessions.get(name, name) if prev else name
 
     def _other_passes(
         self, sessions: list[Session], now: float, unreadable: dict[str, str]
@@ -654,6 +753,7 @@ def run(
         return 0
     # A restarted supervisor keeps the stalls it already told, so none is told twice.
     supervisor.stalls = read_stalls(ctx.paths.log_dir / "supervise-state.json")
+    supervisor.tmux_seen = read_tmux_seen(ctx.paths.log_dir / "supervise-state.json")
     try:
         supervisor.log(f"supervising {len(ctx.config.keepalive)} keepalive entries every {tick:g}s")
         while True:
