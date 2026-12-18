@@ -4030,6 +4030,16 @@ def _sessions_lines(ctx: Context, reg: registry.Registry) -> list[tuple[str, boo
 SUSPENDED_BANNER = "Claude Code has been suspended"
 
 
+def _uptime(seconds: float) -> str:
+    """`3d 4h`, `5h 02m`, `7m`: how long a process has run."""
+    minutes = max(int(seconds // 60), 0)
+    days, rest = divmod(minutes, 24 * 60)
+    hours, mins = divmod(rest, 60)
+    if days:
+        return f"{days}d {hours}h"
+    return f"{hours}h {mins:02d}m" if hours else f"{mins}m"
+
+
 def _tmux_lines(ctx: Context, reg: registry.Registry) -> list[tuple[str, bool]]:
     """The agents server (issue #13 §6): answers, managed per account, external panes, problems."""
     server = agents_server(ctx)
@@ -4042,6 +4052,11 @@ def _tmux_lines(ctx: Context, reg: registry.Registry) -> list[tuple[str, bool]]:
         return [(f"{head}: not running", False)]
     records = _records_or_none(ctx.paths)
     home = _home_name(ctx)
+    try:
+        info = server.info()
+    except SourceUnreadableError:
+        info = None  # `panes` answered a moment ago: the pid is only missing, not a problem
+    running = f"pid {info.pid}, up {_uptime(time.time() - info.started)}; " if info else ""
     claude_pids = {s.pid: s for s in reg.sessions if s.pid is not None and not s.background}
     # A pane is cc's by the tmux session it sits in (named for a recorded conversation), not by
     # its tag: `ccs new` run from inside a pane once tagged the wrong pane (issue #117).
@@ -4052,7 +4067,7 @@ def _tmux_lines(ctx: Context, reg: registry.Registry) -> list[tuple[str, bool]]:
     per = f" ({counts})" if ctx.multi and accounts_ else ""
     external = [p for p in panes if p.pid in claude_pids and p.session not in by_name]
     summary = (
-        f"{head}: {server.socket}, answers; {sum(accounts_.values())} managed session(s)"
+        f"{head}: {server.socket}, answers; {running}{sum(accounts_.values())} managed session(s)"
         f"{per}, {len(external)} external claude pane(s)"
     )
     out: list[tuple[str, bool]] = [(summary, False)]

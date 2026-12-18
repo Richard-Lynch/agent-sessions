@@ -535,6 +535,8 @@ def test_doctor_reports_the_agents_server(
     assert any(
         line.startswith("tmux -L agents: ") and "1 managed session(s)" in line for line in lines
     )
+    # The fake server answers pid 4242.
+    assert any("tmux -L agents: " in line and "pid 4242, up " in line for line in lines)
     del fake_claude
 
 
