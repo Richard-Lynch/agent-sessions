@@ -7,6 +7,12 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.40.0] - 2026-12-18
+
+### Added
+
+- supervise logs when the ccs tmux server dies or is replaced (when, old and new pid and start time, the sessions lost), even with no keepalive entry; ccs doctor shows the server's pid and uptime (#215)
+
 ## [0.39.2] - 2026-12-18
 
 ### Fixed
