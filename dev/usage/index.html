@@ -1764,6 +1764,13 @@ waiting, recorded in <code>supervise-state.json</code>, so it is told once, even
 once the session moves on, its next stall is told again. Keepalive sessions, <code>idle</code> or <code>busy</code>
 ones, and crew children (their parent gets the escalation) are never told; a child detached from
 its crew is told like any top-level session. There is no phone push yet.</p>
+<p><strong>tmux server watch.</strong> Every pass also records the agents tmux server's pid and start time (and
+its sessions) under the <code>tmux</code> key of <code>supervise-state.json</code>. When the server is gone or replaced
+by another process, <code>supervise.log</code> gets one line, even with no <code>[[keepalive]]</code> entry:
+<code>tmux server agents: pid 1234 (up since 2026-12-17T08:00:00Z) replaced by pid 5678 (up since
+2026-12-18T22:03:55Z); lost: alerting (a1b2c3d4), ...</code> (<code>replaced by</code> becomes <code>gone</code> when no server
+answers; a server that merely does not answer in time is told once and not counted as gone).
+<code>ccs doctor</code> shows the server's pid and uptime.</p>
 <p>A minimal LaunchAgent, <code>~/Library/LaunchAgents/&lt;label&gt;.plist</code>:</p>
 <div class="highlight"><pre><span></span><code><span class="cp">&lt;?xml version="1.0" encoding="UTF-8"?&gt;</span>
 <span class="cp">&lt;!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"&gt;</span>
