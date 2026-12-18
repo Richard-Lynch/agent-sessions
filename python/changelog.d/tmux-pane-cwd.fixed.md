@@ -1,0 +1,1 @@
+A tmux session starts again after the tmux server's own folder is deleted (a repo re-cloned under it): `ccs _exec` moves into the launch folder itself instead of trusting tmux's `-c`, and ccs now starts the tmux server from its socket folder.

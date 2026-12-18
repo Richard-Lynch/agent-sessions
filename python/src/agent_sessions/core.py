@@ -2768,6 +2768,8 @@ def _launch_tmux(
         "_exec",
         "--env-file",
         str(env_file),
+        "--cwd",
+        str(launch.work_dir),
         "--",
         *claude_argv,
     ]
@@ -2847,6 +2849,20 @@ def _launch_env_file(ctx: Context, uuid: str, account: Account | None) -> Path:
         path.chmod(0o600)
         json.dump(env, out)
     return path
+
+
+def enter_launch_dir(directory: Path, env: dict[str, str]) -> None:
+    """`ccs _exec --cwd`: move into the launch's folder before claude starts, and say so in PWD.
+
+    tmux's `-c` is not enough: once the server's own folder is deleted (a repo re-cloned under
+    it), tmux 3.8 starts every new pane in that dead folder, and claude refuses to start there.
+    """
+    try:
+        os.chdir(directory)
+    except OSError as error:
+        msg = f"cannot start claude in {directory}: {error.strerror or error}"
+        raise CcError(msg) from error
+    env["PWD"] = str(directory)
 
 
 # What tmux gives each pane itself: kept from the pane, never taken from the launching terminal.

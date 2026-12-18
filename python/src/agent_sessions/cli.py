@@ -1085,12 +1085,14 @@ def exec_command(
     env_file: Annotated[
         Path | None, typer.Option("--env-file", help="The launch's environment (read once).")
     ] = None,
+    cwd: Annotated[Path | None, typer.Option("--cwd", help="Start claude in this folder.")] = None,
 ) -> None:
     """Inside an agents tmux pane: rebuild the environment, then become claude (issue #13 §3).
 
     The tmux server's own environment (another account's CLAUDE_CONFIG_DIR, the Claude session it
     was started from) never reaches claude: the same filter as every other launch, and with
-    `--account` that account's variables.
+    `--account` that account's variables. `--cwd` moves into the launch's folder first, whatever
+    folder tmux started the pane in.
     """
     argv = list(ctx.args)
     if not argv:
@@ -1102,6 +1104,8 @@ def exec_command(
             if env_file is not None
             else core.exec_environment(account or None)
         )
+        if cwd is not None:
+            core.enter_launch_dir(cwd, env)
     _execve(argv, env)
 
 

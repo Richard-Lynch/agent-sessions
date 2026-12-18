@@ -204,9 +204,13 @@ class Server:
         if self.socket.parent.exists():
             self.check_owner()
         argv = [self.exe, "-S", str(self.socket), *args]
+        # A server this command starts keeps its folder for life: the socket's own folder, never
+        # the caller's (a repo deleted under a server makes tmux start every new pane there).
+        folder = self.socket.parent if self.socket.parent.is_dir() else None
         try:
             done = subprocess.run(
                 argv,
+                cwd=folder,
                 input=stdin,
                 capture_output=True,
                 text=True,

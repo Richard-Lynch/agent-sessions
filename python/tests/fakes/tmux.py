@@ -134,7 +134,8 @@ def _option(args: list[str], flag: str) -> str:
 
 def _spawn(socket_path: Path, root: Path, state: State, args: list[str], session: str) -> None:
     command = args[args.index("--") + 1 :]
-    cwd = _option(args, "-c")
+    # tmux 3.8 with its own folder deleted starts every pane there, whatever `-c` says.
+    cwd = ENV.get("CCS_FAKE_TMUX_PANE_DIR") or _option(args, "-c")
     env = {**ENV, "TMUX": f"{socket_path},1,0"}
     child = subprocess.Popen(
         command,

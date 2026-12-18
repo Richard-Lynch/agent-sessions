@@ -9,6 +9,7 @@ import dataclasses
 import json
 import os
 import signal
+import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -434,6 +435,65 @@ def test_a_client_with_no_tty_has_an_empty_one() -> None:
 
 
 # --- the CLI, MCP, doctor -------------------------------------------------------------------------
+
+
+def test_claude_starts_in_the_launch_folder_when_tmux_ignores_c(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    agents: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.setenv("CCS_FAKE_TMUX_PANE_DIR", str(elsewhere))
+    start(ctx, agents)
+    _, call = claude_call(fake_claude)
+    assert call["cwd"] == str(agents.resolve())
+
+
+def test_exec_moves_into_its_folder_and_sets_pwd(
+    fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)  # restored after the test: `_exec --cwd` changes this process's
+    work = (tmp_path / "work").resolve()
+    work.mkdir()
+    monkeypatch.setenv("PWD", "/gone")
+    ran: list[tuple[list[str], dict[str, str]]] = []
+    monkeypatch.setattr(cli, "_execve", lambda argv, env: ran.append((argv, env)))
+    out = CliRunner().invoke(cli.app, ["_exec", "--cwd", str(work), "--", "/bin/claude"])
+    assert out.exit_code == 0, out.output
+    assert Path.cwd() == work
+    assert ran[0][1]["PWD"] == str(work)
+    del fake_claude
+
+
+def test_exec_refuses_a_folder_that_is_gone(
+    fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    ran: list[list[str]] = []
+    monkeypatch.setattr(cli, "_execve", lambda argv, _env: ran.append(argv))
+    gone = tmp_path / "gone"
+    out = CliRunner().invoke(cli.app, ["_exec", "--cwd", str(gone), "--", "/bin/claude"])
+    assert out.exit_code != 0
+    assert f"cannot start claude in {gone}" in out.output
+    assert not ran
+    del fake_claude
+
+
+def test_tmux_runs_from_its_socket_folder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    folder = tmp_path / "sockets"
+    folder.mkdir(mode=0o700)
+    seen: list[object] = []
+
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen.append(kwargs["cwd"])
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(tmux.subprocess, "run", fake_run)
+    tmux.Server(folder / "agents").run("list-panes")
+    assert seen == [folder]
 
 
 def test_exec_rebuilds_the_environment_then_becomes_claude(
