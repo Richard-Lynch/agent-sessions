@@ -16,7 +16,7 @@ restart backoff. The supervisor never keeps the Mac awake.
 
 Every tick it also records the ccs tmux server's pid and start time (`supervise-state.json`, key
 `tmux`): when the server is gone or replaced, one line in `supervise.log` says when, the old and new
-pid and start, and which sessions were lost, even with no keepalive entry affected (#214).
+pid and start, and which sessions were lost, even with no keepalive entry affected (https://github.com/Richard-Lynch/agent-sessions/issues/214).
 
 Every tick it also watches the OTHER sessions (#72): one that has sat at a prompt (`waiting`) for
 longer than `[supervise] waiting_alert` minutes gets one macOS notification per stall.
@@ -59,6 +59,7 @@ BACKOFF_MAX = 900.0
 RESPAWN_ATTEMPTS = 2  # failed respawns before a restart
 ONLINE_HOST = ("api.anthropic.com", 443)
 
+TMUX_KEY = "\0tmux"  # `_last_line`'s key for the server watch: no keepalive key holds a NUL
 OK = "ok"
 WAIT = "wait"
 RESPAWN = "respawn"
@@ -252,6 +253,11 @@ def read_tmux_seen(path: Path) -> TmuxSeen | None:
         return None
     labels = {k: v for k, v in names.items() if isinstance(k, str) and isinstance(v, str)}
     return TmuxSeen(pid, started, labels, gone is True)
+
+
+def _marked_back(label: str) -> str:
+    """`alerting (5eb64408)` -> `alerting (5eb64408, back)`: running again in the new server."""
+    return f"{label[:-1]}, back)" if label.endswith(")") else f"{label} (back)"
 
 
 def _stamp(pid: int, started: int) -> str:
@@ -547,6 +553,7 @@ class Supervisor:
         except CcError as error:
             self.log(f"cannot read sessions: {error}")
             self.watch_tmux([])
+            self.write_state(now, {})
             return {}
         self.watch_tmux(sessions)
         decisions: dict[str, tuple[str, str]] = {}
@@ -566,7 +573,7 @@ class Supervisor:
         return decisions
 
     def watch_tmux(self, sessions: list[Session]) -> None:
-        """Log the agents server gone, or replaced by another process, and the sessions lost (#214).
+        """Log the agents server gone, or replaced by another process, and the sessions lost (https://github.com/Richard-Lynch/agent-sessions/issues/214).
 
         Runs every tick whatever the keepalive entries are. An unreadable server (it did not
         answer) is not "gone": it is told once and the last sighting is kept.
@@ -578,11 +585,11 @@ class Supervisor:
             info = probe()
         except CcError as error:
             line = f"{head}: {error}"
-            if self._last_line.get("tmux") != line:
+            if self._last_line.get(TMUX_KEY) != line:
                 self.log(line)
-            self._last_line["tmux"] = line
+            self._last_line[TMUX_KEY] = line
             return
-        self._last_line.pop("tmux", None)
+        self._last_line.pop(TMUX_KEY, None)
         prev = self.tmux_seen
         if info is None:
             if prev is not None and not prev.gone:
@@ -596,7 +603,10 @@ class Supervisor:
         if prev is not None and prev.gone:
             self.log(f"{head}: {new} started; it was gone since {_stamp(prev.pid, prev.started)}")
         elif prev is not None and (prev.pid, prev.started) != (info.pid, info.started):
-            lost = ", ".join(label for n, label in prev.sessions.items() if n not in labels)
+            # A new pid means every old session died, even one resumed into the new server since.
+            lost = ", ".join(
+                _marked_back(label) if n in labels else label for n, label in prev.sessions.items()
+            )
             old = _stamp(prev.pid, prev.started)
             self.log(f"{head}: {old} replaced by {new}; lost: {lost or 'none'}")
         self.tmux_seen = now_seen

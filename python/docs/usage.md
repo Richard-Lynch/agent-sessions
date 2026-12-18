@@ -613,6 +613,14 @@ once the session moves on, its next stall is told again. Keepalive sessions, `id
 ones, and crew children (their parent gets the escalation) are never told; a child detached from
 its crew is told like any top-level session. There is no phone push yet.
 
+**tmux server watch.** Every pass also records the agents tmux server's pid and start time (and
+its sessions) under the `tmux` key of `supervise-state.json`. When the server is gone or replaced
+by another process, `supervise.log` gets one line, even with no `[[keepalive]]` entry:
+`tmux server agents: pid 1234 (up since 2026-12-17T08:00:00Z) replaced by pid 5678 (up since
+2026-12-18T22:03:55Z); lost: alerting (a1b2c3d4), ...` (`replaced by` becomes `gone` when no server
+answers; a server that merely does not answer in time is told once and not counted as gone).
+`ccs doctor` shows the server's pid and uptime.
+
 A minimal LaunchAgent, `~/Library/LaunchAgents/<label>.plist`:
 
 ```xml

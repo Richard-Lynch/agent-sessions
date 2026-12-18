@@ -1,6 +1,9 @@
 """The supervisor logs the agents tmux server going away or being replaced (#214)."""
 
+import json
 from pathlib import Path
+
+import pytest
 
 from agent_sessions import core, supervise
 from agent_sessions.claude import tmux
@@ -116,9 +119,102 @@ def test_a_restarted_supervisor_remembers_the_server_it_saw(
     assert "lost: agents-aaaaaaaaaaaa" in line
 
 
+def test_a_session_resumed_into_the_new_server_still_counts_as_lost(
+    home: Path, fake_claude: FakeClaude
+) -> None:
+    ctx = configured(home, fake_claude)
+    fake_claude.agents([bg_record("alerting")])
+    fake_claude.agents([bg_record("alerting")], include_all=True)
+    name = tmux.session_name(SID)
+    server = FakeServer(tmux.ServerInfo(1234, UP, (name,)))
+    sup = watcher(ctx, server)
+    sup.tick(NOW)
+    server.info = tmux.ServerInfo(5678, UP + 9000, (name,))
+    sup.tick(NOW + 15)
+    (line,) = log_of(ctx)
+    assert f"lost: alerting ({ID}, back)" in line
+
+
+def test_a_keepalive_keyed_tmux_does_not_collide_with_the_watch(
+    home: Path, fake_claude: FakeClaude
+) -> None:
+    ctx = configured(
+        home, fake_claude, '[[keepalive]]\nkey = "tmux"\nname = "demo"\npermission = "plan"\n'
+    )
+    fake_claude.agents([bg_record("demo")])
+    fake_claude.agents([bg_record("demo")], include_all=True)
+    server = FakeServer(None)
+    server.error = SourceUnreadableError("cannot read: tmux server agents did not answer")
+    sup = watcher(ctx, server)
+    sup.tick(NOW)
+    sup.tick(NOW + 15)
+    assert len(log_of(ctx)) == 1  # the watch, once
+    log = (ctx.paths.log_dir / "supervise.log").read_text()
+    assert "tmux: " in log  # the keepalive's own lines still reach the log
+
+
+def test_gone_is_saved_even_when_the_tick_cannot_read_sessions(
+    home: Path, fake_claude: FakeClaude
+) -> None:
+    ctx = configured(home, fake_claude)
+    fake_claude.agents([])
+    fake_claude.agents([], include_all=True)
+    server = FakeServer(tmux.ServerInfo(1234, UP, ("agents-aaaaaaaaaaaa",)))
+    sup = watcher(ctx, server)
+    sup.tick(NOW)
+    server.info = None
+    fake_claude.set("agents_cmd", rc=1, stderr="no daemon")
+    sup.tick(NOW + 15)
+    seen = supervise.read_tmux_seen(ctx.paths.log_dir / "supervise-state.json")
+    assert seen is not None
+    assert seen.gone
+
+
+def test_run_loads_the_server_a_previous_supervisor_saw(
+    home: Path, fake_claude: FakeClaude
+) -> None:
+    """Through `run`, against the fake tmux: deleting the state load in `run` fails this."""
+    ctx = configured(home, fake_claude)
+    fake_claude.agents([])
+    fake_claude.agents([], include_all=True)
+    fake_claude.tools.tmux_server("agents")  # the fake answers pid 4242
+    fake_claude.tools.tmux_dir.chmod(0o700)
+    state = ctx.paths.log_dir / "supervise-state.json"
+    state.parent.mkdir(parents=True, exist_ok=True)
+    seen = {"pid": 1234, "started": UP, "sessions": {"agents-aaaaaaaaaaaa": "alerting (x)"}}
+    state.write_text(json.dumps({"tmux": seen}), encoding="utf-8")
+    assert supervise.run(ctx, once=True, online=lambda: True) == 0
+    (line,) = log_of(ctx)
+    assert "pid 1234" in line
+    assert "replaced by pid 4242" in line
+    assert "lost: alerting (x)" in line
+
+
+def test_server_info_answers_none_for_a_dead_socket_and_raises_for_the_rest(
+    home: Path, fake_claude: FakeClaude
+) -> None:
+    tools, folder = fake_claude.tools, fake_claude.tools.tmux_dir
+    tools.tmux_server("dead")
+    folder.chmod(0o700)
+    assert tmux.Server.named("dead", folder).info() is None
+    assert tmux.Server.named("absent", folder).info() is None  # no socket at all
+    tools.tmux_server("hung")
+    hung = tmux.Server(folder / "hung", timeout=0.3)
+    with pytest.raises(SourceUnreadableError, match="did not answer"):
+        hung.info()
+    tools.tmux_server("other", "garbage\n")
+    with pytest.raises(SourceUnreadableError, match="not a pid and start time"):
+        tmux.Server.named("other", folder).info()
+    tools.tmux_server("blank", "")  # a live server answering nothing is not a gone one
+    with pytest.raises(SourceUnreadableError):
+        tmux.Server.named("blank", folder).info()
+    del home
+
+
 def test_parse_server_info_reads_pid_start_and_sessions() -> None:
-    text = "12 1800000000 agents-aaaa\n12 1800000000 a b\nnonsense\n"
-    assert tmux.parse_server_info(text) == tmux.ServerInfo(
+    assert tmux.parse_server_info("12 1800000000\n", "agents-aaaa\na b\n") == tmux.ServerInfo(
         12, 1_800_000_000, ("agents-aaaa", "a b")
     )
-    assert tmux.parse_server_info("") is None
+    assert tmux.parse_server_info("12 1800000000", "").sessions == ()  # live, no sessions
+    with pytest.raises(SourceUnreadableError):
+        tmux.parse_server_info("", "")
