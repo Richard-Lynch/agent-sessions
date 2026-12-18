@@ -7,6 +7,12 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.39.2] - 2026-12-18
+
+### Fixed
+
+- A tmux session starts again after the tmux server's own folder is deleted (a repo re-cloned under it): `ccs _exec` moves into the launch folder itself instead of trusting tmux's `-c`, and ccs now starts the tmux server from its socket folder. (#207)
+
 ## [0.39.1] - 2026-12-17
 
 ### Fixed
