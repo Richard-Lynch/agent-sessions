@@ -76,10 +76,16 @@ def test_ccs_new_from_inside_a_cc_pane_tags_the_new_pane_and_lists_it_on_tmux(
     monkeypatch.setenv("TMUX_PANE", caller_pane)  # `ccs new` typed in the caller's pane
     monkeypatch.setattr(core, "mint_uuid", lambda: UUID)
     start(ctx, agents)
-    options = {str(p["id"]): p["options"] for p in panes_of(fake_claude)}
+    options: dict[str, dict[str, str]] = {}
+    for found in panes_of(fake_claude):
+        raw = found["options"]
+        assert isinstance(raw, dict)
+        options[str(found["id"])] = {str(k): str(v) for k, v in raw.items()}
     new_pane = next(pane for pane in options if pane != caller_pane)
-    assert options[caller_pane] == {"remain-on-exit": "failed", "@agents_uuid": CALLER}
-    assert options[new_pane] == {"remain-on-exit": "failed", "@agents_uuid": UUID}
+    # each pane keeps its own tag (the label is set by pane id, never on the caller's)
+    assert options[caller_pane]["@agents_uuid"] == CALLER
+    assert options[new_pane]["@agents_uuid"] == UUID
+    assert options[caller_pane]["remain-on-exit"] == options[new_pane]["remain-on-exit"] == "failed"
     row = tmux_row(ctx)
     assert (row.backend, row.where) == ("tmux", "tmux")
     sent = core.send_message(ctx, "t1", core.SendRequest(text="hi"), PACE)

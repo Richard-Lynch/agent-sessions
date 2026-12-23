@@ -64,6 +64,7 @@ FIELDS: dict[str, Callable[["State", "Pane"], str]] = {
     "pane_width": lambda s, p: "120",
     "pane_height": lambda s, p: "40",
     "session_name": lambda s, p: p["session"],
+    "@agents_labelled": lambda s, p: p.get("options", {}).get("@agents_labelled", ""),
 }
 
 

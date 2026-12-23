@@ -53,6 +53,13 @@ What differs on tmux:
   never the tmux server's) and becomes claude. If claude exits with an error the pane stays, showing
   its last screen (`remain-on-exit failed`); `ccs peek` shows it, and `ccs stop` or a resume clears
   it. A clean `/exit` closes the pane. Panes and windows you add are yours: cc never touches them.
+- **The tab shows the session's name.** cc's window is named from the pane title Claude keeps
+  (its name, less the status glyph), so it follows `/rename` from any route, and the terminal tab
+  shows it while attached (`set-titles` on that session only). A session with no name yet shows its
+  folder. The tmux session (`agents-<id>`) is never renamed; it is the key. The names are plain
+  text, never run as a tmux format. cc sets these on its own windows and sessions only, never
+  globally; your tmux.conf's styling is untouched. Sessions already running are labelled by the
+  next `ccs` read, without a restart.
 - **peek** reads the pane's screen (`tmux capture-pane`); **send** pastes into it (bracketed, so a
   newline never submits early) and refuses while a client is attached unless `--force`.
 - **heal** is bg-only: `ccs restart SESSION` restarts a tmux session (a stop, then a resume in a

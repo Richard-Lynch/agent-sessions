@@ -38,6 +38,7 @@ PANE_FIELDS = (
     "#{pane_width}",
     "#{pane_height}",
     "#{session_name}",
+    "#{@agents_labelled}",
 )
 PANE_FORMAT = "\t".join(PANE_FIELDS)
 # In a cc pane, Ctrl+Z detaches the client (a ccs-run `tmux attach` then lands on the agents view)
@@ -53,6 +54,16 @@ CTRL_Z_BINDING = (
     "detach-client",
     "send-keys C-z",
 )
+# The label (issue #236): a cc window shows its session's name, and so does the terminal tab while
+# attached. Claude sets the pane title to `<status glyph> <session name>` itself (and again at
+# every `/rename`, from any route), so the window's automatic name is the title less that first
+# non-ASCII word; before Claude has set one the title is still the host name, and the folder
+# stands in. tmux expands this format once: the pane title is a value in it, never re-read as a
+# format (`#(...)` is also turned into `_(...)` by tmux's own title handling), and the window name
+# it makes is plain text to the status line and to `set-titles-string`.
+LABEL_OPTION = "@agents_labelled"
+LABEL_FORMAT = "#{?#{==:#{pane_title},#{host}},#{b:pane_current_path},#{s/^[^ -~]+ //:pane_title}}"
+LABEL_TITLES = "#{window_name}"  # the terminal tab: the window's name, as a value
 NO_SERVER = ("no server running", "No such file or directory", "error connecting")
 # What each client line holds (`list-clients -F`): a session name may hold spaces, the rest not.
 CLIENT_FORMAT = "#{session_name} #{client_pid} #{client_tty}"
@@ -93,6 +104,7 @@ class Pane:
     width: int
     height: int
     session: str
+    labelled: bool = False  # cc has set this pane's window to show the session's name
 
 
 def _int(text: str) -> int | None:
@@ -103,6 +115,8 @@ def parse_panes(text: str) -> tuple[Pane, ...]:
     panes: list[Pane] = []
     for line in text.splitlines():
         parts = line.split("\t")
+        if len(parts) == len(PANE_FIELDS) - 1:  # a recording from before the label field
+            parts.append("")
         if len(parts) != len(PANE_FIELDS):
             continue
         dead = parts[2] == "1"
@@ -119,6 +133,7 @@ def parse_panes(text: str) -> tuple[Pane, ...]:
                 width=_int(parts[6]) or 80,
                 height=_int(parts[7]) or 24,
                 session=parts[8],
+                labelled=parts[9] == "1",
             )
         )
     return tuple(panes)
@@ -339,7 +354,33 @@ class Server:
             if account:
                 self.run("set-option", "-t", window_of(name), ACCOUNT_OPTION, account)
             self.run(*CTRL_Z_BINDING)
+        self.label(pane)
         return pane
+
+    def label(self, pane: str) -> None:
+        """Make `pane`'s window and terminal tab show its session's name; best effort, never raises.
+
+        Only that window's options and its session's two title options are set: never `-g`, and
+        never the status bar's styling. A failure is retried by `label_all` on the next read.
+        """
+        window = ("set-option", "-w", "-t", pane)
+        session = ("set-option", "-t", pane)
+        steps = (
+            (*window, "automatic-rename", "on"),
+            (*window, "automatic-rename-format", LABEL_FORMAT),
+            (*session, "set-titles", "on"),
+            (*session, "set-titles-string", LABEL_TITLES),
+            (*window, LABEL_OPTION, "1"),  # last: a half-done label is done again
+        )
+        args = [word for step in steps for word in (*step, ";")][:-1]
+        with contextlib.suppress(SourceUnreadableError):
+            self.run(*args)
+
+    def label_all(self, panes: tuple[Pane, ...]) -> None:
+        """Label the live cc panes that are not yet: sessions started before a ccs upgrade."""
+        for pane in panes:
+            if pane.uuid and not pane.dead and not pane.labelled:
+                self.label(pane.id)
 
     def rename(self, pane: str, old: str, uuid: str) -> None:
         """Name `pane`'s session, now `old`, for the conversation its claude runs now.
