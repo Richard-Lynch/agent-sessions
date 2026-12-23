@@ -30,6 +30,7 @@ from agent_sessions import (
     root_options,
     sessions,
     shell_init,
+    title,
 )
 from agent_sessions._output import _started
 from agent_sessions.claude.screen import ansi
@@ -139,7 +140,10 @@ def _run_attached(argv: list[str], env: dict[str, str] | None) -> int:
     job of its own (`foreground.run`): Ctrl+C and Ctrl+Z reach only it, so ccs never dies of the
     SIGINT nor is suspended with it, and a client that suspends itself is ended (`SUSPENDED`).
     """
-    return foreground.run(argv, env)
+    if "attach-session" not in argv:  # a bg session's claude: it sets no title of its own
+        return foreground.run(argv, env)
+    with title.kept(sys.stdout):  # tmux's `set-titles` names the tab; it never gives it back
+        return foreground.run(argv, env)
 
 
 def _left_on_purpose(status: int) -> bool:

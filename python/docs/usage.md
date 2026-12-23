@@ -54,12 +54,23 @@ What differs on tmux:
   its last screen (`remain-on-exit failed`); `ccs peek` shows it, and `ccs stop` or a resume clears
   it. A clean `/exit` closes the pane. Panes and windows you add are yours: cc never touches them.
 - **The tab shows the session's name.** cc's window is named from the pane title Claude keeps
-  (its name, less the status glyph), so it follows `/rename` from any route, and the terminal tab
-  shows it while attached (`set-titles` on that session only). A session with no name yet shows its
-  folder. The tmux session (`agents-<id>`) is never renamed; it is the key. The names are plain
-  text, never run as a tmux format. cc sets these on its own windows and sessions only, never
-  globally; your tmux.conf's styling is untouched. Sessions already running are labelled by the
-  next `ccs` read, without a restart.
+  (its name, less Claude's own status glyph: `✳ ✢ ✶ ✻ ✽ ⠂ ⠐`; any other leading word is left, as
+  part of the name), so it follows `/rename` from any route, and the terminal tab shows it while
+  attached (`set-titles` on that session only). A session with no name yet shows its folder. The
+  tmux session (`agents-<id>`) is never renamed; it is the key. A name is never run as a tmux
+  format. tmux itself shows `#(` in a title as `_(`, as a safety measure; the rest, such as
+  `#[fg=red]` or `#{...}`, shows as typed in the status bar and the tab (the window's stored name
+  has each `#` doubled so that `#W` in your status format cannot take it as styling). cc sets
+  these on its own windows and sessions only, never globally; your tmux.conf's styling is
+  untouched, and tmux 3.0 or later is needed. Sessions already running are labelled by the next
+  `ccs` read, without a restart.
+- **Leaving a session gives the tab its title back.** tmux writes the name to the tab but never
+  puts the old title back. When ccs runs the attach (the default, with the agents view) it saves
+  the title first and restores it afterwards (xterm's push and pop, which iTerm2 supports; a
+  terminal without them ignores both), whatever way the client ended, and only on a terminal. Not
+  covered: a raw `tmux attach` ccs did not run, and the paths where ccs *becomes* the attach
+  command (`[attach] view = false`, or no fzf), since ccs is gone by then. There your shell's next
+  prompt title is what replaces the name.
 - **peek** reads the pane's screen (`tmux capture-pane`); **send** pastes into it (bracketed, so a
   newline never submits early) and refuses while a client is attached unless `--force`.
 - **heal** is bg-only: `ccs restart SESSION` restarts a tmux session (a stop, then a resume in a
