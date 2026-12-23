@@ -25,7 +25,6 @@ from agent_sessions import (
     aliases,
     core,
     foreground,
-    help_markup,
     picker,
     picker_keys,
     root_options,
@@ -64,7 +63,6 @@ def rewrite_argv(argv: list[str], commands: frozenset[str]) -> list[str]:
     return argv
 
 
-help_markup.install()
 app = typer.Typer(
     name="ccs",
     help="Run, list, attach to and supervise Claude Code sessions.",
@@ -382,7 +380,7 @@ def main(
         typer.Option(
             "--account",
             autocompletion=_complete_account,
-            help="Run COMMAND on this account, or only on its sessions ([accounts]).",
+            help="Run COMMAND on this account, or only on its sessions (\\[accounts]).",
         ),
     ] = None,
     worktree: Annotated[
@@ -444,7 +442,7 @@ def new(
         str | None,
         typer.Argument(
             metavar="[DIR]",
-            help="A path, a name under [new] code_dir, owner/repo or a git URL.",
+            help="A path, a name under \\[new] code_dir, owner/repo or a git URL.",
             autocompletion=_complete_dir,
         ),
     ] = None,
@@ -481,7 +479,9 @@ def new(
     account: Annotated[
         str | None,
         typer.Option(
-            "--account", autocompletion=_complete_account, help="Run on this account ([accounts])."
+            "--account",
+            autocompletion=_complete_account,
+            help="Run on this account (\\[accounts]).",
         ),
     ] = None,
     pool: Annotated[
@@ -501,15 +501,15 @@ def new(
         ),
     ] = False,
     tmux: Annotated[
-        bool, typer.Option("--tmux", help="Run it in cc's tmux server (`[new] backend`).")
+        bool, typer.Option("--tmux", help="Run it in cc's tmux server (`\\[new] backend`).")
     ] = False,
     bg: Annotated[
         bool, typer.Option("--bg", help="Run it in Claude Code's background daemon.")
     ] = False,
 ) -> None:
-    """Start a session with Remote Control on, then attach to it.
+    r"""Start a session with Remote Control on, then attach to it.
 
-    Where it runs is `[new] backend` (tmux, the default: cc's own tmux server; bg: Claude Code's
+    Where it runs is `\[new] backend` (tmux, the default: cc's own tmux server; bg: Claude Code's
     background daemon), or `--tmux`/`--bg` for this one.
 
     Raw `claude` arguments go after `--`; the ones cc sets itself are refused.
@@ -1168,7 +1168,7 @@ def _list(
         typer.Option(
             "--account",
             autocompletion=_complete_account,
-            help="Only this account's sessions ([accounts]).",
+            help="Only this account's sessions (\\[accounts]).",
         ),
     ] = "",
 ) -> None:
@@ -1213,9 +1213,9 @@ app.command("ls", hidden=True)(_list)
     add_help_option=False,
 )
 def claude_passthrough(ctx: typer.Context) -> None:
-    """Run `claude ARGS…` unchanged (exec).
+    r"""Run `claude ARGS…` unchanged (exec).
 
-    With `[accounts]`, a leading `--account NAME` or `--pool NAME` picks the account (else the one
+    With `\[accounts]`, a leading `--account NAME` or `--pool NAME` picks the account (else the one
     before `claude`, else the same rules as `new`, for this folder), and the identity check runs
     first.
     """
@@ -1304,7 +1304,7 @@ def send(
         typer.Option(
             "--while-attached/--no-while-attached",
             help="Also when a terminal is attached: puts its draft aside, then back "
-            "(default: `[send] while_attached`, off).",
+            "(default: `\\[send] while_attached`, off).",
             show_default=False,
         ),
     ] = None,
@@ -1757,7 +1757,7 @@ def mcp_install(
         typer.Option(
             "--account",
             autocompletion=_complete_account,
-            help="Register on this account ([accounts]).",
+            help="Register on this account (\\[accounts]).",
         ),
     ] = "",
     all_accounts: Annotated[bool, typer.Option("--all", help="Register on every account.")] = False,
@@ -1892,7 +1892,7 @@ def account_aliases(
         bool, typer.Option("--check", help="Change nothing; exit 3 when a shim is out of sync.")
     ] = False,
 ) -> None:
-    """The `[aliases]` (and `cli_alias`) commands: each one's arguments, status and shim.
+    r"""The `\[aliases]` (and `cli_alias`) commands: each one's arguments, status and shim.
 
     Every ccs run writes missing shims, rewrites changed ones and removes ones no longer
     configured; this shows the result. A file ccs did not write is never touched (a collision).

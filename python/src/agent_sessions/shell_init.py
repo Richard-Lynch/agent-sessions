@@ -293,9 +293,9 @@ def _action(param: TyperArgument | TyperOption) -> str:
 
 
 def _summary(text: str | None) -> str:
-    """A help text's first line, as one line."""
+    """A help text's first line, as one line, with the escapes Rich needs (see cli.py) undone."""
     first = (text or "").strip().split("\n\n")[0]
-    return " ".join(first.split())
+    return " ".join(first.split()).replace("\\[", "[")
 
 
 def _bracketed(text: str) -> str:
