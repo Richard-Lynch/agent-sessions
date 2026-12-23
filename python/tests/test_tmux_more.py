@@ -380,6 +380,21 @@ def test_the_pane_gets_the_launch_environment_not_the_servers(
         core.read_launch_env(env_file)
 
 
+@pytest.mark.parametrize("name", ["NO_COLOR", "FORCE_COLOR", "CLICOLOR", "CLICOLOR_FORCE"])
+def test_a_session_never_inherits_the_launching_commands_colour_choice(
+    ctx: core.Context, home: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    monkeypatch.setenv(name, "1")  # Codex runs its commands with NO_COLOR=1
+    monkeypatch.setenv("CCS_PROBE", "kept")
+    env = core.read_launch_env(core._launch_env_file(ctx, UUID, None), {name: "1", "TERM": "tmux"})
+    assert name not in env
+    assert env["CCS_PROBE"] == "kept"
+    assert name not in ctx.claude.child_env()  # `claude --bg` too
+    assert name not in core.exec_environment(None, home)
+    write_config(home)
+    assert name not in core.exec_environment("sub2", home)
+
+
 def test_stop_by_name_clears_a_crashed_pane(
     ctx: core.Context, fake_claude: FakeClaude, agents: Path
 ) -> None:
