@@ -25,8 +25,9 @@ frontmatter (a flat subset: `key: value` or `key: [a, b]`, one per line):
   and open a PR (`gh pr create`): `main` only accepts squash-merged PRs with green CI.
 - **After a PR merges**, update the main checkout (the first entry of `git worktree list`):
   `git -C <main checkout> pull --ff-only`. It should be on `main` with no pending changes. If it has
-  uncommitted changes to tracked files or commits not on `origin/main`, or is on another branch,
-  leave it as it is and tell the owner: never stash, reset or switch it.
+  uncommitted changes to tracked files or commits not on `origin/main`, or is not on `main`, leave
+  it as it is and tell the owner: never stash, reset or switch it. If this session refuses git
+  outside its own worktree, don't work around that: give the owner the command to run.
 - **Lifecycles** (add a stack or module, take a template release, clean up...) are listed in
   `docs/template/lifecycles.md`, each with its make target and the `.claude/skills/template-*`
   skill that drives it: use them rather than the tools underneath.
