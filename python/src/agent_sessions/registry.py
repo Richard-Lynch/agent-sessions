@@ -498,8 +498,12 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
     table = _table(sources)
     tmux = _tmux(sources, tmux_dir, frozenset({agents.name}) if agents else frozenset())
     panes = legacy_tmux.pane_pids(tmux)
-    attached = _attached(sessions, _clients(sessions, table, sources), table, panes)
+    clients = _clients(sessions, table, sources)
     agents_pids = _agents_panes(agents, sources)
+    # Where a client runs: a pane of a legacy server, or of cc's own (read just above, so no extra
+    # tmux call). `panes` alone stays what places sessions. An unreadable agents server adds none.
+    client_panes = {**panes, **{pid: agents.name for pid in agents_pids or () if agents}}
+    attached = _attached(sessions, clients, table, client_panes)
     placements: dict[str, str] = {}
     last: dict[str, str] = {}
     for session in sessions:
@@ -509,7 +513,7 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
             ours = agents is not None and _tmux_record(records or {}, session, home_account)
             placements[session.ref] = _place(session, table, panes, agents_pids, ours=ours)
     on_tmux = [s for s in sessions if placements[s.ref] == TMUX_PLACEMENT]
-    tmux_attached = _placed(_tmux_clients(agents, on_tmux, table, sources), table, panes)
+    tmux_attached = _placed(_tmux_clients(agents, on_tmux, table, sources), table, client_panes)
     agents_running = _running_agents(listers, sessions, sources) if with_subagents else {}
     for row in record_sessions(records or {}, sessions, home_account):
         sessions.append(row)
