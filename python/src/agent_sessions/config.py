@@ -17,7 +17,7 @@ import shlex
 import tomllib
 from dataclasses import MISSING, dataclass, field, fields, replace
 from pathlib import Path
-from typing import get_type_hints
+from typing import get_origin, get_type_hints
 
 from agent_sessions.errors import ConfigError
 
@@ -210,6 +210,9 @@ class SuperviseConfig:
 
     tick: int = 15
     waiting_alert: int = 5  # minutes a session may sit at a prompt before a notification; 0 = off
+    # Minutes between the repeats of an unanswered alert; the last gap repeats until the session
+    # moves on. Empty: no repeats. Inert while waiting_alert is 0.
+    waiting_repeat: list[int] = field(default_factory=lambda: [5, 30, 60])
 
 
 @dataclass(frozen=True)
@@ -356,9 +359,17 @@ def _fill[
             msg = f"config: unknown key {where}.{key} (known: {', '.join(sorted(known))})"
             raise ConfigError(msg)
         expected = hints[key]
-        ok = isinstance(value, int | float) if expected is float else isinstance(value, expected)
+        if get_origin(expected) is list:
+            ok = isinstance(value, list) and all(
+                isinstance(v, int) and not isinstance(v, bool) for v in value
+            )
+        elif expected is float:
+            ok = isinstance(value, int | float)
+        else:
+            ok = isinstance(value, expected)
         if not ok or (expected is int and isinstance(value, bool)):
-            msg = f"config: {where}.{key} must be {expected.__name__}, got {type(value).__name__}"
+            kind = "a list of int" if get_origin(expected) is list else expected.__name__
+            msg = f"config: {where}.{key} must be {kind}, got {type(value).__name__}"
             raise ConfigError(msg)
         values[key] = value
     missing = [
@@ -698,6 +709,15 @@ def _account_colors(raw: object, accounts: Accounts | None) -> tuple[tuple[str, 
     )
 
 
+def _check_supervise(supervise: SuperviseConfig) -> None:
+    if supervise.waiting_alert < 0:
+        msg = "config: supervise.waiting_alert must be 0 (off) or a number of minutes"
+        raise ConfigError(msg)
+    if any(gap < 1 for gap in supervise.waiting_repeat):
+        msg = "config: supervise.waiting_repeat must be a list of minutes, each 1 or more"
+        raise ConfigError(msg)
+
+
 def parse_config(text: str, path: Path | None = None) -> Config:
     """Parse the file's text; `path` is only for messages."""
     try:
@@ -760,9 +780,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         msg = "config: crew limits must be positive"
         raise ConfigError(msg)
     supervise = _fill(SuperviseConfig, _table(data.get("supervise", {}), "supervise"), "supervise")
-    if supervise.waiting_alert < 0:
-        msg = "config: supervise.waiting_alert must be 0 (off) or a number of minutes"
-        raise ConfigError(msg)
+    _check_supervise(supervise)
     return Config(
         new=new,
         list=_fill(ListDefaults, _table(data.get("list", {}), "list"), "list"),

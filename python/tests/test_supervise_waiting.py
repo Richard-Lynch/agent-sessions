@@ -1,5 +1,6 @@
-"""The supervisor's waiting alert (#72): one notification per stall at a prompt."""
+"""The supervisor's waiting alert (#72, #228): a notification per stall at a prompt, repeated."""
 
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -52,7 +53,7 @@ def alert_config(minutes: int) -> str:
     return f"[supervise]\nwaiting_alert = {minutes}\n"
 
 
-def test_a_session_waiting_past_the_threshold_is_told_once(
+def test_a_session_waiting_past_the_threshold_is_told_then_repeated_on_a_backoff(
     home: Path, fake_claude: FakeClaude
 ) -> None:
     ctx = configured(home, fake_claude)
@@ -65,10 +66,91 @@ def test_a_session_waiting_past_the_threshold_is_told_once(
     assert notes.sent == []
     sup.tick(NOW + 5 * MINUTE)
     assert notes.sent == [("worker is waiting", "Bash command: rm -rf build (5 min)")]
-    sup.tick(NOW + 6 * MINUTE)
-    sup.tick(NOW + 60 * MINUTE)
+    sup.tick(NOW + 9 * MINUTE)
     assert len(notes.sent) == 1
+    sup.tick(NOW + 10 * MINUTE)  # 5 min after the first
+    assert notes.sent[-1][1].endswith("(10 min)")
+    sup.tick(NOW + 39 * MINUTE)
+    assert len(notes.sent) == 2
+    sup.tick(NOW + 40 * MINUTE)  # then 30 min
+    assert notes.sent[-1][1].endswith("(40 min)")
+    sup.tick(NOW + 99 * MINUTE)
+    assert len(notes.sent) == 3
+    sup.tick(NOW + 100 * MINUTE)  # then hourly, and again
+    sup.tick(NOW + 160 * MINUTE)
+    assert [m.rsplit("(", 1)[1] for _, m in notes.sent] == [
+        "5 min)",
+        "10 min)",
+        "40 min)",
+        "1 h 40 min)",
+        "2 h 40 min)",
+    ]
     assert "waiting alert: worker" in (ctx.paths.log_dir / "supervise.log").read_text()
+
+
+def test_repeats_can_be_turned_off(home: Path, fake_claude: FakeClaude) -> None:
+    ctx = configured(home, fake_claude, "[supervise]\nwaiting_repeat = []\n")
+    listing(fake_claude, waiting())
+    notes = Notes()
+    sup = watcher(ctx, notes)
+    for minutes in (0, 5, 10, 60, 600):
+        sup.tick(NOW + minutes * MINUTE)
+    assert len(notes.sent) == 1
+
+
+def test_the_repeat_gaps_are_configurable(home: Path, fake_claude: FakeClaude) -> None:
+    ctx = configured(home, fake_claude, "[supervise]\nwaiting_repeat = [2]\n")
+    listing(fake_claude, waiting())
+    notes = Notes()
+    sup = watcher(ctx, notes)
+    for minutes in (0, 5, 6, 7, 8, 9):
+        sup.tick(NOW + minutes * MINUTE)
+    assert len(notes.sent) == 3  # at 5, 7 and 9
+
+
+def test_a_sleep_over_several_repeats_gives_one_alert_not_a_burst(
+    home: Path, fake_claude: FakeClaude
+) -> None:
+    ctx = configured(home, fake_claude)
+    listing(fake_claude, waiting())
+    notes = Notes()
+    sup = watcher(ctx, notes)
+    sup.tick(NOW)
+    sup.tick(NOW + 5 * MINUTE)
+    sup.tick(NOW + 8 * 60 * MINUTE)  # the Mac slept eight hours
+    assert len(notes.sent) == 2
+    assert notes.sent[-1][1].endswith("(8 h 00 min)")
+    sup.tick(NOW + 8 * 60 * MINUTE + 15)
+    assert len(notes.sent) == 2
+    sup.tick(NOW + 8 * 60 * MINUTE + 29 * MINUTE)
+    assert len(notes.sent) == 2
+    sup.tick(NOW + 8 * 60 * MINUTE + 30 * MINUTE)  # the next gap counts from the wake-up
+    assert len(notes.sent) == 3
+
+
+def test_several_waiting_sessions_keep_separate_schedules(
+    home: Path, fake_claude: FakeClaude
+) -> None:
+    ctx = configured(home, fake_claude)
+    other = waiting("other", id=OTHER_ID, sessionId=OTHER_SID)
+    fake_claude.logs(ID, PERMISSION)
+    fake_claude.logs(OTHER_ID, PERMISSION)
+    notes = Notes()
+    sup = watcher(ctx, notes)
+    listing(fake_claude, waiting())
+    sup.tick(NOW)
+    listing(fake_claude, waiting(), other)
+    sup.tick(NOW + 3 * MINUTE)
+    sup.tick(NOW + 5 * MINUTE)  # worker's first alert
+    sup.tick(NOW + 8 * MINUTE)  # other's first alert
+    sup.tick(NOW + 10 * MINUTE)  # worker's first repeat
+    sup.tick(NOW + 13 * MINUTE)  # other's first repeat
+    assert [title for title, _ in notes.sent] == [
+        "worker is waiting",
+        "other is waiting",
+        "worker is waiting",
+        "other is waiting",
+    ]
 
 
 def test_a_new_stall_after_the_session_moves_on_is_told_again(
@@ -88,7 +170,24 @@ def test_a_new_stall_after_the_session_moves_on_is_told_again(
     sup.tick(NOW + 11 * MINUTE)
     assert len(notes.sent) == 1  # the new stall started at +7: not yet 5 minutes
     sup.tick(NOW + 12 * MINUTE)
-    assert len(notes.sent) == 2
+    assert len(notes.sent) == 2  # no repeat of the first stall: it ended at +6
+    assert notes.sent[-1][1].endswith("(5 min)")  # counted from the new stall, not the old one
+    sup.tick(NOW + 17 * MINUTE)  # the new series repeats 5 min after its first alert
+    assert len(notes.sent) == 3
+
+
+def test_alerts_stop_when_the_session_moves_on(home: Path, fake_claude: FakeClaude) -> None:
+    ctx = configured(home, fake_claude)
+    listing(fake_claude, waiting())
+    notes = Notes()
+    sup = watcher(ctx, notes)
+    sup.tick(NOW)
+    sup.tick(NOW + 5 * MINUTE)
+    listing(fake_claude, bg_record("worker", status="idle"))
+    for minutes in (9, 10, 40, 600):
+        sup.tick(NOW + minutes * MINUTE)
+    assert len(notes.sent) == 1
+    assert sup.stalls == {}
 
 
 @pytest.mark.parametrize("status", ["idle", "busy"])
@@ -149,9 +248,39 @@ def test_a_restarted_supervisor_does_not_tell_the_same_stall_again(
     state = ctx.paths.log_dir / "supervise-state.json"
     second = watcher(ctx, notes)
     second.stalls = supervise.read_stalls(state)
-    assert second.stalls[SID].alerted
-    second.tick(NOW + 10 * MINUTE)
+    assert second.stalls[SID].alerts == 1
+    second.tick(NOW + 9 * MINUTE)
     assert len(notes.sent) == 1
+    second.tick(NOW + 10 * MINUTE)  # the series carries on where the first supervisor left it
+    assert len(notes.sent) == 2
+    assert notes.sent[-1][1].endswith("(10 min)")
+
+
+def test_a_state_file_from_before_repeats_neither_repeats_at_once_nor_loses_the_stall(
+    home: Path, fake_claude: FakeClaude
+) -> None:
+    ctx = configured(home, fake_claude)
+    listing(fake_claude, waiting())
+    state = ctx.paths.log_dir / "supervise-state.json"
+    state.parent.mkdir(parents=True, exist_ok=True)
+    old = {"waiting": {SID: {"since": NOW, "account": "", "alerted": True}}}
+    state.write_text(json.dumps(old))
+    notes = Notes()
+    sup = watcher(ctx, notes)
+    sup.stalls = supervise.read_stalls(state)
+    assert sup.stalls[SID].alerts == 1
+    sup.tick(NOW + 7 * MINUTE)  # long past the first alert: the repeat clock starts here
+    assert notes.sent == []
+    sup.tick(NOW + 12 * MINUTE)
+    assert len(notes.sent) == 1
+
+
+def test_a_waiting_session_picks_up_the_default_repeats_from_an_old_config(home: Path) -> None:
+    config_path(home).parent.mkdir(parents=True, exist_ok=True)
+    config_path(home).write_text("[supervise]\nwaiting_alert = 7\n")
+    assert load_config(home).supervise.waiting_repeat == [5, 30, 60]
+    config_path(home).write_text("[supervise]\nwaiting_alert = 0\n")
+    assert load_config(home).supervise.waiting_alert == 0  # alerts stay off
 
 
 def test_an_unreadable_state_file_has_no_stalls(tmp_path: Path) -> None:
@@ -161,6 +290,12 @@ def test_an_unreadable_state_file_has_no_stalls(tmp_path: Path) -> None:
     assert supervise.read_stalls(path) == {}
     path.write_text('{"waiting": {"a": {"since": "x", "alerted": true}, "b": 3}}')
     assert supervise.read_stalls(path) == {}
+    path.write_text('{"waiting": {"a": {"since": 5, "alerts": -1}, "b": {"since": 5}}}')
+    assert supervise.read_stalls(path) == {}
+    path.write_text('{"waiting": {"a": {"since": 5, "alerts": 2, "last_alert": "x"}}}')
+    assert supervise.read_stalls(path) == {}
+    path.write_text('{"waiting": {"a": {"since": 5, "alerts": 2, "last_alert": 9.5}}}')
+    assert supervise.read_stalls(path) == {"a": supervise.Stall(5.0, "", 2, 9.5)}
 
 
 def test_a_peek_failure_still_notifies(home: Path, fake_claude: FakeClaude) -> None:
@@ -242,6 +377,10 @@ def test_waiting_alert_is_validated(home: Path) -> None:
         load_config(home)
     config_path(home).write_text("")
     assert load_config(home).supervise.waiting_alert == 5
+    for bad in ("[0]", "[5, -1]", '["5"]', "5", "[true]"):
+        config_path(home).write_text(f"[supervise]\nwaiting_repeat = {bad}\n")
+        with pytest.raises(ConfigError, match="waiting_repeat"):
+            load_config(home)
 
 
 def test_a_crew_child_is_not_told_but_a_top_level_session_is(
@@ -258,7 +397,8 @@ def test_a_crew_child_is_not_told_but_a_top_level_session_is(
     sup.tick(NOW)
     sup.tick(NOW + 5 * MINUTE)
     sup.tick(NOW + 30 * MINUTE)
-    assert [title for title, _ in notes.sent] == ["other is waiting"]
+    assert {title for title, _ in notes.sent} == {"other is waiting"}  # never "worker"
+    assert len(notes.sent) == 2  # at 5 minutes, and the repeat seen at 30
     assert SID not in sup.stalls
 
 

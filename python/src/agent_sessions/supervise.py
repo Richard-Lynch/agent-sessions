@@ -19,7 +19,8 @@ Every tick it also records the ccs tmux server's pid and start time (`supervise-
 pid and start, and which sessions were lost, even with no keepalive entry affected (https://github.com/Richard-Lynch/agent-sessions/issues/214).
 
 Every tick it also watches the OTHER sessions (#72): one that has sat at a prompt (`waiting`) for
-longer than `[supervise] waiting_alert` minutes gets one macOS notification per stall.
+longer than `[supervise] waiting_alert` minutes gets a macOS notification, repeated on a backoff
+(`waiting_repeat`) while it stays unanswered.
 """
 
 import json
@@ -31,6 +32,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TypeGuard
 
 from agent_sessions import core, keepalive
 from agent_sessions import sessions as session_records
@@ -164,11 +166,16 @@ def _decide_unhealthy(obs: Observation, mem: Memory, problem: str) -> tuple[str,
 
 @dataclass
 class Stall:
-    """A session seen at a prompt: since when (the first tick that saw it) and whether told."""
+    """A session seen at a prompt: since when (the first tick that saw it) and how often told.
+
+    `last_alert` is 0 when unknown (a state file from before repeats): the repeat clock then starts
+    at the next tick, so an upgrade neither repeats at once nor forgets the stall.
+    """
 
     since: float
     account: str = ""
-    alerted: bool = False
+    alerts: int = 0
+    last_alert: float = 0.0
 
 
 def clean(text: str, limit: int) -> str:
@@ -204,6 +211,16 @@ def prompt_summary(rows: tuple[str, ...], kind: str) -> str:
     return ": ".join([line for line in lines if line][:2])
 
 
+def _number(value: object) -> TypeGuard[int | float]:
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def waited_text(seconds: float) -> str:
+    """`5 min`, `1 h 05 min`: how long a session has been waiting."""
+    hours, minutes = divmod(int(seconds // 60), 60)
+    return f"{hours} h {minutes:02d} min" if hours else f"{minutes} min"
+
+
 def read_stalls(path: Path) -> dict[str, Stall]:
     """The stalls a previous supervisor recorded in its state file; none when it is unreadable."""
     try:
@@ -217,10 +234,14 @@ def read_stalls(path: Path) -> dict[str, Stall]:
     for key, item in raw.items():
         if not isinstance(key, str) or not isinstance(item, dict):
             continue
-        since, account, alerted = item.get("since"), item.get("account", ""), item.get("alerted")
-        typed = isinstance(account, str) and isinstance(alerted, bool)
-        if typed and isinstance(since, int | float) and not isinstance(since, bool):
-            stalls[key] = Stall(float(since), str(account), alerted is True)
+        since, account = item.get("since"), item.get("account", "")
+        alerts, last = item.get("alerts"), item.get("last_alert", 0)
+        if alerts is None and isinstance(item.get("alerted"), bool):
+            alerts = 1 if item["alerted"] else 0  # written before repeats
+        if not (isinstance(account, str) and _number(since) and _number(last)):
+            continue
+        if isinstance(alerts, int) and not isinstance(alerts, bool) and alerts >= 0:
+            stalls[key] = Stall(float(since), account, alerts, float(last))
     return stalls
 
 
@@ -683,11 +704,15 @@ class Supervisor:
     def watch_waiting(
         self, sessions: list[Session], now: float, unreadable: dict[str, str] | None = None
     ) -> None:
-        """One notification per stall: a non-keepalive session `waiting` past the threshold.
+        """Notify a non-keepalive session `waiting` past the threshold, then repeat on a backoff.
+
+        The first alert comes at `waiting_alert` minutes; each next one after the next gap of
+        `waiting_repeat` (the last gap repeats), counted from the previous alert. One alert per
+        session per pass, so a Mac that slept gets one on waking and then the schedule restarts.
 
         Crew children (a record with a `crew.parent`) are skipped: their parent handles them (#129).
         A stall is the session plus the tick that first saw it waiting; it ends when the session
-        leaves `waiting`, so the next stall is told again. Stalls on an account whose listing
+        leaves `waiting`, so the next stall starts a new series. Stalls on an account whose listing
         could not be read are kept as they were.
         """
         minutes = self.ctx.config.supervise.waiting_alert
@@ -706,10 +731,20 @@ class Supervisor:
                 continue  # a crew child: its parent is already escalated (#129)
             stall = self.stalls.get(key) or Stall(since=now, account=session.account)
             stalls[key] = stall
-            if not stall.alerted and now - stall.since >= minutes * 60:
-                stall.alerted = True
+            if self._alert_due(stall, now, minutes):
+                stall.alerts += 1
+                stall.last_alert = now
                 self._alert(session, now - stall.since)
         self.stalls = stalls
+
+    def _alert_due(self, stall: Stall, now: float, minutes: int) -> bool:
+        if stall.alerts == 0:
+            return now - stall.since >= minutes * 60
+        if not 0 < stall.last_alert <= now:  # unknown, or the clock went back: restart the clock
+            stall.last_alert = now
+            return False
+        gaps = self.ctx.config.supervise.waiting_repeat
+        return bool(gaps) and now - stall.last_alert >= gaps[min(stall.alerts, len(gaps)) - 1] * 60
 
     def _alert(self, session: Session, waited: float) -> None:
         label = session.name or session.ref
@@ -719,7 +754,7 @@ class Supervisor:
         except CcError as error:
             prompt = ""
             self.log(f"waiting alert: cannot peek {label}: {error}")
-        message = f"{prompt or 'waiting at a prompt'} ({waited / 60:.0f} min)"
+        message = f"{prompt or 'waiting at a prompt'} ({waited_text(waited)})"
         send = self.notifier or notify_macos
         try:
             send(f"{label} is waiting", message)
