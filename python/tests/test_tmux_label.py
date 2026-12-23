@@ -92,23 +92,88 @@ def test_sessions_running_before_an_upgrade_are_labelled_once_by_the_next_read(
     assert calls(fake_claude).count("automatic-rename-format") == before + 1
 
 
-def test_a_server_that_fails_costs_one_try_per_listing_not_one_per_pane(
+def three_panes(ctx: core.Context) -> tuple[tmux.Pane, ...]:
+    pane = replace((core.agents_server(ctx).panes() or ())[0], labelled=False)
+    return (replace(pane, id="%7"), replace(pane, id="%8"), replace(pane, id="%9"))
+
+
+def test_a_server_that_does_not_answer_costs_one_try_per_listing_not_one_per_pane(
     ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     start(ctx, agents)
-    pane = (core.agents_server(ctx).panes() or ())[0]
-    panes = (pane, replace(pane, id="%8"), replace(pane, id="%9"))
+    panes = three_panes(ctx)
     tried: list[float] = []
 
-    def broken(self: tmux.Server, *args: str, stdin: str | None = None) -> str:
+    def silent(self: tmux.Server, *args: str, stdin: str | None = None) -> str:
         tried.append(self.timeout)
         msg = "cannot read: tmux server did not answer"
         raise SourceUnreadableError(msg)
 
     server = core.agents_server(ctx)
-    monkeypatch.setattr(tmux.Server, "run", broken)
-    server.label_all(tuple(replace(p, labelled=False) for p in panes))
-    assert tried == [tmux.LABEL_TIMEOUT]  # one pane tried, for at most a second
+    monkeypatch.setattr(tmux.Server, "run", silent)
+    server.label_all(panes, start=0)
+    assert len(tried) == 1
+    assert tried[0] <= tmux.LABEL_TIMEOUT  # one pane, for a second at most
+
+
+def test_a_pane_tmux_refuses_does_not_stop_the_next_one(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start(ctx, agents)
+    panes = three_panes(ctx)
+    done: list[str] = []
+
+    def refuses_first(self: tmux.Server, *args: str, stdin: str | None = None) -> str:
+        if "%7" in args:
+            msg = "tmux set-option exited 1: a hook failed"
+            raise tmux.TmuxFailedError(msg)
+        done.append(next(a for a in args if a.startswith("%")))
+        return ""
+
+    monkeypatch.setattr(tmux.Server, "run", refuses_first)
+    core.agents_server(ctx).label_all(panes, start=0)
+    assert done == ["%8", "%9"]
+
+
+def test_a_pane_that_always_times_out_cannot_keep_the_others_unlabelled(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start(ctx, agents)
+    panes = three_panes(ctx)
+    done: set[str] = set()
+
+    def first_never_answers(self: tmux.Server, *args: str, stdin: str | None = None) -> str:
+        if "%7" in args:
+            msg = "cannot read: tmux server did not answer"
+            raise SourceUnreadableError(msg)
+        done.add(next(a for a in args if a.startswith("%")))
+        return ""
+
+    monkeypatch.setattr(tmux.Server, "run", first_never_answers)
+    server = core.agents_server(ctx)
+    for read in range(3):  # each listing starts the pass elsewhere
+        server.label_all(tuple(p for p in panes if p.id not in done), start=read)
+    assert done == {"%8", "%9"}
+
+
+def test_the_labels_of_one_listing_wait_a_second_in_all(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start(ctx, agents)
+    pane = three_panes(ctx)[0]
+    panes = tuple(replace(pane, id=f"%{n}") for n in range(20, 30))
+    tried: list[str] = []
+
+    def slow(self: tmux.Server, *args: str, stdin: str | None = None) -> str:
+        tried.append(args[3])
+        time.sleep(0.3)
+        return ""
+
+    monkeypatch.setattr(tmux.Server, "run", slow)
+    began = time.monotonic()
+    core.agents_server(ctx).label_all(panes, start=0)
+    assert time.monotonic() - began < tmux.LABEL_BUDGET + 0.5  # not ten times 0.3 s
+    assert 1 <= len(tried) <= 4
 
 
 # --- the terminal title is given back -------------------------------------------------------------
@@ -309,30 +374,67 @@ def attach(real: tmux.Server) -> tuple[subprocess.Popen[bytes], int]:
     return client, master
 
 
-def test_real_tmux_never_runs_a_name_as_a_format_and_shows_it_as_typed(
+def status_row(real: tmux.Server, tmp_path: Path, name: str) -> tuple[str, str]:
+    """What the status bar of a client attached to the session draws, as text and with styling.
+
+    The client runs in a second throwaway tmux whose screen is read back: the row is the status
+    line alone, with no terminal title sequence and no input echo in it.
+    """
+    pane = titled(real, tmp_path)
+    for option, value in OWNERS_STATUS:
+        real.run("set-option", "-g", option, value)
+    outer = tmux.Server(real.socket.with_name("o"))
+    exe = shutil.which("tmux") or "tmux"
+    script = real.socket.with_name("attach.sh")
+    script.write_text(f"#!/bin/sh\n{exe} -S {real.socket} attach-session -t =agents-x\nsleep 30\n")
+    outer.run("new-session", "-d", "-s", "o", "-x", "140", "-y", "20", f"sh {script}")
+    try:
+        real.keys(pane, f"✳ {name}", "Enter")
+        time.sleep(1.5)
+        plain = outer.run("capture-pane", "-p", "-t", "o").rstrip("\n").splitlines()[-1]
+        styled = outer.run("capture-pane", "-p", "-e", "-t", "o").rstrip("\n").splitlines()[-1]
+    finally:
+        with contextlib.suppress(tmux.SourceUnreadableError):
+            outer.run("kill-server")
+    return plain, styled
+
+
+def check_status_shows_a_name_as_typed(real: tmux.Server, tmp_path: Path) -> None:
+    plain, styled = status_row(real, tmp_path, "banana #[fg=red] x ##y #{pane_id}")
+    assert "banana #[fg=red] x ##y #{pane_id}" in plain
+    assert "\x1b[31m" not in styled  # `#[fg=red]` was not taken as styling
+
+
+def test_the_status_bar_row_shows_a_name_as_typed(real: tmux.Server, tmp_path: Path) -> None:
+    check_status_shows_a_name_as_typed(real, tmp_path)
+
+
+def test_that_status_check_fails_without_the_doubling(
+    real: tmux.Server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tmux, "LABEL_FORMAT", tmux.LABEL_NAME)  # the name stored as it is
+    with pytest.raises(AssertionError):
+        check_status_shows_a_name_as_typed(real, tmp_path)
+
+
+def test_real_tmux_never_runs_a_name_as_a_format_and_the_tab_shows_it_as_typed(
     real: tmux.Server, tmp_path: Path
 ) -> None:
     mark = tmp_path / "ran"
     pane = titled(real, tmp_path)
-    for option, value in OWNERS_STATUS:
-        real.run("set-option", "-g", option, value)
     client, fd = attach(real)
     try:
         real.keys(pane, "✳ banana #[fg=red] x ##y #{pane_id} #{session_name}", "Enter")
         want = "banana ##[fg=red] x ####y ##{pane_id} ##{session_name}"  # stored doubled
         assert window_name(real, want) == want
         time.sleep(1.0)
-        text = drain(fd)
-        # the status bar the client drew shows the name as typed (the `#[...]` was not taken as
-        # styling), and the tab's title is the name as typed, not doubled
-        typed = "banana #[fg=red] x ##y #{pane_id} #{session_name}"
-        assert typed in text
-        assert typed in re.findall(r"\x1b\]0;([^\x07]*)\x07", text)
+        # the tab's title is the name as typed, not doubled
+        titles = re.findall(r"\x1b\]0;([^\x07]*)\x07", drain(fd))
+        assert "banana #[fg=red] x ##y #{pane_id} #{session_name}" in titles
         real.keys(pane, f"✳ #(touch {mark}) #[fg=blue]", "Enter")
         time.sleep(1.0)
         # tmux itself rewrites `#(` in a title to `_(`: the command is never run
         assert "_(touch" in real.run("display-message", "-p", "-t", pane, "#W")
-        assert "#[fg=blue]" in drain(fd)
         assert not mark.exists()
     finally:
         client.kill()

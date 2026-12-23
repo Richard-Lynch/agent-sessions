@@ -67,10 +67,14 @@ What differs on tmux:
 - **Leaving a session gives the tab its title back.** tmux writes the name to the tab but never
   puts the old title back. When ccs runs the attach (the default, with the agents view) it saves
   the title first and restores it afterwards (xterm's push and pop, which iTerm2 supports; a
-  terminal without them ignores both), whatever way the client ended, and only on a terminal. Not
-  covered: a raw `tmux attach` ccs did not run, and the paths where ccs *becomes* the attach
-  command (`[attach] view = false`, or no fzf), since ccs is gone by then. There your shell's next
-  prompt title is what replaces the name.
+  terminal without them ignores both), whatever way the client ended, and only on a terminal.
+  Known limit: where ccs *becomes* the attach command (`[attach] view = false`, or no fzf) it is
+  gone when you leave, so the title is not restored there and your shell's next prompt title
+  replaces the name. Known limit: a raw `tmux attach` that ccs did not run is not restored either.
+- **A window's stored name has each `#` doubled.** Known limit: `tmux list-windows -F
+  '#{window_name}'` (and any format of yours that reads `window_name`) shows `##` for each `#` of
+  a name, because that is what keeps `#W` in your status bar from taking `#[...]` as styling; the
+  status bar and the tab show the name as typed.
 - **peek** reads the pane's screen (`tmux capture-pane`); **send** pastes into it (bracketed, so a
   newline never submits early) and refuses while a client is attached unless `--force`.
 - **heal** is bg-only: `ccs restart SESSION` restarts a tmux session (a stop, then a resume in a
