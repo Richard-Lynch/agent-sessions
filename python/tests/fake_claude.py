@@ -8,6 +8,7 @@ appends a line to `calls.jsonl` (argv, cwd, the CLAUDE* variables it saw). An op
 answers the n-th call instead, when present) and `logs/<id>.txt`.
 `--bg` also writes `bg.json`'s `debug_lines` into the `--debug-file` it was given, as claude would
 (`{ts}` in a line becomes the current timestamp, so the lines belong to this generation).
+Every file it writes goes through `_publish`: a reader never sees one half written.
 A start that connects (`state=connected`) also gives each process its `sessions/<pid>.json` with the
 Remote Control session `BRIDGE`, or the spec's `bridge` (null: turned off); `stop` removes it.
 `mcp add` / `mcp remove` keep `mcpServers` in the global config file, as claude does (`_mcp`).
@@ -27,6 +28,22 @@ import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+
+
+def _publish(path: Path, content: str | bytes) -> None:
+    """Write `path` so that a reader sees the old file or the whole new one, never half of it.
+
+    `Path.write_text` truncates the file first and writes after, so a `claude agents --json` that
+    reads in between finds it empty or cut off, and crashes. The content goes to a sibling that
+    no `*.json` glob matches and is renamed over the target, which is atomic on one filesystem.
+    The flake: https://github.com/Richard-Lynch/agent-sessions/issues/161
+    """
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    if isinstance(content, str):
+        temp.write_text(content, encoding="utf-8")
+    else:
+        temp.write_bytes(content)
+    temp.replace(path)
 
 
 def _spec(root: Path, name: str) -> dict[str, object]:
@@ -105,7 +122,7 @@ def _attach(root: Path, session_id: str) -> None:
             if not chunk:
                 break
             typed.extend(chunk)
-            (root / "attach_input.bin").write_bytes(bytes(typed))
+            _publish(root / "attach_input.bin", bytes(typed))
             if b"\x1a" in chunk:
                 break
             if chunk == b"\x13" and stashed is not None:
@@ -176,7 +193,7 @@ def _write_process(spec: dict[str, object], pid: int, session_id: object) -> Non
     path.parent.mkdir(parents=True, exist_ok=True)
     bridge = spec.get("bridge", BRIDGE)
     record = {"pid": pid, "sessionId": session_id, "bridgeSessionId": bridge}
-    path.write_text(json.dumps(record), encoding="utf-8")
+    _publish(path, json.dumps(record))
 
 
 def _running(pid: int) -> bool:
@@ -200,7 +217,10 @@ def _with_interactive(data_root: Path, text: str) -> str:
     except ValueError:
         return text
     for path in sorted(folder.glob("*.json")):
-        record = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:  # the pane's claude exited (SIGTERM) after the glob listed it
+            continue
         if _running(int(record["pid"])):
             records.append(record)
     return json.dumps(records)
@@ -224,7 +244,7 @@ def _interactive(root: Path, data_root: Path, argv: list[str]) -> None:
     tools = Path(os.environ["CCS_FAKE_TOOLS_DIR"])  # ruff: ignore[banned-api] the fake's seam
     rc = spec.get("rc")
     if isinstance(rc, int):
-        (tools / f"exit-{os.getpid()}").write_text(str(rc))
+        _publish(tools / f"exit-{os.getpid()}", str(rc))
         sys.exit(rc)
     folder = data_root / "interactive"
     folder.mkdir(parents=True, exist_ok=True)
@@ -239,13 +259,13 @@ def _interactive(root: Path, data_root: Path, argv: list[str]) -> None:
         "startedAt": int(time.time() * 1000),
     }
     _write_process(spec, os.getpid(), record["sessionId"])
-    listed.write_text(json.dumps(record), encoding="utf-8")
+    _publish(listed, json.dumps(record))
 
     def on_term(signum: int, frame: object) -> None:
         del signum, frame
         _process_file(os.getpid()).unlink(missing_ok=True)
         listed.unlink(missing_ok=True)
-        (tools / f"exit-{os.getpid()}").write_text("143")
+        _publish(tools / f"exit-{os.getpid()}", "143")
         sys.exit(143)
 
     signal.signal(signal.SIGTERM, on_term)
@@ -283,7 +303,7 @@ def _stop(root: Path, data_root: Path, job_id: str) -> None:
     if spec.get("rc", 0) == 0:
         stopped = root / "stopped.json"
         ids = json.loads(stopped.read_text(encoding="utf-8")) if stopped.exists() else []
-        stopped.write_text(json.dumps([*ids, job_id]), encoding="utf-8")
+        _publish(stopped, json.dumps([*ids, job_id]))
         tools = Path(os.environ["CCS_FAKE_TOOLS_DIR"])  # ruff: ignore[banned-api] the fake's seam
         gone = root / "fake_gone.json"
         pids = json.loads(gone.read_text(encoding="utf-8")) if gone.exists() else []
@@ -298,7 +318,7 @@ def _stop(root: Path, data_root: Path, job_id: str) -> None:
                     (tools / f"gone-{pid}").touch()
                     _process_file(pid).unlink(missing_ok=True)
                     pids.append(pid)
-        gone.write_text(json.dumps(pids), encoding="utf-8")
+        _publish(gone, json.dumps(pids))
     _answer(spec, f"stopped {job_id}\n")
 
 
@@ -317,7 +337,7 @@ def _rm(root: Path, job_id: str) -> None:
     """
     spec = _spec(root, "rm")
     if spec.get("dropped") or (spec.get("rc", 0) == 0 and not spec.get("ignored")):
-        (root / "removed.json").write_text(json.dumps([job_id]), encoding="utf-8")
+        _publish(root / "removed.json", json.dumps([job_id]))
         shutil.rmtree(_account_dir() / "jobs" / job_id, ignore_errors=True)
     _answer(spec, f"removed {job_id}\n")
 
@@ -373,7 +393,7 @@ def _mcp(root: Path, argv: list[str], config_dir: str | None) -> None:
     else:
         del servers[name]
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    _publish(path, json.dumps(data, indent=2))
     verb = f"Added stdio MCP server {name} to" if adding else f"Removed MCP server {name} from"
     _answer({}, f"{verb} user config\n")
 
@@ -394,7 +414,7 @@ def _background(root: Path, data_root: Path, argv: list[str]) -> None:
         debug.parent.mkdir(parents=True, exist_ok=True)
         now = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
         text = "".join(f"{str(line).replace('{ts}', now)}\n" for line in lines)
-        debug.write_text(text, encoding="utf-8")
+        _publish(debug, text)
     listing = data_root / "agents_all.json"
     if not listing.exists():
         listing = data_root / "agents.json"
