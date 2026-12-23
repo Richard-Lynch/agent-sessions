@@ -1,1 +1,0 @@
-A session started from a command that turns colour off (Codex runs its commands with `NO_COLOR=1`) has colours when you attach to it: ccs no longer passes `NO_COLOR`, `FORCE_COLOR`, `CLICOLOR` or `CLICOLOR_FORCE` to the sessions it starts.
