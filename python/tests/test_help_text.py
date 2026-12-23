@@ -18,6 +18,7 @@ from typer.core import TyperArgument, TyperCommand, TyperGroup, TyperOption
 from typer.testing import CliRunner
 
 from agent_sessions.cli import app
+from agent_sessions.shell_init import _summary
 
 runner = CliRunner()
 Cmd = TyperCommand | TyperGroup
@@ -80,6 +81,43 @@ def test_every_help_field_shows_its_bracketed_names(label: str, text: str) -> No
     assert shown == text.replace("\\[", "[")
 
 
+def _tags(text: str) -> list[str]:
+    return re.findall(NAME, text.replace("\\[", "["))
+
+
+def _expected_tags(command: Cmd) -> list[str]:
+    """Every bracketed name a command's page must show: its help, its parameters', its summaries."""
+    texts = [command.help or ""]
+    texts += [
+        param.help or ""
+        for param in command.params
+        if isinstance(param, TyperOption | TyperArgument) and not param.hidden
+    ]
+    if isinstance(command, TyperGroup):
+        texts += [
+            (sub.short_help or sub.help or "").strip().split("\n\n")[0]
+            for sub in command.commands.values()
+            if not sub.hidden
+        ]
+    return [tag for text in texts for tag in _tags(text)]
+
+
+@pytest.mark.parametrize(
+    ("path", "command"), COMMANDS, ids=[" ".join(["ccs", *path]) for path, _ in COMMANDS]
+)
+def test_every_rendered_help_page_shows_each_name_as_often_as_its_source(
+    path: list[str], command: Cmd
+) -> None:
+    """Counted per name, so one lost occurrence cannot hide behind another."""
+    page = _rendered(command, path)
+    expected = _expected_tags(command)
+    for tag in set(expected):
+        assert page.count(tag) == expected.count(tag), (
+            f"`ccs {' '.join(path)} --help` shows {tag} {page.count(tag)} times, its help texts "
+            f"have it {expected.count(tag)} times: escape it as `\\{tag}` in the help string"
+        )
+
+
 @pytest.mark.parametrize(
     "path", [p for p, c in COMMANDS if isinstance(c, TyperGroup)], ids=" ".join
 )
@@ -133,3 +171,10 @@ def test_importing_the_cli_loads_no_rich() -> None:
         "sys.exit(any(m == 'rich' or m.startswith('rich.') for m in sys.modules))"
     )
     assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
+
+
+@pytest.mark.parametrize(
+    "text", ["on \\[new] x", "a \\\\\\[new] b", "\\\\\\\\\\[accounts.home]", "plain [LABEL]"]
+)
+def test_the_zsh_summary_reads_a_help_string_the_way_rich_does(text: str) -> None:
+    assert _summary(text) == Text.from_markup(text).plain

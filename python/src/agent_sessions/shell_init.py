@@ -295,7 +295,13 @@ def _action(param: TyperArgument | TyperOption) -> str:
 def _summary(text: str | None) -> str:
     """A help text's first line, as one line, with the escapes Rich needs (see cli.py) undone."""
     first = (text or "").strip().split("\n\n")[0]
-    return " ".join(first.split()).replace("\\[", "[")
+    return re.sub(r"(\\+)\[", _unescaped, " ".join(first.split()))
+
+
+def _unescaped(match: re.Match[str]) -> str:
+    """Rich's rule: an odd run of backslashes before `[` is escape plus literal pairs."""
+    run = match[1]
+    return "\\" * (len(run) // 2) + "[" if len(run) % 2 else match[0]
 
 
 def _bracketed(text: str) -> str:
