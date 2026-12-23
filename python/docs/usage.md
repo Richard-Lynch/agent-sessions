@@ -616,7 +616,10 @@ repeats off, and `waiting_alert = 0` still turns every alert off. A stall is the
 pass that first saw it waiting; its alert count and the time of the last one are recorded in
 `supervise-state.json`, so a supervisor restart carries on the series instead of starting it
 again. A pass sends at most one alert per session, so a Mac that slept through several repeats
-gets one on waking, and the next comes a full gap later. Once the session moves on the series
+gets one on waking, and the next comes a full gap later. An alert that could not be shown (`osascript` missing or failing) uses up no step: it is retried
+about a minute later, with one log line for the run of failures. macOS itself can still drop a
+shown one (notifications off for `osascript`, a Focus mode), and ccs cannot tell. A long prompt is
+shortened, never the wait. Once the session moves on the series
 stops, and its next stall starts a new one. Keepalive sessions, `idle` or `busy` ones, and crew
 children (their parent gets the escalation) are never told; a child detached from its crew is told
 like any top-level session. There is no phone push.

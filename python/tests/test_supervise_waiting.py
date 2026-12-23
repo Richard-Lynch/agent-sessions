@@ -309,24 +309,74 @@ def test_a_peek_failure_still_notifies(home: Path, fake_claude: FakeClaude) -> N
     assert notes.sent == [("worker is waiting", "waiting at a prompt (5 min)")]
 
 
-def test_a_failed_notification_is_logged_and_not_retried(
+def test_a_failed_notification_is_retried_in_a_minute_and_costs_no_backoff_step(
     home: Path, fake_claude: FakeClaude
 ) -> None:
     ctx = configured(home, fake_claude)
     listing(fake_claude, waiting())
-    calls: list[str] = []
+    attempts: list[float] = []
+    now = {"t": NOW}
+    shown: list[str] = []
 
-    def broken(title: str, message: str) -> None:
-        calls.append(title + message)
-        missing = "osascript"
-        raise FileNotFoundError(missing)
+    def notify(title: str, message: str) -> None:
+        attempts.append(now["t"])
+        if now["t"] < NOW + 12 * MINUTE:
+            missing = "osascript"
+            raise FileNotFoundError(missing)
+        shown.append(message)
 
-    sup = supervise.Supervisor(ctx, online=lambda: True, pacing=FAST, notifier=broken)
+    sup = supervise.Supervisor(ctx, online=lambda: True, pacing=FAST, notifier=notify)
     sup.tick(NOW)
-    sup.tick(NOW + 5 * MINUTE)
-    sup.tick(NOW + 6 * MINUTE)
-    assert len(calls) == 1
-    assert "could not notify" in (ctx.paths.log_dir / "supervise.log").read_text()
+    for seconds in range(5 * 60, 12 * 60, 15):  # a pass every 15 s from the first alert
+        now["t"] = NOW + seconds
+        sup.tick(now["t"])
+    assert attempts[:3] == [NOW + 300, NOW + 360, NOW + 420]  # about a minute apart, not 15 s
+    assert sup.stalls[SID].alerts == 0  # nothing was shown yet: no backoff step used
+    log = (ctx.paths.log_dir / "supervise.log").read_text()
+    assert log.count("could not notify") == 1  # one line for the whole run of failures
+    now["t"] = NOW + 12 * MINUTE
+    sup.tick(now["t"])
+    assert len(shown) == 1
+    assert sup.stalls[SID].alerts == 1
+    now["t"] = NOW + 17 * MINUTE  # the first repeat is the normal gap after the shown alert
+    sup.tick(now["t"])
+    assert len(shown) == 2
+
+
+def test_a_failed_repeat_is_retried_without_moving_to_the_next_gap(
+    home: Path, fake_claude: FakeClaude
+) -> None:
+    ctx = configured(home, fake_claude)
+    listing(fake_claude, waiting())
+    now = {"t": NOW}
+    fail = {"on": False}
+    shown: list[float] = []
+
+    def notify(title: str, message: str) -> None:
+        if fail["on"]:
+            missing = "osascript"
+            raise FileNotFoundError(missing)
+        shown.append(now["t"])
+
+    sup = supervise.Supervisor(ctx, online=lambda: True, pacing=FAST, notifier=notify)
+    sup.tick(NOW)
+    now["t"] = NOW + 5 * MINUTE
+    sup.tick(now["t"])
+    fail["on"] = True
+    now["t"] = NOW + 10 * MINUTE
+    sup.tick(now["t"])  # the repeat fails
+    assert sup.stalls[SID].alerts == 1
+    fail["on"] = False
+    now["t"] = NOW + 10 * MINUTE + 59
+    sup.tick(now["t"])
+    assert len(shown) == 1
+    now["t"] = NOW + 11 * MINUTE
+    sup.tick(now["t"])
+    assert len(shown) == 2
+    now["t"] = NOW + 12 * MINUTE + 59
+    sup.tick(now["t"])
+    assert len(shown) == 2  # the next gap is 30 min, counted from the shown alert
+    assert sup.stalls[SID].alerts == 2
 
 
 def test_the_notification_text_is_passed_as_data_cleaned_and_truncated() -> None:
@@ -430,3 +480,97 @@ def test_a_detached_former_child_is_told_like_a_top_level_session(
     sup.tick(NOW)
     sup.tick(NOW + 5 * MINUTE)
     assert len(notes.sent) == 1
+
+
+def test_a_long_prompt_is_shortened_but_the_wait_is_always_in_the_final_text(
+    home: Path, fake_claude: FakeClaude
+) -> None:
+    ctx = configured(home, fake_claude)
+    listing(fake_claude, waiting())
+    long_prompt = "Bash command\r\n  " + "x" * 400 + "\r\nDo you want to proceed?\r\n"
+    fake_claude.logs(ID, long_prompt + f"{view.PROMPT_MARK} 1. Yes\r\n  2. No\r\nEsc to cancel")
+    final: list[list[str]] = []
+
+    def notify(title: str, message: str) -> None:
+        final.append(supervise.notify_argv(title, message))
+
+    sup = supervise.Supervisor(ctx, online=lambda: True, pacing=FAST, notifier=notify)
+    sup.tick(NOW)
+    sup.tick(NOW + 5 * MINUTE)
+    sup.tick(NOW + 125 * MINUTE)
+    shown = [argv[-1] for argv in final]
+    assert len(shown) == 2
+    assert shown[0].endswith("… (5 min)")
+    assert shown[1].endswith("… (2 h 05 min)")
+    assert all(len(text) <= supervise.NOTIFY_TEXT_MAX for text in shown)
+
+
+def test_a_non_finite_time_in_the_state_file_is_dropped_and_cannot_stop_a_pass(
+    home: Path, fake_claude: FakeClaude
+) -> None:
+    ctx = configured(home, fake_claude)
+    state = ctx.paths.log_dir / "supervise-state.json"
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text(
+        '{"waiting": {"a": {"since": 1e400, "alerts": 1, "last_alert": 5},'
+        ' "b": {"since": 5, "alerts": 1, "last_alert": -1e400},'
+        ' "c": {"since": NaN, "alerts": 0}}}'
+    )
+    assert supervise.read_stalls(state) == {}
+    listing(fake_claude, waiting())
+    sup = watcher(ctx, Notes())
+    sup.stalls = {SID: supervise.Stall(float("inf"), "", 1, 1.0)}  # even one that got in
+    sup.tick(NOW)  # does not raise
+
+
+def test_a_fault_with_one_session_does_not_stop_the_others(
+    home: Path, fake_claude: FakeClaude
+) -> None:
+    ctx = configured(home, fake_claude)
+    other = waiting("other", id=OTHER_ID, sessionId=OTHER_SID)
+    listing(fake_claude, waiting(), other)
+    fake_claude.logs(ID, PERMISSION)
+    fake_claude.logs(OTHER_ID, PERMISSION)
+    notes = Notes()
+    sup = watcher(ctx, notes)
+    sup.tick(NOW)
+    sup.stalls[SID].since = float("nan")
+    sup.stalls[SID].alerts = 1
+    sup.stalls[SID].last_alert = NOW
+    sup.tick(NOW + 5 * MINUTE)
+    assert [title for title, _ in notes.sent] == ["other is waiting"]
+
+
+def test_the_state_file_keeps_alerted_for_an_older_supervisor(
+    home: Path, fake_claude: FakeClaude
+) -> None:
+    ctx = configured(home, fake_claude)
+    listing(fake_claude, waiting())
+    sup = watcher(ctx, Notes())
+    sup.tick(NOW)
+    sup.tick(NOW + 5 * MINUTE)
+    state = json.loads((ctx.paths.log_dir / "supervise-state.json").read_text())
+    item = state["waiting"][SID]
+    # The older reader's rule: a numeric since, a str account and a bool alerted, or it drops it.
+    assert isinstance(item["since"], int | float)
+    assert isinstance(item["account"], str)
+    assert item["alerted"] is True
+    assert item["alerts"] == 1
+
+
+def test_a_clock_moved_back_never_shows_a_negative_wait(
+    home: Path, fake_claude: FakeClaude
+) -> None:
+    ctx = configured(home, fake_claude)
+    listing(fake_claude, waiting())
+    notes = Notes()
+    sup = watcher(ctx, notes)
+    sup.tick(NOW)
+    sup.tick(NOW + 5 * MINUTE)
+    sup.tick(NOW - 55 * MINUTE)  # the clock went back an hour
+    assert sup.stalls[SID].since <= NOW - 55 * MINUTE  # the stall starts again from here
+    sup.tick(NOW - 50 * MINUTE)
+    sup.tick(NOW - 45 * MINUTE)
+    texts = [message.rsplit("(", 1)[1] for _, message in notes.sent]
+    assert all(not text.startswith("-") for text in texts)
+    assert texts[-1] == "5 min)"  # counted from the moved-back clock, never negative

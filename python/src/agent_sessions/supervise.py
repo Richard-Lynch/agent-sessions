@@ -24,6 +24,7 @@ longer than `[supervise] waiting_alert` minutes gets a macOS notification, repea
 """
 
 import json
+import math
 import re
 import socket
 import subprocess
@@ -72,6 +73,7 @@ PAUSED_MEANWHILE = "paused while waiting for the lock; nothing done"
 NOTIFY_TITLE_MAX = 60
 NOTIFY_TEXT_MAX = 120
 NOTIFY_TIMEOUT = 10.0
+NOTIFY_RETRY = 60.0  # seconds before an alert that could not be shown is tried again
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 # The text travels as the run handler's arguments, never spliced into the script's source.
 _NOTIFY_SCRIPT = (
@@ -168,14 +170,17 @@ def _decide_unhealthy(obs: Observation, mem: Memory, problem: str) -> tuple[str,
 class Stall:
     """A session seen at a prompt: since when (the first tick that saw it) and how often told.
 
-    `last_alert` is 0 when unknown (a state file from before repeats): the repeat clock then starts
-    at the next tick, so an upgrade neither repeats at once nor forgets the stall.
+    `alerts` counts alerts that were shown, and `last_alert` is when the last one was. `last_alert`
+    is 0 when unknown (a state file from before repeats): the repeat clock then starts at the next
+    tick, so an upgrade neither repeats at once nor forgets the stall. `retry_at` holds back a
+    new attempt after one that failed.
     """
 
     since: float
     account: str = ""
     alerts: int = 0
     last_alert: float = 0.0
+    retry_at: float = 0.0
 
 
 def clean(text: str, limit: int) -> str:
@@ -212,7 +217,7 @@ def prompt_summary(rows: tuple[str, ...], kind: str) -> str:
 
 
 def _number(value: object) -> TypeGuard[int | float]:
-    return isinstance(value, int | float) and not isinstance(value, bool)
+    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def waited_text(seconds: float) -> str:
@@ -332,7 +337,8 @@ class Supervisor:
             "at": now,
             "decisions": {k: {"action": a, "reason": r} for k, (a, r) in decisions.items()},
             "memory": {k: asdict(m) for k, m in self.memories.items()},
-            "waiting": {k: asdict(s) for k, s in self.stalls.items()},
+            # `alerted` stays so a supervisor from before repeats still reads (and suppresses) them
+            "waiting": {k: {**asdict(s), "alerted": s.alerts > 0} for k, s in self.stalls.items()},
             "tmux": asdict(self.tmux_seen) if self.tmux_seen else None,
         }
         tmp = path.with_suffix(".tmp")
@@ -731,22 +737,42 @@ class Supervisor:
                 continue  # a crew child: its parent is already escalated (#129)
             stall = self.stalls.get(key) or Stall(since=now, account=session.account)
             stalls[key] = stall
-            if self._alert_due(stall, now, minutes):
-                stall.alerts += 1
-                stall.last_alert = now
-                self._alert(session, now - stall.since)
+            try:
+                self._watch_stall(session, stall, now, minutes)
+            except (CcError, ArithmeticError, ValueError) as error:  # never stops the others
+                self.log(f"waiting alert: {session.name or session.ref}: {error}")
         self.stalls = stalls
 
+    def _watch_stall(self, session: Session, stall: Stall, now: float, minutes: int) -> None:
+        # A clock moved back must not make a wait negative: the stall starts again from now.
+        stall.since = min(stall.since, now)
+        stall.last_alert = min(stall.last_alert, now)
+        if not self._alert_due(stall, now, minutes):
+            return
+        if self._alert(session, now - stall.since, first_failure=stall.retry_at == 0):
+            stall.alerts += 1
+            stall.last_alert = now
+            stall.retry_at = 0.0
+        else:
+            stall.retry_at = now + NOTIFY_RETRY
+
     def _alert_due(self, stall: Stall, now: float, minutes: int) -> bool:
+        if now < stall.retry_at:
+            return False
         if stall.alerts == 0:
             return now - stall.since >= minutes * 60
-        if not 0 < stall.last_alert <= now:  # unknown, or the clock went back: restart the clock
+        if stall.last_alert <= 0:  # unknown (written before repeats): start the repeat clock now
             stall.last_alert = now
             return False
         gaps = self.ctx.config.supervise.waiting_repeat
         return bool(gaps) and now - stall.last_alert >= gaps[min(stall.alerts, len(gaps)) - 1] * 60
 
-    def _alert(self, session: Session, waited: float) -> None:
+    def _alert(self, session: Session, waited: float, *, first_failure: bool) -> bool:
+        """Show one alert; False when it could not be shown (osascript failed or was missing).
+
+        macOS itself may still drop a shown one (notifications off for osascript, a Focus mode):
+        osascript exits 0 then, and ccs cannot tell.
+        """
         label = session.name or session.ref
         try:
             peeked = core.peek(self.ctx, session.session_id or session.id)
@@ -754,14 +780,18 @@ class Supervisor:
         except CcError as error:
             prompt = ""
             self.log(f"waiting alert: cannot peek {label}: {error}")
-        message = f"{prompt or 'waiting at a prompt'} ({waited_text(waited)})"
+        suffix = f" ({waited_text(waited)})"  # always kept: only the prompt is shortened
+        text = clean(prompt or "waiting at a prompt", NOTIFY_TEXT_MAX - len(suffix))
+        message = text + suffix
         send = self.notifier or notify_macos
         try:
             send(f"{label} is waiting", message)
         except (OSError, subprocess.SubprocessError) as error:
-            self.log(f"waiting alert: could not notify for {label}: {error}")
-            return
+            if first_failure:  # one line per run of failures, not one per retry
+                self.log(f"waiting alert: could not notify for {label}: {error}; retrying")
+            return False
         self.log(f"waiting alert: {label} ({session.ref}) has waited {waited:.0f}s: {message}")
+        return True
 
     def _record(self, key: str, action: str, reason: str) -> tuple[str, str]:
         line = f"{key}: {action}: {reason}"
