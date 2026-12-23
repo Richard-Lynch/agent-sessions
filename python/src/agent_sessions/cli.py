@@ -25,6 +25,7 @@ from agent_sessions import (
     aliases,
     core,
     foreground,
+    help_markup,
     picker,
     picker_keys,
     root_options,
@@ -63,12 +64,12 @@ def rewrite_argv(argv: list[str], commands: frozenset[str]) -> list[str]:
     return argv
 
 
+help_markup.install()
 app = typer.Typer(
     name="ccs",
     help="Run, list, attach to and supervise Claude Code sessions.",
     invoke_without_command=True,
     add_completion=True,
-    rich_markup_mode=None,  # help names config tables like `[new]`; Rich would read them as tags
 )
 
 
@@ -1350,16 +1351,13 @@ mcp_app = typer.Typer(
     name="mcp",
     help="Serve the same operations as MCP tools over stdio; `install` registers it with claude.",
     invoke_without_command=True,
-    rich_markup_mode=None,
 )
 app.add_typer(mcp_app, name="mcp")
 
-crew_app = typer.Typer(help="Inspect crew lineage.", rich_markup_mode=None)
+crew_app = typer.Typer(help="Inspect crew lineage.")
 app.add_typer(crew_app, name="crew")
 
-access_app = typer.Typer(
-    help="Review cross-team access requests.", invoke_without_command=True, rich_markup_mode=None
-)
+access_app = typer.Typer(help="Review cross-team access requests.", invoke_without_command=True)
 crew_app.add_typer(access_app, name="access")
 
 
@@ -1780,7 +1778,6 @@ account_app = typer.Typer(
     name="account",
     help="Several Claude subscription accounts: add, log in, check, list, the default override.",
     no_args_is_help=True,
-    rich_markup_mode=None,
 )
 app.add_typer(account_app, name="account")
 
