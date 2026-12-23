@@ -32,6 +32,11 @@ _SESSION_ENV = re.compile(
     r"|CLAUDE_CODE_(ENTRYPOINT|EXECPATH|SESSION_\w+|SESSION|BRIDGE_\w+|MESSAGING_\w+|CHILD_SESSION))$"
 )
 
+# The launching command's choice of colour for its own output. A session outlives that command and
+# is opened later in other terminals: one started from Codex, whose shell sets `NO_COLOR=1`, would
+# stay colourless everywhere.
+COLOUR_ENV = frozenset({"NO_COLOR", "FORCE_COLOR", "CLICOLOR", "CLICOLOR_FORCE"})
+
 
 def ambient_env() -> dict[str, str]:
     """This process's environment."""
@@ -42,6 +47,11 @@ def ambient_env() -> dict[str, str]:
 def clean_env() -> dict[str, str]:
     """This process's environment without the variables that name a Claude session."""
     return {key: value for key, value in ambient_env().items() if not _SESSION_ENV.match(key)}
+
+
+def without_colour_choice(env: Mapping[str, str]) -> dict[str, str]:
+    """`env` without `COLOUR_ENV`, so claude picks its colours from the terminal it draws on."""
+    return {key: value for key, value in env.items() if key not in COLOUR_ENV}
 
 
 @dataclass(frozen=True)
@@ -79,8 +89,8 @@ class Claude:
     env: Mapping[str, str] | None = field(default=None, compare=False)
 
     def child_env(self) -> dict[str, str]:
-        """The environment a child of this `claude` gets."""
-        return clean_env() if self.env is None else dict(self.env)
+        """The environment a child of this `claude` gets, never the caller's colour choice."""
+        return without_colour_choice(clean_env() if self.env is None else self.env)
 
     @classmethod
     def on_path(cls) -> "Claude":

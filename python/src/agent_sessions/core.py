@@ -56,7 +56,7 @@ from agent_sessions.claude.debug_log import (
     follow_rotation,
     read_bridge,
 )
-from agent_sessions.claude.process import Claude, Output, clean_env
+from agent_sessions.claude.process import Claude, Output, clean_env, without_colour_choice
 from agent_sessions.claude.state import (
     RECORD_KIND,
     SHORT_ID,
@@ -3054,6 +3054,7 @@ def exec_environment(account: str | None, home: Path | None = None) -> dict[str,
     With no `[accounts]`: `clean_env()`, the filter every launch uses. With `--account NAME`:
     that account's environment (`accounts.account_env`), which drops whatever account variables
     the long-lived tmux server inherited and sets `CLAUDE_CONFIG_DIR` only for a non-home account.
+    Neither carries a colour choice (`without_colour_choice`).
     """
     home = Path.home() if home is None else home
     config = load_config(home)
@@ -3061,9 +3062,9 @@ def exec_environment(account: str | None, home: Path | None = None) -> dict[str,
         if account:
             msg = "--account needs [accounts] in ~/.config/cc/config.toml"
             raise CcError(msg)
-        return clean_env()
+        return without_colour_choice(clean_env())
     found = accounts.get(config, account) if account else config.accounts.home
-    return accounts.account_env(config, found, home)
+    return without_colour_choice(accounts.account_env(config, found, home))
 
 
 def passthrough_command(
