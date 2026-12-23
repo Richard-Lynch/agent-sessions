@@ -7,6 +7,12 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.40.1] - 2026-12-23
+
+### Fixed
+
+- A session started from a command that turns colour off (Codex runs its commands with `NO_COLOR=1`) has colours when you attach to it: ccs no longer passes `NO_COLOR`, `FORCE_COLOR`, `CLICOLOR` or `CLICOLOR_FORCE` to the sessions it starts. (#231)
+
 ## [0.40.0] - 2026-12-18
 
 ### Added
