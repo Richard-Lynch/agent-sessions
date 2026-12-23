@@ -68,6 +68,7 @@ app = typer.Typer(
     help="Run, list, attach to and supervise Claude Code sessions.",
     invoke_without_command=True,
     add_completion=True,
+    rich_markup_mode=None,  # help names config tables like `[new]`; Rich would read them as tags
 )
 
 
@@ -507,8 +508,8 @@ def new(
 ) -> None:
     """Start a session with Remote Control on, then attach to it.
 
-    Where it runs is `[new] backend` (bg: Claude Code's background daemon; tmux: cc's own tmux
-    server), or `--tmux`/`--bg` for this one.
+    Where it runs is `[new] backend` (tmux, the default: cc's own tmux server; bg: Claude Code's
+    background daemon), or `--tmux`/`--bg` for this one.
 
     Raw `claude` arguments go after `--`; the ones cc sets itself are refused.
     """
@@ -1349,13 +1350,16 @@ mcp_app = typer.Typer(
     name="mcp",
     help="Serve the same operations as MCP tools over stdio; `install` registers it with claude.",
     invoke_without_command=True,
+    rich_markup_mode=None,
 )
 app.add_typer(mcp_app, name="mcp")
 
-crew_app = typer.Typer(help="Inspect crew lineage.")
+crew_app = typer.Typer(help="Inspect crew lineage.", rich_markup_mode=None)
 app.add_typer(crew_app, name="crew")
 
-access_app = typer.Typer(help="Review cross-team access requests.", invoke_without_command=True)
+access_app = typer.Typer(
+    help="Review cross-team access requests.", invoke_without_command=True, rich_markup_mode=None
+)
 crew_app.add_typer(access_app, name="access")
 
 
@@ -1776,6 +1780,7 @@ account_app = typer.Typer(
     name="account",
     help="Several Claude subscription accounts: add, log in, check, list, the default override.",
     no_args_is_help=True,
+    rich_markup_mode=None,
 )
 app.add_typer(account_app, name="account")
 
