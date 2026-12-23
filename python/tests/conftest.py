@@ -25,6 +25,7 @@ from agent_sessions import config, core, supervise
 from agent_sessions.claude import attach_pty, trust, view
 from agent_sessions.claude.process import ambient_env
 from agent_sessions.crew import mailbox
+from tests.fake_claude import publish
 
 # Profiles: `standard` by default. Pick another on the command line: `make test
 # ARGS="--hypothesis-profile=thorough"` (more examples, before a release, say) or `quick` (a fast
@@ -156,14 +157,14 @@ class FakeTools:
     tmux_dir: Path
 
     def ps_table(self, text: str) -> None:
-        (self.root / "ps_table.txt").write_text(text, encoding="utf-8")
+        publish(self.root / "ps_table.txt", text)
 
     def ps_args(self, text: str) -> None:
-        (self.root / "ps_args.txt").write_text(text, encoding="utf-8")
+        publish(self.root / "ps_args.txt", text)
 
     def lstart(self, pid: int, text: str = "Mon  5 Jan 09:00:00 2026\n") -> None:
         """A fixed start time for a pid (also when CCS_FAKE_PS_REAL=1)."""
-        (self.root / f"lstart-{pid}.txt").write_text(text, encoding="utf-8")
+        publish(self.root / f"lstart-{pid}.txt", text)
 
     def gone(self, pid: int) -> None:
         """`ps -o lstart= -p pid` now says there is no such process."""
@@ -176,18 +177,18 @@ class FakeTools:
         with socket.socket(socket.AF_UNIX) as sock:
             sock.bind(str(path))
         if panes:
-            (self.root / f"tmux_{name}.txt").write_text(panes, encoding="utf-8")
+            publish(self.root / f"tmux_{name}.txt", panes)
         return path
 
     def fzf_picks(self, key: str, line: str) -> None:
-        (self.root / "fzf_out.txt").write_text(f"{key}\n{line}\n", encoding="utf-8")
+        publish(self.root / "fzf_out.txt", f"{key}\n{line}\n")
 
     def fzf_input(self) -> str:
         return (self.root / "fzf_in.txt").read_text(encoding="utf-8")
 
     def fzf_version(self, text: str) -> None:
         """What `fzf --version` prints (without this, 0.70.0: too old to track a reload)."""
-        (self.root / "fzf_version.txt").write_text(text, encoding="utf-8")
+        publish(self.root / "fzf_version.txt", text)
 
     def remove(self, name: str) -> None:
         (self.bin_dir / name).unlink()
@@ -204,7 +205,7 @@ class FakeClaude:
 
     def set(self, command: str, **spec: object) -> None:
         """`stdout`, `stderr`, `rc`, `sleep` (and `debug_lines` for `bg`) for one command."""
-        (self.root / f"{command}.json").write_text(json.dumps(spec), encoding="utf-8")
+        publish(self.root / f"{command}.json", json.dumps(spec))
 
     def agents(
         self,
@@ -224,7 +225,7 @@ class FakeClaude:
         if before_start:
             name = f"{base}.before.json"
         text = records if isinstance(records, str) else json.dumps(records)
-        (self.root / name).write_text(text, encoding="utf-8")
+        publish(self.root / name, text)
 
     def screen(self, session_id: str, name: str, after: str | None = None) -> None:
         """What the fake's `attach <id>` draws: `fixtures/screens/<name>.*`, then `after`."""
@@ -234,7 +235,7 @@ class FakeClaude:
             if fixture is None:
                 continue
             source = screen_fixture(fixture)
-            (screens / f"{stem}{source.suffix}").write_bytes(source.read_bytes())
+            publish(screens / f"{stem}{source.suffix}", source.read_bytes())
 
     def typed(self) -> bytes:
         """Everything the fake attach client received on its pty."""
@@ -243,7 +244,7 @@ class FakeClaude:
 
     def logs(self, session_id: str, text: str) -> None:
         (self.root / "logs").mkdir(exist_ok=True)
-        (self.root / "logs" / f"{session_id}.txt").write_bytes(text.encode("utf-8"))
+        publish(self.root / "logs" / f"{session_id}.txt", text.encode("utf-8"))
 
     def process(
         self, session_id: str, bridge: object, *, pid: int = 1001, folder: str = ".claude"
@@ -252,7 +253,7 @@ class FakeClaude:
         path = self.home / folder / "sessions" / f"{pid}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         record = {"pid": pid, "sessionId": session_id, "bridgeSessionId": bridge}
-        path.write_text(json.dumps(record), encoding="utf-8")
+        publish(path, json.dumps(record))
 
     def calls(self) -> list[dict[str, object]]:
         path = self.root / "calls.jsonl"
