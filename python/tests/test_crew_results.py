@@ -1688,3 +1688,41 @@ def test_a_mismatch_is_written_when_the_wait_is_cancelled_during_the_follow(
 
     asyncio.run(scenario())
     assert b"identity-mismatch" in audit.read_bytes()
+
+
+def test_a_cancel_after_the_read_finished_and_before_its_write_still_writes_once(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    workers: Workers,
+) -> None:
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = identity.Caller(ids[0], "session", "env")
+    finished = threading.Event()
+
+    def observe(*_: object) -> tuple[identity.Caller, dict[str, object]]:
+        finished.set()
+        return who, _mismatch(ids[0])
+
+    monkeypatch.setattr(identity, "observe", observe)
+    request = results.WaitRequest("session", ids[1], "idle", "any", 2)
+    audit = ctx.paths.state_dir / "crew" / "events.jsonl"
+
+    async def scenario() -> None:
+        # Cancelled in the same turn of the loop in which the finished read wakes the wait: the
+        # read is done, its write has not been started by the wait.
+        async def tick() -> float:
+            if finished.is_set():
+                raise asyncio.CancelledError
+            await asyncio.sleep(0.001)
+            return 0.001
+
+        run = results._Run(ctx, None, request, tick, lambda: 100.0)
+        with pytest.raises(asyncio.CancelledError):
+            await results._prepare(run)
+
+    asyncio.run(scenario())
+    for thread in list(workers.threads):
+        thread.join(JOIN_LIMIT)
+    assert results.drain_writes(JOIN_LIMIT)
+    assert audit.read_bytes().count(b"identity-mismatch") == 1

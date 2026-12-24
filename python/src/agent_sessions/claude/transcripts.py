@@ -473,8 +473,11 @@ def _locate(
     The place the cache knows is tried first; a conversation found nowhere is not searched for
     again for `MISSING_TTL` (its encoded-cwd folder is still checked).
     """
-    if known is not None and known.is_file():
-        return known, False, False
+    try:
+        if known is not None and known.is_file():
+            return known, False, False
+    except OSError:  # Python 3.13: a folder that cannot be entered raises here, not False
+        return None, False, True
     missed_at = missing.get(session_id)
     searched = missed_at is None or now - missed_at >= MISSING_TTL
     try:

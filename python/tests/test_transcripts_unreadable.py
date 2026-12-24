@@ -255,3 +255,20 @@ def test_one_sessions_unreadable_lookup_leaves_the_others_their_times(tmp_path: 
         )
     assert list(found) == [SID]
     assert found[SID].path == str(healthy)
+
+
+def test_a_cached_transcript_in_a_folder_made_unreadable_leaves_the_others_their_times(
+    tmp_path: Path,
+) -> None:
+    projects = tmp_path / "projects"
+    cache = tmp_path / "cache.json"
+    second = "00000000-0000-4000-8000-0000000000dd"
+    first_path = write_transcript(projects, SID)
+    other = projects / "-other"
+    other.mkdir()
+    (other / f"{second}.jsonl").write_bytes(first_path.read_bytes())
+    wanted = {SID: "/home/user/project", second: "/other"}
+    assert set(transcripts.lookup(projects, cache, wanted)) == {SID, second}  # the cache is full
+    with unreadable(first_path.parent):  # the first one's folder can no longer be entered
+        found = transcripts.lookup(projects, cache, wanted)
+    assert list(found) == [second]
