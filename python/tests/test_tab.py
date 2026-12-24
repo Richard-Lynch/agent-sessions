@@ -7,6 +7,7 @@ means listing as always; nothing that shows or acts on state ever consults it.
 import ast
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -282,10 +283,14 @@ def test_commands_that_show_state_or_act_never_touch_it(
 # --- the Tab that never imports the CLI ---------------------------------------------------------
 
 
-def typer_answer(words: str, monkeypatch: pytest.MonkeyPatch) -> str:
+def typer_answer(
+    words: str, monkeypatch: pytest.MonkeyPatch, ctx: core.Context | None = None
+) -> str:
     monkeypatch.setenv("_CCS_COMPLETE", "complete_zsh")
     monkeypatch.setenv("_TYPER_COMPLETE_ARGS", words)
     monkeypatch.setattr(sys, "argv", ["ccs"])
+    if ctx is not None:  # the Context a Tab loads is this test's
+        monkeypatch.setattr(core.Context, "load", classmethod(lambda _cls, *_a, **_k: ctx))
     command = typer.main.get_command(cli.app)
     from typer._completion_classes import ZshComplete  # ruff: ignore[import-outside-top-level] Typer's own renderer
 
@@ -379,3 +384,139 @@ def test_a_tab_the_file_answers_does_not_import_the_cli(
     )
     assert done.returncode == 0, done.stderr
     assert '"alpha"' in done.stdout
+
+
+# --- what reaches the shell is plain text: zsh evaluates it twice ---------------------------
+
+ZSH = shutil.which("zsh")
+ORDINARY = ["alpha", "my-session_2", "résumé 日本語", "fix:thing", "v1.2 (b)", "a b+c@d/e", "why?"]
+# `{m}` is a harmless marker file in a temporary folder.
+HOSTILE = [
+    r"a\$(touch {m})",
+    r"a\`touch {m}`",
+    r"a\"$(touch {m})",
+    r"a'$(touch {m})'",
+    r"a';touch {m};'",
+    r"$(touch {m})",
+    r"a`touch {m}`",
+    "a\n$(touch {m})",
+    "a\ttouch {m}",
+    "abc\\",
+    r"a]b[c{{d}}e",
+    "a:b:c",
+    r'a"b"c',
+    r"a;touch {m}; b",
+    r"a&touch {m}&",
+]
+# The steps the installed completion function takes: `eval $(ccs ...)` (unquoted, so the text is
+# split into words and rejoined), then `_arguments` evaluating the `((...))` list it is given
+# (the line `eval ws\=\( "${action[3,-3]}" \)` of zsh's own `_arguments`).
+ZSH_SCRIPT = r"""
+_arguments() {
+  local spec=$1 action
+  action=${spec#\*: :}
+  eval ws\=\( "${action[3,-3]}" \)
+  print -rl -- "${ws[@]}"
+}
+eval $(cat "$1")
+"""
+
+
+def zsh_offers(output: str, folder: Path) -> list[str]:
+    """What zsh ends up holding after the two evaluations of `output`."""
+    assert ZSH is not None
+    text = folder / "out.txt"
+    text.write_text(output, encoding="utf-8")
+    done = subprocess.run(
+        [ZSH, "-f", "-c", ZSH_SCRIPT, "ccs", str(text)],
+        env={"PATH": "/usr/bin:/bin", "HOME": str(folder)},
+        cwd=folder,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return done.stdout.splitlines()
+
+
+def entry_for(name: str, label: str = "project", account: str = "sub1", n: int = 1) -> tab.Entry:
+    return tab.Entry(
+        "background", True, "idle", name, f"1000000{n}", 40000 + n, account, label, None, False
+    )
+
+
+def both_paths(
+    ctx: core.Context, entries: list[tab.Entry], monkeypatch: pytest.MonkeyPatch
+) -> dict[str, str]:
+    """What the shell is handed for a Tab, by the fast path and by Typer."""
+    tab.save(ctx.paths.home, entries, multi=True, scope="live")
+    words = "ccs attach "
+    environ = {"_CCS_COMPLETE": "complete_zsh", "_TYPER_COMPLETE_ARGS": words}
+    fast = tab.answer(environ, ctx.paths.home)
+    assert fast is not None
+    return {"fast": fast, "typer": typer_answer(words, monkeypatch, ctx)}
+
+
+@pytest.mark.skipif(ZSH is None, reason="needs zsh")
+@pytest.mark.parametrize("where", ["name", "label", "account"])
+@pytest.mark.parametrize("text", HOSTILE)
+def test_a_hostile_text_never_runs_a_command_in_zsh_and_ordinary_names_still_complete(
+    ctx: core.Context, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, where: str, text: str
+) -> None:
+    folder = tmp_path / "zsh"
+    folder.mkdir()
+    marker = folder / "PWNED"
+    hostile = text.format(m=marker)
+    entries = [entry_for(name, n=i) for i, name in enumerate(ORDINARY, 1)]
+    entries.append(
+        entry_for(
+            hostile if where == "name" else "host",
+            label=hostile if where == "label" else "project",
+            account=hostile if where == "account" else "sub1",
+            n=50,
+        )
+    )
+    for path, output in both_paths(ctx, entries, monkeypatch).items():
+        offered = zsh_offers(output, folder)
+        assert not marker.exists(), path
+        for name in ORDINARY:
+            assert any(line.startswith(name.replace(":", r"\:") + ":") for line in offered), (
+                path,
+                name,
+            )
+
+
+@pytest.mark.skipif(ZSH is None, reason="needs zsh")
+def test_the_zsh_check_can_see_a_command_run_when_nothing_is_cleaned(
+    ctx: core.Context, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The control: with the cleaning off (as before the fix) the same check finds the marker."""
+    folder = tmp_path / "zsh"
+    folder.mkdir()
+    marker = folder / "PWNED"
+    entries = [entry_for(rf"a\$(touch {marker})")]
+    monkeypatch.setattr(tab, "is_plain", lambda _text: True)
+    monkeypatch.setattr(tab, "plain", lambda text: text)
+    for path, output in both_paths(ctx, entries, monkeypatch).items():
+        zsh_offers(output, folder)
+        assert marker.exists(), path
+        marker.unlink()
+
+
+def test_only_plain_text_reaches_a_completion() -> None:
+    entries = [
+        entry_for(name.format(m="M"), label=name, account=name, n=i)
+        for i, name in enumerate(HOSTILE, 1)
+    ]
+    entries += [entry_for(name, n=60 + i) for i, name in enumerate(ORDINARY)]
+    found = tab.candidates("live", "", entries, multi=True, now=time.time())
+    values = [value for value, _ in found]
+    assert all(tab.is_plain(value) for value in values)
+    assert all(tab.is_plain(text) for _, text in found)
+    for name in ORDINARY:
+        assert name in values  # ordinary names, in any language, are kept
+    for hostile in HOSTILE:
+        if not tab.is_plain(hostile.format(m="M")):
+            assert hostile.format(m="M") not in values  # offered by id, never by that name
+    for i, hostile in enumerate(HOSTILE, 1):  # each odd-named session is offered by its id
+        if not tab.is_plain(hostile.format(m="M")):
+            assert f"1000000{i}" in values

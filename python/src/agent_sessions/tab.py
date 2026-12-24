@@ -36,6 +36,31 @@ RECORD_KIND = "record"  # claude.state.RECORD_KIND, spelled out to keep the impo
 
 Candidate = tuple[str, str]  # (value, description): zsh shows `value -- description`
 
+# What may reach a shell's completion text. A name, a folder, a label or a saved entry is whatever
+# its author typed, and zsh evaluates what it is handed (twice, in `_arguments`), so only letters
+# and digits of any language, spaces and this punctuation get through: no backslash, quote, `$`,
+# backtick, bracket, `;`, `&`, `|`, `<`, `>`, `*`, `!`, newline or any other control or
+# invisible character. (A colon is escaped by the renderer, as before.)
+_PUNCTUATION = frozenset(" ._-+,@/·()=:#%~?")
+
+
+def is_plain(text: str) -> bool:
+    """Whether `text` holds nothing but what `_PUNCTUATION` and letters and digits allow."""
+    return all(char.isalnum() or char in _PUNCTUATION for char in text)
+
+
+def plain(text: str) -> str:
+    """`text` with every character it may not carry shown as `?` (for a description)."""
+    return "".join(char if char.isalnum() or char in _PUNCTUATION else "?" for char in text)
+
+
+def safe(found: list[Candidate]) -> list[Candidate]:
+    """`found` fit for a shell: a value that is not plain is left out, a description is cleaned.
+
+    Every list of completions ccs gives passes through here, whatever produced it.
+    """
+    return [(value, plain(help_)) for value, help_ in found if value and is_plain(value)]
+
 
 @dataclass(frozen=True)
 class Entry:
@@ -67,7 +92,7 @@ class Entry:
 
     def detail(self, *, multi: bool, now: float) -> str:
         parts = [self.state, *((self.account,) if multi else ()), self.label]
-        return " · ".join([*parts, age(self.started_ms, now)])
+        return plain(" · ".join([*parts, age(self.started_ms, now)]))
 
 
 def candidates(
@@ -87,22 +112,25 @@ def candidates(
     """
     mine = [e for e in entries if not account or e.account == account]
     sessions = sorted((e for e in mine if e.completes(kind)), key=Entry.sort_key)
+    # A name that is not plain is never offered: the session is offered by its id (and described
+    # by its name with the odd characters shown as `?`).
     names: dict[str, int] = {}
     for e in sessions:
-        if e.name:
+        if e.name and is_plain(e.name):
             names[e.name] = names.get(e.name, 0) + 1
     use_id = "use the pid" if kind == ADOPTABLE else "use the id"
     found: dict[str, str] = {}
     for e in sessions:
         detail = e.detail(multi=multi, now=now)
-        shared = names.get(e.name, 0) > 1
-        if e.name:
-            found.setdefault(e.name, f"{names[e.name]} sessions, {use_id}" if shared else detail)
+        offered = e.name if is_plain(e.name) else ""
+        shared = names.get(offered, 0) > 1
+        if offered:
+            found.setdefault(offered, f"{names[offered]} sessions, {use_id}" if shared else detail)
         alias = str(e.pid) if kind == ADOPTABLE else e.id
         typed = bool(incomplete) and alias.startswith(incomplete)
-        if alias and (not e.name or shared or typed):
-            found.setdefault(alias, f"{e.name or '(unnamed)'} · {detail}")
-    return [(value, help_) for value, help_ in found.items() if value.startswith(incomplete)]
+        if alias and (not offered or shared or typed):
+            found.setdefault(alias, f"{plain(e.name) or '(unnamed)'} · {detail}")
+    return safe([(value, help_) for value, help_ in found.items() if value.startswith(incomplete)])
 
 
 # --- the file -------------------------------------------------------------------------------------
@@ -241,8 +269,8 @@ _WORDS = 3  # `ccs VERB PREFIX`: anything longer is for the CLI
 _PLAIN = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-@/ ")
 
 
-def _zsh(found: list[Candidate]) -> str | None:
-    """Typer's zsh answer for `found`; None where only Typer's own renderer is sure to match."""
+def _zsh(found: list[Candidate]) -> str:
+    """Typer's zsh answer for `found` (already `safe`)."""
 
     def escape(text: str) -> str:
         return (
@@ -257,8 +285,6 @@ def _zsh(found: list[Candidate]) -> str | None:
         return "_files"
     rows: list[str] = []
     for value, help_ in found:
-        if "[" in help_ or "\n" in help_ or "\n" in value:  # rich markup: Typer renders those
-            return None
         rows.append(f'"{escape(value)}":"{escape(help_)}"' if help_ else f'"{escape(value)}"')
     return "_arguments '*: :((" + "\n".join(rows) + "))'"
 
