@@ -581,7 +581,7 @@ ccs restore --forget                # stop offering them (or just the ones named
 
 The supervisor writes down what is running every 15 s. When the Mac restarts, or cc's tmux server
 or an account's background daemon goes down, the sessions that ran in it are **lost**: a Mac
-notification says how many, once, and `ccs restore` lists them with their folder, account, backend,
+notification says how many, once (after 30 s), and `ccs restore` lists them with their folder, account, backend,
 last activity and whether each was busy or waiting. At the prompt, enter takes all but the crew
 workers (their parent decides about those); `1,3-5`, `all` and `none` work too.
 
@@ -594,8 +594,9 @@ whether to resume from a summary is named at the end; ccs never answers for you.
 Not listed: a session you quit or stopped, one retired for being idle, a keepalive session (the
 supervisor brings those back), and a claude you run in a terminal of your own. A lost session is
 offered for 7 days, or until it runs again. Known limits: the supervisor must have been running
-before the crash; ccs knows you quit a session in the last seconds before one only when Claude has
-a `SessionEnd` hook to log; and the last session left in the tmux server is not counted as lost
+before the crash; when you quit sessions within seconds of a crash, or quit the last few in the
+tmux server within seconds of each other, ccs can tell only if Claude has a `SessionEnd` hook to
+log, and otherwise lists them as lost (`tmux kill-server` always does); and the last session left in the tmux server is not counted as lost
 when only that server goes, because the server also ends when you close its last session.
 
 `adopt` moves an interactive session (VS Code, a plain terminal tab, a legacy tmux pane) into a

@@ -799,21 +799,25 @@ def restore(
     sits idle: nothing is sent to it. Sessions you closed or stopped are not listed. Exit 1 when
     any could not be resumed.
     """
-    if refs and everything:
-        msg = "name sessions or pass --all, not both"
-        raise typer.BadParameter(msg)
-    if crew and not everything:
-        msg = "--crew goes with --all"
-        raise typer.BadParameter(msg)
+    refusals = {
+        "name sessions or pass --all, not both": refs and everything,
+        "--crew goes with --all": crew and not everything,
+        "--json only lists; it takes no session and no other option": as_json
+        and (refs or everything or forget),
+    }
+    for msg, refused in refusals.items():
+        if refused:
+            raise typer.BadParameter(msg)
     with _reporting():
         context = _load()
         found, unreadable = core.read_sessions_tolerant(context, include_all=True)
         book = recovery.look(context, found, unreadable=unreadable)
         shown = recovery.items(context, book)
-        recovery.told(context, [item.seen.uuid for item in shown])  # no notification after this
     if as_json:
         typer.echo(json.dumps([item.as_dict() for item in shown], indent=2))
         return
+    with _reporting():
+        recovery.told(context, [item.seen.uuid for item in shown])  # no notification after this
     for name, why in unreadable.items():
         typer.echo(f"({name or 'claude'}) {why}", err=True)
     if not shown and not refs:
@@ -822,20 +826,27 @@ def restore(
     with _reporting():
         if refs:
             chosen = recovery.find(context, book, refs, shown)
-        elif everything or forget:
-            chosen = [item for item in shown if crew or forget or not item.child]
+        elif everything:
+            chosen = [item for item in shown if crew or not item.child]
+            if not chosen:
+                typer.echo(f"only crew workers were lost ({len(shown)}); add --crew for those")
         else:
-            typer.echo(recovery.format_items(shown, time.time()))
-            if not _has_tty():
-                typer.echo("`ccs restore SESSION...` or `ccs restore --all` resumes them", err=True)
-                return
-            question = "Restore which? (enter: all but crew workers; 1,3-5; all; none)"
-            chosen = recovery.choose(typer.prompt(question, default="", show_default=False), shown)
+            chosen = shown if forget else _ask_which(shown)
         if forget:
             recovery.forget(context, [item.seen.uuid for item in chosen])
             typer.echo(f"forgot {len(chosen)}; `ccs resume` still reaches them")
             return
     _restore(context, chosen)
+
+
+def _ask_which(shown: list[recovery.Item]) -> list[recovery.Item]:
+    """The lost sessions picked at the prompt; without a terminal they are only listed."""
+    typer.echo(recovery.format_items(shown, time.time()))
+    if not _has_tty():
+        typer.echo("`ccs restore SESSION...` or `ccs restore --all` resumes them", err=True)
+        return []
+    question = "Restore which? (enter: all but crew workers; 1,3-5; all; none)"
+    return recovery.choose(typer.prompt(question, default="", show_default=False), shown)
 
 
 def _restore(ctx: core.Context, chosen: list[recovery.Item]) -> None:

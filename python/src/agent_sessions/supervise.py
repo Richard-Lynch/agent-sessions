@@ -61,6 +61,7 @@ RESPAWN_ATTEMPTS = 2  # failed respawns before a restart
 ONLINE_HOST = ("api.anthropic.com", 443)
 
 TMUX_KEY = "\0tmux"  # `_last_line`'s key for the server watch: no keepalive key holds a NUL
+LOST_KEY = "\0lost"  # the same for the lost-sessions watch
 OK = "ok"
 WAIT = "wait"
 RESPAWN = "respawn"
@@ -716,12 +717,17 @@ class Supervisor:
         """
         try:
             book = recovery.look(self.ctx, sessions, unreadable=unreadable, now=now)
-            fresh = [x for x in book.lost.values() if not x.told]
+            self._last_line.pop(LOST_KEY, None)
+            fresh = [
+                x for x in book.lost.values() if not x.told and now - x.at >= recovery.TELL_AFTER
+            ]
             if not fresh or now < self._lost_retry:
                 return
             names = ", ".join(x.seen.name or x.seen.uuid for x in fresh)
             crew = sum(1 for x in fresh if x.seen.parent)
-            title = f"{len(fresh)} session{'s' if len(fresh) > 1 else ''} lost in a restart"
+            title = (
+                f"{len(fresh)} session{'s' if len(fresh) > 1 else ''} lost in a restart or a crash"
+            )
             note = f" ({crew} of them crew workers)" if crew else ""
             try:
                 (self.notifier or notify_macos)(title, f"`ccs restore` brings them back{note}")
@@ -730,11 +736,15 @@ class Supervisor:
                     self.log(f"lost sessions: could not notify: {error}; retrying; lost: {names}")
                 self._lost_retry = now + NOTIFY_RETRY
                 return
-            self._lost_retry = 0.0
+            self._lost_retry = now + NOTIFY_RETRY  # if it cannot be written that they were told
             self.log(f"lost sessions: {names}; `ccs restore` brings them back")
             recovery.told(self.ctx, [x.seen.uuid for x in fresh])
+            self._lost_retry = 0.0
         except CcError as error:
-            self.log(f"lost sessions: {error}")
+            line = f"lost sessions: {error}"
+            if self._last_line.get(LOST_KEY) != line:
+                self.log(line)
+            self._last_line[LOST_KEY] = line
 
     @staticmethod
     def _tmux_label(name: str, sessions: list[Session], prev: TmuxSeen | None) -> str:

@@ -10,6 +10,7 @@ that ends while its host stays up (stopped, quit, retired for being idle) is nev
 
 import contextlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -26,7 +27,8 @@ from agent_sessions.errors import CcError, StartUnknownError
 FILE = "running.json"
 KEEP_LOST = 7 * 86400.0  # seconds a lost session is offered for
 GAP = 3.0  # seconds between two resumes, so they do not all load the machine at once
-LOG_TAIL = 16 * 1024
+LOG_TAIL = 6 * 1024  # a quit is within 3.5 KB of the end; further back it was an earlier run
+TELL_AFTER = 30.0  # seconds a loss must stand before the owner is told: a new daemon adopts jobs
 PROBE_TIMEOUT = 5.0
 # Claude's own line for a person quitting it (Ctrl+C twice, `/exit`). Anchored, so the same words
 # in a conversation it logged do not count.
@@ -90,7 +92,7 @@ def _seen(raw: object) -> Seen | None:
         if isinstance(value := raw.get(key), str)
     }
     pid = raw.get("pid")
-    if not texts.get("uuid") or not isinstance(pid, int):
+    if not core.UUID.fullmatch(texts.get("uuid", "")) or not isinstance(pid, int):
         return None
     return Seen(
         uuid=texts["uuid"],
@@ -105,7 +107,10 @@ def _seen(raw: object) -> Seen | None:
 
 
 def _number(value: object) -> float:
-    return float(value) if isinstance(value, int | float) else 0.0
+    try:
+        return float(value) if isinstance(value, int | float) else 0.0
+    except OverflowError:
+        return 0.0
 
 
 def _hosts(raw: object) -> Hosts:
@@ -159,7 +164,10 @@ def _write(ctx: core.Context, book: Book) -> None:
     tmp = path.with_suffix(".tmp")
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+        with tmp.open("w", encoding="utf-8") as out:
+            out.write(json.dumps(data, indent=1) + "\n")
+            out.flush()
+            os.fsync(out.fileno())  # else a crash can keep the new name and lose what is in it
         tmp.replace(path)
     except OSError as error:
         msg = f"cannot write {path}: {error}"
@@ -189,15 +197,28 @@ def boot_id() -> str:
         return ""
 
 
-def _daemon_id(folder: Path) -> str:
-    """The account's background daemon: its pid and start, from the lock file it holds."""
+def _daemon_id(folder: Path, before: str) -> str:
+    """The account's background daemon: its pid and start, from the lock file it holds.
+
+    A daemon that crashed leaves the file behind, so its process must be there too. A file that
+    cannot be read (half written) says nothing: `before`.
+    """
     try:
         data: object = json.loads((folder / "daemon.lock").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return ""
     except (OSError, ValueError):
+        return before
+    pid = data.get("pid") if isinstance(data, dict) else None
+    if not isinstance(data, dict) or not isinstance(pid, int) or pid <= 0:
+        return before
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        pass  # it is there
+    except (OSError, OverflowError):
         return ""
-    if not isinstance(data, dict) or not data.get("pid"):
-        return ""
-    return f"{data.get('pid')}@{data.get('startedAt')}"
+    return f"{pid}@{data.get('startedAt')}"
 
 
 def look_at_hosts(ctx: core.Context, before: Hosts) -> Hosts:
@@ -211,7 +232,10 @@ def look_at_hosts(ctx: core.Context, before: Hosts) -> Hosts:
     owners = [(a.name, a) for a in table.accounts] if table else [("", None)]
     home = ctx.paths.home
     daemons = {
-        name: _daemon_id(accounts.claude_paths(ctx.config, account, home).projects.parent)
+        name: _daemon_id(
+            accounts.claude_paths(ctx.config, account, home).projects.parent,
+            before.daemons.get(name, ""),
+        )
         for name, account in owners
     }
     return Hosts(boot_id() or before.boot, server, daemons)
@@ -268,7 +292,7 @@ def _events_since(ctx: core.Context, since: float) -> dict[str, str]:
             if not isinstance(event, dict) or event.get("kind") not in {"stop", "resume"}:
                 continue
             at = datetime.fromisoformat(str(event.get("at"))).timestamp()
-        except ValueError:
+        except (ValueError, OverflowError, OSError):
             continue
         if at >= since - 1:  # the log's times are whole seconds
             last[str(event.get("session"))] = str(event.get("kind"))
@@ -285,7 +309,7 @@ def _started_since(
     for uuid, record in records.items():
         try:
             new = datetime.fromisoformat(record.since).timestamp() > since
-        except ValueError:
+        except (ValueError, OverflowError, OSError):
             new = False
         if uuid in kept or record.conflict or record.continued in records:
             continue
@@ -309,24 +333,21 @@ def _candidates(
 ) -> dict[str, Seen]:
     """The sessions whose host has gone since the last look."""
     old = book.hosts
-    if old.boot and hosts.boot != old.boot:
-        extra = _started_since(ctx, records, book.at, _events_since(ctx, book.at))
-        return {**extra, **book.live}
-    gone: dict[str, Seen] = {}
-    if old.tmux and hosts.tmux != old.tmux:
-        in_tmux = {u: s for u, s in book.live.items() if s.backend == sessions.TMUX}
+    rebooted = bool(old.boot) and hosts.boot != old.boot
+    no_tmux = bool(old.tmux) and hosts.tmux != old.tmux
+    daemons = {a for a, d in old.daemons.items() if d and hosts.daemons.get(a, d) != d}
+    if not (rebooted or no_tmux or daemons):
+        return {}
+    extra = _started_since(ctx, records, book.at, _events_since(ctx, book.at))
+    ran = {**extra, **book.live}
+    if rebooted:
+        return ran
+    gone = {u: s for u, s in ran.items() if s.backend == sessions.BG and s.account in daemons}
+    if no_tmux:
+        in_tmux = {u: s for u, s in ran.items() if s.backend == sessions.TMUX}
         # The server ends with its last session, so one alone may just have been closed.
         if len(in_tmux) > 1:
             gone.update(in_tmux)
-    for account, daemon in old.daemons.items():
-        if daemon and hosts.daemons.get(account, daemon) != daemon:
-            gone.update(
-                {
-                    u: s
-                    for u, s in book.live.items()
-                    if s.backend == sessions.BG and s.account == account
-                }
-            )
     return gone
 
 
@@ -366,21 +387,13 @@ def advance(
         events = _events_since(ctx, book.at)
         for was, seen in candidates.items():
             uuid = _moved_on(was, records)
-            again = running.get(uuid)
-            # A daemon's jobs can outlive it; a pane still listed is only being taken down.
-            survived = (
-                again is not None
-                and again.pid == seen.pid
-                and seen.backend == sessions.BG
-                and book.hosts.boot == hosts.boot
-            )
-            if survived or events.get(uuid) == "stop" or _quit(ctx, uuid):
+            if events.get(uuid) == "stop" or _quit(ctx, uuid):
                 continue
             lost[uuid] = Lost(replace(seen, uuid=uuid), now, book.at)
     for uuid, item in list(lost.items()):
         again = running.get(uuid)
-        # Under its old pid it is still being taken down with its host.
-        if again is not None and again.pid != item.seen.pid:
+        # A job can outlive its daemon. A pane under its old pid is only being taken down.
+        if again is not None and (again.pid != item.seen.pid or again.backend == sessions.BG):
             del lost[uuid]
     left = {u: s for u, s in book.live.items() if s.account in skipped and u not in lost}
     return Book(now, hosts, {**left, **running}, lost)
@@ -561,8 +574,9 @@ def restore(
             result = _restore_one(ctx, item, pacing)
         results.append(result)
         report(result)
-        if result.ok:
-            forget(ctx, [item.seen.uuid])
+        if result.ok and result.text != core.STARTING:  # that one may still fail
+            with contextlib.suppress(CcError):  # the next look sees it running and drops it
+                forget(ctx, [item.seen.uuid])
     return results
 
 

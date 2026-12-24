@@ -1,6 +1,9 @@
 """Issue 234: which sessions a restart or a crash took, and `ccs restore`."""
 
 import json
+import os
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -89,6 +92,34 @@ def test_losing_the_daemon_loses_only_the_jobs_that_did_not_survive_it(known: co
     assert set(book.lost) == {BG_2}  # the new daemon adopted BG_1: the same process
 
 
+def test_one_accounts_daemon_takes_only_its_own_jobs(home: Path, fake_claude: FakeClaude) -> None:
+    write_config(home)
+    ctx = core.Context.load(home, tmux_dir=fake_claude.tools.tmux_dir)
+    both = [replace(live(BG_1), account="sub1"), replace(live(BG_2), account="sub2")]
+    hosts = recovery.Hosts("b", "", {"sub1": "1@1", "sub2": "2@2"})
+    before = recovery.advance(ctx, recovery.Book(), both, hosts, now=NOW)
+    one = replace(hosts, daemons={"sub1": "1@1", "sub2": ""})
+    assert set(recovery.advance(ctx, before, both[:1], one, now=NOW + 15).lost) == {BG_2}
+    rebooted = recovery.advance(ctx, before, [], replace(hosts, boot="c"), now=NOW + 15)
+    assert {u: x.seen.account for u, x in rebooted.lost.items()} == {BG_1: "sub1", BG_2: "sub2"}
+
+
+def test_a_job_adopted_late_by_a_new_daemon_is_not_lost_after_all(known: core.Context) -> None:
+    down = advanced(known, replace(HOSTS, daemons={"": ""}), found=ALL[:2])
+    assert set(down.lost) == {BG_1, BG_2}
+    new = replace(HOSTS, daemons={"": "21@2"})
+    assert set(recovery.advance(known, down, ALL[:3], new, now=NOW + 75).lost) == {BG_2}
+
+
+def test_a_session_started_since_the_last_look_is_lost_with_its_server(known: core.Context) -> None:
+    before = recovery.advance(known, recovery.Book(), ALL[:1], HOSTS, now=NOW)
+    new = "00000000-0000-4000-8000-0000000000f9"
+    made = sessions.Record(sessions.TMUX, "/w", "new", since="2033-05-18T03:33:25+00:00")
+    sessions.update(known.paths, new, lambda _: made)
+    after = recovery.advance(known, before, [], replace(HOSTS, tmux=""), now=NOW + 60)
+    assert set(after.lost) == {TMUX_1, new}
+
+
 def test_an_unreadable_account_is_judged_when_it_can_be_read_again(known: core.Context) -> None:
     new = replace(HOSTS, daemons={"": "21@2"})
     unsure = advanced(known, new, unreadable=[""])
@@ -131,7 +162,7 @@ def test_sessions_started_after_the_last_look_are_lost_too(
     known: core.Context, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     before = recovery.advance(known, recovery.Book(), ALL[:1], HOSTS, now=NOW)
-    new = "00000009-0000-4000-8000-0000000000f9"
+    new = "00000000-0000-4000-8000-0000000000f9"
     made = sessions.Record(sessions.TMUX, "/w", "new", since="2033-05-18T03:33:25+00:00")
     sessions.update(known.paths, new, lambda _: made)
     monkeypatch.setattr(sessions, "now_iso", lambda: "2033-05-18T03:33:30+00:00")
@@ -190,7 +221,8 @@ def test_the_book_survives_a_round_trip_and_a_broken_file_is_an_empty_one(
     recovery.forget(known, [TMUX_1])
     assert set(recovery.read(known).lost) == {TMUX_2, BG_2}
     path = known.paths.state_dir / recovery.FILE
-    for text in ("no json", "[]", '{"live": [1, {"uuid": 3}], "lost": [{}], "hosts": 4}'):
+    huge = f'{{"at": {"9" * 400}, "live": [{{"uuid": "a\\u0000b", "pid": 1}}]}}'
+    for text in (huge, "no json", "[]", '{"live": [1, {"uuid": 3}], "lost": [{}], "hosts": 4}'):
         path.write_text(text)
         assert recovery.read(known) == recovery.Book()
 
@@ -200,10 +232,17 @@ def test_hosts_are_read_and_an_unreadable_server_is_not_gone(
 ) -> None:
     lock = known.paths.home / ".claude" / "daemon.lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
-    lock.write_text(json.dumps({"pid": 7, "startedAt": 8}))
+    lock.write_text(json.dumps({"pid": os.getpid(), "startedAt": 8}))
     assert recovery.boot_id()
-    assert recovery.look_at_hosts(known, HOSTS).daemons == {"": "7@8"}
-    lock.write_text("{}")
+    assert recovery.look_at_hosts(known, HOSTS).daemons == {"": f"{os.getpid()}@8"}
+    for half in ("", "{}", "[]"):
+        lock.write_text(half)
+        assert recovery.look_at_hosts(known, HOSTS).daemons == HOSTS.daemons
+    gone = subprocess.Popen([sys.executable, "-c", ""])
+    gone.wait()
+    lock.write_text(json.dumps({"pid": gone.pid, "startedAt": 8}))  # left behind by a crash
+    assert recovery.look_at_hosts(known, HOSTS).daemons == {"": ""}
+    lock.unlink()
     assert recovery.look_at_hosts(known, HOSTS).daemons == {"": ""}
 
     def hung(_self: object) -> None:
@@ -235,12 +274,24 @@ def test_the_supervisor_notifies_once_per_loss_and_retries_a_failure(
     sup.watch_running(ALL, {}, NOW)
     monkeypatch.setattr(recovery, "look_at_hosts", lambda _ctx, _before: REBOOTED)
     sup.watch_running([], {}, NOW + 15)
+    assert sup._lost_retry == 0  # too early to tell anyone
+    sup.watch_running([], {}, NOW + 45)
     broken[0] = False
-    sup.watch_running([], {}, NOW + 30)
-    assert shown == []  # not yet: a minute after the failure
-    for wait in (90, 105, 120):
-        sup.watch_running([], {}, NOW + wait)
-    assert shown == [("4 sessions lost in a restart", "`ccs restore` brings them back")]
+    sup.watch_running([], {}, NOW + 60)
+    assert shown == []  # not yet: a while after the failure
+    later = NOW + 45 + supervise.NOTIFY_RETRY
+    for wait in (0, 15, 30):
+        sup.watch_running([], {}, later + wait)
+    assert shown == [("4 sessions lost in a restart or a crash", "`ccs restore` brings them back")]
+
+
+def test_every_tick_writes_down_what_runs(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    del fake_claude
+    start(ctx, agents)
+    supervise.Supervisor(ctx, online=lambda: True, notifier=lambda *_: None).tick()
+    assert set(recovery.read(ctx).live) == {UUID}
 
 
 # --- the command ----------------------------------------------------------------------------------
@@ -343,12 +394,17 @@ def test_forget_json_and_wrong_arguments(lost: core.Context, resumed: list[str])
     listed = json.loads(runner.invoke(cli.app, ["restore", "--json"]).output)
     assert {row["session_id"] for row in listed} == {TMUX_1, TMUX_2, BG_1, BG_2}
     assert next(r for r in listed if r["session_id"] == TMUX_2)["parent"] == TMUX_1
+    assert not any(x.told for x in recovery.read(lost).lost.values())  # a script's look
+    runner.invoke(cli.app, ["restore"])
     assert all(x.told for x in recovery.read(lost).lost.values())  # seen: no notification
     assert "no lost session 'zzz'" in runner.invoke(cli.app, ["restore", "zzz"]).output
     assert runner.invoke(cli.app, ["restore", "s1", "--all"]).exit_code == 2
     assert runner.invoke(cli.app, ["restore", "--crew"]).exit_code == 2
+    assert runner.invoke(cli.app, ["restore", "--json", "--forget"]).exit_code == 2
     assert "forgot 1" in runner.invoke(cli.app, ["restore", "--forget", "s1"]).output
-    assert "forgot 3" in runner.invoke(cli.app, ["restore", "--forget"]).output
+    recovery.forget(lost, [BG_1, BG_2])
+    assert "only crew workers were lost (1)" in runner.invoke(cli.app, ["restore", "--all"]).output
+    assert "forgot 1" in runner.invoke(cli.app, ["restore", "--forget"]).output
     assert "no lost sessions" in runner.invoke(cli.app, ["restore"]).output
     assert resumed == []
 
@@ -417,6 +473,9 @@ def test_a_lost_tmux_session_comes_back_as_it_was(
     assert (back.session_id, back.name, back.cwd) == (UUID, "t1", item.seen.cwd)
     assert sessions.read(ctx.paths)[UUID].backend == sessions.TMUX
     assert recovery.read(ctx).lost == {}
+    calls = fake_claude.tools.root / "tmux_calls.txt"
+    assert "new-session" in calls.read_text()
+    typed = [c for c in calls.read_text().splitlines() if "send-keys -" in c or "paste-buffer" in c]
+    assert typed == []  # nothing is sent to it
     (again,) = recovery.restore(ctx, [item], lambda _: None, gap=0, pacing=PACE)
     assert (again.ok, again.text) == (True, "already running")
-    del fake_claude
