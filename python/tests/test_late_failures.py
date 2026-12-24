@@ -15,9 +15,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from click.testing import Result
 from fastmcp.exceptions import ToolError
-from typer.testing import CliRunner
+from typer.testing import CliRunner, Result
 
 from agent_sessions import cli, core, keepalive, sessions
 from agent_sessions.claude.debug_log import Bridge

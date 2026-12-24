@@ -3842,7 +3842,7 @@ def _resume_held(
         return _already_running(ctx, target, seen, owner, detach=detach)
     # cc's note counts whatever claude lists: it can still show the job as it was before.
     failed = seen.job is not None and seen.job.state is State.FAILED
-    if _launch_noted(record) and not failed and seen.job is None and record.unconfirmed:
+    if record and _launch_noted(record) and not failed and seen.job is None and record.unconfirmed:
         # claude printed an id an earlier start, and cc never saw it listed: still unknown, and a
         # second `--bg` inside the grace could be a second session. After the grace it starts.
         raise _again_unknown(who, record)
