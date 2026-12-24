@@ -135,8 +135,13 @@ def test_a_pane_tmux_refuses_does_not_stop_the_next_one(
     assert done == ["%8", "%9"]
 
 
+@pytest.mark.parametrize("interval", [0.0, 3.0])  # a clock that stands still, or ticks regularly
 def test_a_pane_that_always_times_out_cannot_keep_the_others_unlabelled(
-    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    agents: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interval: float,
 ) -> None:
     start(ctx, agents)
     panes = three_panes(ctx)
@@ -149,10 +154,19 @@ def test_a_pane_that_always_times_out_cannot_keep_the_others_unlabelled(
         done.add(next(a for a in args if a.startswith("%")))
         return ""
 
+    now = [3000.0]
+
+    def clock() -> float:
+        now[0] += interval
+        return now[0]
+
+    picks = iter([0, 1])  # the starts a random choice made: the unlucky pane first, then another
     monkeypatch.setattr(tmux.Server, "run", first_never_answers)
+    monkeypatch.setattr(tmux.time, "time", clock)
+    monkeypatch.setattr(tmux.secrets, "randbelow", lambda _n: next(picks))
     server = core.agents_server(ctx)
-    for read in range(3):  # each listing starts the pass elsewhere
-        server.label_all(tuple(p for p in panes if p.id not in done), start=read)
+    for _ in range(2):  # listings at a fixed interval: the default start, not `start=`
+        server.label_all(tuple(p for p in panes if p.id not in done))
     assert done == {"%8", "%9"}
 
 
@@ -390,8 +404,11 @@ def status_row(real: tmux.Server, tmp_path: Path, name: str) -> tuple[str, str]:
     outer.run("new-session", "-d", "-s", "o", "-x", "140", "-y", "20", f"sh {script}")
     try:
         real.keys(pane, f"✳ {name}", "Enter")
-        time.sleep(1.5)
-        plain = outer.run("capture-pane", "-p", "-t", "o").rstrip("\n").splitlines()[-1]
+        for _ in range(50):  # the bar is drawn once tmux has renamed the window and redrawn
+            plain = outer.run("capture-pane", "-p", "-t", "o").rstrip("\n").splitlines()[-1]
+            if "banana" in plain:
+                break
+            time.sleep(0.1)
         styled = outer.run("capture-pane", "-p", "-e", "-t", "o").rstrip("\n").splitlines()[-1]
     finally:
         with contextlib.suppress(tmux.SourceUnreadableError):

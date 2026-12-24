@@ -411,15 +411,17 @@ class Server:
         The wait is bounded: all the labels of one call take `LABEL_BUDGET` seconds at most (each
         waits no longer than what is left of it, so a slow server costs about a second per
         listing, however many panes there are). A pane tmux refuses is skipped and the next one
-        tried; a pane tmux does not answer for ends the pass. The pass starts at a different pane
-        on each listing (`start`, by default the clock's second), so a pane that always fails or
-        always times out cannot keep the same later panes from being labelled: they come first on
-        another listing.
+        tried; a pane tmux does not answer for ends the pass. Each pass begins at a random pane
+        (`start`, by default `secrets.randbelow`, so it does not depend on when listings run: a
+        fixed interval cannot keep choosing the same one). A pane that always times out therefore
+        ends only the passes that begin at it, about one in `len(panes)`: the others are labelled
+        by the other passes, with probability one over enough listings. There is no fixed number
+        of listings after which every pane is certain to be labelled.
         """
         todo = [p for p in panes if p.uuid and not p.dead and not p.labelled]
         if not todo:
             return
-        first = int(time.time()) if start is None else start
+        first = secrets.randbelow(len(todo)) if start is None else start
         deadline = time.monotonic() + LABEL_BUDGET
         for step in range(len(todo)):
             left = deadline - time.monotonic()
