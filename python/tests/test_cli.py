@@ -484,15 +484,17 @@ def test_attach_to_a_stopped_session_offers_to_resume_it(
 
 
 @pytest.mark.usefixtures("tty")
-def test_attach_to_a_dead_job_claude_still_lists_offers_to_resume_it(
-    fake_claude: FakeClaude, tmp_path: Path, execs: list[list[str]]
+@pytest.mark.parametrize(("raw", "shown"), [("blocked", "dead"), ("failed", "failed")])
+def test_attach_to_an_ended_job_claude_still_lists_offers_to_resume_it(
+    fake_claude: FakeClaude, tmp_path: Path, execs: list[list[str]], raw: str, shown: str
 ) -> None:
-    dead = {**stopped_record(tmp_path), "state": "blocked"}  # its process went with a restart
+    # `blocked` with no process: it went away in a restart or a crash.
+    dead = {**stopped_record(tmp_path), "state": raw}
     fake_claude.agents([dead])
     fake_claude.agents([dead], include_all=True)
     result = runner.invoke(app, ["attach", "t1"], input="n\n")
     assert result.exit_code == 1, result.output
-    assert f"t1 ({SID}) is dead. Resume it? [Y/n]" in result.output
+    assert f"t1 ({SID}) is {shown}. Resume it? [Y/n]" in result.output
     assert execs == []
 
 
@@ -551,6 +553,23 @@ def test_attach_offers_no_resume_when_live_sessions_share_the_name(
     assert "use the id" in result.output
     assert "Resume it?" not in result.output
     assert execs == []
+
+
+@pytest.mark.usefixtures("trusted_tmp", "fast_resume")
+def test_the_printed_resume_command_picks_its_session_among_namesakes(
+    fake_claude: FakeClaude, tmp_path: Path
+) -> None:
+    live = {**fixture_json("agents_live.json")[0], "name": "t1", "cwd": str(tmp_path)}
+    other = {**stopped_record(tmp_path), "id": "0c0c0c0c", "sessionId": SID[:-1] + "c"}
+    fake_claude.agents([])
+    fake_claude.agents([stopped_record(tmp_path), other], include_all=True, before_start=True)
+    fake_claude.agents([live, other], include_all=True)
+    fake_claude.set("bg", stdout=bg_line(), debug_lines=CONNECTED)
+    fake_claude.logs(ID, "")
+    result = runner.invoke(app, ["resume", "-d", SID])  # as the receipt prints it
+    assert result.exit_code == 0, result.output
+    assert f"  resume: ccs resume {SID}\n" in result.output
+    assert ["--bg", "--resume", SID] in fake_claude.argvs()
 
 
 @pytest.mark.usefixtures("trusted_tmp")
@@ -661,6 +680,7 @@ def test_adopt_asks_then_stops_and_resumes(
     assert signalled[:2] == [(pid, core.signal.SIGCONT), (pid, core.signal.SIGTERM)]
     assert "Unknown (external)" in accepted.output
     assert f"RC connected: ext ({ID})" in accepted.output
+    assert "  resume: ccs resume 00000000-0000-4000-8000-000000000201\n" in accepted.output
 
 
 def test_adopt_argument_errors(fake_claude: FakeClaude) -> None:

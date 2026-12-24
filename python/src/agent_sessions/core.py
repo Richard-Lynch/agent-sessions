@@ -3733,18 +3733,23 @@ def resolve_resumable(ref: str, reg: registry.Registry, only: str = "") -> Sessi
 def stopped_instead(ctx: Context, ref: str) -> Session | None:
     """The stopped session `ref` names, for `attach` to offer to resume once nothing live resolved.
 
-    `None` when a live session has that name (why it cannot be attached to is the error to show),
-    or when the session is still starting.
+    `None` when a live session has that name: why it cannot be attached to is the error to show.
 
     Raises:
-        CcError: nothing matches, or several stopped sessions share the name (listed with ids).
+        CcError: nothing matches, several stopped sessions share the name (listed with ids), or it
+            is still starting.
     """
     reg = ctx.read(include_all=True, with_transcripts=True, with_subagents=False)
     here = [s for s in reg.sessions if not ctx.only or s.account == ctx.only]
     if any(s.live and _names(s, ref) for s in here):
         return None
     found = resolve_resumable(ref, reg, ctx.only)
-    found = effective_state(found, sessions.get(ctx.paths, found.session_id))
+    record = sessions.get(ctx.paths, found.session_id)
+    found = effective_state(found, record)
+    # A tmux session cc has just launched is only a record until claude lists it: not stopped.
+    if found.state is State.STARTING or _launch_noted(record):
+        msg = f"{found.name or found.ref} is still starting; attach again in a moment"
+        raise CcError(msg)
     return found if found.state in RESUMABLE_STATES else None
 
 

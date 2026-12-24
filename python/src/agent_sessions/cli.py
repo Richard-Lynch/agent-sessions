@@ -910,18 +910,18 @@ def _attach(
         msg = "attach needs a terminal (`ccs peek` shows the screen without one)"
         raise typer.BadParameter(msg)
     context, session = _pick_session(session, "attach")
+    target: core.AttachTarget | core.Session | None
     with _reporting():
         try:
             target = core.attach_target(context, session, nest=nest)
         except SourceUnreadableError:
             raise
         except CcError:
-            stopped = core.stopped_instead(context, session)
-            if stopped is None:
+            target = core.stopped_instead(context, session)
+            if target is None:
                 raise
-            target = None
-    if target is None:
-        target = _resume_to_attach(context, stopped, nest=nest)
+    if isinstance(target, core.Session):
+        target = _resume_to_attach(context, target, nest=nest)
     if target is not None:
         _attach_here(target)
 

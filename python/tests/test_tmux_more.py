@@ -3,6 +3,7 @@
 import json
 import time
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -221,6 +222,25 @@ def test_attach_resumes_a_stopped_tmux_session_in_tmux(
     assert f"  resume: ccs resume {UUID}\n" in result.output
     assert "attach-session" in targets[0].argv
     assert sessions.read(ctx.paths)[UUID].backend == sessions.TMUX
+    del fake_claude
+
+
+def test_a_tmux_session_still_starting_is_not_offered_a_resume(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    core.stop_session(ctx, "t1", pacing=PACE)
+    stopped = core.stopped_instead(ctx, "t1")
+    assert stopped is not None
+    assert stopped.session_id == UUID
+    began = datetime.now(tz=UTC).isoformat()
+    sessions.update(
+        ctx.paths,
+        UUID,
+        lambda r: None if r is None else replace(r, starting_since=began, stopped_job=""),
+    )
+    with pytest.raises(CcError, match="t1 is still starting"):
+        core.stopped_instead(ctx, "t1")
     del fake_claude
 
 
