@@ -6,6 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -13,8 +14,8 @@ from fastmcp import Client
 from typer.testing import CliRunner
 
 from agent_sessions import cli, core, sessions
-from agent_sessions.crew import identity, mailbox, results, rooms
-from agent_sessions.errors import CcError
+from agent_sessions.crew import access, identity, mailbox, results, rooms
+from agent_sessions.errors import CcError, SourceUnreadableError
 from agent_sessions.mcp_server import server
 from tests.conftest import pasted
 from tests.test_crew import record
@@ -625,7 +626,7 @@ def test_room_enumeration_errors(ctx, monkeypatch):
     for operation in (
         lambda: rooms.list_rooms(ctx, owner),
         lambda: rooms.empty_old(ctx),
-        lambda: mailbox._recent_room_history(ctx, "x"),
+        lambda: mailbox._reconcile_rooms(ctx),
     ):
         with pytest.raises(CcError, match="cannot list rooms"):
             operation()
@@ -667,3 +668,332 @@ def test_room_send_after_retry_does_not_duplicate(ctx, fake_claude, monkeypatch)
     monkeypatch.setattr(mailbox.keepalive, "crew_delivery_lock", delivery_lock)
     mailbox.send(ctx, callers[0], "room:review", "hello")
     assert len(notices) == 1
+
+
+ROOM_THROTTLE = "https://github.com/Richard-Lynch/agent-sessions/issues/156"
+
+
+def _limited(ctx, limit):
+    return replace(
+        ctx, config=replace(ctx.config, crew=replace(ctx.config.crew, max_sends_per_minute=limit))
+    )
+
+
+def _room_setup(ctx, fake_claude, monkeypatch, limit=30):
+    """Three sessions in `review`; the first is the parent of the others, so it may also send
+    directly and ask for access."""
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    sessions.update(ctx.paths, ids[2], lambda _: replace(record(), name="team", crew=None))
+    ctx = _limited(ctx, limit)
+    callers = [identity.Caller(key, "session", "env") for key in ids]
+    for who in callers[:2]:
+        rooms.join(ctx, who, "review")
+    rooms.join(ctx, callers[0], "other")
+    return ctx, ids, callers
+
+
+def _corrupt(ctx, name):
+    rooms.path(ctx, name).with_suffix(".jsonl").write_text("broken")
+
+
+def _ledger(ctx, sender):
+    return [r for r in mailbox._throttle_recent(ctx, sender) if not r["refused"]]
+
+
+def test_corrupt_unrelated_room_history_blocks_no_send(ctx, fake_claude, monkeypatch):
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch)
+    mailbox.send(ctx, callers[0], "room:other", "seed")
+    _corrupt(ctx, "other")
+    rooms.join(ctx, callers[0], "third")
+    mailbox.send(ctx, callers[0], ids[1], "direct")
+    access.request(ctx, callers[0], ids[2], ["send"], "review", 1)
+    mailbox.send(ctx, callers[0], "room:third", "elsewhere")
+    mailbox.send(ctx, callers[0], "room:review", "here")
+    assert len(_ledger(ctx, ids[0])) == 5
+    with pytest.raises(SourceUnreadableError, match="room history other"):
+        mailbox.send(ctx, callers[0], "room:other", "again")
+
+
+def test_throttle_checks_read_no_room_history(ctx, fake_claude, monkeypatch):
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch)
+    mailbox.send(ctx, callers[0], "room:review", "seed")
+
+    def unreadable(*args):
+        msg = "no room history may be read"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(rooms, "history", unreadable)
+    monkeypatch.setattr(rooms, "files", unreadable)
+    notice: dict[str, object] = {
+        "id": "n",
+        "from": ids[0],
+        "to": ids[1],
+        "body": "x",
+        "at": mailbox._now(),
+    }
+    mailbox.check_sender_limits_locked(ctx, ids[1], notice)
+    mailbox._check_room_throttle(ctx, callers[0], "review", "different")
+    with pytest.raises(CcError, match="room send throttled"):
+        mailbox._check_room_throttle(ctx, callers[0], "review", "seed")
+
+
+def _sends(ctx, ids, who):
+    return {
+        "direct": lambda text: mailbox.send(ctx, who, ids[1], text),
+        "room": lambda text: mailbox.send(ctx, who, "room:review", text),
+        "access": lambda text: access.request(ctx, who, ids[2], ["send"], text, 1),
+    }
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        ("direct", "direct", "direct"),
+        ("room", "room", "room"),
+        ("access", "access", "access"),
+        ("room", "access", "direct"),
+        ("access", "direct", "room"),
+        ("direct", "room", "access"),
+    ],
+)
+def test_send_limits_behave_as_before_alone_and_mixed(ctx, fake_claude, monkeypatch, plan):
+    """Behaviour only (no storage): the same answers on the previous release's mailbox.py."""
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch, limit=3)
+    sends = _sends(ctx, ids, callers[0])
+    for number, kind in enumerate(plan):  # up to and including the limit: allowed
+        sends[kind](f"send {number}")
+    for kind, send in sends.items():  # one over: every kind is refused
+        with pytest.raises(CcError, match=r"max_sends_per_minute|throttled"):
+            send(f"over {kind}")
+
+
+def test_every_kind_of_send_is_one_ledger_row(ctx, fake_claude, monkeypatch):
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch, limit=3)
+    for kind, send in _sends(ctx, ids, callers[0]).items():
+        send(kind)
+    assert len(_ledger(ctx, ids[0])) == 3
+
+
+def _recent_row(**extra):
+    return json.dumps({"id": "r1", "at": mailbox._now(), "to": None, "body": "b", **extra})
+
+
+DAMAGED = {
+    "null": "null\n",
+    "list": "[]\n",
+    "number": "7\n",
+    "string": '"x"\n',
+    "empty object": "{}\n",
+    "blank line": "\n",
+    "no id": json.dumps({"at": "2999-01-01T00:00:00+00:00"}) + "\n",
+    "id not text": json.dumps({"id": 5, "at": "2999-01-01T00:00:00+00:00"}) + "\n",
+    "no at": '{"id": "x"}\n',
+    "at not text": '{"id": "x", "at": 5}\n',
+    "at invalid": '{"id": "x", "at": "never"}\n',
+    "body not text": json.dumps({"id": "x", "at": "2999-01-01T00:00:00+00:00", "body": 5}) + "\n",
+    "room not text": json.dumps({"id": "x", "at": "2999-01-01T00:00:00+00:00", "room": 5}) + "\n",
+    "release not text": '{"release": 5}\n',
+    "release null": '{"release": null}\n',
+    "not json": "garbage\n",
+    "no final newline": '{"id": "x", "at": "2999-01-01T00:00:00+00:00"}',
+    "truncated row": '{"id": "x", "at": "2999-01-01T00:0',
+    "old expired row then null": '{"id": "o", "at": "2000-01-01T00:00:00+00:00"}\nnull\n',
+    "null then old expired row": 'null\n{"id": "o", "at": "2000-01-01T00:00:00+00:00"}\n',
+    "expired release then list": '{"release": "gone"}\n[]\n',
+}
+
+
+@pytest.mark.parametrize("kind", ["direct", "room", "access"])
+@pytest.mark.parametrize("damage", list(DAMAGED))
+def test_a_damaged_throttle_row_refuses_every_send_and_is_left_alone(
+    ctx, fake_claude, monkeypatch, damage, kind
+):
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch)
+    path = mailbox._throttle_path(ctx, ids[0])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(DAMAGED[damage].encode())
+    before = path.read_bytes()
+    with pytest.raises(SourceUnreadableError, match="cannot read crew mailbox timestamp"):
+        _sends(ctx, ids, callers[0])[kind]("hello")
+    assert path.read_bytes() == before
+
+
+def test_well_formed_rows_still_count_prune_and_release(ctx, fake_claude, monkeypatch):
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch, limit=2)
+    path = mailbox._throttle_path(ctx, ids[0])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    expired = json.dumps({"id": "o", "at": "2000-01-01T00:00:00+00:00", "to": None, "body": "o"})
+    released = _recent_row(id="gone")
+    lines = [expired, _recent_row(), released, json.dumps({"release": "gone"})]
+    path.write_text("\n".join(lines) + "\n")  # a previous-release row, an expired one, a release
+    sends = _sends(ctx, ids, callers[0])
+    sends["direct"]("fits")  # one counted row + this one = the limit
+    with pytest.raises(CcError, match="max_sends_per_minute"):
+        sends["direct"]("over")
+    assert "2000-01-01" not in path.read_text()
+
+
+@pytest.mark.parametrize("written", ["all", "part"])
+def test_an_ambiguous_room_log_write_keeps_the_slot(ctx, fake_claude, monkeypatch, written):
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch, limit=1)
+    real = mailbox._append
+
+    def write_then_fail(path, record):
+        if written == "all":
+            real(path, record)
+        else:
+            data = (json.dumps(record) + "\n").encode()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data[: len(data) // 2])
+        msg = "connection lost"
+        raise OSError(msg)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(mailbox, "_append", write_then_fail)
+        with pytest.raises(CcError, match="cannot write room mail"):
+            mailbox.send(ctx, callers[0], "room:review", "hello")
+    assert len(_ledger(ctx, ids[0])) == 1
+    for text in ("hello", "another"):  # a repeat and a different text are both refused
+        with pytest.raises((CcError, SourceUnreadableError)):
+            mailbox.send(ctx, callers[0], "room:review", text)
+    assert len(_ledger(ctx, ids[0])) == 1
+
+
+def test_a_room_send_counts_once_however_many_members_it_reaches(ctx, fake_claude, monkeypatch):
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch, limit=2)
+    rooms.join(ctx, identity.Caller(ids[2], "session", "env"), "review")
+    mailbox.send(ctx, callers[0], "room:review", "first")
+    assert len(_ledger(ctx, ids[0])) == 1
+    mailbox.send(ctx, callers[0], "room:review", "second")
+    with pytest.raises(CcError, match="throttled"):
+        mailbox.send(ctx, callers[0], "room:review", "third")
+    assert len(_ledger(ctx, ids[0])) == 2
+
+
+class _Crash(BaseException):
+    pass
+
+
+def test_a_crash_between_reserving_and_writing_still_counts_once(ctx, fake_claude, monkeypatch):
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch)
+
+    def crash(*args):
+        raise _Crash
+
+    with monkeypatch.context() as patched:
+        patched.setattr(mailbox, "_append", crash)
+        with pytest.raises(_Crash):
+            mailbox.send(ctx, callers[0], "room:review", "hello")
+    assert len(_ledger(ctx, ids[0])) == 1
+    assert rooms.history(ctx, "review") == []
+    with pytest.raises(CcError, match="throttled"):
+        mailbox.send(ctx, callers[0], "room:review", "hello")
+
+
+def test_a_crash_after_the_room_log_is_written_counts_once_and_recovers(
+    ctx, fake_claude, monkeypatch
+):
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch)
+    calls = []
+    real = mailbox._reconcile_rooms
+
+    def crash_on_second(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise _Crash
+        real(*args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(mailbox, "_reconcile_rooms", crash_on_second)
+        with pytest.raises(_Crash):
+            mailbox.send(ctx, callers[0], "room:review", "hello")
+    assert len(rooms.history(ctx, "review")) == 1
+    assert len(_ledger(ctx, ids[0])) == 1
+    mailbox.retry(ctx, time.time())  # recovery delivers the plan without counting it again
+    assert len(_ledger(ctx, ids[0])) == 1
+    inbox = mailbox.inbox(ctx, ids[1], room="review")
+    assert isinstance(inbox["messages"], list)
+    assert len(inbox["messages"]) == 1
+    with pytest.raises(CcError, match="throttled"):  # the retried text is a duplicate
+        mailbox.send(ctx, callers[0], "room:review", "hello")
+
+
+def test_a_failed_room_write_gives_the_slot_back_once(ctx, fake_claude, monkeypatch):
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch, limit=1)
+
+    def fail(*args):
+        msg = "disk unavailable"
+        raise OSError(msg)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(mailbox, "_append", fail)
+        with pytest.raises(CcError, match="cannot write room mail"):
+            mailbox.send(ctx, callers[0], "room:review", "hello")
+    assert _ledger(ctx, ids[0]) == []
+    mailbox.send(ctx, callers[0], "room:review", "hello")  # the retry is not a duplicate
+    assert len(_ledger(ctx, ids[0])) == 1
+    with pytest.raises(CcError, match="throttled"):
+        mailbox.send(ctx, callers[0], "room:review", "again")
+
+
+def test_a_corrupt_history_of_the_room_sent_to_is_reported_not_dropped(
+    ctx, fake_claude, monkeypatch
+):
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch)
+    _corrupt(ctx, "review")
+    with pytest.raises(SourceUnreadableError, match="room history review"):
+        mailbox.send(ctx, callers[0], "room:review", "hello")
+    assert mailbox._throttle_recent(ctx, ids[0]) == []
+
+
+def _old_reader_count(ctx, sender):
+    """The previous release's rule: the sender's ledger plus every room history, deduplicated by
+    room message id, minus released rows."""
+    window = datetime.now(tz=UTC) - timedelta(seconds=60)
+    sends, released = {}, set()
+    for line in mailbox._throttle_path(ctx, sender).read_bytes().splitlines():
+        row = json.loads(line)
+        if isinstance(row.get("release"), str):
+            released.add(row["release"])
+        elif datetime.fromisoformat(str(row["at"])) > window:
+            sends[str(row["id"])] = row
+    recent = [{**row, "refused": row["id"] in released} for row in sends.values()]
+    for file in rooms.files(ctx, ".jsonl"):
+        recent.extend(
+            m
+            for m in rooms.history(ctx, file.stem)
+            if m.get("from") == sender and datetime.fromisoformat(str(m["at"])) > window
+        )
+    unique = {str(old.get("room_msg_id") or old["id"]): old for old in recent}
+    return len([old for old in unique.values() if not old.get("refused")])
+
+
+def test_an_older_process_counts_a_new_room_send_once(ctx, fake_claude, monkeypatch):
+    """A new process's room send is both a ledger row and a room log entry; the older reader
+    deduplicates them by room message id, so it counts the send once."""
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch)
+    mailbox.send(ctx, callers[0], "room:review", "hello")
+    assert _old_reader_count(ctx, ids[0]) == 1
+    mailbox.send(ctx, callers[0], ids[1], "direct")
+    assert _old_reader_count(ctx, ids[0]) == 2
+
+
+def test_a_new_process_does_not_count_an_older_process_room_send(ctx, fake_claude, monkeypatch):
+    """The known gap stated in usage.md: a room send an older process logged only in the room
+    history is not in the ledger, so the new process does not see it."""
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch, limit=1)
+    legacy: dict[str, object] = {
+        "kind": "message",
+        "id": "legacy",
+        "room_msg_id": "legacy",
+        "at": mailbox._now(),
+        "from": ids[0],
+        "from_name": "node0",
+        "room": "review",
+        "body": "old",
+        "reply_to": None,
+        "on_stopped": "queue",
+    }
+    mailbox._append(rooms.path(ctx, "review").with_suffix(".jsonl"), legacy)
+    assert _ledger(ctx, ids[0]) == []
+    mailbox.send(ctx, callers[0], "room:review", "new")

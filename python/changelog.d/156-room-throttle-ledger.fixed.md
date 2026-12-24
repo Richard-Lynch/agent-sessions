@@ -1,0 +1,1 @@
+One unreadable room history no longer blocks a direct send, an access request or a send to another room: the send limit counts room messages in the sender's own throttle file instead of reading every room history (a room message sent by a session still on an older ccs is not counted by the new limit for its first minute).
