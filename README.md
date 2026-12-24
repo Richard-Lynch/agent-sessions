@@ -5,7 +5,7 @@ Run, list, attach to and supervise Claude Code sessions. `ccs` is one command li
 server over the same functions. Each session runs in ccs's own tmux server (the default) or as
 one of Claude Code's own background sessions (`claude --bg`), and moves between the two keeping its
 conversation; every session it starts has Remote Control on, so it shows up in the Claude app on
-your phone, and you attach to it, detach (Ctrl+Z) and leave it running. It adds names, defaults, a picker,
+your phone, and you attach to it, detach (Ctrl+Z) and leave it running (Shift+Ctrl+Z opens the agents view from a tmux session). It adds names, defaults, a picker,
 safe message delivery, supervision of always-on "keepalive" sessions, and an MCP surface so one
 Claude session can start and manage others.
 
@@ -19,7 +19,7 @@ uv tool install code-is-magic-agent-sessions   # installs the `ccs` command
 ## Quick start
 
 ```bash
-ccs ~/code/my-repo          # new background session there, attached; Ctrl+Z detaches, it keeps running
+ccs ~/code/my-repo          # new background session there, attached; Ctrl+Z detaches to the shell, it keeps running
 ccs list                    # every session: a picker on a terminal (enter attaches, ? lists its keys)
 ccs attach my-repo-0930     # back into a session by name or id
 ccs peek my-repo-0930       # its screen, without attaching

@@ -367,7 +367,10 @@ def test_long_names_are_cut(ctx: core.Context, fake_claude: FakeClaude) -> None:
 def test_card_says_what_enter_does(ctx: core.Context, fake_claude: FakeClaude) -> None:
     fake_claude.agents(fixture_json("agents_live.json"))
     rows = {(r.session.name, r.session.kind): r for r in core.list_sessions(ctx).rows}
-    assert picker.card(rows["demo", "background"])[-1] == "enter: attach (Ctrl+Z returns)"
+    assert (
+        picker.card(rows["demo", "background"])[-1]
+        == "enter: attach (Ctrl+Z leaves; then `ccs` opens the view)"
+    )
     assert "outside cc: attach there" in picker.card(rows["editor-one", "interactive"])[-1]
 
 

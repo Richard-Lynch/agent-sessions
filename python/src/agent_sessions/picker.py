@@ -486,9 +486,11 @@ def card(row: core.Row, action: str | None = None) -> list[str]:
     if action is not None:
         lines.append(f"enter: {action}")
     elif s.live and row.backend == "tmux":
-        lines.append("enter: attach (prefix+d or Ctrl+Z returns)")
+        lines.append(
+            "enter: attach (Ctrl+Z or prefix+d leaves; Shift+Ctrl+Z or Ctrl+\\ opens view)"
+        )
     elif s.background and s.live:
-        lines.append("enter: attach (Ctrl+Z returns)")
+        lines.append("enter: attach (Ctrl+Z leaves; then `ccs` opens the view)")
     elif s.background or s.kind in {TRANSCRIPT_KIND, RECORD_KIND}:
         lines.append("enter: resume it, then attach")
     else:
@@ -1062,9 +1064,10 @@ def pick(
     with it, the picker answers a command's left-out session, enter does `action`, and only keys
     that act on no session work.
 
-    With `view` this is the agents view a detach (Ctrl+Z) lands on: it opens in normal mode, so
-    one q or esc (q only, before fzf 0.46) goes back to the shell, and the cursor starts on the
-    session just left, the one `view` attached to (its ref; "" for none).
+    With `view` this is the agents view a tmux session's Shift+Ctrl+Z (or Ctrl+Backslash) opens:
+    it opens in normal mode, so one q or esc (q only, before fzf 0.46) goes back to the shell,
+    and the cursor starts on the session just left, the one `view` attached to (its ref; ""
+    for none).
 
     Raises:
         CcError: fzf itself failed (too old for these options, or a bad `[picker]` setting).

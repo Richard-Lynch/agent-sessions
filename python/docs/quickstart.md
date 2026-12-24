@@ -47,7 +47,7 @@ fresh branch, so two sessions in one repo never edit the same files. `ccs list` 
 repo's name. `--no-worktree` runs in the folder itself; `[new] worktree = "never"` in the config
 makes that the default. Worktrees stay when their session ends: `ccs doctor` lists them.
 
-Press **Ctrl+Z** to detach. The session keeps working, and you land on ccs's agents view:
+Press **Ctrl+Z** to detach: the session keeps working and you land on the shell (a tmux session also takes **prefix+d**). **Shift+Ctrl+Z**, or **Ctrl+\\** if your terminal cannot report Shift, detaches to ccs's agents view from a tmux session; from a background session run `ccs` to open it:
 pick another session with **enter**, or press **q** or **esc** to get back to the shell.
 
 ```bash
@@ -65,7 +65,7 @@ the same picker when you leave the session out: `ccs peek` on its own lets you c
 ccs attach my-repo-0930
 ```
 
-Opens a running session in this terminal (`claude attach`). Ctrl+Z returns.
+Opens a running session in this terminal (`claude attach`). Ctrl+Z leaves it running and returns to the shell.
 
 ```bash
 ccs peek my-repo-0930

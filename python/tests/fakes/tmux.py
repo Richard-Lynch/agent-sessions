@@ -350,6 +350,9 @@ def main(argv: list[str]) -> None:
     (root / "tmux_calls.txt").open("a", encoding="utf-8").write(
         f"{socket_path.name}: {' '.join(argv)}\n"
     )
+    (root / "tmux_marker.txt").open("a", encoding="utf-8").write(
+        f"{'CCS_LEAVE_VIEW' in ENV}\n"  # whether the name is set: never its value
+    )
     if socket_path.name == STATEFUL:
         stateful(socket_path, root, argv[argv.index("-S") + 2 :])
         return

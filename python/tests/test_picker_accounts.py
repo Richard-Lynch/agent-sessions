@@ -15,6 +15,7 @@ import pytest
 from typer.testing import CliRunner, Result
 
 from agent_sessions import account_ops, cli, core, keepalive, picker, picker_keys
+from agent_sessions.claude import tmux
 from agent_sessions.config import PICKER_KEYS, PickerConfig
 from tests.conftest import FAKES, FakeClaude, install_fake
 from tests.test_accounts_core import CONFIG, SUB2_DIR, agents_on, auth, write_config
@@ -78,8 +79,9 @@ def attached(monkeypatch: pytest.MonkeyPatch) -> Attached:
 
     def attach(argv: list[str], env: dict[str, str] | None) -> int:
         calls.append((argv[1:], Path((env or {}).get("CLAUDE_CONFIG_DIR", "")).name))
-        return 0
+        return tmux.LEAVE_VIEW_STATUS
 
+    monkeypatch.setattr(cli, "_tmux_attach", lambda _argv: True)
     monkeypatch.setattr(cli, "_run_attached", attach)
     return calls
 
