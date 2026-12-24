@@ -135,6 +135,7 @@ REFUSED_ARGS = {
     "crew room": ["r"],
     "crew approve": ["x"],
     "crew deny": ["x"],
+    "crew repair": ["x"],
     "crew access grant": ["x"],
     "crew access deny": ["x"],
     "crew access revoke": ["x"],

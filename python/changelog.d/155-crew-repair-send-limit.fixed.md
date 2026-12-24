@@ -1,0 +1,1 @@
+A damaged send limit file no longer blocks its sender until someone repairs it by hand: the refusal names the file and `ccs crew repair SENDER` (owner only) keeps a copy of it and makes the sender wait a full minute, and `ccs doctor` reports damaged files without changing them.

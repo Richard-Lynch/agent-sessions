@@ -1502,6 +1502,33 @@ def crew_deny_command(ref: str, *, reason: Annotated[str, typer.Option("--reason
         typer.echo(f"denied {item['id']}")
 
 
+@crew_app.command("repair")
+def crew_repair_command(
+    sender: Annotated[
+        str,
+        typer.Argument(
+            help="The sender: `cli`, a session uuid or name, or the file name from `ccs doctor`."
+        ),
+    ],
+) -> None:
+    """Repair a damaged send limit file: keep a copy, then make the sender wait a full minute."""
+    with _reporting():
+        ctx = core.Context.load()
+        who = identity.caller(ctx)
+        if who.origin != "unknown" or who.uuid is not None:
+            msg = "only the owner may repair a send limit; run this outside a session"
+            raise CcError(msg)
+        result = mailbox.repair_throttle(ctx, sender)
+    if result.state == "repaired":
+        typer.echo(f"repaired {result.path}")
+        typer.echo(f"kept the damaged file as {result.copy}")
+        typer.echo("the sender can send again after waiting a full minute")
+    elif result.state == "healthy":
+        typer.echo(f"{result.path} is healthy; nothing changed")
+    else:
+        typer.echo(f"{result.path} does not exist; nothing to repair")
+
+
 @crew_app.command("pending")
 def crew_pending_command(
     *,

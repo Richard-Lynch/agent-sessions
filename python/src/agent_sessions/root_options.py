@@ -91,6 +91,7 @@ USES: dict[str, Use] = {
     "crew approvals": Use.REFUSED,
     "crew approve": Use.REFUSED,
     "crew deny": Use.REFUSED,
+    "crew repair": Use.REFUSED,
     "crew access": Use.REFUSED,
     "crew access grant": Use.REFUSED,
     "crew access deny": Use.REFUSED,
