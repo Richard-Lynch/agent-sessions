@@ -7,6 +7,17 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.40.2] - 2026-12-24
+
+### Changed
+
+- ccs supervise repeats the waiting alert while a session stays at a prompt nobody answers: after the first, again 5 minutes later, then 30 minutes, then hourly, each saying how long the session has waited. `[supervise] waiting_repeat` sets the gaps (`[]` turns repeats off; `waiting_alert = 0` still turns every alert off) (https://github.com/Richard-Lynch/agent-sessions/issues/228) (#253)
+
+### Fixed
+
+- A terminal attached from a pane of ccs's own tmux server is now shown as that server, not as unknown. (#245)
+- `--help` and Typer's own shell completion no longer drop bracketed config names such as `[new]` and `[accounts]`, and keep the help panels; `ccs new --help` names tmux as the default backend (#248)
+
 ## [0.40.1] - 2026-12-23
 
 ### Fixed
