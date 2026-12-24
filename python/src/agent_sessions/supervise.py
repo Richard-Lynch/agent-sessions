@@ -181,6 +181,11 @@ class Stall:
     retry_at: float = 0.0
 
 
+def _noted(text: str, result: core.NewResult) -> str:
+    """`text`, then the notes of the start it describes: a failure after the start is only one."""
+    return "; ".join([text, *result.notes])
+
+
 def clean(text: str, limit: int) -> str:
     """One line of plain text, at most `limit` characters.
 
@@ -579,12 +584,12 @@ class Supervisor:
         if result.outcome == core.STARTING:  # resumed just now, or found starting: let it come up
             mem.next_restart_at = max(mem.next_restart_at, now + STARTUP_GRACE)
             keepalive.bind(self.ctx.paths, entry.key, result.session)
-            return f"{result.session.id} is still starting; waiting for it"
+            return _noted(f"{result.session.id} is still starting; waiting for it", result)
         mem.started_at = now
         mem.healed_at = mem.unhealthy_since = 0.0
         mem.respawns = 0
         keepalive.bind(self.ctx.paths, entry.key, result.session)
-        return f"resumed {result.session.id} ({result.outcome})"
+        return _noted(f"resumed {result.session.id} ({result.outcome})", result)
 
     def _fresh_request(self, entry: Keepalive, session: Session | None) -> core.NewRequest:
         return core.NewRequest(
@@ -610,7 +615,7 @@ class Supervisor:
         mem.healed_at = mem.unhealthy_since = 0.0
         mem.respawns = 0
         keepalive.bind(self.ctx.paths, entry.key, result.session)
-        return f"started {result.session.id} ({result.outcome})"
+        return _noted(f"started {result.session.id} ({result.outcome})", result)
 
     # --- the tick --------------------------------------------------------------------------------
 

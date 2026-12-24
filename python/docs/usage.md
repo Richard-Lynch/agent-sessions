@@ -92,7 +92,9 @@ ccs resume SESSION --tmux       # a stopped session: resume it there, and from n
 A move stops the session where it runs and resumes the same conversation on the other backend:
 same id, name, folder, launch options and account, and Remote Control comes back. It is refused
 for a keepalive session (always bg), for a session cc does not manage (`ccs adopt` it first), and
-mid-turn or with a terminal attached unless `--force`. What the start needs (the account's login,
+mid-turn or with a terminal attached unless `--force`, and, even with `--force`, when run from
+inside the session being moved (the stop would kill `ccs` before the start; `move` by another
+session or from your own terminal is fine). What the start needs (the account's login,
 the folder's trust, tmux answering) is checked before anything stops, so a refusal leaves the
 session running where it was. If ccs is interrupted mid-move the session is either still where it
 was, or stopped and recorded to resume on the new backend: `ccs resume SESSION` finishes it.
@@ -148,6 +150,32 @@ link once Remote Control's bridge reports connected. It waits up to `[new] rc_wa
 that. On a slow machine a background session can also be **starting**: Claude has it, but lists no
 process for it after 30 seconds. ccs manages it already, so do not start it again; `ccs ls` shows
 when it runs. `resume` and `adopt` report the same, and `stop` works on it too.
+
+Once a session has started, a step that fails after it (reading claude's session list, the debug
+file or the phone link, recording the session, writing the audit event, binding a keepalive entry)
+never turns starting it into a failure: the start succeeds (exit 0, apart from attaching to it
+afterwards, which has its own result as before) and prints a note saying what failed and what to
+do next, and the MCP result says `started: true` with the same note under `notes`. A
+failure ccs saw (claude refused, or the session is listed as ended with no process) stays an error, exit 1, and
+is never undone by a later listing that cannot be read. So:
+
+| Outcome | CLI | MCP |
+| --- | --- | --- |
+| started (a note says what went wrong after) | exit 0 | `started: true`, `notes` |
+| did not start, or ccs cannot tell | exit 1 (or 3 or 4 as before) | a tool error |
+
+When claude printed the session's id but ccs cannot confirm it (`claude agents` fails or never
+lists it), that is an error whose message says so and to look for the id in `ccs ls` before
+starting it again; it promises nothing more. A job first seen listed as ended with no process at the
+very last look is a failure that says what was seen. Nothing is promised for a job listed as ended
+that still has a process: as before, a listed process counts as started. One exception to "a later step is a note": a keepalive
+restart that could not apply the entry's flags (claude would not drop the saved job) stays an
+error, because the change asked for did not happen; its message says the session is running and
+not to start it again.
+
+The wait for Remote Control takes `[new] rc_wait` seconds plus, at most, one `claude agents`
+listing's own timeout (no listing starts after the deadline); a listing that fails is retried
+until then. The finish then lists once more to settle a session that has no process yet.
 
 ### A git worktree per session
 
