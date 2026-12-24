@@ -58,6 +58,37 @@ CTRL_Z_BINDING = (
     "detach-client",
     "send-keys C-z",
 )
+# Leaving a cc session for the agents view (issue #210). Shift+Ctrl+Z and Ctrl+\ (for a terminal
+# that cannot report Shift) detach like Ctrl+Z, but the detach carries an exit status
+# (`detach-client -E 'exit N'`: the tmux client execs the command in place, so its own process ends
+# with N). The status belongs to the one client that pressed the key: no file, no server option, so
+# another client, another session, an older press or a reused pid cannot be taken for it, and a
+# crash, a lost connection, `ccs stop` or a session ending by itself ends with some other status.
+# In any pane that is not cc's the key is passed on unchanged (`send-keys` of the same key: checked
+# byte for byte against the unbound key, with and without extended keys asked for by the pane).
+# With the view off (or no fzf) the same keys are a plain detach, like Ctrl+Z.
+LEAVE_VIEW_STATUS = 211
+LEAVE_KEYS = ("C-S-z", "C-\\")
+
+
+def leave_bindings(*, view: bool) -> tuple[tuple[str, ...], ...]:
+    """The `bind-key` commands for the two keys above, for the server (set at every attach)."""
+    detach = f"detach-client -E 'exit {LEAVE_VIEW_STATUS}'" if view else "detach-client"
+    return tuple(
+        (
+            "bind-key",
+            "-n",
+            key,
+            "if-shell",
+            "-F",
+            f"#{{{UUID_OPTION}}}",
+            detach,
+            f"send-keys {key.replace(chr(92), chr(92) * 2)}",
+        )
+        for key in LEAVE_KEYS
+    )
+
+
 # The label (issue #236): a cc window shows its session's name, and so does the terminal tab while
 # attached. Claude sets the pane title to `<status glyph> <session name>` itself (and again at
 # every `/rename`, from any route), so the window's automatic name is the title less that leading
@@ -477,6 +508,12 @@ class Server:
     def select(self, pane: str) -> None:
         self.run("select-window", "-t", pane)
         self.run("select-pane", "-t", pane)
+
+    def set_leave_bindings(self, *, view: bool) -> None:
+        """Bind the leave keys for the agents view (best effort: a failure leaves the old ones)."""
+        with contextlib.suppress(SourceUnreadableError):
+            for command in leave_bindings(view=view):
+                self.run(*command)
 
     def attach_argv(self, name: str) -> list[str]:
         return [self.exe, "-S", str(self.socket), "attach-session", "-t", f"={name}"]
