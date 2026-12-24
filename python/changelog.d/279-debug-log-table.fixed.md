@@ -1,1 +1,0 @@
-The Remote Control patterns and the words used to find their lines in a debug log now come from one table, so a pattern added without its words can no longer go unread; and a bridge line with a time that is not a real one (such as month 99) is skipped as an unreadable line instead of stopping `ccs list`, start or resume with an error.

@@ -7,6 +7,19 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.44.2] - 2026-12-24
+
+### Fixed
+
+- Crew mail: with [send] while_attached on, a message refused because a terminal was attached is tried on the next pass instead of waiting; a message is no longer held after the clock is set back; the send gate's wait phrases are shared with the retry. (#297)
+- The Remote Control patterns and the words used to find their lines in a debug log now come from one table, so a pattern added without its words can no longer go unread; and a bridge line with a time that is not a real one (such as month 99) is skipped as an unreadable line instead of stopping `ccs list`, start or resume with an error. (#298)
+- Start, resume and stop wait with less work. While a started session has no process yet, the wait asks claude for its session list on the first two passes and then every few passes, and at once when the account's process folder or the job's own file changes, instead of on every pass (about 60 listings on a loaded Mac before); the last pass still looks, and what a start was is still decided from the listing alone. The finish step does not list again right after the wait did. A stop reads the process's start time once, and looks at a process that is going away at growing gaps (0.2 s up to 0.5 s) instead of every 0.2 s. (#298)
+- Tab completion of session names answers from a small list saved by the previous Tab a few seconds ago (`~/.cache/cc/completion.json`, mode 0600, written atomically), so a Tab no longer starts a full listing of every account each time; `ccs attach`, `stop`, `peek`, `resume` and the like answer without loading the rest of ccs when that list is fresh. Only completion reads the list. It is dropped whenever ccs starts, stops, resumes or renames a session, and a missing, old, damaged, linked or foreign file just means listing as before. An account that could not be read is never saved as empty. (#299)
+
+### Security
+
+- Tab completion no longer hands the shell a session name, folder, account label or saved entry that could be read as a command. Only letters and digits of any language, spaces and ordinary punctuation reach a completion; a session whose name has anything else is offered by its id instead, and in descriptions such characters show as `?`. This applies to every list ccs completes (sessions, accounts, pools, keepalive entries, folders). (#299)
+
 ## [0.44.1] - 2026-12-24
 
 ### Fixed
