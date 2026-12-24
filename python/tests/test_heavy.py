@@ -556,3 +556,46 @@ def test_state_files_are_private(
     directory = heavy.state_dir(home)
     assert directory.stat().st_mode & 0o777 == 0o700
     assert all(p.stat().st_mode & 0o777 == 0o600 for p in directory.iterdir())
+
+
+HOSTILE = [
+    "TOKEN=a/hunter2",
+    "TOKEN=hunter2 x",
+    "TOKEN=hun\nter2",
+    "TOK\x1bEN=hunter2",
+    "/dir=hunter2/make",
+]
+
+
+@pytest.mark.parametrize("word", HOSTILE)
+def test_no_part_of_a_hostile_word_is_kept(
+    processes: Callable[..., subprocess.Popen[str]], home: Path, word: str
+) -> None:
+    """As the program or as a make argument, in any position: nothing of it is stored or shown."""
+    assert heavy.command_label([word, "x"]) == ("command", ())
+    for argv in (
+        ["make", word, "check"],
+        ["make", "-C", word, "check"],
+        ["make", "-f", word, "check"],
+        ["make", f"-C{word}", "check"],
+        ["make", f"--directory={word}", "check"],
+        ["make", "-I", word, "check"],
+    ):
+        assert heavy.command_label(argv) == ("make", ("check",)), argv
+    assert finish(processes(["--", word, "true"]))[0] == 127
+    assert finish(processes(["--", "make", "-n", "-f", "/dev/null", word]))[0] != 0  # runs, fails
+    on_disk = [
+        p.read_text(encoding="utf-8") for p in heavy.state_dir(home).rglob("*") if p.is_file()
+    ]
+    _record(home, program=word, targets=[word, "ok"], session="s")  # an altered record, read back
+    fd = os.open(heavy.state_dir(home) / "slot-0.lock", os.O_CREAT | os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        shown = json.dumps(seen(home).as_json()) + heavy.render(seen(home), time.time())
+        shown += heavy.dashboard_line(home)
+    finally:
+        os.close(fd)
+    for text in (shown, *on_disk):
+        assert "ter2" not in text
+        assert "TOK" not in text
+        assert "dir" not in text

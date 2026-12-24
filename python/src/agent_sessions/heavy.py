@@ -72,7 +72,8 @@ MINUTES_AN_HOUR = 60
 MARKER_PARTS = 4
 SECONDS_A_MINUTE = 60
 MINUTES_AN_HOUR = 60
-SAFE_WORD = re.compile(r"\A[A-Za-z0-9_./:+@%-]{1,40}\Z")
+SAFE_WORD = re.compile(r"\A[A-Za-z0-9_./:+@%-]{1,100}\Z")
+SAFE_TARGET = re.compile(r"\A[A-Za-z0-9_.:+@%-]{1,40}\Z")  # no "/": a path is shown as nothing
 _OPTIONS_WITH_VALUE = frozenset({"-C", "-f", "-I", "-o", "-W", "-E"})
 _OPTIONS_WITH_NUMBER = frozenset({"-j", "-l"})
 _LONG_OPTIONS_WITH_VALUE = frozenset(
@@ -156,9 +157,15 @@ def _str(raw: dict[str, object], key: str) -> str:
     return tidy(value) if isinstance(value, str) else ""
 
 
-def _program_name(name: str) -> str:
-    """A plain word, else `UNNAMED`: `TOKEN=abc make` must not put the token in a record."""
-    return name if SAFE_WORD.match(name) else UNNAMED
+def _program_name(word: str) -> str:
+    """The program's file name if the whole word `word`, as given, is plain; else `UNNAMED`.
+
+    The raw word is judged before anything is cut from it: `TOKEN=abc/hunter2` must not become
+    `hunter2`. Any `=`, space, control character or odd symbol anywhere in it means `UNNAMED`.
+    """
+    plain = SAFE_WORD.match(word) is not None and "=" not in word
+    name = word.rsplit("/", 1)[-1]
+    return name if plain and name else UNNAMED
 
 
 def _job_from(raw: object) -> Job | None:
@@ -168,7 +175,7 @@ def _job_from(raw: object) -> Job | None:
     if not isinstance(pid, int) or not isinstance(since, int | float):
         return None
     words = (
-        tuple(t for t in targets if isinstance(t, str) and SAFE_WORD.match(t))
+        tuple(t for t in targets if isinstance(t, str) and SAFE_TARGET.match(t))
         if isinstance(targets, list)
         else ()
     )
@@ -177,7 +184,7 @@ def _job_from(raw: object) -> Job | None:
         session=_str(raw, "session"),
         repo=_str(raw, "repo"),
         worktree=_str(raw, "worktree"),
-        program=_program_name(_str(raw, "program")),
+        program=_program_name(raw["program"] if isinstance(raw.get("program"), str) else ""),
         targets=words,
         since=float(since),
     )
@@ -196,7 +203,7 @@ def command_label(argv: list[str]) -> tuple[str, tuple[str, ...]]:
     Arguments can hold secrets (`make deploy TOKEN=…`), so a variable assignment, an option and
     anything that is not a plain word is dropped, and so is the program's directory.
     """
-    program = _program_name(Path(argv[0]).name) if argv else UNNAMED
+    program = _program_name(argv[0]) if argv else UNNAMED
     if program not in {"make", "gmake"}:
         return program, ()
     targets: list[str] = []
@@ -211,7 +218,7 @@ def command_label(argv: list[str]) -> tuple[str, tuple[str, ...]]:
             skip = True
         elif word in _OPTIONS_WITH_NUMBER:
             skip = False  # `-j 4` and `-j` are both fine: a bare number is dropped below
-        elif word.startswith("-") or "=" in word or not SAFE_WORD.match(word) or word.isdigit():
+        elif word.startswith("-") or "=" in word or not SAFE_TARGET.match(word) or word.isdigit():
             continue
         else:
             targets.append(word)
