@@ -100,7 +100,11 @@ def _observe(
             raise CcError(msg) from error
     try:
         ctx = ctx or core.Context.load()
-        listing = core.read_sessions(ctx, include_all=False, reads=reads)
+        listing = (
+            core.read_sessions(ctx, include_all=False)
+            if reads is None
+            else core.read_sessions(ctx, include_all=False, reads=reads)
+        )
         if seen is not None:
             seen.extend(listing)
         matches = [s for s in listing if s.pid == os.getppid() and s.live]

@@ -453,11 +453,12 @@ def validate_caller(
     if record is None or record.conflict:
         msg = "caller is not managed or has conflicting accounts; repair caller identity"
         raise CcError(msg)
-    matches = [
-        s
-        for s in core.read_sessions(ctx, include_all=True, reads=reads)
-        if s.session_id == who.uuid and s.live
-    ]
+    listed = (
+        core.read_sessions(ctx, include_all=True)
+        if reads is None
+        else core.read_sessions(ctx, include_all=True, reads=reads)
+    )
+    matches = [s for s in listed if s.session_id == who.uuid and s.live]
     if who.session is not None:
         matches = [
             s
