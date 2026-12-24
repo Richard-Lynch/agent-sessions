@@ -12,7 +12,7 @@ from uuid import uuid4
 from agent_sessions import core, keepalive, registry, sessions
 from agent_sessions.claude import view
 from agent_sessions.claude.state import State
-from agent_sessions.crew import approvals, identity, lineage, mailbox
+from agent_sessions.crew import approvals, auditlog, identity, lineage, mailbox
 from agent_sessions.errors import CcError, SourceUnreadableError
 
 
@@ -110,13 +110,7 @@ def _write(ctx: core.Context, record: dict[str, object]) -> None:
 
 def _reconcile_audit(ctx: core.Context, history: list[dict[str, object]]) -> None:
     path = ctx.paths.state_dir / "crew" / "events.jsonl"
-    try:
-        data = path.read_bytes() if path.exists() else b""
-        identity.validate_audit(data, str(path))
-        events = [json.loads(line) for line in data.splitlines()]
-    except OSError as error:
-        msg = f"cannot read crew audit {path}: {error}; repair permissions and retry"
-        raise CcError(msg) from error
+    events = auditlog.view(ctx, create=False).events
     for event in events:
         if event.get("kind") == "escalation":
             try:
@@ -132,7 +126,7 @@ def _reconcile_audit(ctx: core.Context, history: list[dict[str, object]]) -> Non
     for item in history:
         key = (item["id"], item["status"], item["resolved_at"])
         if key not in seen:
-            identity.append_audit_locked(ctx, {**item, "kind": "escalation"})
+            auditlog.append(ctx, {**item, "kind": "escalation"})
             seen.add(key)
 
 

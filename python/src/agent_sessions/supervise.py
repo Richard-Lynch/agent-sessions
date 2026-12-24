@@ -45,7 +45,7 @@ from agent_sessions.claude.debug_log import (
 )
 from agent_sessions.claude.state import Session, State
 from agent_sessions.config import Keepalive
-from agent_sessions.crew import escalation, mailbox
+from agent_sessions.crew import auditlog, escalation, mailbox
 from agent_sessions.errors import AttachUnknownError, CcError, StartUnknownError
 
 type Notifier = Callable[[str, str], None]
@@ -758,14 +758,15 @@ class Supervisor:
         self, sessions: list[Session], now: float, unreadable: dict[str, str]
     ) -> None:
         """Crew escalation and mail, then stalled prompts: one failing never stops the others."""
-        try:
-            escalation.tick(self.ctx, sessions, now, unreadable)
-        except CcError as error:
-            self.log(f"crew escalation: {error}")
-        try:
-            mailbox.retry(self.ctx, now)
-        except CcError as error:
-            self.log(f"crew mail: {error}")
+        with auditlog.scope(self.ctx):  # the audit log is read once for both
+            try:
+                escalation.tick(self.ctx, sessions, now, unreadable)
+            except CcError as error:
+                self.log(f"crew escalation: {error}")
+            try:
+                mailbox.retry(self.ctx, now)
+            except CcError as error:
+                self.log(f"crew mail: {error}")
         try:
             self.watch_waiting(sessions, now, unreadable)
         except CcError as error:

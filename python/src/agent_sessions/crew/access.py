@@ -10,7 +10,7 @@ from typing import Literal
 from uuid import uuid4
 
 from agent_sessions import core, keepalive, sessions
-from agent_sessions.crew import identity, lineage, mailbox
+from agent_sessions.crew import auditlog, identity, lineage, mailbox
 from agent_sessions.errors import CcError
 
 Scope = Literal["send", "wait", "replies", "events"]
@@ -121,27 +121,17 @@ def mirror(ctx: core.Context) -> None:
 def _reconcile_audit(ctx: core.Context, rows: list[dict[str, object]]) -> None:
     """Mirror durable access records in the audit log while holding the events lock."""
     for event in _audit_gaps(ctx, rows):
-        identity.append_audit_locked(ctx, event)
+        auditlog.append(ctx, event)
 
 
 def _audit_gaps(ctx: core.Context, rows: list[dict[str, object]]) -> list[dict[str, object]]:
     """The audit records `rows` should have and the audit log does not (validates the log)."""
-    path = ctx.paths.state_dir / "crew" / "events.jsonl"
-    try:
-        data = path.read_bytes()
-    except FileNotFoundError:
-        data = b""
-    except OSError as error:
-        msg = f"cannot read crew audit at {path}; repair it"
-        raise CcError(msg) from error
-    identity.validate_audit(data, str(path))
-    events = [json.loads(line) for line in data.splitlines()]
+    events = auditlog.view(ctx, create=False).events
     missing: list[dict[str, object]] = []
     for row in rows:
         wanted = {**row, "event": "access", "session": row["caller"]}
-        if wanted not in events:
+        if wanted not in events and wanted not in missing:
             missing.append(wanted)
-            events.append(wanted)
     return missing
 
 
