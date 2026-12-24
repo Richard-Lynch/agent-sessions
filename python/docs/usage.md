@@ -1355,10 +1355,10 @@ exits 0, whatever arrives (nothing, half a JSON, an input over 1 MiB, odd types,
 for the account's lock, then gives up; a window that is not valid is skipped and the other one
 still counts. Claude runs a statusline on every update, so the call must be cheap: it skips ccs's
 housekeeping, but ccs still has to start, which costs about what `ccs --version` costs. Call it only
-when the numbers changed, and never wait for it:
+when the numbers changed, and never wait for it. This one keeps a marker per session (`$TMPDIR/ccs-usage-<session id>`), so open sessions with different numbers never trigger each other, and it does nothing without `jq` or `ccs`:
 
 ```sh
-input=$(cat); sig=$(printf '%s' "$input" | jq -c '[.rate_limits[]? | [.used_percentage, .resets_at]]' 2>/dev/null); f="${TMPDIR:-/tmp}/ccs-usage-$(printf '%s' "$CLAUDE_CONFIG_DIR" | cksum | cut -d' ' -f1)"; if [ -n "$sig" ] && [ "$sig" != '[]' ] && [ "$sig" != "$(cat "$f" 2>/dev/null)" ]; then ( printf '%s' "$input" | ccs usage ingest && printf '%s' "$sig" > "$f" ) >/dev/null 2>&1 & fi; printf '%s' "$input" | your-existing-statusline-command
+input=$(cat); out=$(printf '%s' "$input" | jq -r '[(.session_id // "" | gsub("[^A-Za-z0-9]"; "_")), ([.rate_limits[]? | [.used_percentage, .resets_at]] | tojson)] | join(" ")' 2>/dev/null); sid=${out% *}; sig=${out#* }; f="${TMPDIR:-/tmp}/ccs-usage-$sid"; if [ -n "$sid" ] && [ "$sig" != '[]' ] && [ "$sig" != "$(cat "$f" 2>/dev/null)" ]; then ( printf '%s' "$input" | ccs usage ingest && printf '%s' "$sig" > "$f" ) >/dev/null 2>&1 & fi; printf '%s' "$input" | your-existing-statusline-command
 ```
 
 A detached background session draws no statusline, so it reports nothing until someone attaches.

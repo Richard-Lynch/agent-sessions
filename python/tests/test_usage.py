@@ -826,3 +826,10 @@ def test_limit_percent_outside_0_to_100_is_refused(value: str) -> None:
 def test_the_commands_do_not_need_claude_or_a_config(home: Path) -> None:
     assert load_config(home).accounts is None
     assert runner.invoke(cli.app, ["usage"]).exit_code == 0
+
+
+def test_the_listing_names_the_command_that_clears_an_unreadable_file(home: Path) -> None:
+    write(home, "default", "{broken")
+    out = runner.invoke(cli.app, ["usage"]).output
+    assert "cannot tell" in out
+    assert "ccs usage clear default" in out
