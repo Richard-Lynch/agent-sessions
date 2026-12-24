@@ -22,6 +22,7 @@ from typing import BinaryIO
 
 from agent_sessions.claude.state import UUID
 from agent_sessions.claude.terminal_text import printable
+from agent_sessions.errors import SourceUnreadableError
 
 HEAD_BYTES = 64 * 1024
 TAIL_BYTES = 64 * 1024
@@ -341,17 +342,68 @@ def _cached_or_read(path: Path, cached: Cache) -> tuple[Transcript | None, bool]
         return None, True
 
 
+def _unreadable(error: OSError) -> SourceUnreadableError:
+    msg = f"cannot read transcripts: {error}; repair permissions"
+    return SourceUnreadableError(msg)
+
+
+def _project_dirs(projects_dir: Path) -> list[Path]:
+    """Every folder under `projects_dir`, sorted; only a missing `projects_dir` counts as empty.
+
+    Any other failure to read it raises `SourceUnreadableError`, so a folder ccs may not read is
+    never mistaken for one with no transcripts.
+    """
+    try:
+        with os.scandir(projects_dir) as entries:
+            return sorted(Path(entry.path) for entry in entries if entry.is_dir())
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as error:
+        raise _unreadable(error) from error
+
+
+def _jsonl_files(folder: Path) -> list[Path]:
+    """The `*.jsonl` files in one project folder (one that vanished since it was listed: none)."""
+    try:
+        with os.scandir(folder) as entries:
+            return sorted(Path(entry.path) for entry in entries if entry.name.endswith(".jsonl"))
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as error:
+        raise _unreadable(error) from error
+
+
+def find(projects_dir: Path, session_id: str) -> Path | None:
+    """The transcript of `session_id` in any project folder, or None when there is none.
+
+    Raises:
+        SourceUnreadableError: a folder could not be read, so "none" would be a guess.
+    """
+    for folder in _project_dirs(projects_dir):
+        path = folder / f"{session_id}.jsonl"
+        try:
+            path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as error:
+            raise _unreadable(error) from error
+        return path
+    return None
+
+
 def scan(projects_dir: Path, cache: Path) -> tuple[list[Transcript], int]:
     """Every transcript under `projects_dir`, mostly from the cache. Returns (transcripts, re-read).
 
-    A transcript that cannot be read is skipped, and counted among the re-reads.
+    A transcript that cannot be read is skipped, and counted among the re-reads. A missing
+    `projects_dir` holds none; one that cannot be listed raises `SourceUnreadableError`.
     """
     cached = _load_cache(cache)
     found: list[Transcript] = []
     reread = 0
-    if not projects_dir.is_dir():
+    paths = sorted(path for folder in _project_dirs(projects_dir) for path in _jsonl_files(folder))
+    if not paths and not projects_dir.is_dir():
         return found, reread
-    for path in sorted(projects_dir.glob("*/*.jsonl")):
+    for path in paths:
         if not UUID.match(path.stem):
             continue
         transcript, was_read = _cached_or_read(path, cached)
@@ -370,16 +422,23 @@ def transcript_path(
     Claude names the project folder after the cwd with every character but a letter or a digit
     turned into `-`; a cwd too long for that gets another name, so any folder is searched next
     (unless `search` is False).
+
+    Raises:
+        SourceUnreadableError: a folder could not be read, so "no transcript" would be a guess.
     """
     if not UUID.match(session_id):
         return None
     if cwd:
         guess = projects_dir / _NOT_ALNUM.sub("-", cwd) / f"{session_id}.jsonl"
-        if guess.is_file():
+        try:
+            guess.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError as error:
+            raise _unreadable(error) from error
+        else:
             return guess
-    if not search:
-        return None
-    return next(iter(projects_dir.glob(f"*/{session_id}.jsonl")), None)
+    return find(projects_dir, session_id) if search else None
 
 
 def lookup(

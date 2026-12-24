@@ -264,7 +264,7 @@ def _transcripts(
         return []
     try:
         found, reread = transcripts.scan(lister.projects_dir, lister.transcript_cache)
-    except OSError as error:
+    except (OSError, SourceUnreadableError) as error:
         sources[source] = f"cannot read: {error}"
         return []
     sources[source] = "ok"
@@ -287,7 +287,7 @@ def message_times(
         wanted = {s.session_id: s.cwd for s in mine}
         try:
             found = transcripts.lookup(lister.projects_dir, lister.transcript_cache, wanted)
-        except OSError:
+        except (OSError, SourceUnreadableError):
             continue
         for session in mine:
             transcript = found.get(session.session_id)

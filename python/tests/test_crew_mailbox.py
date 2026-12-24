@@ -60,6 +60,7 @@ def test_copied_conversation_cannot_send_or_read(ctx, fake_claude, monkeypatch, 
     who = identity.Caller(ids[1], "session", via, live[1] if via == "ppid" else None)
     monkeypatch.setattr(core.Context, "load", lambda: ctx)
     monkeypatch.setattr(identity, "caller", lambda *args: who)
+    monkeypatch.setattr(identity, "observe", lambda *args: (who, None))
     with pytest.raises(CcError, match="copied by hand"):
         mailbox.send(ctx, who, "parent", "hello")
     result = CliRunner().invoke(cli.app, ["crew", "inbox"])

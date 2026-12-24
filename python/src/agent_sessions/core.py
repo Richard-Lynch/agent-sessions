@@ -47,6 +47,7 @@ from agent_sessions.claude import (
     process_tree,
     screen,
     tmux,
+    transcripts,
     view,
 )
 from agent_sessions.claude.argv import NewArgv, launch_options, permission_args
@@ -122,6 +123,9 @@ class Context:
     tmux_dir: Path | None = None  # None: tmux's own socket directory for this uid
     # `ccs --account NAME COMMAND`: a SESSION names only this account's sessions ("": every one's).
     only: str = ""
+    # False for a read that may be abandoned (`crew_wait`'s workers): a listing then leaves cc's
+    # own records and the tmux labels alone, whoever finishes it.
+    following: bool = True
 
     @classmethod
     def load(cls, home: Path | None = None, tmux_dir: Path | None = None) -> Context:
@@ -205,6 +209,8 @@ class Context:
 
     def follow(self, found: list[Session]) -> dict[str, sessions.Record] | None:
         """The records, once each session in `found` that changed conversation has its own."""
+        if not self.following:
+            return None
         home = self.config.accounts.home.name if self.config.accounts else ""
         server = tmux.Server.named(self.config.tmux.socket, self.tmux_dir)
         return follow.follow(self.paths, server, found, home)
@@ -2909,7 +2915,16 @@ def mint_uuid() -> str:
 def _has_transcript(ctx: Context, uuid: str) -> bool:
     """Does any account's projects folder already hold `<uuid>.jsonl`?"""
     listers = ctx.listers() or (registry.Lister("", ctx.claude, ctx.paths.projects_dir, Path()),)
-    return any(any(lister.projects_dir.glob(f"*/{uuid}.jsonl")) for lister in listers)
+    unreadable: SourceUnreadableError | None = None
+    for lister in listers:
+        try:
+            if transcripts.find(lister.projects_dir, uuid) is not None:
+                return True
+        except SourceUnreadableError as error:
+            unreadable = unreadable or error
+    if unreadable is not None:  # nowhere it could be read has it, so "no" would be a guess
+        raise unreadable
+    return False
 
 
 def _tmux_debug_file(ctx: Context, uuid: str, job: Session | None, account: Account | None) -> Path:
@@ -5149,7 +5164,13 @@ def _refuse_from_inside(session: Session) -> None:
 
 def _drift_fix(ctx: Context, session: Session, job: jobs.JobState) -> str:
     """The command that gives a drifted keepalive session its entry's flags."""
-    if _flags_replaceable(ctx, session, job):
+    try:
+        replaceable = _flags_replaceable(ctx, session, job)
+    except SourceUnreadableError as error:  # a health line: it says what it could not check
+        return (
+            f"cannot tell whether {_restart_command(session)} can keep the conversation ({error})"
+        )
+    if replaceable:
         return f"{_restart_command(session)} applies the entry and keeps the conversation"
     return f"{_restart_command(session, ' --fresh')} applies the entry in a NEW conversation"
 

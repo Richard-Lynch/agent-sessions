@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import json
 import logging
 import re
@@ -11,7 +12,7 @@ import time
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Future
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import BinaryIO, Literal, NoReturn, TypedDict
 
@@ -29,6 +30,7 @@ MAX_TIMEOUT = 1800
 PROGRESS_INTERVAL = 20.0
 MAX_PER_KEY = 2  # blocking reads in flight per wait target, abandoned ones included
 MAX_READS = 32  # the same, process-wide
+DRAIN_WRITES = 5.0  # seconds a process exit waits for a started durable write to finish
 FINAL_GRACE = 1.0  # a read that starts at the deadline (the closing poll) may take this long
 _log = logging.getLogger(__name__)
 
@@ -48,13 +50,19 @@ def _scope(
     who: identity.Caller,
     ref: str,
     scope: Literal["wait", "replies"] = "replies",
+    pending: list[dict[str, object]] | None = None,
 ) -> str:
+    """The session `ref` names, if `who` may use it for `scope`; else a CcError.
+
+    With `pending`, nothing is written: the audit mirrors the access check found missing are added
+    to it, for the caller to write (`access.mirror`).
+    """
     mailbox.validate_caller(ctx, records, who)
     target = mailbox.resolve(ctx, records, ref)
     if (
         who.uuid
         and not lineage.in_lineage(records, who.uuid, target)
-        and not access.allowed(ctx, records, who, target, scope)
+        and not access.allowed(ctx, records, who, target, scope, pending)
     ):
         msg = "outside your lineage; request access to the session"
         raise CcError(msg)
@@ -390,7 +398,9 @@ def _wait_targets(
     who: identity.Caller,
     request: WaitRequest,
     records: dict[str, sessions.Record],
-) -> list[str]:
+    pending: list[dict[str, object]] | None = None,
+) -> tuple[str, list[str]]:
+    """The wait's canonical key (the session or team root's uuid, or `room:<name>`) and targets."""
     if request.kind == "room":
         rooms.require_session(ctx, who)
         data = rooms.read(ctx, request.ref)
@@ -401,11 +411,11 @@ def _wait_targets(
         if any(target not in records or records[target].conflict for target in targets):
             msg = "room member is not managed; repair membership"
             raise CcError(msg)
-        return targets
-    root = _scope(ctx, records, who, request.ref or (who.uuid or ""), "wait")
+        return f"room:{request.ref}", targets
+    root = _scope(ctx, records, who, request.ref or (who.uuid or ""), "wait", pending)
     targets = [root] if request.kind == "session" else lineage.descendants_of(records, root)
-    _recheck_wait_scope(ctx, records, who, targets)
-    return targets
+    _recheck_wait_scope(ctx, records, who, targets, pending)
+    return root, targets
 
 
 def _refresh_baseline(
@@ -425,10 +435,14 @@ def _refresh_baseline(
 
 
 def _recheck_wait_scope(
-    ctx: core.Context, records: dict[str, sessions.Record], who: identity.Caller, targets: list[str]
+    ctx: core.Context,
+    records: dict[str, sessions.Record],
+    who: identity.Caller,
+    targets: list[str],
+    pending: list[dict[str, object]] | None = None,
 ) -> None:
     for target in targets:
-        _scope(ctx, records, who, target, "wait")
+        _scope(ctx, records, who, target, "wait", pending)
 
 
 class _DeadlineError(Exception):
@@ -440,15 +454,24 @@ def _expire() -> NoReturn:
 
 
 # Blocking reads run on daemon threads (a stuck one must not keep the process from exiting),
-# bounded per wait target so a stuck source can only block itself: each target may have
-# MAX_PER_KEY reads in flight, abandoned ones included, and MAX_READS is a global backstop.
-# A slot is reserved before the thread starts and freed by the worker when it really returns.
-_lock = threading.Lock()
+# bounded per key so a stuck source can only block itself: each key may have MAX_PER_KEY reads in
+# flight, abandoned ones included, and MAX_READS is a global backstop. A wait's keys are the caller
+# (while its ref is being resolved and authorized) and then the resolved target, never the raw ref,
+# so a uuid, a name and a job alias share one allowance and a ref that names nothing, or nothing
+# the caller may read, uses none. A slot is reserved before the thread starts and freed by the
+# worker when it really returns.
+#
+# A read that can be abandoned never writes (its context does not follow, the access check hands
+# back the audit mirrors it found missing). The wait writes on the loop's behalf under WRITES_KEY:
+# the same threads, kept to short writes, which a process exit waits for (`drain_writes`).
+_lock = threading.Condition()
 _in_flight: dict[str, int] = {}
+CALLER_KEY = "caller"
+WRITES_KEY = "writes"
 
 
 class _BusyError(CcError):
-    """Every read slot for this target (or the process) is taken: refused, retryable."""
+    """Every read slot for this key (or the process) is taken: refused, retryable."""
 
 
 def _reserve(key: str) -> bool:
@@ -464,6 +487,20 @@ def _release(key: str) -> None:
         _in_flight[key] -= 1
         if not _in_flight[key]:
             del _in_flight[key]
+        _lock.notify_all()
+
+
+def drain_writes(timeout: float = DRAIN_WRITES) -> bool:
+    """Wait (at most `timeout`) for the durable writes already started; whether they finished."""
+    with _lock:
+        return _lock.wait_for(lambda: WRITES_KEY not in _in_flight, timeout)
+
+
+atexit.register(drain_writes)
+
+
+def _new_thread(run: Callable[[], None]) -> threading.Thread:
+    return threading.Thread(target=run, name="crew-read", daemon=True)
 
 
 def _spawn[T](read: Callable[[], T], key: str) -> Future[T]:
@@ -480,7 +517,7 @@ def _spawn[T](read: Callable[[], T], key: str) -> Future[T]:
             _release(key)
             pending.set_result(value)
 
-    threading.Thread(target=run, name="crew-read", daemon=True).start()
+    _new_thread(run).start()
     return pending
 
 
@@ -550,7 +587,7 @@ class _Poller:
     """The blocking reads behind one `crew_wait`; each method runs in a worker thread."""
 
     def __init__(self, ctx: core.Context, who: identity.Caller, request: WaitRequest) -> None:
-        self.ctx = ctx
+        self.ctx = replace(ctx, following=False)  # a read that is abandoned must not write
         self.who = who
         self.request = request
         self.targets: list[str] = []
@@ -559,19 +596,24 @@ class _Poller:
         self.baseline: dict[str, int | None] = {}
         self.old_mail: set[str] = set()
         self.satisfied: set[str] = set()
+        self.audit_gaps: list[dict[str, object]] = []
+        self.key = ""
 
-    def validate(self) -> dict[str, sessions.Record]:
-        """Check the caller and target scope; raises the same errors a wait would."""
+    def validate(self) -> str:
+        """Check the caller and target scope, as a wait would; the wait's canonical key."""
         records = sessions.read(self.ctx.paths)
-        self.targets = _wait_targets(self.ctx, self.who, self.request, records)
-        return records
-
-    def setup(self) -> None:
-        ctx, who, request = self.ctx, self.who, self.request
-        records = self.validate()
-        if not self.targets and request.kind != "room":
+        key, self.targets = _wait_targets(
+            self.ctx, self.who, self.request, records, self.audit_gaps
+        )
+        if not self.targets and self.request.kind != "room":
             msg = "team has no descendants; choose a session with children"
             raise CcError(msg)
+        return key
+
+    def setup(self) -> None:
+        """Take the baselines for the targets `validate` found."""
+        ctx, who, request = self.ctx, self.who, self.request
+        records = sessions.read(ctx.paths)
         self.times = _wait_times(ctx, who, self.targets, request.since)
         if request.kind == "room" and request.since:
             self.room_since = _wait_times(ctx, who, [""], request.since)[""]
@@ -676,9 +718,12 @@ class _Poller:
     def poll(self) -> tuple[list[dict[str, object]], bool]:
         ctx, who, request = self.ctx, self.who, self.request
         records = sessions.read(ctx.paths)
-        _recheck_wait_scope(ctx, records, who, self.targets if request.kind != "room" else [])
+        pending = self.audit_gaps
+        _recheck_wait_scope(
+            ctx, records, who, self.targets if request.kind != "room" else [], pending
+        )
         if request.kind == "room":
-            self.targets = _wait_targets(ctx, who, request, records)
+            self.targets = _wait_targets(ctx, who, request, records, pending)[1]
             added = _refresh_baseline(ctx, records, self.targets, self.baseline, self.satisfied)
             self.times.update(_wait_times(ctx, who, added, request.since))
         current = self._current(records)
@@ -687,27 +732,83 @@ class _Poller:
         return [self._row(t, records, current, mail) for t in self.targets], room_message
 
 
-async def _guarded_read[T](
-    poller: _Poller,
-    read: Callable[[], T],
-    schedule: tuple[Callable[[], Awaitable[float]], Callable[[], float], str],
-    *,
-    validate: bool,
-) -> T:
-    """`_off_thread`, but an overload refusal validates the caller first, then is audited."""
-    tick, left, key = schedule
-    try:
-        return await _off_thread(read, tick, left, key)
-    except _BusyError as busy:
-        if validate:  # the wait has not been authorized yet: scope errors win over "busy"
-            await asyncio.to_thread(poller.validate)
-        await asyncio.to_thread(mailbox.audit_refusal, poller.ctx, poller.who, key, str(busy))
-        raise
+@dataclass(frozen=True)
+class _Run:
+    """One wait's context: whose it is, what it asks, and its progress notices and deadline."""
+
+    ctx: core.Context
+    who: identity.Caller | None
+    request: WaitRequest
+    tick: Callable[[], Awaitable[float]]
+    left: Callable[[], float]
+
+    def as_caller(self, who: identity.Caller) -> _Run:
+        return replace(self, who=who)
+
+    def label(self) -> str:
+        """What a refusal's audit record names: what the caller asked for, as it was asked."""
+        who = self.who.uuid if self.who else ""
+        return f"{self.request.kind}:{self.request.ref or who or ''}"
+
+    async def durable(self, write: Callable[[], object]) -> None:
+        """A short write for the wait, under its deadline and progress notices.
+
+        The write is never abandoned half-done by an exit (`drain_writes`). When the writes lane is
+        full the write is skipped and logged: every one of them is repeated by the next check or
+        send, and a stuck write must not stop the wait from answering.
+        """
+        try:
+            await _off_thread(write, self.tick, self.left, WRITES_KEY)
+        except _BusyError:
+            _log.warning("crew_wait write skipped: too many writes in flight")
+
+    async def mirror(self, gaps: list[dict[str, object]]) -> None:
+        """Write the audit mirrors the abandonable reads found missing."""
+        if gaps:
+            gaps.clear()
+            await self.durable(lambda: access.mirror(self.ctx))
+
+    async def guarded[T](
+        self, key: str, read: Callable[[], T], gaps: list[dict[str, object]] | None = None
+    ) -> T:
+        """`_off_thread`, then the writes the read asked for; an overload refusal is audited."""
+        sink = [] if gaps is None else gaps
+        try:
+            value = await _off_thread(read, self.tick, self.left, key)
+        except _BusyError as busy:
+            # Nothing was read for this request, so the refusal says nothing about the session it
+            # names, whether or not there is one.
+            detail, label = str(busy), self.label()
+            await self.durable(lambda: mailbox.audit_refusal(self.ctx, self.who, label, detail))
+            raise
+        except CcError:
+            await self.mirror(sink)  # a refusal still completes the audit it read
+            raise
+        await self.mirror(sink)
+        return value
 
 
 async def wait(
     ctx: core.Context,
     who: identity.Caller,
+    request: WaitRequest,
+    progress: Callable[[float, float], Awaitable[None]],
+) -> dict[str, object]:
+    return await _wait(ctx, who, request, progress)
+
+
+async def wait_as_caller(
+    ctx: core.Context,
+    request: WaitRequest,
+    progress: Callable[[float, float], Awaitable[None]],
+) -> dict[str, object]:
+    """`wait` for the MCP caller: who that is gets found inside the wait's deadline and progress."""
+    return await _wait(ctx, None, request, progress)
+
+
+async def _wait(
+    ctx: core.Context,
+    caller: identity.Caller | None,
     request: WaitRequest,
     progress: Callable[[float, float], Awaitable[None]],
 ) -> dict[str, object]:
@@ -735,14 +836,13 @@ async def wait(
     def left() -> float:
         return timeout_s - (time.monotonic() - started)
 
-    poller = _Poller(ctx, who, request)
-    key = f"{request.kind}:{request.ref or who.uuid or ''}"
+    run = _Run(ctx, caller, request, tick, left)
     try:
-        await _guarded_read(poller, poller.setup, (tick, left, key), validate=True)
+        poller = await _prepare(run)
+        key, gaps = poller.key, poller.audit_gaps
+        await run.guarded(key, poller.setup, gaps)
         while True:
-            result, room_message = await _guarded_read(
-                poller, poller.poll, (tick, left, key), validate=False
-            )
+            result, room_message = await run.guarded(key, poller.poll, gaps)
             elapsed = time.monotonic() - started
             targets, satisfied = poller.targets, poller.satisfied
             done = (
@@ -762,3 +862,22 @@ async def wait(
     except _DeadlineError:
         # No rows: the poll that timed out never finished its scope recheck.
         return {"outcome": "timeout", "waited_s": time.monotonic() - started, "results": []}
+
+
+async def _prepare(run: _Run) -> _Poller:
+    """Find the caller, then the wait's target (its canonical key), before any baseline is read."""
+    ctx = run.ctx
+    who = run.who
+    if who is None:
+        reader = replace(ctx, following=False)  # a listing that is abandoned must not write
+        who, mismatch = await run.guarded(CALLER_KEY, lambda: identity.observe(reader))
+        run = run.as_caller(who)
+        if mismatch is not None:
+            await run.durable(lambda: identity.write_audit(ctx, mismatch))
+    # Complete a legacy migration of cc's records here, so no read that can be abandoned does.
+    await run.durable(lambda: sessions.read(ctx.paths))
+    poller = _Poller(ctx, who, run.request)
+    poller.key = await run.guarded(
+        f"{CALLER_KEY}:{who.uuid or who.origin}", poller.validate, poller.audit_gaps
+    )
+    return poller

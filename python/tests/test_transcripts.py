@@ -391,14 +391,14 @@ def test_a_conversation_with_no_transcript_is_not_searched_for_again(
     projects = tmp_path / "projects"
     cache = tmp_path / "transcripts.json"
     (projects / "-somewhere").mkdir(parents=True)
-    globs: list[str] = []
-    original = Path.glob
+    globs: list[Path] = []
+    original = transcripts._project_dirs
 
-    def counted(self: Path, pattern: str) -> object:
-        globs.append(pattern)
-        return original(self, pattern)
+    def counted(folder: Path) -> list[Path]:
+        globs.append(folder)
+        return original(folder)
 
-    monkeypatch.setattr(Path, "glob", counted)
+    monkeypatch.setattr(transcripts, "_project_dirs", counted)
     gone = "00000000-0000-4000-8000-0000000000dd"
     assert transcripts.lookup(projects, cache, {gone: "/x"}, now=1000.0) == {}
     assert transcripts.lookup(projects, cache, {gone: "/x"}, now=1001.0) == {}

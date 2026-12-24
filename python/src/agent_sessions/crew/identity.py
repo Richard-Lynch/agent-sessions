@@ -68,6 +68,17 @@ def write_audit(ctx: core.Context, event: dict[str, object]) -> None:
 
 
 def caller(ctx: core.Context | None = None) -> Caller:
+    found, mismatch = observe(ctx)
+    if mismatch is not None and ctx is not None:
+        write_audit(ctx, mismatch)
+    return found
+
+
+def observe(ctx: core.Context | None = None) -> tuple[Caller, dict[str, object] | None]:
+    """The caller, and the audit record a mismatch between its process and its environment needs.
+
+    Writes nothing, so it can run where it may be abandoned; `caller` writes the record.
+    """
     env = ambient_env().get("CLAUDE_CODE_SESSION_ID")
     if env is not None:
         try:
@@ -95,19 +106,17 @@ def caller(ctx: core.Context | None = None) -> Caller:
         )
         raise CcError(msg)
     found = observed.session_id if observed else None
+    mismatch: dict[str, object] | None = None
     if found and env and found != env and ctx is not None:
-        write_audit(
-            ctx,
-            {
-                "event": "identity-mismatch",
-                "ppid": found,
-                "env": env,
-                "at": datetime.now(tz=UTC).isoformat(),
-            },
-        )
+        mismatch = {
+            "event": "identity-mismatch",
+            "ppid": found,
+            "env": env,
+            "at": datetime.now(tz=UTC).isoformat(),
+        }
     if found:
-        return Caller(found, "session", "ppid", observed)
-    return Caller(env, "session" if env else "unknown", "env")
+        return Caller(found, "session", "ppid", observed), mismatch
+    return Caller(env, "session" if env else "unknown", "env"), mismatch
 
 
 def _transcripts(projects: Path, uuid: str) -> list[Path]:
