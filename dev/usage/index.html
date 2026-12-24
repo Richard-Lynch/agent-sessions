@@ -2319,7 +2319,42 @@ ccs<span class="w"> </span>account<span class="w"> </span>ls<span class="w"> </s
 ccs<span class="w"> </span>account<span class="w"> </span>status<span class="w"> </span>sub2<span class="w">       </span><span class="c1"># check login and pin it on the first check</span>
 ccs<span class="w"> </span>account<span class="w"> </span>status<span class="w"> </span>sub2<span class="w"> </span>--repin<span class="w">  </span><span class="c1"># after a deliberate re-login</span>
 ccs<span class="w"> </span>account<span class="w"> </span>relink<span class="w"> </span>sub2<span class="w">       </span><span class="c1"># recreate missing links; never replace a diverged entry</span>
+ccs<span class="w"> </span>account<span class="w"> </span>rm<span class="w"> </span>sub2<span class="w">           </span><span class="c1"># remove the links ccs made; says which config entries to take out</span>
 </code></pre></div>
+<p><code>ccs account rm NAME</code> mirrors <code>add</code>: <code>add</code> makes the folder and its links and prints the table to
+add; <code>rm</code> removes the links and prints the entries to take out. <strong>ccs never writes <code>config.toml</code></strong>,
+so the account stays configured, and keeps showing in <code>ccs account ls</code>, until you take
+<code>[accounts.NAME]</code> (and what the output lists: its <code>[picker.account_colors]</code> key, a pool member, a
+<code>[repos]</code> rule, a <code>[[keepalive]]</code> entry, an alias, <code>accounts.default</code>) out of the file, or out of
+the tool that renders it (an edit to a rendered file is overwritten at its next render).</p>
+<ul>
+<li>It refuses, changing nothing, and lists why, while a running or starting session or the active
+  default override (the account, or a pool holding it) uses the account, and when it cannot tell: an
+  unreadable session list, records, tmux server or override file, or a recorded tmux session whose
+  pane runs but that Claude has not listed yet. It refuses the home account. The check does not
+  follow, label or rename sessions (it reads cc's records, as any command does). It never prints Claude's own error text, which may name a
+  login, and shows names and paths with control characters removed.</li>
+<li>It removes only a name in <code>accounts.share</code> whose link points at exactly <code>~/.claude/NAME</code>, the
+  link <code>add</code> made. A plain file or folder, or a link elsewhere, is left and named. A link is moved
+  to a random dotted name beside it, read there, and deleted only if it is that link; anything else
+  is put back by a call that fails if the name is taken, and if that fails it is kept where it
+  is, named, and the run is not finished. Nothing is overwritten.</li>
+<li>A dotted <code>.NAME.xxxx</code> file left by a run that was killed is named and never deleted: look at it,
+  then delete it or <code>mv</code> it back.</li>
+<li>It never touches the account's folder (login, history, transcripts), the Keychain item, the
+  pinned login in <code>accounts.json</code> or a transcript.</li>
+<li>Each name is handled on its own. After an error on one, the others are still done, the summary
+  says "NOT FINISHED" and the exit status is 1; running it again handles what is left.</li>
+<li>The entries it lists to take out are the account table and its colour key, a pool member (for a
+  pool of only this account: replace the member or remove the pool, and what names the pool), a
+  <code>[repos]</code> rule, a <code>[[keepalive]]</code> entry, <code>accounts.default</code>, and any alias with a word that is the
+  account's name (or ends in <code>=NAME</code>), or the name of a pool of only this account, listed as
+  "mentions NAME: check it" (a folder with that name gets listed too). A repo's own <code>.cc.toml</code> may name the account too; ccs
+  does not search for those.</li>
+<li>Not locked against a launch or <code>ccs account use</code> at the same moment; the worst result is a
+  session that starts without some shared settings (<code>ccs account relink</code>; <code>ccs doctor</code> says they
+  are missing).</li>
+</ul>
 <p>Before every launch in multi-account mode cc runs <code>claude auth status --json</code> in the session's
 exact environment and folder. It refuses unless Claude is logged in with <code>authMethod</code> <code>claude.ai</code>,
 no API key is in use, <code>configDirectory</code> is the account's directory and the login matches the
@@ -2418,7 +2453,7 @@ command does exactly one of three things with it:</p>
 </tr>
 <tr>
 <td><strong>Refuses</strong>, naming what to run</td>
-<td><code>mcp</code>, <code>shell-init</code>, <code>supervise</code>, <code>doctor</code>, <code>account ls</code>, <code>account add</code>, <code>account use</code>, <code>account aliases</code>, and the <code>crew</code> commands about requests, rooms and the log</td>
+<td><code>mcp</code>, <code>shell-init</code>, <code>supervise</code>, <code>doctor</code>, <code>account ls</code>, <code>account add</code>, <code>account rm</code>, <code>account use</code>, <code>account aliases</code>, and the <code>crew</code> commands about requests, rooms and the log</td>
 </tr>
 </tbody>
 </table>
