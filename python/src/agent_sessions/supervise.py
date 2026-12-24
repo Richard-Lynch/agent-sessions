@@ -24,7 +24,6 @@ longer than `[supervise] waiting_alert` minutes gets a macOS notification, repea
 """
 
 import json
-import math
 import re
 import socket
 import subprocess
@@ -33,7 +32,6 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TypeGuard
 
 from agent_sessions import core, keepalive
 from agent_sessions import sessions as session_records
@@ -216,8 +214,21 @@ def prompt_summary(rows: tuple[str, ...], kind: str) -> str:
     return ": ".join([line for line in lines if line][:2])
 
 
-def _number(value: object) -> TypeGuard[int | float]:
-    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+STATE_TIME_MAX = 1e15  # seconds: far beyond any real clock, short of arithmetic trouble
+STATE_ALERTS_MAX = 10**9
+
+
+def _time(value: object, *, positive: bool = False) -> float | None:
+    """A time from the state file as a float; None unless it is a sane number (never raises)."""
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value)  # a huge int raises OverflowError here
+    except OverflowError:
+        return None
+    if not (seconds > 0 if positive else seconds >= 0) or seconds > STATE_TIME_MAX:
+        return None  # also rejects NaN and infinity
+    return seconds
 
 
 def waited_text(seconds: float) -> str:
@@ -227,27 +238,40 @@ def waited_text(seconds: float) -> str:
 
 
 def read_stalls(path: Path) -> dict[str, Stall]:
-    """The stalls a previous supervisor recorded in its state file; none when it is unreadable."""
+    """The stalls a previous supervisor recorded in its state file.
+
+    Nothing in the file may stop the supervisor starting: an unreadable file has no stalls, and an
+    entry that is not sane (a wrong type, a time that is not a plausible number) is dropped alone.
+    """
     try:
         data: object = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # deep nesting, or over-long digit strings
         return {}
     raw = data.get("waiting") if isinstance(data, dict) else None
     if not isinstance(raw, dict):
         return {}
     stalls: dict[str, Stall] = {}
     for key, item in raw.items():
-        if not isinstance(key, str) or not isinstance(item, dict):
-            continue
-        since, account = item.get("since"), item.get("account", "")
-        alerts, last = item.get("alerts"), item.get("last_alert", 0)
-        if alerts is None and isinstance(item.get("alerted"), bool):
-            alerts = 1 if item["alerted"] else 0  # written before repeats
-        if not (isinstance(account, str) and _number(since) and _number(last)):
-            continue
-        if isinstance(alerts, int) and not isinstance(alerts, bool) and alerts >= 0:
-            stalls[key] = Stall(float(since), account, alerts, float(last))
+        if isinstance(key, str) and isinstance(item, dict):
+            stall = _read_stall(item)
+            if stall is not None:
+                stalls[key] = stall
     return stalls
+
+
+def _read_stall(item: dict[str, object]) -> Stall | None:
+    account, alerts = item.get("account", ""), item.get("alerts")
+    if alerts is None and isinstance(item.get("alerted"), bool):
+        alerts = 1 if item["alerted"] else 0  # written before repeats
+    since = _time(item.get("since"), positive=True)
+    last, retry = _time(item.get("last_alert", 0)), _time(item.get("retry_at", 0))
+    if not isinstance(account, str) or not isinstance(alerts, int) or isinstance(alerts, bool):
+        return None
+    if not 0 <= alerts <= STATE_ALERTS_MAX:
+        return None
+    if since is None or last is None or retry is None:
+        return None
+    return Stall(since, account, alerts, last, retry)
 
 
 @dataclass
@@ -747,6 +771,7 @@ class Supervisor:
         # A clock moved back must not make a wait negative: the stall starts again from now.
         stall.since = min(stall.since, now)
         stall.last_alert = min(stall.last_alert, now)
+        stall.retry_at = min(stall.retry_at, now + NOTIFY_RETRY)  # never further ahead than a retry
         if not self._alert_due(stall, now, minutes):
             return
         if self._alert(session, now - stall.since, first_failure=stall.retry_at == 0):

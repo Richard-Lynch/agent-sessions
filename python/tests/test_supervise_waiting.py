@@ -574,3 +574,108 @@ def test_a_clock_moved_back_never_shows_a_negative_wait(
     texts = [message.rsplit("(", 1)[1] for _, message in notes.sent]
     assert all(not text.startswith("-") for text in texts)
     assert texts[-1] == "5 min)"  # counted from the moved-back clock, never negative
+
+
+HUGE_INT = "1" + "0" * 400
+BAD_ENTRIES = {
+    "huge-int-since": f'{{"since": {HUGE_INT}, "alerts": 1, "last_alert": 5}}',
+    "huge-int-last": f'{{"since": 5, "alerts": 1, "last_alert": {HUGE_INT}}}',
+    "huge-int-retry": f'{{"since": 5, "alerts": 1, "retry_at": {HUGE_INT}}}',
+    "huge-int-alerts": f'{{"since": 5, "alerts": {HUGE_INT}}}',
+    "huge-float": '{"since": 1e308, "alerts": 1, "last_alert": 5}',
+    "infinite": '{"since": 1e400, "alerts": 1, "last_alert": 5}',
+    "nan": '{"since": NaN, "alerts": 1}',
+    "negative-since": '{"since": -5, "alerts": 0}',
+    "zero-since": '{"since": 0, "alerts": 0}',
+    "negative-last": '{"since": 5, "alerts": 1, "last_alert": -3}',
+    "negative-retry": '{"since": 5, "alerts": 0, "retry_at": -3}',
+    "far-future-since": '{"since": 1e300, "alerts": 0}',
+    "huge-alerts": '{"since": 5, "alerts": 4000000000000}',
+    "negative-alerts": '{"since": 5, "alerts": -1}',
+    "bool-time": '{"since": true, "alerts": 0}',
+    "string-time": '{"since": "5", "alerts": 0}',
+    "not-an-object": "[1, 2]",
+}
+
+
+@pytest.mark.parametrize("bad", BAD_ENTRIES.values(), ids=BAD_ENTRIES.keys())
+def test_a_bad_entry_in_the_state_file_is_dropped_alone_and_never_stops_the_supervisor(
+    home: Path, fake_claude: FakeClaude, bad: str
+) -> None:
+    ctx = configured(home, fake_claude)
+    listing(fake_claude, waiting())
+    fake_claude.logs(ID, PERMISSION)
+    state = ctx.paths.log_dir / "supervise-state.json"
+    state.parent.mkdir(parents=True, exist_ok=True)
+    good = f'{{"since": {NOW}, "alerts": 1, "last_alert": {NOW}}}'
+    state.write_text(f'{{"waiting": {{"bad": {bad}, "{SID}": {good}}}}}')
+    loaded = supervise.read_stalls(state)
+    assert set(loaded) == {SID}  # the good entry survives, the bad one does not
+    sup = watcher(ctx, Notes())
+    sup.stalls = loaded
+    sup.tick(NOW + 5 * MINUTE)  # a full pass, then the state is written and loaded again
+    sup.write_state(NOW + 5 * MINUTE, {})
+    assert set(supervise.read_stalls(state)) == {SID}
+
+
+@pytest.mark.parametrize(
+    "text",
+    ['{"waiting": ' + "[" * 100_000, '{"waiting": {"a": ' + "9" * 5000 + "}}"],
+    ids=["deep", "digits"],
+)
+def test_state_json_that_the_parser_refuses_means_no_stalls_not_a_crash(
+    home: Path, fake_claude: FakeClaude, text: str
+) -> None:
+    ctx = configured(home, fake_claude)
+    state = ctx.paths.log_dir / "supervise-state.json"
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text(text)
+    assert supervise.read_stalls(state) == {}
+
+
+def test_a_failed_sends_retry_time_survives_a_restart(home: Path, fake_claude: FakeClaude) -> None:
+    ctx = configured(home, fake_claude)
+    listing(fake_claude, waiting())
+    attempts: list[float] = []
+    clock = {"t": NOW}
+
+    def broken(title: str, message: str) -> None:
+        attempts.append(clock["t"])
+        missing = "osascript"
+        raise FileNotFoundError(missing)
+
+    first = supervise.Supervisor(ctx, online=lambda: True, pacing=FAST, notifier=broken)
+    first.tick(NOW)
+    clock["t"] = NOW + 5 * MINUTE
+    first.tick(clock["t"])
+    first.write_state(clock["t"], {})
+    state = ctx.paths.log_dir / "supervise-state.json"
+    second = supervise.Supervisor(ctx, online=lambda: True, pacing=FAST, notifier=broken)
+    second.stalls = supervise.read_stalls(state)
+    assert second.stalls[SID].retry_at == NOW + 5 * MINUTE + supervise.NOTIFY_RETRY
+    clock["t"] = NOW + 5 * MINUTE + 10  # ten seconds later: too soon, and no second "first" log
+    second.tick(clock["t"])
+    assert attempts == [NOW + 5 * MINUTE]
+    assert (ctx.paths.log_dir / "supervise.log").read_text().count("could not notify") == 1
+
+
+def test_a_state_file_without_retry_at_means_no_hold(tmp_path: Path) -> None:
+    path = tmp_path / "supervise-state.json"
+    path.write_text('{"waiting": {"a": {"since": 5, "alerts": 1, "last_alert": 6}}}')
+    assert supervise.read_stalls(path)["a"].retry_at == 0
+
+
+def test_the_retry_hold_is_never_more_than_a_retry_ahead_of_the_clock(
+    home: Path, fake_claude: FakeClaude
+) -> None:
+    ctx = configured(home, fake_claude)
+    listing(fake_claude, waiting())
+    notes = Notes()
+    sup = watcher(ctx, notes)
+    sup.tick(NOW)
+    stall = sup.stalls[SID]
+    stall.retry_at = NOW + 5 * MINUTE + 3600  # a failed send, then the clock went back an hour
+    sup.tick(NOW + 5 * MINUTE)
+    assert stall.retry_at == NOW + 5 * MINUTE + supervise.NOTIFY_RETRY
+    sup.tick(NOW + 5 * MINUTE + supervise.NOTIFY_RETRY)  # the retry happens a minute on
+    assert len(notes.sent) == 1
