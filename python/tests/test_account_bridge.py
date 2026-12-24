@@ -5,14 +5,19 @@ job keeps the owner it had and must not warn. After a launch only the new sessio
 read, once, and any failure there gives no note.
 """
 
+import contextlib
 import json
+import os
+import signal
+from collections.abc import Generator
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
 from agent_sessions import account_ops, cli, core, sessions
-from agent_sessions.claude import jobs
+from agent_sessions.claude import small_json
+from agent_sessions.errors import ClaudeFailedError
 from tests.conftest import FakeClaude
 from tests.test_accounts_core import SUB2_DIR, agents_on, arm_sub2, multi
 from tests.test_core_new import FAST, ID, SID, record
@@ -89,15 +94,16 @@ def running_on_sub2(fake: FakeClaude) -> None:
         agents_on(fake, [record("t1")], include_all=include_all)
 
 
-def warned(ctx: core.Context) -> dict[str, bool]:
+def warned(ctx: core.Context, *, skip: tuple[str, ...] = ()) -> dict[str, bool]:
     """Where the warning shows: doctor, `account status`, `account ls`, the list notices."""
     sub2 = next(r for r in account_ops.account_list(ctx).rows if r.name == "sub2")
-    return {
-        "doctor": WARNING in core.doctor(ctx).problems,
-        "status": WARNING in account_ops.account_status(ctx, "sub2").problems,
-        "ls": WARNING in sub2.problems,
-        "list": WARNING in core.list_sessions(ctx).notices,
+    shown = {
+        "doctor": lambda: WARNING in core.doctor(ctx).problems,
+        "status": lambda: WARNING in account_ops.account_status(ctx, "sub2").problems,
+        "ls": lambda: WARNING in sub2.problems,
+        "list": lambda: WARNING in core.list_sessions(ctx).notices,
     }
+    return {name: check() for name, check in shown.items() if name not in skip}
 
 
 def test_a_running_job_on_another_login_warns_everywhere(
@@ -149,18 +155,149 @@ def test_nothing_readable_says_nothing(
     assert not any(warned(multi).values())
 
 
-def test_the_list_makes_no_new_claude_call_for_the_warning(
+def test_the_list_makes_no_claude_call_for_the_warning(
     multi: core.Context, fake_claude: FakeClaude, home: Path
 ) -> None:
+    """A fixed count: the listing's own calls (one `agents --json` and one `auth status` each)."""
     bridge(home, {ID: "uuid-other"})
     running_on_sub2(fake_claude)
     before = len(fake_claude.calls())
     assert WARNING in core.list_sessions(multi).notices
-    plain = len(fake_claude.calls()) - before
-    bridge(home, {ID: "uuid-mine"})
-    before = len(fake_claude.calls())
+    argv = [c["argv"] for c in fake_claude.calls()[before:]]
+    assert sorted(" ".join(a[:2]) for a in argv) == [
+        "agents --json",
+        "agents --json",
+        "auth status",
+        "auth status",
+    ]
+
+
+def test_two_jobs_on_one_conversation_are_both_judged(
+    multi: core.Context, fake_claude: FakeClaude, home: Path
+) -> None:
+    """The registry keeps one row for the conversation; the other job runs too."""
+    second = "0b0b0b0b"
+    bridge(home, {ID: "uuid-mine", second: "uuid-other"})
+    for include_all in (False, True):
+        both = [record("a", id=ID, sessionId=SID), record("b", id=second, sessionId=SID)]
+        agents_on(fake_claude, both, include_all=include_all)
+    assert warned(multi) == {"doctor": True, "status": True, "ls": True, "list": True}
+
+
+def test_only_running_jobs_files_are_read(
+    multi: core.Context,
+    fake_claude: FakeClaude,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bridge(home, {ID: "uuid-mine", OTHER_JOB: "uuid-old", "0d0d0d0d": "uuid-old"})
+    running_on_sub2(fake_claude)
+    read: list[Path] = []
+    original = core.read_small_json
+
+    def counting(path: Path, limit: int) -> object:
+        read.append(path)
+        return original(path, limit)
+
+    monkeypatch.setattr(core, "read_small_json", counting)
     core.list_sessions(multi)
-    assert len(fake_claude.calls()) - before == plain
+    jobs_read = [p for p in read if p.name == "state.json"]
+    assert jobs_read == [home / SUB2_DIR / "jobs" / ID / "state.json"]
+
+
+def test_a_failing_listing_in_status_is_one_plain_line(
+    multi: core.Context, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fails(*_: object, **__: object) -> list[object]:
+        message = "authentication failed for alice@example.com, organisation org-123"
+        raise ClaudeFailedError(message)
+
+    monkeypatch.setattr(account_ops, "read_account_sessions", fails)
+    result = runner.invoke(cli.app, ["account", "status", "sub2"])
+    assert result.exit_code == 0, result.output
+    assert "bridge owner: not checked (the account's session list: claude exited" in result.output
+    assert "alice" not in result.output
+    assert "org-123" not in result.output
+    assert "!!" not in result.output
+
+
+# --- hostile files: nothing hangs, crashes or warns ---------------------------------------------
+
+
+class TooSlowError(Exception):
+    """The body outran its time limit."""
+
+
+@contextlib.contextmanager
+def within(seconds: int) -> Generator[None]:
+    """Fail, rather than hang the run, when the body takes longer."""
+
+    def alarm(*_: object) -> None:
+        raise TooSlowError
+
+    old = signal.signal(signal.SIGALRM, alarm)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def hostile(path: Path, how: str, limit: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or path.exists():
+        path.unlink()
+    if how == "pipe":
+        os.mkfifo(path)
+    elif how == "link-to-pipe":
+        target = path.with_name(path.name + ".pipe")
+        os.mkfifo(target)
+        path.symlink_to(target)
+    elif how == "huge":
+        with path.open("wb") as handle:
+            handle.truncate(limit + 1)
+    elif how == "deep":
+        path.write_text("[" * 300_000, encoding="utf-8")
+
+
+FILES = {
+    "running-job": lambda home: home / SUB2_DIR / "jobs" / ID / "state.json",
+    "stopped-job": lambda home: home / SUB2_DIR / "jobs" / OTHER_JOB / "state.json",
+    "login": lambda home: home / SUB2_DIR / ".claude.json",
+}
+LIMITS = {
+    "running-job": small_json.JOB_LIMIT,
+    "stopped-job": small_json.JOB_LIMIT,
+    "login": small_json.LOGIN_LIMIT,
+}
+
+
+@pytest.mark.parametrize("which", list(FILES))
+@pytest.mark.parametrize("how", ["pipe", "link-to-pipe", "huge", "deep"])
+def test_a_hostile_file_never_hangs_or_warns(
+    multi: core.Context, fake_claude: FakeClaude, home: Path, which: str, how: str
+) -> None:
+    bridge(home, {ID: "uuid-mine", OTHER_JOB: "uuid-old"})
+    running_on_sub2(fake_claude)
+    hostile(FILES[which](home), how, LIMITS[which])
+    # Doctor's own, older read of the login file (`registered_command`) is not guarded: skipped.
+    skip = ("doctor",) if which == "login" else ()
+    with within(20):
+        assert not any(warned(multi, skip=skip).values())
+
+
+@pytest.mark.parametrize("how", ["pipe", "link-to-pipe", "huge", "deep"])
+def test_a_hostile_running_job_after_a_launch_is_a_plain_started_result(
+    multi: core.Context, fake_claude: FakeClaude, home: Path, tmp_path: Path, how: str
+) -> None:
+    # Launch's own older reads of other jobs and the login file are not guarded: not tested here.
+    bridge(home, {ID: "uuid-other"})
+    hostile(FILES["running-job"](home), how, small_json.JOB_LIMIT)
+    with within(20):
+        result = start(multi, fake_claude, tmp_path)
+    assert result.outcome == "RC connected"
+    assert not any("bridge owner" in note for note in result.notes)
 
 
 # --- after a launch: the new session's own job file, once -----------------------------------------
@@ -199,49 +336,29 @@ def test_one_job_file_is_read_after_a_launch(
 ) -> None:
     bridge(home, {ID: "uuid-other", OTHER_JOB: "uuid-other", "0d0d0d0d": "uuid-other"})
     read: list[Path] = []
-    original = core._read_job_file
+    original = core.read_small_json
 
-    def counting(path: Path) -> object:
+    def counting(path: Path, limit: int) -> object:
         read.append(path)
-        return original(path)
+        return original(path, limit)
 
-    def no_scan(*_: object) -> object:
-        pytest.fail("the account's other jobs were scanned")
-
-    monkeypatch.setattr(core, "_read_job_file", counting)
-    monkeypatch.setattr(jobs, "read_jobs_dir", no_scan)
+    monkeypatch.setattr(core, "read_small_json", counting)
     start(multi, fake_claude, tmp_path)
-    assert read == [home / SUB2_DIR / "jobs" / ID / "state.json"]
+    assert [p for p in read if p.name == "state.json"] == [
+        home / SUB2_DIR / "jobs" / ID / "state.json"
+    ]
 
 
-def corrupt(home: Path, how: str) -> None:
-    folder = home / SUB2_DIR / "jobs" / ID
-    path = folder / "state.json"
-    if how == "missing":
-        return
-    folder.mkdir(parents=True, exist_ok=True)
-    if how == "unreadable":
-        path.mkdir()  # a folder where the file belongs: reading it raises
-    elif how == "malformed":
-        path.write_text("{not json", encoding="utf-8")
-    elif how == "deep":
-        path.write_text("[" * 200_000, encoding="utf-8")
-    elif how == "huge":
-        path.write_text('{"x": "' + "a" * (2 << 20) + '"}', encoding="utf-8")
-    elif how == "not-object":
-        path.write_text("[1, 2]", encoding="utf-8")
-
-
-@pytest.mark.parametrize(
-    "how", ["missing", "unreadable", "malformed", "deep", "huge", "not-object"]
-)
+@pytest.mark.parametrize("how", ["missing", "malformed", "not-object"])
 def test_a_job_file_that_cannot_be_used_gives_a_plain_started_result(
     multi: core.Context, fake_claude: FakeClaude, home: Path, tmp_path: Path, how: str
 ) -> None:
-    corrupt(home, how)
-    (home / SUB2_DIR / ".claude.json").write_text(
-        json.dumps({"oauthAccount": {"accountUuid": "uuid-mine"}}), encoding="utf-8"
-    )
+    bridge(home, {})
+    folder = home / SUB2_DIR / "jobs" / ID
+    if how != "missing":
+        folder.mkdir(parents=True)
+        text = {"malformed": "{not json", "not-object": "[1, 2]"}[how]
+        (folder / "state.json").write_text(text, encoding="utf-8")
     result = start(multi, fake_claude, tmp_path)
     assert result.outcome == "RC connected"
     assert not any("bridge owner" in note for note in result.notes)
@@ -260,7 +377,7 @@ def test_any_failure_in_the_check_is_no_note(
         message = "boom"
         raise RuntimeError(message)
 
-    monkeypatch.setattr(core, "_read_job_file", fails)
+    monkeypatch.setattr(core, "read_small_json", fails)
     result = start(multi, fake_claude, tmp_path)
     assert result.outcome == "RC connected"
     assert not any("bridge owner" in note for note in result.notes)

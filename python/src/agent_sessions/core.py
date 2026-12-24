@@ -59,6 +59,7 @@ from agent_sessions.claude.debug_log import (
     read_bridge,
 )
 from agent_sessions.claude.process import Claude, Output, clean_env, without_colour_choice
+from agent_sessions.claude.small_json import JOB_LIMIT, LOGIN_LIMIT, read_small_json
 from agent_sessions.claude.state import (
     RECORD_KIND,
     SHORT_ID,
@@ -836,7 +837,7 @@ def list_sessions(
         with ThreadPoolExecutor(max_workers=1) as pool:
             pending = pool.submit(_account_notices, ctx)
             reg = ctx.read(include_all=include_all)
-            notices = [*pending.result(), *bridge_problems(ctx, reg.sessions)]
+            notices = [*pending.result(), *bridge_problems(ctx, reg.running_jobs)]
     else:
         reg = ctx.read(include_all=include_all)
     follow_rotation(ctx.paths.log_dir)
@@ -4397,7 +4398,7 @@ def doctor(ctx: Context) -> Report:
         add(line, problem=bad)
     add(f"config: {ctx.config.path or 'defaults (no file)'}")
     if ctx.multi:
-        for line, bad in _account_doctor_lines(ctx, running_jobs(reg.sessions)):
+        for line, bad in _account_doctor_lines(ctx, reg.running_jobs):
             add(line, problem=bad)
     else:
         line, bad = _mcp_finding("", ctx.paths.claude_json)
@@ -4595,10 +4596,7 @@ def _mcp_finding(prefix: str, global_config: Path) -> tuple[str, bool]:
 
 def _account_uuid(global_config: Path) -> str:
     """`oauthAccount.accountUuid`, one field, compared only with job bridge owners."""
-    try:
-        data = json.loads(global_config.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
+    data = read_small_json(global_config, LOGIN_LIMIT)
     oauth = data.get("oauthAccount") if isinstance(data, dict) else None
     value = oauth.get("accountUuid") if isinstance(oauth, dict) else None
     return value if isinstance(value, str) else ""
@@ -4612,11 +4610,16 @@ def _bridge_line(
 ) -> tuple[str, bool]:
     """Whether the jobs running now (`running`: their ids) have Remote Control on this login.
 
-    A job that has stopped keeps the owner it had, so only a running one counts; a job that is
-    not known to run is not counted either.
+    Only those jobs' own files are read, by id, never the jobs folder: a stopped job keeps the
+    owner it had, and an old or hostile file must cost nothing. A job not known to run is not
+    counted either.
     """
-    jobs_read = _jobs_of(ctx, account).jobs
-    owners = {j.bridge_owner for i, j in jobs_read.items() if j.bridge_owner and i in running}
+    base = accounts.claude_paths(ctx.config, account, ctx.paths.home).jobs
+    owners: set[str] = set()
+    for job_id in sorted(running):
+        owner = _job_owner(base, job_id)
+        if owner:
+            owners.add(owner)
     mine = _account_uuid(global_config)
     prefix = f"account {account.name}: bridge owner"
     if not owners or not mine:
@@ -4626,64 +4629,51 @@ def _bridge_line(
     return f"{prefix}: {BRIDGE_DIFFERS}", True
 
 
-def running_jobs(found: Iterable[Session]) -> dict[str, frozenset[str]]:
-    """The ids of the background jobs running now, by account, from a session list already read."""
-    out: dict[str, set[str]] = {}
-    for session in found:
-        if session.live and session.id:
-            out.setdefault(session.account, set()).add(session.id)
-    return {name: frozenset(ids) for name, ids in out.items()}
+def _job_owner(base: Path, job_id: str) -> str:
+    """The account a running job's Remote Control runs as, from its own file only; "" if unknown."""
+    if not job_id or "/" in job_id or job_id.startswith("."):
+        return ""
+    record = read_small_json(base / job_id / "state.json", JOB_LIMIT)
+    owner = record.get("bridgeOwnerAccountUuid") if isinstance(record, dict) else None
+    return owner if isinstance(owner, str) else ""
 
 
-def bridge_problem(ctx: Context, account: Account, found: Iterable[Session]) -> str:
+def bridge_problem(ctx: Context, account: Account, running: dict[str, frozenset[str]]) -> str:
     """`ccs doctor`'s bridge-owner line for `account` when it differs, else "".
 
-    `found` is a session list the caller already read, so this makes no `claude` call: only local
-    files are read. Whatever cannot be read or compared says nothing; this only adds a warning.
+    `running` is what a listing the caller already read says runs (`registry.running_jobs`), so
+    this makes no `claude` call. Whatever cannot be read says nothing; this only adds a warning.
     """
-    running = running_jobs(found).get(account.name, frozenset())
     try:
         paths = accounts.claude_paths(ctx.config, account, ctx.paths.home)
-        line, problem = _bridge_line(ctx, account, paths.global_config, running)
+        line, problem = _bridge_line(
+            ctx, account, paths.global_config, running.get(account.name, frozenset())
+        )
     except (CcError, OSError, ValueError):
         return ""
     return line if problem else ""
 
 
-def bridge_problems(ctx: Context, found: list[Session]) -> list[str]:
+def bridge_problems(ctx: Context, running: dict[str, frozenset[str]]) -> list[str]:
     """`bridge_problem` for every account, the lines there are."""
-    lines = (bridge_problem(ctx, a, found) for a in accounts.table(ctx.config).accounts)
+    lines = (bridge_problem(ctx, a, running) for a in accounts.table(ctx.config).accounts)
     return [line for line in lines if line]
-
-
-JOB_FILE_LIMIT = 1 << 20  # a job's state.json is a few hundred bytes; never read more than this
-
-
-def _read_job_file(path: Path) -> object:
-    """One job's `state.json` parsed; a regular file only, and at most `JOB_FILE_LIMIT` bytes."""
-    if not path.is_file():
-        return None
-    with path.open("rb") as handle:
-        return json.loads(handle.read(JOB_FILE_LIMIT))
 
 
 def started_bridge_note(ctx: Context, account: Account, job_id: str) -> str:
     """After a launch: the warning when the new session's Remote Control is on another login.
 
-    It reads that one job's file once, and the account's login file; it never scans the other
-    jobs, waits, or makes a `claude` call. The session has started, so nothing here may fail it:
-    any error at all, a missing, torn or hostile file included, gives no note.
+    It reads that one job's file, and the account's login file, once each, safely
+    (`read_small_json`); it never scans the other jobs, waits, or makes a `claude` call. The
+    session has started, so nothing here may fail it: any error at all gives no note.
     """
-    if not job_id or "/" in job_id or job_id.startswith("."):
-        return ""
     try:
         paths = accounts.claude_paths(ctx.config, account, ctx.paths.home)
-        record = _read_job_file(paths.jobs / job_id / "state.json")
-        owner = record.get("bridgeOwnerAccountUuid") if isinstance(record, dict) else None
+        owner = _job_owner(paths.jobs, job_id)
         mine = _account_uuid(paths.global_config)
     except Exception:  # ruff: ignore[blind-except] a note after a start never fails it, whatever the file holds
         return ""
-    if not isinstance(owner, str) or not owner or not mine or owner == mine:
+    if not owner or not mine or owner == mine:
         return ""
     return f"account {account.name}: bridge owner: {BRIDGE_DIFFERS}"
 
