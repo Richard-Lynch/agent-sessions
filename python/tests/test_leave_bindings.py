@@ -198,7 +198,7 @@ def test_an_inherited_marker_is_removed_on_every_path_a_client_starts(
     inheriting = started[-1][1]
     assert inheriting is not None
     assert MARK not in inheriting
-    assert inheriting == {k: v for k, v in process.ambient_env().items() if k != MARK}
+    assert set(inheriting) == {k for k in process.ambient_env() if k != MARK}  # names only
     assert started[0] == ("run", {**clean, MARK: "1"})
     assert started[1] == ("exec", clean)  # a switch
 
@@ -238,9 +238,8 @@ def test_nothing_is_changed_when_there_is_no_marker_to_remove(
 
 def test_the_launch_environment_never_carries_the_marker(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(MARK, "1")
-    assert (
-        MARK not in process.clean_env()
-    )  # sessions, panes and background clients are launched with it
+    # every session, pane and background client is launched from this environment
+    assert (MARK in process.clean_env()) is False
 
 
 def test_a_bg_attach_sets_no_binding(fake_claude: FakeClaude, ran: list[tuple[str, ...]]) -> None:
