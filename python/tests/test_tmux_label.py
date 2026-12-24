@@ -405,7 +405,7 @@ def status_row(real: tmux.Server, tmp_path: Path, name: str) -> tuple[str, str]:
     try:
         real.keys(pane, f"✳ {name}", "Enter")
         for _ in range(50):  # the bar is drawn once tmux has renamed the window and redrawn
-            plain = outer.run("capture-pane", "-p", "-t", "o").rstrip("\n").splitlines()[-1]
+            plain = ([*outer.run("capture-pane", "-p", "-t", "o").splitlines(), ""])[-1] or ""
             if "banana" in plain:
                 break
             time.sleep(0.1)
