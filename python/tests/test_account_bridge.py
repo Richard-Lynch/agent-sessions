@@ -288,17 +288,18 @@ def test_a_hostile_file_never_hangs_or_warns(
         assert not any(warned(multi, skip=skip).values())
 
 
+@pytest.mark.parametrize("which", ["running-job", "stopped-job"])
 @pytest.mark.parametrize("how", ["pipe", "link-to-pipe", "huge", "deep"])
-def test_a_hostile_running_job_after_a_launch_is_a_plain_started_result(
-    multi: core.Context, fake_claude: FakeClaude, home: Path, tmp_path: Path, how: str
+def test_a_hostile_job_after_a_launch_is_a_plain_started_result(
+    multi: core.Context, fake_claude: FakeClaude, home: Path, tmp_path: Path, which: str, how: str
 ) -> None:
-    # Launch's own older reads of other jobs and the login file are not guarded: not tested here.
-    bridge(home, {ID: "uuid-other"})
-    hostile(FILES["running-job"](home), how, small_json.JOB_LIMIT)
+    # The login file is not tried: a launch's trust write reads it with its own, older code.
+    bridge(home, {ID: "uuid-other", OTHER_JOB: "uuid-old"})
+    hostile(FILES[which](home), how, small_json.JOB_LIMIT)
     with within(20):
         result = start(multi, fake_claude, tmp_path)
     assert result.outcome == "RC connected"
-    assert not any("bridge owner" in note for note in result.notes)
+    assert any("bridge owner" in note for note in result.notes) == (which == "stopped-job")
 
 
 # --- after a launch: the new session's own job file, once -----------------------------------------
