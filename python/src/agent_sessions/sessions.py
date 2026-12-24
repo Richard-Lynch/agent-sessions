@@ -69,6 +69,10 @@ class Record:
     # this one is history. Cleared when this one is started again. Only `move` writes it, and only
     # between conversations of one session.
     continued: str = ""
+    # When a start the person was to attach to wrote this record; removed when they attach, or the
+    # start was detached. A record that still has it, with nobody attached, was killed outright
+    # (`ccs doctor`). Records written before it existed never have it.
+    unattached: str = ""
 
     def as_json(self) -> dict[str, object]:
         data: dict[str, object] = {
@@ -93,6 +97,8 @@ class Record:
             data["unconfirmed"] = self.unconfirmed
         if self.continued:
             data["continued"] = self.continued
+        if self.unattached:
+            data["unattached"] = self.unattached
         return data
 
     def owner(self, home_account: str) -> str:
@@ -125,6 +131,7 @@ def _problem(raw: object) -> str:
         "starting_since",
         "unconfirmed",
         "continued",
+        "unattached",
     ):
         if not isinstance(raw.get(key, ""), str):
             return f"{key} is not a string"
@@ -179,6 +186,7 @@ def _record(uuid: str, raw: object, path: Path) -> Record:
         starting_since=str(raw.get("starting_since", "")),
         unconfirmed=str(raw.get("unconfirmed", "")),
         continued=str(raw.get("continued", "")),
+        unattached=str(raw.get("unattached", "")),
     )
 
 
@@ -335,6 +343,7 @@ def commit(
             starting_since=seen.starting_since,
             unconfirmed=seen.unconfirmed,
             continued="",
+            unattached=seen.unattached,
         )
 
     written = update(paths, uuid, change)
@@ -380,7 +389,9 @@ def move(paths: Paths, old: str, new: str, name: str) -> None:
         known = records.get(new)
         if known is not None and was.continued == new:
             return  # done by an earlier read; only its tmux session still had to be renamed
-        ended = replace(was, stopped_job="", starting_since="", unconfirmed="", continued="")
+        ended = replace(
+            was, stopped_job="", starting_since="", unconfirmed="", continued="", unattached=""
+        )
         since = known.since if known is not None else now_iso()
         records[new] = replace(ended, name=name or was.name, since=since)
         records[old] = replace(ended, crew=None, continued=new)

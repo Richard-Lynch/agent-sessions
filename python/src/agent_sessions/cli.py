@@ -36,6 +36,8 @@ from agent_sessions import (
     root_options,
     sessions,
     shell_init,
+    start_guard,
+    start_undo,
     tab,
     title,
     usage,
@@ -145,6 +147,7 @@ def _execve(argv: list[str], env: dict[str, str]) -> None:
 
 def _exec_in(argv: list[str], env: dict[str, str] | None) -> None:
     """`_exec` with no `[accounts]` (unchanged since 0.1), else `_execve` in the account's env."""
+    start_guard.release()  # the client takes over: a start is no longer cancellable
     if env is None:
         _exec(argv)
     else:
@@ -637,8 +640,11 @@ def new(
         backend=backend,
     )
     with _reporting():
-        result = core.new_session(core.Context.load(), request)
-    _report_started(result)
+        context = core.Context.load()
+    with start_undo.cancellable(context, attach=not detach):
+        with _reporting():
+            result = core.new_session(context, request)
+        _report_started(result)
 
 
 def _report_started(result: core.NewResult) -> None:
@@ -731,18 +737,19 @@ def _resume(
     backend = "tmux" if tmux else ("bg" if bg else None)
     context, session = _pick_session(session, "resume it", stopped=True, account=account)
     request = core.NewRequest(name=name, detach=detach, permission=perm) if fork else None
-    with _reporting():
-        # `account` only when given, so the call is 0.1's exactly without accounts.
-        result = core.resume_session(
-            context,
-            session,
-            detach=detach,
-            fork=request,
-            trust=trust,
-            account=account or None,
-            backend=backend,
-        )
-    _report_started(result)
+    with start_undo.cancellable(context, attach=not detach):
+        with _reporting():
+            # `account` only when given, so the call is 0.1's exactly without accounts.
+            result = core.resume_session(
+                context,
+                session,
+                detach=detach,
+                fork=request,
+                trust=trust,
+                account=account or None,
+                backend=backend,
+            )
+        _report_started(result)
 
 
 def _move(
@@ -1187,12 +1194,13 @@ def _picked(
         )
     if picked is None:
         return
-    with _reporting():
-        done = _act_on_pick(ctx, listing, picked)
-    if isinstance(done, core.AttachTarget):
-        _attach_here(done)
-    elif done is not None:
-        _report_started(done)
+    with start_undo.cancellable(ctx, attach=True):
+        with _reporting():
+            done = _act_on_pick(ctx, listing, picked)
+        if isinstance(done, core.AttachTarget):
+            _attach_here(done)
+        elif done is not None:
+            _report_started(done)
 
 
 def _pick_session(

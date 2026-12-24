@@ -25,6 +25,7 @@ import json
 import os
 import shutil
 import signal
+import subprocess
 import sys
 import time
 from datetime import UTC, datetime
@@ -245,6 +246,25 @@ def _with_interactive(data_root: Path, text: str) -> str:
     return json.dumps(records)
 
 
+def _worktree(argv: list[str], spec: dict[str, object]) -> None:
+    """`--worktree NAME`: claude makes `.claude/worktrees/NAME` (branch `worktree-NAME`) in the cwd.
+
+    An existing folder is left alone (claude reuses it). `worktree_file` in the spec names a file
+    written into a new one, as a hook or claude itself might leave one.
+    """
+    if "--worktree" not in argv:
+        return
+    name = argv[argv.index("--worktree") + 1]
+    path = Path.cwd() / ".claude" / "worktrees" / name
+    if path.exists():
+        return
+    git = ["git", "worktree", "add", "-q", "-b", f"worktree-{name}", str(path)]
+    subprocess.run(git, check=True, capture_output=True, cwd=Path.cwd())
+    extra = spec.get("worktree_file")
+    if isinstance(extra, str):
+        (path / extra).write_text("left by claude\n")
+
+
 def _interactive(root: Path, data_root: Path, argv: list[str]) -> None:
     """An interactive claude, as a tmux pane runs it: listed while it runs, 143 on SIGTERM.
 
@@ -253,6 +273,7 @@ def _interactive(root: Path, data_root: Path, argv: list[str]) -> None:
     """
     uuid = argv[1]
     spec = _spec(root, "interactive")
+    _worktree(argv, spec)
     lines = spec.get("debug_lines")
     if "--debug-file" in argv and isinstance(lines, list):
         now = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
@@ -426,6 +447,7 @@ def _mcp(root: Path, argv: list[str], config_dir: str | None) -> None:
 def _background(root: Path, data_root: Path, argv: list[str]) -> None:
     """`--bg`: what `stop` made gone comes back; `bg.json`'s debug lines go to the debug file."""
     spec = _spec(root, "bg")
+    _worktree(argv, spec)
     if spec.get("rc", 0) == 0:
         _revive(root)
     (root / "bg.started").touch()

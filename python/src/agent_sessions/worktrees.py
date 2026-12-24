@@ -177,6 +177,9 @@ def _registered(root: Path) -> set[Path]:
     }
 
 
+registered = _registered  # the public name, for `start_undo`
+
+
 def leftovers(cwds: set[str], live: set[str]) -> list[Leftover]:
     """Worktrees under `.claude/worktrees/` of the repos `cwds` touch, with no live session in them.
 
