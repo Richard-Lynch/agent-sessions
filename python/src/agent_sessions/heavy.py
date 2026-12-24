@@ -45,6 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from agent_sessions.claude.process import ambient_env
+from agent_sessions.claude.terminal_text import printable
 from agent_sessions.config import config_path, load_config
 
 EXIT_TIMEOUT = 75  # `--max-wait` ran out; the command did not start (sysexits EX_TEMPFAIL)
@@ -63,6 +64,8 @@ HIGH_FD = 100  # the slot's descriptor is moved up, out of the way of a script's
 START_SLACK = 2.0  # seconds a process may seem to have started after the slot was taken (ps rounds)
 INHERITED = True  # the slot's descriptor is passed on to the command
 MAX_TARGETS = 3
+MAX_SHOWN = 60  # characters of a name shown to other people's terminals
+UNNAMED = "command"  # shown for a program name that is not a plain word
 MARKER_PARTS = 4
 SECONDS_A_MINUTE = 60
 MINUTES_AN_HOUR = 60
@@ -139,9 +142,23 @@ class Job:
         return f"{who} in {place}" if place else who
 
 
+def tidy(text: str) -> str:
+    """`text` safe to print on someone else's terminal.
+
+    No control characters, no line breaks, one space between words, at most `MAX_SHOWN` long.
+    Applied when a record is read, so an old or altered one is covered too.
+    """
+    return " ".join(printable(text).split())[:MAX_SHOWN]
+
+
 def _str(raw: dict[str, object], key: str) -> str:
     value = raw.get(key)
-    return value if isinstance(value, str) else ""
+    return tidy(value) if isinstance(value, str) else ""
+
+
+def _program_name(name: str) -> str:
+    """A plain word, else `UNNAMED`: `TOKEN=abc make` must not put the token in a record."""
+    return name if SAFE_WORD.match(name) else UNNAMED
 
 
 def _job_from(raw: object) -> Job | None:
@@ -150,13 +167,17 @@ def _job_from(raw: object) -> Job | None:
     pid, since, targets = raw.get("pid"), raw.get("since"), raw.get("targets")
     if not isinstance(pid, int) or not isinstance(since, int | float):
         return None
-    words = tuple(t for t in targets if isinstance(t, str)) if isinstance(targets, list) else ()
+    words = (
+        tuple(t for t in targets if isinstance(t, str) and SAFE_WORD.match(t))
+        if isinstance(targets, list)
+        else ()
+    )
     return Job(
         pid=pid,
         session=_str(raw, "session"),
         repo=_str(raw, "repo"),
         worktree=_str(raw, "worktree"),
-        program=_str(raw, "program"),
+        program=_program_name(_str(raw, "program")),
         targets=words,
         since=float(since),
     )
@@ -175,7 +196,7 @@ def command_label(argv: list[str]) -> tuple[str, tuple[str, ...]]:
     Arguments can hold secrets (`make deploy TOKEN=…`), so a variable assignment, an option and
     anything that is not a plain word is dropped, and so is the program's directory.
     """
-    program = Path(argv[0]).name if argv else ""
+    program = _program_name(Path(argv[0]).name) if argv else UNNAMED
     if program not in {"make", "gmake"}:
         return program, ()
     targets: list[str] = []
@@ -262,13 +283,16 @@ def state_dir(home: Path) -> Path:
 def _write_json(path: Path, data: dict[str, object]) -> None:
     """Replace `path` with `data` in one step, so a reader never sees half of it."""
     temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    temp.write_text(json.dumps(data), encoding="utf-8")
+    fd = os.open(temp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(json.dumps(data))
     temp.replace(path)
 
 
 @contextmanager
 def _queue_lock(directory: Path, wait: float) -> Generator[None]:
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory.chmod(0o700)
     fd = os.open(directory / "queue.lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
         deadline = time.monotonic() + wait

@@ -2,6 +2,7 @@
 
 import contextlib
 import errno
+import fcntl
 import json
 import os
 import shlex
@@ -484,3 +485,74 @@ def test_help_and_registration(processes: Callable[..., subprocess.Popen[str]]) 
     code, out, _ = finish(processes(["--help"]))
     assert code == 0
     assert "usage: ccs heavy" in out
+
+
+def _record(home: Path, **fields: object) -> None:
+    """Write a slot record by hand, as an old or altered one would be, and mark the slot held."""
+    directory = heavy.state_dir(home)
+    directory.mkdir(parents=True, exist_ok=True)
+    job = {"pid": os.getpid(), "since": time.time(), "targets": [], **fields}
+    (directory / "slot-0.json").write_text(json.dumps(job), encoding="utf-8")
+
+
+def test_a_stored_record_cannot_reach_a_terminal_raw(
+    home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Control characters, line breaks and a huge name in a record are cleaned when it is read."""
+    evil = "x\x1b]0;owned\x07\nfake line\r\x00" + "A" * 5000
+    _record(
+        home, session=evil, repo=evil, worktree=evil, program="pro\x1b[2Jg", targets=[evil, "ok"]
+    )
+    fd = os.open(heavy.state_dir(home) / "slot-0.lock", os.O_CREAT | os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)  # a live holder: this process, so its pid exists
+    try:
+        heavy.show(as_json=False)
+        plain = capsys.readouterr().out
+        heavy.show(as_json=True)
+        as_json = capsys.readouterr().out
+        line = heavy.dashboard_line(home)
+    finally:
+        os.close(fd)
+    for text in (plain, line):
+        assert "\x1b" not in text
+        assert "\x07" not in text
+        assert "\r" not in text
+        assert "\x00" not in text
+        assert "A" * 100 not in text
+    assert "AAAA" in plain
+    assert plain.count("\n") == 2  # the slots line and one holder line: no injected line
+    assert "\x1b" not in json.loads(as_json)["holders"][0]["session"]
+    assert "\\u001b" not in as_json
+    assert "A" * 100 not in as_json
+
+
+def test_a_secret_looking_first_word_is_never_stored_or_shown(
+    processes: Callable[..., subprocess.Popen[str]], home: Path
+) -> None:
+    """`NAME=value` is not found as a program, as without ccs, and no record or output names it."""
+    secret = "TOKEN=hunter2" + "-secret"  # a made-up value: not a password
+    assert heavy.command_label([secret, "make"]) == ("command", ())
+    assert heavy.command_label(["/x/" + secret, "check"]) == ("command", ())
+    assert finish(processes(["--", secret, "true"]))[0] == 127
+    for path in heavy.state_dir(home).rglob("*"):
+        if path.is_file():  # the run took a slot and wrote its record before the exec failed
+            assert "hunter2" not in path.read_text(encoding="utf-8")
+    _record(home, program=secret)  # an old or altered record is cleaned when read
+    fd = os.open(heavy.state_dir(home) / "slot-0.lock", os.O_CREAT | os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        shown = json.dumps(seen(home).as_json()) + heavy.render(seen(home), time.time())
+        assert "hunter2" not in shown
+        assert heavy.dashboard_line(home).count("hunter2") == 0
+    finally:
+        os.close(fd)
+
+
+def test_state_files_are_private(
+    processes: Callable[..., subprocess.Popen[str]], home: Path
+) -> None:
+    """The folder is 0700 and every file in it 0600."""
+    assert finish(processes(["--", "true"]))[0] == 0
+    directory = heavy.state_dir(home)
+    assert directory.stat().st_mode & 0o777 == 0o700
+    assert all(p.stat().st_mode & 0o777 == 0o600 for p in directory.iterdir())
