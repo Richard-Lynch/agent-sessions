@@ -189,6 +189,7 @@ class Context:
         include_all: bool = False,
         with_transcripts: bool | None = None,
         with_subagents: bool = True,
+        reads: registry.Reading | None = None,
     ) -> registry.Registry:
         """Every source read once (spec §6).
 
@@ -210,7 +211,8 @@ class Context:
             records=records,
             home_account=self.config.accounts.home.name if self.config.accounts else "",
             with_subagents=with_subagents,
-            follow=self.follow,
+            follow=self.follow if reads is None or reads.claim_follow() else None,
+            reads=reads,
         )
 
     def follow(self, found: list[Session]) -> dict[str, sessions.Record] | None:
@@ -486,17 +488,36 @@ class Listing:
         return data
 
 
-def read_sessions(ctx: Context, *, include_all: bool) -> list[Session]:
+def read_sessions(
+    ctx: Context,
+    *,
+    include_all: bool,
+    reads: registry.Reading | None = None,
+    live_only: bool = False,
+) -> list[Session]:
     """Every record `claude agents --json [--all]` returns, parsed (every account's).
 
     In multi-account mode an account whose listing cannot be read makes this unreadable too: a
     session there could be the one asked for, and "not found" would be a guess.
+
+    With `reads`, the records come from its one list. `live_only` asks for the live ones alone
+    (who a caller is): that is the same in either mode, so it is taken from whichever list the
+    reading holds.
     """
     if not ctx.multi:
-        found = parse_agents(ctx.claude.agents_json(include_all=include_all))
-        ctx.follow(found)
-        return found
-    sessions, unreadable = read_sessions_tolerant(ctx, include_all=include_all)
+        if reads is None:
+            found = parse_agents(ctx.claude.agents_json(include_all=include_all))
+        else:
+            found = reads.agents(
+                registry.Lister("", ctx.claude, Path(), Path()),
+                include_all=reads.include_all if live_only else include_all,
+            )
+        if reads is None or reads.claim_follow():
+            ctx.follow(found)
+        return [s for s in found if s.live] if live_only else found
+    sessions, unreadable = read_sessions_tolerant(
+        ctx, include_all=include_all, reads=reads, live_only=live_only
+    )
     if unreadable:
         reasons = "; ".join(f"{name}: {why}" for name, why in unreadable.items())
         msg = f"cannot read every account's sessions ({reasons})"
@@ -505,19 +526,25 @@ def read_sessions(ctx: Context, *, include_all: bool) -> list[Session]:
 
 
 def read_sessions_tolerant(
-    ctx: Context, *, include_all: bool
+    ctx: Context,
+    *,
+    include_all: bool,
+    reads: registry.Reading | None = None,
+    live_only: bool = False,
 ) -> tuple[list[Session], dict[str, str]]:
     """Every readable account's records, and why each unreadable account could not be read."""
     listers = ctx.listers() or (registry.Lister("", ctx.claude, Path(), Path()),)
     sources: dict[str, str] = {}
-    found = registry._agents(listers, include_all=include_all, sources=sources)  # ruff: ignore[private-member-access] the registry's own reader
+    mode = reads.include_all if reads is not None and live_only else include_all
+    found = registry._agents(listers, include_all=mode, sources=sources, reads=reads)  # ruff: ignore[private-member-access] the registry's own reader
     unreadable = {
         lister.account: sources[lister.source(AGENTS_SOURCE)]
         for lister in listers
         if sources[lister.source(AGENTS_SOURCE)] != "ok"
     }
-    ctx.follow(found)
-    return found, unreadable
+    if reads is None or reads.claim_follow():
+        ctx.follow(found)
+    return ([s for s in found if s.live] if live_only else found), unreadable
 
 
 def read_account_sessions(
@@ -822,6 +849,7 @@ def _approvals(
     records: dict[str, sessions.Record] | None,
     sources: dict[str, str],
     caller: Caller | None,
+    reads: registry.Reading | None = None,
 ) -> dict[str, str]:
     if caller is not None and caller.origin == "unknown":
         return {}
@@ -829,7 +857,7 @@ def _approvals(
         try:
             return {
                 str(item["session"]): str(item["request"])
-                for item in escalation.pending(ctx, caller)
+                for item in escalation.pending(ctx, caller, reads)
             }
         except CcError as error:
             sources["crew escalations"] = str(error)
@@ -842,7 +870,7 @@ def _recent_enough(session: Session, now: float, days: int) -> bool:
     return now - session.started_at_ms / 1000 <= days * 86400
 
 
-def list_sessions(
+def list_sessions(  # ruff: ignore[too-many-arguments] one keyword per input of a listing
     ctx: Context,
     *,
     include_all: bool = False,
@@ -850,6 +878,7 @@ def list_sessions(
     account: str = "",
     every_age: bool = False,
     caller: Caller | None = None,
+    reads: registry.Reading | None = None,
 ) -> Listing:
     """Spec §4.5: every session, sorted waiting → busy → idle → failed → stopped, then by recency.
 
@@ -858,18 +887,22 @@ def list_sessions(
     active default override and every account that cannot launch are reported too; `account`
     shows one account's sessions only. `every_age` keeps stopped sessions older than
     `[list] show_stopped_days` (the `resume` picker offers everything `resume` takes).
+
+    `reads` is what the caller already read for this one command; without it the listing makes its
+    own, so its parts share one reading of `claude agents` and `ps` and no more.
     """
     now = time.time() if now is None else now
+    reads = reads or registry.Reading(include_all=include_all)
     if account:
         accounts.get(ctx.config, account)
     notices: list[str] = []
     if ctx.multi:
         with ThreadPoolExecutor(max_workers=1) as pool:
             pending = pool.submit(_account_notices, ctx)
-            reg = ctx.read(include_all=include_all)
+            reg = ctx.read(include_all=include_all, reads=reads)
             notices = [*pending.result(), *bridge_problems(ctx, reg.running_jobs)]
     else:
-        reg = ctx.read(include_all=include_all)
+        reg = ctx.read(include_all=include_all, reads=reads)
     follow_rotation(ctx.paths.log_dir)
     days = ctx.config.list.show_stopped_days
     records = _records_tolerant(ctx, reg.sources)
@@ -879,7 +912,7 @@ def list_sessions(
         if (every_age or _recent_enough(s, now, days)) and (not account or s.account == account)
     ]
     reg = _with_message_times(ctx, reg, shown)
-    approvals = _approvals(ctx, records, reg.sources, caller)
+    approvals = _approvals(ctx, records, reg.sources, caller, reads)
     rows = tuple(
         sorted(
             (

@@ -9,7 +9,7 @@ import shlex
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from agent_sessions import core, keepalive, sessions
+from agent_sessions import core, keepalive, registry, sessions
 from agent_sessions.claude import view
 from agent_sessions.claude.state import State
 from agent_sessions.crew import approvals, identity, lineage, mailbox
@@ -136,10 +136,14 @@ def _reconcile_audit(ctx: core.Context, history: list[dict[str, object]]) -> Non
             seen.add(key)
 
 
-def pending(ctx: core.Context, who: identity.Caller | None = None) -> list[dict[str, object]]:
+def pending(
+    ctx: core.Context,
+    who: identity.Caller | None = None,
+    reads: registry.Reading | None = None,
+) -> list[dict[str, object]]:
     records = sessions.read(ctx.paths)
     if who:
-        mailbox.validate_caller(ctx, records, who)
+        mailbox.validate_caller(ctx, records, who, reads)
     with keepalive.crew_events_lock(ctx.paths):
         current = _latest(_read(ctx))
     now = datetime.now(tz=UTC).timestamp()

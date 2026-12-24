@@ -438,7 +438,10 @@ def _targets(
 
 
 def validate_caller(
-    ctx: core.Context, records: dict[str, sessions.Record], who: identity.Caller
+    ctx: core.Context,
+    records: dict[str, sessions.Record],
+    who: identity.Caller,
+    reads: registry.Reading | None = None,
 ) -> None:
     """Bind a session caller to its managed account, including environment identities."""
     if not who.uuid:
@@ -450,9 +453,12 @@ def validate_caller(
     if record is None or record.conflict:
         msg = "caller is not managed or has conflicting accounts; repair caller identity"
         raise CcError(msg)
-    matches = [
-        s for s in core.read_sessions(ctx, include_all=True) if s.session_id == who.uuid and s.live
-    ]
+    listed = (
+        core.read_sessions(ctx, include_all=True)
+        if reads is None
+        else core.read_sessions(ctx, include_all=True, reads=reads, live_only=True)
+    )
+    matches = [s for s in listed if s.session_id == who.uuid and s.live]
     if who.session is not None:
         matches = [
             s
