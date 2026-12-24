@@ -13,6 +13,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Self
 
 import pytest
 from typer.testing import CliRunner
@@ -1332,19 +1333,29 @@ def test_without_hard_links_a_file_that_appears_at_the_worst_moment_is_left_alon
     assert swap.path.lstat().st_ino == swap.inode  # theirs, untouched
 
 
-def full_disk(monkeypatch: pytest.MonkeyPatch, failures: int) -> list[int]:
-    """The shim's `fchmod` (after its text is written) fails `failures` times: a disk that fills."""
-    calls: list[int] = []
-    real = os.fchmod
+def full_disk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Writing the text of the shim being created fails, as on a full disk (the write itself)."""
+    real = os.fdopen
 
-    def fchmod(fd: int, mode: int) -> None:
-        calls.append(fd)
-        if len(calls) <= failures:
+    class Failing:
+        def __init__(self, fd: int) -> None:
+            self.fd = fd
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            os.close(self.fd)
+
+        def write(self, _text: str) -> None:
             raise OSError(errno.ENOSPC, "No space left on device")
-        real(fd, mode)
 
-    monkeypatch.setattr(os, "fchmod", fchmod)
-    return calls
+    def fdopen(fd: int, *args: object, **kwargs: object) -> object:
+        if os.fstat(fd).st_mode & 0o777 == aliases.SHIM_MODE:  # only the shim at its name
+            return Failing(fd)
+        return real(fd, *args, **kwargs)  # pyrefly: ignore[no-matching-overload] passed through
+
+    monkeypatch.setattr(os, "fdopen", fdopen)
 
 
 @pytest.mark.parametrize("old", [False, True], ids=["new", "rewrite"])
@@ -1356,12 +1367,12 @@ def test_without_hard_links_a_failed_write_leaves_the_file_and_says_so(
     path = ccs.parent / "cc1"
     before = path.read_text() if old else ""
     no_links(monkeypatch)
-    full_disk(monkeypatch, 1)
+    full_disk(monkeypatch)
     [shim] = aliases.sync(config(ONE), home, ccs)
     assert shim.status.startswith("error:")
-    assert f"{path} is unfinished" in shim.status
-    assert "delete it and run ccs again" in shim.status
-    assert path.exists()  # left, for the owner to delete
+    assert f"could not finish writing {path}" in shim.status
+    assert "look at that file, and if it is an unfinished ccs alias, delete it" in shim.status
+    assert path.exists()  # left, for the owner to look at
     if old:  # the old shim is beside, whole, for `_stale`
         [aside] = [p for p in ccs.parent.iterdir() if p.name.startswith(".cc1.")]
         assert aside.read_text() == before

@@ -973,17 +973,22 @@ second name and removing that. Where it has none (exFAT: "not permitted" or "not
 shim is created at its name with an exclusive create, which never replaces a file either; the old
 shim is kept aside until the new one is in place. If another file has the name by then, it is a
 collision and is left alone. Any other error is reported and nothing is touched. A file ccs sets
-aside is first made a placeholder holding the shim's own text, so a directory cannot be moved and a
-killed run leaves a whole shim, which is removed once a minute old.
+aside is first made a placeholder holding the shim's own text, so a directory is not moved onto it and a
+killed run leaves a whole shim, which is removed once a day old.
 
-Two limits are accepted. A ccs killed in the instant between creating a temp file and writing it
+Three limits are accepted. A ccs killed in the instant between creating a temp file and writing it
 leaves an empty hidden file (`.NAME.xxxx`) beside the shims; ccs never deletes an empty file, since
 it cannot show it made it. And without hard links, an alias file whose write fails (a full disk) or
-is cut short (ccs killed) is left unfinished at its name: ccs removes and restores nothing there,
-since another program may have the name by then. The error names the file and says to delete it and
-run ccs again, which makes the shim again from the config; until then it is reported as a collision.
+is cut short (ccs killed) is left at its name: ccs removes and restores nothing there, since another
+program may have the name by then. The error says "could not finish writing PATH"; look at that
+file, and if it is an unfinished ccs alias, delete it and run ccs again, which makes the shim again
+from the config. Until then a file that is not a whole shim is reported as a collision; one that
+holds the whole text is a shim, and the next run takes it. A last limit: a ccs paused for more than a
+day between two steps, while a folder with the alias's name appears, and then killed, leaves that
+folder beside its place under a hidden name; nothing is deleted.
+
 Whole leftovers (a temp file or moved-aside shim that holds a shim of this ccs and config) are
-removed once a minute old, as before.
+removed once a day old (a minute, before).
 
 Two things follow from this. Changing `shim_dir` leaves the shims in the old folder: ccs writes
 the new ones but never sweeps the old folder, so delete the old shims by hand. And an exact,

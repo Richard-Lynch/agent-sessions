@@ -844,22 +844,22 @@ def test_doctor_says_nothing_when_there_are_no_remote_control_sessions(running: 
     [
         ("damaged process file", "{not json", RC),
         ("no process file", None, RC),
-        ("no start time", lambda: _process("session_abc", age=None), RC),
-        ("no startedAt in the file", lambda: _process("session_abc", millis=None), RC),
+        ("no start time", lambda: _process(age=None), RC),
+        ("no startedAt in the file", lambda: _process(millis=None), RC),
         (
             "startedAt in the future",
-            lambda: _process("session_abc", millis=(time.time() + 3600) * 1000),
+            lambda: _process(millis=(time.time() + 3600) * 1000),
             RC,
         ),
         (
             "procStart in the future",
-            lambda: _process("session_abc", age=-3600),
+            lambda: _process(age=-3600),
             RC,
         ),
         ("a link that is not one", lambda: _process("nonsense"), RC),
-        ("another session's file (a reused pid)", lambda: _process("session_abc", sid="other"), RC),
+        ("another session's file (a reused pid)", lambda: _process(sid="other"), RC),
         ("too young, though its job started long ago", lambda: _process(age=5), RC),
-        ("unreadable saved flags", lambda: _process("session_abc"), "{not json"),
+        ("unreadable saved flags", _process, "{not json"),
     ],
 )
 def test_doctor_says_nothing_when_a_session_cannot_be_judged(

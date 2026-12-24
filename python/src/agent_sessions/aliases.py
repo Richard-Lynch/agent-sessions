@@ -37,7 +37,11 @@ _HEAD = f"#!/bin/sh\n{MARKER} "  # how every shim starts: anything else is not r
 # EOPNOTSUPP or ENOSYS). Any other error is not about links and ends the write as an error.
 _NO_LINKS = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS})
 _OPEN_NEW = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
-_TEMP_AGE = 60.0  # seconds: a run is done with its temp files long before
+# Seconds before a dotted file is taken for a dead run's. A day, so a run that is only paused (a
+# laptop asleep) is never mistaken for one. Accepted limit: a run paused for more than that between
+# two steps, while a folder with the alias's name appears, and then killed leaves that folder beside
+# its place under a hidden name; nothing is deleted.
+_TEMP_AGE = 24 * 3600.0
 _MAX_SIZE = 64 * 1024  # room for the longest arguments the config takes, and two long paths
 _COMMENT = re.compile(
     rf"\A{re.escape(MARKER)} \(from (.+)\); edit the config, not this file \[[0-9a-f]+\]\Z"
@@ -282,21 +286,20 @@ def _create(path: Path, text: str) -> bool:
     """Create `path` with `text` and the shim's mode, exclusively; False if anything is there.
 
     Nothing is removed or restored if the write fails: another program may have the name by then.
-    The unfinished file is left, and the error says so.
+    The file is left, and the error says to look at it first: it may be another program's by then.
     """
     try:
         fd = os.open(path, _OPEN_NEW, 0o700)
     except FileExistsError:
         return False
     try:
+        os.fchmod(fd, SHIM_MODE)  # before the text, so nothing is left to fail once it is written
         with os.fdopen(fd, "w", encoding="utf-8") as out:
             out.write(text)
-            out.flush()
-            os.fchmod(out.fileno(), SHIM_MODE)
     except OSError as error:
         msg = (
-            f"{path} is unfinished ({error.strerror or error}); delete it and run ccs again, "
-            "which makes the shim again from the config"
+            f"could not finish writing {path} ({error.strerror or error}); look at that file, "
+            "and if it is an unfinished ccs alias, delete it and run ccs again"
         )
         raise OSError(error.errno, msg) from error
     return True
@@ -315,9 +318,9 @@ def _take(path: Path, seen: Written) -> tuple[bool, Path | None]:
 
     No system call removes a file only if it is still the one that was read. So whatever is there
     is first renamed to a name only this run knows, then read: the shim stays aside, anything else
-    goes back and the answer is (False, None). The name is a file already, made so that a
-    directory cannot be moved onto it, and it holds the shim's own text, so that a run killed here
-    leaves a whole shim (which `_stale` removes), never an empty file.
+    goes back and the answer is (False, None). The name is a file already, so a directory is not
+    moved onto it, and it holds the shim's own text, so that a run killed here leaves a whole shim
+    (which `_stale` removes), never an empty file.
     """
     fd, aside = _temp_beside(path)
     with os.fdopen(fd, "w", encoding="utf-8") as out:
