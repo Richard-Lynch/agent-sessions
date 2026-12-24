@@ -42,8 +42,11 @@ SHAREABLE = (
     "commands",
     "plugins",
 )
+MAX_PERCENT = 100
 ACCOUNT_NAME = re.compile(r"\A[a-z0-9][a-z0-9_-]*\Z")
-RESERVED_NAMES = frozenset({"default", "share", "shim_dir"})  # keys of [accounts] itself
+RESERVED_NAMES = frozenset(
+    {"default", "share", "shim_dir", "limit_percent"}
+)  # keys of [accounts] itself
 # An alias: a command name safe to write as a file and to type, never `ccs` itself.
 CLI_ALIAS = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 # An alias's arguments are written into one line of a small script (`aliases.shim_text`): no line
@@ -283,6 +286,7 @@ class Accounts:
     pools: tuple[tuple[str, tuple[str, ...]], ...] = ()
     repos: tuple[tuple[str, str], ...] = ()  # (glob, account or pool), in file order
     shim_dir: str = ""  # where the alias shims go; "" = beside the running ccs
+    limit_percent: float = 100.0  # a usage window at or above this is "cooling" (`ccs usage`)
 
     @property
     def home(self) -> Account:
@@ -562,6 +566,15 @@ def _share(raw: object) -> tuple[str, ...]:
     return tuple(raw)
 
 
+def _limit_percent(raw: object) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, int | float) or not 0 < raw <= MAX_PERCENT:
+        msg = (
+            f"config: accounts.limit_percent must be a number above 0 and at most 100 (got {raw!r})"
+        )
+        raise ConfigError(msg)
+    return float(raw)
+
+
 def _pools(raw: object, accounts: tuple[Account, ...]) -> tuple[tuple[str, tuple[str, ...]], ...]:
     names = {a.name for a in accounts}
     pools: list[tuple[str, tuple[str, ...]]] = []
@@ -608,7 +621,7 @@ def _accounts(data: dict[str, object]) -> Accounts | None:
         if not isinstance(value, dict):
             msg = (
                 f"config: unknown key accounts.{key} "
-                "(known: default, share, shim_dir, [accounts.NAME])"
+                "(known: default, share, shim_dir, limit_percent, [accounts.NAME])"
             )
             raise ConfigError(msg)
         accounts.append(_account(key, value))
@@ -633,6 +646,7 @@ def _accounts(data: dict[str, object]) -> Accounts | None:
         pools=pools,
         repos=_repos(data.get("repos", {}), names),
         shim_dir=_shim_dir(raw.get("shim_dir", "")),
+        limit_percent=_limit_percent(raw.get("limit_percent", 100)),
     )
 
 

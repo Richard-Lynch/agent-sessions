@@ -1120,6 +1120,7 @@ is read. To configure accounts in `~/.config/cc/config.toml`:
 default = "sub1"             # optional; defaults to the home account
 # share = [...]             # optional; defaults to all seven configuration names
 # shim_dir = "~/bin"        # optional; where the [aliases] commands go (default: beside ccs)
+# limit_percent = 100       # optional; a usage window at or above this percent counts as cooling
 
 [accounts.sub1]
 config_dir = ""              # home: your existing ~/.claude login
@@ -1146,7 +1147,7 @@ account = "sub1"             # optional; defaults to home; an account, not a poo
 Exactly one account has `config_dir = ""`, the home account. Other directories must be absolute
 or start with `~/`, with no trailing slash, `//`, `.` or `..` path segments. They must be physically
 distinct and not nested. Account and pool names share one namespace and must match
-`[a-z0-9][a-z0-9_-]*`; `default`, `share` and `shim_dir` are reserved.
+`[a-z0-9][a-z0-9_-]*`; `default`, `share`, `shim_dir` and `limit_percent` are reserved.
 
 ### A command per account: `cli_alias`
 
@@ -1316,6 +1317,52 @@ This release does not include usage tracking, cooling or statusline ingest, hono
 `$CLAUDE_CONFIG_DIR` in single-account mode, sharing conversations across accounts, or moving
 sessions between accounts.
 
+### How much usage each account has left: `ccs usage`
+
+```bash
+ccs usage                      # every account: available, cooling until when, unknown or cannot tell
+ccs usage --json
+ccs usage mark sub1 --until 16:00   # you know sub1 is out until then (default: 5 hours from now)
+ccs usage clear sub1           # forget sub1's windows and its mark
+```
+
+Two things feed it. A statusline can hand `ccs usage ingest` the JSON Claude gives it, and `ccs usage
+ingest` keeps only `rate_limits.five_hour` and `rate_limits.seven_day`: the percent used and the
+reset time of each, in `~/.local/state/cc/usage/<account>.json` (0600 in a 0700 folder). Nothing else
+of the input is stored, logged or shown, even when the input is bad. `ccs usage mark` records your
+own cooldown. With no `[accounts]` there is one account, `default`.
+
+- **Which account.** From the `CLAUDE_CONFIG_DIR` the statusline runs with: unset is the home
+  account, exactly an account's `config_dir` is that account. Any other folder (a trailing slash,
+  `~/.claude` spelt out, an empty value) is credited to nobody and changes nothing.
+- **Merging.** A window is replaced only by one that resets later, or resets at the same time and
+  is higher. Samples that arrive late, twice, in any order or together give the same file, and a
+  sample without a window never removes one. A window above 100 counts as 100.
+- **Cooling.** An account is cooling until the latest of: the reset of each window at or above
+  `limit_percent` (an `[accounts]` key, default 100) that has not reset yet, and your mark if it
+  has not ended. It is worked out from absolute times each time the file is read, so reading again
+  or restarting never makes it longer. A mark and a window can both apply: the later end counts.
+- **Unknown is not available.** No evidence, or only evidence that has expired, shows `unknown`.
+  `available` needs a live window below the limit. A file that cannot be read shows `cannot tell`
+  (`ccs usage clear NAME` removes it). What to do with each of the four is the caller's choice;
+  nothing chooses an account by this yet.
+- **`ccs usage clear NAME`** removes the windows and the mark. Windows come from the statusline,
+  so the next sample from a session on NAME brings one back.
+
+`ccs usage ingest` is hidden because only a statusline calls it. It prints nothing and always
+exits 0, whatever arrives (nothing, half a JSON, an input over 1 MiB, odd types, a reset more than
+30 days away, a percent outside 0 to 1000). It waits at most a second for input and half a second
+for the account's lock, then gives up; a window that is not valid is skipped and the other one
+still counts. Claude runs a statusline on every update, so the call must be cheap: it skips ccs's
+housekeeping, but ccs still has to start, which costs about what `ccs --version` costs. Call it only
+when the numbers changed, and never wait for it:
+
+```sh
+input=$(cat); sig=$(printf '%s' "$input" | jq -c '[.rate_limits[]? | [.used_percentage, .resets_at]]' 2>/dev/null); f="${TMPDIR:-/tmp}/ccs-usage-$(printf '%s' "$CLAUDE_CONFIG_DIR" | cksum | cut -d' ' -f1)"; if [ -n "$sig" ] && [ "$sig" != '[]' ] && [ "$sig" != "$(cat "$f" 2>/dev/null)" ]; then ( printf '%s' "$input" | ccs usage ingest && printf '%s' "$sig" > "$f" ) >/dev/null 2>&1 & fi; printf '%s' "$input" | your-existing-statusline-command
+```
+
+A detached background session draws no statusline, so it reports nothing until someone attaches.
+
 ### One account for any command: `ccs --account NAME`
 
 `ccs --account NAME COMMAND` is COMMAND on one account. NAME must be a configured account. Every
@@ -1352,6 +1399,7 @@ command does exactly one of three things with it:
 | `~/.local/state/cc/locks/`                     | One lifecycle lock per conversation (`<uuid>.lock`), so a stop, restart or resume never races another.                                                                                                                  |
 | `~/.config/cc/overrides.toml`                  | The default override (`ccs account use`); written only by cc, mode 0600.                                                                                                                                                |
 | `~/.local/state/cc/accounts.json`              | Each account's pinned login fingerprint (a hash), mode 0600.                                                                                                                                                            |
+| `~/.local/state/cc/usage/<account>.json`       | `ccs usage`: each account's two usage windows (percent, reset time) and your mark; nothing else. 0600 in a 0700 folder, with a `.lock` beside it.                                                                       |
 | `~/.cache/ccs/init.zsh`                        | zsh completion for `ccs`, `cc` and each alias, kept by every run (`$XDG_CACHE_HOME` when set).                                                                                                                          |
 
 ## Troubleshooting: `ccs doctor`

@@ -13,6 +13,7 @@ import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -23,6 +24,7 @@ from agent_sessions import (
     __version__,
     account_ops,
     account_remove,
+    accounts,
     aliases,
     core,
     foreground,
@@ -33,6 +35,7 @@ from agent_sessions import (
     sessions,
     shell_init,
     title,
+    usage,
 )
 from agent_sessions._output import _started
 from agent_sessions.claude import process, tmux
@@ -2015,6 +2018,77 @@ def account_aliases(
         raise typer.Exit(EXIT_PROBLEMS)
 
 
+usage_app = typer.Typer(
+    name="usage",
+    help="How much usage each Claude account has left, from the statusline and your own marks.",
+    invoke_without_command=True,
+)
+app.add_typer(usage_app, name="usage")
+
+
+@usage_app.callback()
+def usage_command(
+    ctx: typer.Context,
+    *,
+    as_json: Annotated[bool, typer.Option("--json", help="JSON.")] = False,
+) -> None:
+    """Each account's usage evidence: available, cooling until when, unknown or cannot tell.
+
+    Evidence is the two usage windows (5-hour, 7-day: percent used and reset time) that a
+    statusline passes to `ccs usage ingest`, and the cooldowns you mark. No evidence is
+    "unknown", never "available". `[accounts] limit_percent` is the percent at which a window
+    counts as cooling. Nothing here chooses an account yet.
+    """
+    if ctx.invoked_subcommand is not None:
+        return
+    with _reporting():
+        rows = usage.report(*usage.load(Path.home()))
+    if as_json:
+        typer.echo(json.dumps([row.as_dict() for row in rows], indent=2))
+    else:
+        typer.echo(usage.format_rows(rows))
+
+
+@usage_app.command("ingest", hidden=True)
+def usage_ingest() -> None:
+    """Read one statusline JSON on stdin and keep its usage windows. Prints nothing, exits 0."""
+    usage.ingest_main()
+
+
+@usage_app.command("mark")
+def usage_mark(
+    name: Annotated[str, typer.Argument(metavar="NAME", autocompletion=_complete_account)],
+    *,
+    until: Annotated[
+        str | None,
+        typer.Option("--until", help="Until HH:MM (next one) or an ISO date-time; default 5h."),
+    ] = None,
+) -> None:
+    """Mark NAME as cooling until a time (default 5 hours from now), as if it had hit its limit.
+
+    A mark and a window from the statusline can both apply: the later end counts. A new mark
+    replaces the old one.
+    """
+    now = datetime.now().astimezone()
+    with _reporting():
+        end = accounts.parse_until(until, now) if until else now + usage.DEFAULT_MARK
+        usage.mark(*usage.load(Path.home()), name, end, now)
+    typer.echo(f"{name}: cooling until {end:%Y-%m-%d %H:%M} (marked)")
+
+
+@usage_app.command("clear")
+def usage_clear(
+    name: Annotated[str, typer.Argument(metavar="NAME", autocompletion=_complete_account)],
+) -> None:
+    """Forget everything known about NAME's usage: its windows and its mark.
+
+    The next statusline sample from a session on NAME brings its windows back.
+    """
+    with _reporting():
+        removed = usage.clear(*usage.load(Path.home()), name)
+    typer.echo(f"{name}: usage evidence cleared" if removed else f"{name}: no usage evidence")
+
+
 @app.command(
     "heavy",
     context_settings={
@@ -2087,6 +2161,7 @@ COMMANDS = frozenset(
         "_exec",
         "shell-init",
         "heavy",
+        "usage",
     }
 )
 
@@ -2125,6 +2200,10 @@ def entry() -> None:
         # Before anything else is set up: the wrapped command must not wait for, or fail on, ccs's
         # own housekeeping, and its environment stays exactly as it was.
         heavy.main(sys.argv[2:])
+        return
+    if sys.argv[1:3] == ["usage", "ingest"]:
+        # Called from a statusline on every redraw: no housekeeping that could print or cost time.
+        usage.ingest_main()
         return
     process.forget_leave_marker()  # before anything starts: only this ccs may set the marker
     argv = root_options.name_the_account(rewrite_argv(sys.argv[1:], COMMANDS))
