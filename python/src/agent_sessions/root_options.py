@@ -58,6 +58,7 @@ USES: dict[str, Use] = {
     "a": Use.LIMITED,
     "resume": Use.LIMITED,
     "r": Use.LIMITED,
+    "restore": Use.LIMITED,
     "stop": Use.LIMITED,
     "peek": Use.LIMITED,
     "send": Use.LIMITED,

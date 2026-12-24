@@ -33,7 +33,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from agent_sessions import core, keepalive
+from agent_sessions import core, keepalive, recovery
 from agent_sessions import sessions as session_records
 from agent_sessions.claude import tmux
 from agent_sessions.claude.debug_log import (
@@ -359,6 +359,7 @@ class Supervisor:
     tmux_info: Callable[[], tmux.ServerInfo | None] | None = None  # None: ask the real server
     notifier: Notifier | None = None  # None: `notify_macos`, looked up when a stall is told
     _last_line: dict[str, str] = field(default_factory=dict)
+    _lost_retry: float = 0.0  # when to try the lost-sessions notification again; 0: it never failed
     _wall: float = field(default_factory=time.time)
     _mono: float = field(default_factory=time.monotonic)
 
@@ -649,6 +650,7 @@ class Supervisor:
             self.write_state(now, {})
             return {}
         self.watch_tmux(sessions)
+        self.watch_running(sessions, unreadable, now)
         decisions: dict[str, tuple[str, str]] = {}
         for entry in self.ctx.config.keepalive:
             mine = self.account_of(entry)
@@ -703,6 +705,36 @@ class Supervisor:
             old = _stamp(prev.pid, prev.started)
             self.log(f"{head}: {old} replaced by {new}; lost: {lost or 'none'}")
         self.tmux_seen = now_seen
+
+    def watch_running(
+        self, sessions: list[Session], unreadable: dict[str, str], now: float
+    ) -> None:
+        """Write down what runs, and tell the owner once when a restart or a crash took sessions.
+
+        Early in the tick: on a struggling Mac the rest can take minutes, and what is written here
+        is all that is known after a crash.
+        """
+        try:
+            book = recovery.look(self.ctx, sessions, unreadable=unreadable, now=now)
+            fresh = [x for x in book.lost.values() if not x.told]
+            if not fresh or now < self._lost_retry:
+                return
+            names = ", ".join(x.seen.name or x.seen.uuid for x in fresh)
+            crew = sum(1 for x in fresh if x.seen.parent)
+            title = f"{len(fresh)} session{'s' if len(fresh) > 1 else ''} lost in a restart"
+            note = f" ({crew} of them crew workers)" if crew else ""
+            try:
+                (self.notifier or notify_macos)(title, f"`ccs restore` brings them back{note}")
+            except (OSError, subprocess.SubprocessError) as error:
+                if not self._lost_retry:
+                    self.log(f"lost sessions: could not notify: {error}; retrying; lost: {names}")
+                self._lost_retry = now + NOTIFY_RETRY
+                return
+            self._lost_retry = 0.0
+            self.log(f"lost sessions: {names}; `ccs restore` brings them back")
+            recovery.told(self.ctx, [x.seen.uuid for x in fresh])
+        except CcError as error:
+            self.log(f"lost sessions: {error}")
 
     @staticmethod
     def _tmux_label(name: str, sessions: list[Session], prev: TmuxSeen | None) -> str:
@@ -764,14 +796,7 @@ class Supervisor:
 
     def keepalive_ids(self, sessions: list[Session]) -> set[str]:
         """Every id (short and conversation) of a session a `[[keepalive]]` entry owns."""
-        entries = self.ctx.config.keepalive
-        if not entries:
-            return set()
-        bindings = keepalive.read_bindings(self.ctx.paths)
-        ids = {i for b in bindings.values() for i in (b.id, b.session_id) if i}
-        unbound = {e.name for e in entries if e.name and e.key not in bindings}
-        ids.update(s.session_id or s.id for s in sessions if s.name and s.name in unbound)
-        return ids
+        return keepalive.owned_ids(self.ctx.config.keepalive, self.ctx.paths, sessions)
 
     def watch_waiting(
         self, sessions: list[Session], now: float, unreadable: dict[str, str] | None = None
