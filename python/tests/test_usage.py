@@ -485,7 +485,7 @@ def test_p2_no_input_at_all_a_closed_stdin_and_a_terminal_still_exit_zero(home: 
 def test_p3_the_ingest_route_skips_ccs_own_housekeeping(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[str] = []
     monkeypatch.setattr(sys, "argv", ["ccs", "usage", "ingest"])
-    monkeypatch.setattr(usage, "ingest_main", lambda: calls.append("ingest"))
+    monkeypatch.setattr(usage, "ingest_main", lambda **_: calls.append("ingest"))
     monkeypatch.setattr(cli, "_sync_own_files", lambda: calls.append("sync"))
     monkeypatch.setattr(cli.process, "forget_leave_marker", lambda: calls.append("forget"))
     cli.entry()
@@ -833,3 +833,96 @@ def test_the_listing_names_the_command_that_clears_an_unreadable_file(home: Path
     out = runner.invoke(cli.app, ["usage"]).output
     assert "cannot tell" in out
     assert "ccs usage clear default" in out
+
+
+# --- leftovers of the first review: F1, F2, D1, F5 -----------------------------------------
+
+
+def test_f1_resets_less_than_a_second_apart_keep_their_order(home: Path) -> None:
+    feed(home, limits(five=(100.0, NOW + HOUR + 0.1)))
+    feed(home, limits(five=(1.0, NOW + HOUR + 0.9)))
+    assert stored(home) == doc(five=(1.0, NOW + HOUR + 0.9))
+    feed(home, limits(five=(50.0, NOW + HOUR + 0.2)))  # earlier than the stored one: late
+    assert stored(home) == doc(five=(1.0, NOW + HOUR + 0.9))
+
+
+def test_f2_a_linked_file_or_folder_is_never_read_or_written_through(home: Path) -> None:
+    write(home, "sub2", doc(five=(100.0, NOW + HOUR)))
+    folder = usage.evidence_path(state(home), "sub2").parent
+    (folder / "default.json").symlink_to(folder / "sub2.json")
+    before = (folder / "sub2.json").read_text(encoding="utf-8")
+    assert shown(home).kind is usage.Kind.CANNOT_TELL  # not sub2's cooling, not unknown
+    feed(home, limits(five=(40.0, NOW + HOUR)))
+    assert (folder / "sub2.json").read_text(encoding="utf-8") == before
+    assert (folder / "default.json").is_symlink()
+    (folder / "default.json").unlink()
+    (folder / "default.json").symlink_to(folder / "nowhere.json")  # dangling
+    assert shown(home).kind is usage.Kind.CANNOT_TELL
+    feed(home, limits(five=(40.0, NOW + HOUR)))
+    assert not (folder / "nowhere.json").exists()
+
+
+def test_f2_a_linked_usage_folder_is_not_followed_or_changed(home: Path, tmp_path: Path) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o755)
+    folder = state(home) / "usage"
+    folder.parent.mkdir(parents=True)
+    folder.symlink_to(elsewhere)
+    feed(home, limits(five=(40.0, NOW + HOUR)))
+    assert list(elsewhere.iterdir()) == []
+    assert stat.S_IMODE(elsewhere.stat().st_mode) == 0o755
+    assert shown(home).kind is usage.Kind.CANNOT_TELL
+    with pytest.raises(CcError, match="cannot read"):
+        usage.mark(Config(), state(home), "default", at + timedelta(hours=1), at)
+
+
+@pytest.mark.parametrize(
+    ("window", "ahead", "kept"),
+    [
+        ("five", 5 * HOUR, True),
+        ("five", 5 * HOUR + 599, True),
+        ("five", 5 * HOUR + 700, False),
+        ("five", 29 * 24 * HOUR, False),
+        ("seven", 7 * 24 * HOUR + 599, True),
+        ("seven", 7 * 24 * HOUR + 700, False),
+        ("seven", 29 * 24 * HOUR, False),
+    ],
+)
+def test_d1_a_window_cannot_reset_further_ahead_than_it_is_long(
+    home: Path, window: str, ahead: int, kept: bool
+) -> None:
+    pair = (0.0, NOW + ahead)
+    feed(home, limits(five=pair) if window == "five" else limits(seven=pair))
+    assert (stored(home) is not None) == kept
+
+
+def run_ingest(home: Path, body: bytes, *flags: str) -> subprocess.CompletedProcess[bytes]:
+    env = {"PATH": ambient_env().get("PATH", ""), "HOME": str(home)}
+    return subprocess.run(
+        [sys.executable, "-m", "agent_sessions", "usage", "ingest", *flags],
+        input=body,
+        env=env,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+
+
+def test_f5_exit_status_says_whether_the_sample_was_kept_and_stays_silent(home: Path) -> None:
+    good = json.dumps(limits(five=(40.0, int(time.time()) + HOUR))).encode()
+    for body, flags, code in [
+        (good, ("--exit-status",), 0),
+        (good, ("--exit-status",), 0),  # already there: still kept
+        (b"{", ("--exit-status",), 3),
+        (b"", ("--exit-status",), 3),
+        (json.dumps({"rate_limits": {}}).encode(), ("--exit-status",), 3),
+        (b"{", (), 0),  # without the flag it is always 0
+    ]:
+        done = run_ingest(home, body, *flags)
+        assert (done.returncode, done.stdout, done.stderr) == (code, b"", b""), (body, flags)
+    ours = usage.evidence_path(state(home), "default").parent
+    ours.joinpath("default.json").unlink()
+    ours.joinpath(".default.lock").unlink()
+    ours.rmdir()
+    ours.symlink_to(home)  # a write that cannot happen is not "kept"
+    assert run_ingest(home, good, "--exit-status").returncode == 3

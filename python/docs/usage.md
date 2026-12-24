@@ -1350,16 +1350,17 @@ own cooldown. With no `[accounts]` there is one account, `default`.
   so the next sample from a session on NAME brings one back.
 
 `ccs usage ingest` is hidden because only a statusline calls it. It prints nothing and always
-exits 0, whatever arrives (nothing, half a JSON, an input over 1 MiB, odd types, a reset more than
-30 days away, a percent outside 0 to 1000). It waits at most a second for input and half a second
+exits 0, whatever arrives (nothing, half a JSON, an input over 1 MiB, odd types, a reset further ahead than the window is long (5 hours, 7 days, and 10 minutes for clocks), a percent outside 0 to 1000). It waits at most a second for input and half a second
 for the account's lock, then gives up; a window that is not valid is skipped and the other one
 still counts. Claude runs a statusline on every update, so the call must be cheap: it skips ccs's
 housekeeping, but ccs still has to start, which costs about what `ccs --version` costs. Call it only
-when the numbers changed, and never wait for it. This one keeps a marker per session (`$TMPDIR/ccs-usage-<session id>`), so open sessions with different numbers never trigger each other, and it does nothing without `jq` or `ccs`:
+when the numbers changed, and never wait for it. This one keeps a marker per session (`$TMPDIR/ccs-usage-<session id>`), so open sessions with different numbers never trigger each other, and it does nothing without `jq` or `ccs`. The marker holds only numbers that `jq` checked are numbers, and is written only when `ccs usage ingest --exit-status` says the sample was kept (that flag makes the exit status 3, still silent, when nothing was stored; without it the exit is always 0):
 
 ```sh
-input=$(cat); out=$(printf '%s' "$input" | jq -r '[(.session_id // "" | gsub("[^A-Za-z0-9]"; "_")), ([.rate_limits[]? | [.used_percentage, .resets_at]] | tojson)] | join(" ")' 2>/dev/null); sid=${out% *}; sig=${out#* }; f="${TMPDIR:-/tmp}/ccs-usage-$sid"; if [ -n "$sid" ] && [ "$sig" != '[]' ] && [ "$sig" != "$(cat "$f" 2>/dev/null)" ]; then ( printf '%s' "$input" | ccs usage ingest && printf '%s' "$sig" > "$f" ) >/dev/null 2>&1 & fi; printf '%s' "$input" | your-existing-statusline-command
+input=$(cat); out=$(printf '%s' "$input" | jq -r 'def n: if type == "number" then . else null end; [(.session_id // "" | gsub("[^A-Za-z0-9]"; "_")), ([(.rate_limits.five_hour?, .rate_limits.seven_day?) | objects | [(.used_percentage | n), (.resets_at | n)]] | tojson)] | join(" ")' 2>/dev/null); sid=${out% *}; sig=${out#* }; f="${TMPDIR:-/tmp}/ccs-usage-$sid"; if [ -n "$sid" ] && [ "$sig" != '[]' ] && [ "$sig" != "$(cat "$f" 2>/dev/null)" ]; then ( printf '%s' "$input" | ccs usage ingest --exit-status && printf '%s' "$sig" > "$f" ) >/dev/null 2>&1 & fi; printf '%s' "$input" | your-existing-statusline-command
 ```
+
+The evidence files and their folder are never read or written through a link: a linked file or folder shows `cannot tell`.
 
 A detached background session draws no statusline, so it reports nothing until someone attaches.
 

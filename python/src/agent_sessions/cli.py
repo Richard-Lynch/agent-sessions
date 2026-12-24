@@ -2050,9 +2050,14 @@ def usage_command(
 
 
 @usage_app.command("ingest", hidden=True)
-def usage_ingest() -> None:
+def usage_ingest(
+    *,
+    exit_status: Annotated[
+        bool, typer.Option("--exit-status", help="Exit 3 when nothing was stored (still silent).")
+    ] = False,
+) -> None:
     """Read one statusline JSON on stdin and keep its usage windows. Prints nothing, exits 0."""
-    usage.ingest_main()
+    usage.ingest_main(exit_status=exit_status)
 
 
 @usage_app.command("mark")
@@ -2203,7 +2208,7 @@ def entry() -> None:
         return
     if sys.argv[1:3] == ["usage", "ingest"]:
         # Called from a statusline on every redraw: no housekeeping that could print or cost time.
-        usage.ingest_main()
+        usage.ingest_main(exit_status="--exit-status" in sys.argv[3:])
         return
     process.forget_leave_marker()  # before anything starts: only this ccs may set the marker
     argv = root_options.name_the_account(rewrite_argv(sys.argv[1:], COMMANDS))
