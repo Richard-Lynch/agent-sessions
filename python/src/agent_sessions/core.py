@@ -37,6 +37,7 @@ from agent_sessions import (
     registry,
     sessions,
     shared_box,
+    usage,
     worktrees,
 )
 from agent_sessions.claude import (
@@ -872,7 +873,7 @@ def list_sessions(
         multi=True,
         account_column=len(table.accounts) > 1,
         override=override,
-        notices=tuple(override_lines + notices),
+        notices=tuple(override_lines + notices + accounts.usage_notices(ctx.config, ctx.paths)),
     )
 
 
@@ -2160,8 +2161,12 @@ def choose_account(ctx: Context, request: NewRequest, work_dir: Path) -> Account
         ctx.config, ctx.paths, work_dir, account=request.account, pool=request.pool
     )
     choice = selection.choice
+    limit = accounts.table(ctx.config).limit_percent
     account, notes = accounts.allocate(
-        ctx.config, choice.target, lambda a: accounts.check_launch(_gate(ctx, a), a, work_dir)
+        ctx.config,
+        choice.target,
+        lambda a: accounts.check_launch(_gate(ctx, a), a, work_dir),
+        lambda name: usage.status(ctx.paths.state_dir, name, limit=limit),
     )
     pool = accounts.table(ctx.config).pool(choice.target) is not None
     chosen_by = f"pool:{choice.target}+{choice.chosen_by}" if pool else choice.chosen_by
@@ -2169,7 +2174,10 @@ def choose_account(ctx: Context, request: NewRequest, work_dir: Path) -> Account
     line = f"account: {account.name} ({choice.describe()}"
     line += f"; outranked {', '.join(outranked)})" if outranked else ")"
     return AccountChoice(
-        account, chosen_by, (*notes, line), (*selection.explain(), f"launches on: {account.name}")
+        account,
+        chosen_by,
+        (*notes, line),
+        (*selection.explain(), *notes, f"launches on: {account.name}"),
     )
 
 

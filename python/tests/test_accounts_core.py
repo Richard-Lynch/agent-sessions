@@ -4,6 +4,7 @@ Two accounts: `sub1` (the home account, `~/.claude`, CLAUDE_CONFIG_DIR unset) an
 (`~/.claude-sub2`). The fake answers `auth status --json` and `agents --json` per directory.
 """
 
+import ast
 import asyncio
 import contextlib
 import json
@@ -11,7 +12,7 @@ import os
 import time
 from collections.abc import Callable, Generator
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -19,7 +20,17 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from typer.testing import CliRunner
 
-from agent_sessions import account_ops, accounts, cli, core, keepalive, picker, sessions, supervise
+from agent_sessions import (
+    account_ops,
+    accounts,
+    cli,
+    core,
+    keepalive,
+    picker,
+    sessions,
+    supervise,
+    usage,
+)
 from agent_sessions.claude.state import State
 from agent_sessions.config import Paths, PickerConfig, config_path
 from agent_sessions.crew import identity
@@ -1735,3 +1746,138 @@ def test_a_chosen_bg_job_with_a_new_pid_under_the_same_job_id_is_still_the_job(
     agents_on(fake_claude, [root_job(pid=1099), child_job()], include_all=True)
     core.stop_session(multi, SID, found=core.Chosen(chosen), pacing=FAST)
     assert stopped_jobs(fake_claude) == [CHILD_ID, ID]
+
+
+# --- pools by usage, through the commands (issue 240) ----------------------------------------
+
+
+NOW = datetime(2027, 1, 15, 12, 0, tzinfo=UTC)
+
+
+def evidence(
+    ctx: core.Context, name: str, percent: float, ends: datetime, mark: bool = False
+) -> None:
+    path = usage.evidence_path(ctx.paths.state_dir, name)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    body: dict[str, object] = {"v": 1}
+    if mark:
+        body["mark"] = {"marked_at": int(NOW.timestamp()), "until": int(ends.timestamp())}
+    else:
+        body["five_hour"] = {"used_percentage": percent, "resets_at": int(ends.timestamp())}
+    path.write_text(json.dumps(body), encoding="utf-8")
+
+
+FUTURE = datetime.now(UTC) + timedelta(hours=2)
+
+
+def test_i1_a_pool_skips_a_cooling_account_and_explain_says_so(
+    multi: core.Context, work: Path
+) -> None:
+    evidence(multi, "sub1", 100.0, FUTURE)
+    lines = explain(multi, work, pool="subs")
+    assert "launches on: sub2" in lines
+    assert any("pool subs: skipped sub1 (cooling until" in line for line in lines)
+    chosen = core.choose_account(multi, core.NewRequest(pool="subs"), work)
+    assert chosen.account is not None
+    assert (chosen.account.name, chosen.chosen_by) == ("sub2", "pool:subs+cli")  # unchanged form
+
+
+def test_i2_an_override_or_repo_rule_naming_a_pool_goes_through_the_pool_rule(
+    multi: core.Context, work: Path
+) -> None:
+    evidence(multi, "sub1", 100.0, FUTURE)
+    account_ops.account_use(multi, "subs", for_="5h")
+    assert "launches on: sub2" in explain(multi, work)
+    account_ops.account_use(multi, None, clear=True)
+    (work / ".cc.toml").write_text('pool = "subs"\n')
+    assert "launches on: sub2" in explain(multi, work)
+
+
+def test_i3_an_account_named_directly_is_used_while_cooling_with_one_note(
+    multi: core.Context, work: Path
+) -> None:
+    evidence(multi, "sub1", 100.0, FUTURE, mark=True)
+    chosen = core.choose_account(multi, core.NewRequest(account="sub1"), work)
+    assert chosen.account is not None
+    assert chosen.account.name == "sub1"
+    assert [n for n in chosen.notes if "cooling" in n] == [chosen.notes[0]]
+    assert chosen.notes[0].startswith("sub1 is cooling until")
+
+
+def test_i4_unreadable_evidence_makes_a_pool_skip_the_account(
+    multi: core.Context, work: Path
+) -> None:
+    path = usage.evidence_path(multi.paths.state_dir, "sub1")
+    path.parent.mkdir(parents=True)
+    path.write_text("{broken", encoding="utf-8")
+    lines = explain(multi, work, pool="subs")
+    assert "launches on: sub2" in lines
+    assert any("sub1: usage cannot tell" in line and "usage clear sub1" in line for line in lines)
+
+
+def test_i5_ls_names_the_cooling_account_the_time_and_where_else_to_go(
+    multi: core.Context,
+) -> None:
+    assert not any("cooling" in n for n in core.list_sessions(multi).notices)  # only while cooling
+    evidence(multi, "sub1", 100.0, FUTURE)
+    notices = core.list_sessions(multi).notices
+    line = next(n for n in notices if n.startswith("sub1: cooling until"))
+    assert "(5-hour 100%)" in line
+    assert "ccs new --account sub2" in line
+    assert "ccs account use sub2 --for 5h" in line
+    assert line in core.format_plain(core.list_sessions(multi))
+    assert line in list(core.list_sessions(multi).notices)
+    assert line in json.loads(json.dumps(core.list_sessions(multi).as_dict()))["notices"]
+    evidence(multi, "sub2", 100.0, FUTURE + timedelta(hours=1))
+    assert "no other account is free" in next(
+        n for n in core.list_sessions(multi).notices if n.startswith("sub1: cooling")
+    )
+
+
+def test_i6_ls_says_when_an_evidence_file_cannot_be_read(multi: core.Context) -> None:
+    path = usage.evidence_path(multi.paths.state_dir, "sub2")
+    path.parent.mkdir(parents=True)
+    path.write_text("[]", encoding="utf-8")
+    assert any(
+        n.startswith("sub2: usage evidence unreadable") and "usage clear sub2" in n
+        for n in core.list_sessions(multi).notices
+    )
+
+
+def test_i7_a_failing_usage_read_never_fails_or_changes_the_listing(
+    multi: core.Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = core.list_sessions(multi).notices
+
+    def boom(*_args: object, **_kwargs: object) -> usage.Status:
+        msg = "disk"
+        raise OSError(msg)
+
+    monkeypatch.setattr(usage, "status", boom)
+    assert core.list_sessions(multi).notices == before
+    assert accounts.usage_notices(multi.config, multi.paths) == []
+
+
+def test_i8_account_ls_says_it_too(multi: core.Context) -> None:
+    evidence(multi, "sub1", 100.0, FUTURE)
+    report = account_ops.account_list(multi)
+    assert any(n.startswith("sub1: cooling until") for n in report.notices)
+    assert any(n.startswith("sub1: cooling until") for n in report.as_dict()["notices"])  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+
+
+def test_i9_only_starting_a_new_conversation_allocates() -> None:
+    """Resume, move, restart, heal and the supervisor never call the allocation."""
+    tree = ast.parse(Path(core.__file__).read_text(encoding="utf-8"))
+    callers = {
+        fn.name
+        for fn in ast.walk(tree)
+        if isinstance(fn, ast.FunctionDef)
+        for call in ast.walk(fn)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id in {"choose_account", "allocate"}
+    }
+    assert callers == {"_plan_new", "explain_new", "passthrough_command"}
+    others = Path(accounts.__file__).parent
+    for module in ("supervise.py", "keepalive.py", "sessions.py"):
+        assert "allocate(" not in (others / module).read_text(encoding="utf-8")

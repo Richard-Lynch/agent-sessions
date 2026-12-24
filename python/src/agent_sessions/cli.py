@@ -2037,7 +2037,7 @@ def usage_command(
     Evidence is the two usage windows (5-hour, 7-day: percent used and reset time) that a
     statusline passes to `ccs usage ingest`, and the cooldowns you mark. No evidence is
     "unknown", never "available". `[accounts] limit_percent` is the percent at which a window
-    counts as cooling. Nothing here chooses an account yet.
+    counts as cooling. Pools skip a cooling account; `ccs list` names it.
     """
     if ctx.invoked_subcommand is not None:
         return

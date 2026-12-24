@@ -91,7 +91,11 @@ def write(home: Path, name: str, body: object) -> Path:
     return path
 
 
-def doc(five: tuple[float, int] | None = None, seven: tuple[float, int] | None = None, mark=None):
+def doc(
+    five: tuple[float, float] | None = None,
+    seven: tuple[float, float] | None = None,
+    mark: tuple[float, float] | None = None,
+) -> dict[str, object]:
     body: dict[str, object] = {"v": 1}
     for key, pair in (("five_hour", five), ("seven_day", seven)):
         if pair is not None:

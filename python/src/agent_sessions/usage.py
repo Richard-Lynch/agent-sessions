@@ -270,7 +270,7 @@ def status(
     if found is None:
         return Status(Kind.UNKNOWN)
     live: list[str] = []
-    ends: list[tuple[int, str]] = []
+    ends: list[tuple[float, str]] = []
     for key, label in WINDOWS.items():
         window = found.windows.get(key)
         if window is not None and window.resets_at > moment:

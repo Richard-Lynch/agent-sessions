@@ -1,0 +1,1 @@
+A pool now takes the first account that passes the identity check and is not cooling (usage unknown counts as usable, unreadable evidence does not), says which accounts it skipped and why, uses the one that stops cooling first when all are cooling, and `ccs list` / `ccs account ls` name a cooling account, until when, and a command to use another.

@@ -126,6 +126,7 @@ def account_list(ctx: Context) -> AccountsReport:
         override = accounts.active_override(ctx.config, ctx.paths)
     except accounts.OverrideError as error:
         override, notices = None, [f"default override: {error}"]
+    notices += accounts.usage_notices(ctx.config, ctx.paths)
     override_members = accounts.members(ctx.config, override.target) if override else ()
     sessions, unreadable = read_sessions_tolerant(ctx, include_all=False)
     counts = {

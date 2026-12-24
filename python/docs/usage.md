@@ -1249,7 +1249,22 @@ For a new session, the first applicable rule wins:
 4. `[repos]` globs matched segment by segment against the repo root; the first match wins.
 5. `[accounts] default`.
 
-A pool selects its first account that passes the identity check; usage-based cooling comes later.
+A pool takes its accounts in order and picks the first that passes the identity check and is not
+cooling (see [`ccs usage`](#how-much-usage-each-account-has-left-ccs-usage)). `available` and
+`unknown` can both be used; `cannot tell` (an unreadable evidence file) cannot. The `new` output and
+`--explain` list the accounts skipped and why. When every usable account is cooling, the one whose
+cooling ends first is used, and the line says so with the time; when none can be used, `new`
+refuses and gives each account's reason. An account named directly (`--account`, an override or a
+rule naming an account) is always used, with one note if it is cooling; an override or rule that
+names a pool goes through the pool rule. Only new conversations are allocated: resume, move,
+restart, heal and the supervisor keep a session's account. `chosen_by` keeps its form
+(`pool:<name>+<rule>`); the skipped accounts are in the `new` notes and `--explain`.
+
+`ccs list` and `ccs account ls` add a line for each account that is cooling, only while it is, with
+the time, the reason and a command to start on another account (`ccs new --account OTHER`, or
+`ccs account use OTHER --for 5h`), and one for an evidence file that cannot be read. They read
+local files only and never fail the listing. The lines are in `notices` of `--json` and of MCP
+`list_sessions`.
 `ccs new --explain` prints the winning rule and what it outranked, and starts nothing. `ccs new`
 prints an `account: ...` line and `... on <account> in <dir>`.
 
@@ -1345,7 +1360,7 @@ own cooldown. With no `[accounts]` there is one account, `default`.
 - **Unknown is not available.** No evidence, or only evidence that has expired, shows `unknown`.
   `available` needs a live window below the limit. A file that cannot be read shows `cannot tell`
   (`ccs usage clear NAME` removes it). What to do with each of the four is the caller's choice;
-  nothing chooses an account by this yet.
+  pools skip a cooling account and a `cannot tell` one (see "Choose an account").
 - **`ccs usage clear NAME`** removes the windows and the mark. Windows come from the statusline,
   so the next sample from a session on NAME brings one back.
 
