@@ -53,6 +53,7 @@ from agent_sessions.claude.argv import NewArgv, launch_options, permission_args
 from agent_sessions.claude.debug_log import (
     CONNECTED,
     HEARTBEAT_STALE,
+    Bridge,
     follow_rotation,
     read_bridge,
 )
@@ -1917,8 +1918,8 @@ def _find_started(
     caller told that starts a second one (https://github.com/Richard-Lynch/agent-sessions/issues/157).
 
     Raises:
-        _NotListedError: claude printed an id, but the session is not listed, or a resumed job is
-            still listed as it was before.
+        _NotListedError: claude printed an id, but the session is not listed (or the listing could
+            not be read), or a resumed job is still listed as it was before.
         CcError: it ended as it started, or claude printed no id and nothing appeared.
     """
     match = BACKGROUNDED_RE.search(output.stdout)
@@ -1926,9 +1927,10 @@ def _find_started(
     began = time.monotonic()
     started = bool(short_id)
     ended: Session | None = None
+    unread: SourceUnreadableError | None = None
     claude = ctx.claude_for(account)
     while True:
-        found = [s for s in read_account_sessions(ctx, account, include_all=True) if s.background]
+        found, unread = _listing(ctx, account, started=started)
         matched = [s for s in found if expected.matches(s, short_id)]
         live = [s for s in matched if s.live]
         if live:
@@ -1950,16 +1952,47 @@ def _find_started(
         return ended
     if ended is not None and not (started and ended == expected.before):
         raise _ended_at_once(claude, ended, expected.name)
+    raise _never_listed(output, expected, short_id, unread)
+
+
+def _listing(
+    ctx: Context, account: Account | None, *, started: bool
+) -> tuple[list[Session], SourceUnreadableError | None]:
+    """The background records, or none and why not.
+
+    Once claude printed the session's id, a list that cannot be read is waited on, not a failed
+    launch: it may come back.
+    """
+    try:
+        found = read_account_sessions(ctx, account, include_all=True)
+    except SourceUnreadableError as error:
+        if not started:  # nothing printed, nothing known: the listing is all there is
+            raise
+        return [], error
+    return [s for s in found if s.background], None
+
+
+def _never_listed(
+    output: Output, expected: _Expected, short_id: str | None, unread: SourceUnreadableError | None
+) -> CcError:
+    """The error for a `--bg` that exited 0 but whose session was never listed."""
     printed = output.stdout.strip() or "(nothing)"
     who = short_id or repr(expected.name)
-    msg = f"`claude --bg` exited 0 but no session {who} appeared; it printed: {printed}"
-    if not started:
-        raise CcError(msg)
     recorded = "" if expected.session_id else ", and cc has not recorded it"
+    if unread is not None:
+        msg = (
+            f"`claude --bg` started session {who}, but cc cannot read claude's session list to "
+            f"see it ({unread}).\nIt is running or starting{recorded}: look for {who} in "
+            f"`ccs ls` once claude answers, and do not start it again"
+        )
+        return _NotListedError(msg)
+    msg = f"`claude --bg` exited 0 but no session {who} appeared; it printed: {printed}"
+    if short_id is None:
+        return CcError(msg)
     msg += (
         f"\nIt may still be starting{recorded}: look for {who} in `ccs ls` before starting it again"
     )
-    raise _NotListedError(msg)
+    return _NotListedError(msg)
 
 
 def phone_link(ctx: Context, session: Session) -> str | None:
@@ -1990,16 +2023,32 @@ def _wait_for_rc(
     session = started.session
     wait = ctx.config.new.rc_wait if pacing.rc_wait is None else pacing.rc_wait
     deadline = time.monotonic() + wait
+    bridge: Bridge | None = None
+    link: str | None = None
+    unread = ""
     while True:
-        if not session.live:  # it has no process yet: the link comes with one
-            session = _listed_again(ctx, session, started.launch.account)
-        bridge = read_bridge(started.debug_log, started.since)
-        link = phone_link(ctx, session)
-        if bridge is not None and bridge.state == CONNECTED and link:
+        # The session has started: a source that cannot be read now is waited on, then reported
+        # as a note, never as a failed launch (a caller told that starts it a second time).
+        try:
+            if not session.live:  # it has no process yet: the link comes with one
+                session = _listed_again(ctx, session, started.launch.account)
+            bridge = read_bridge(started.debug_log, started.since)
+            link = phone_link(ctx, session)
+            unread = ""
+        except (CcError, OSError) as error:
+            unread = str(error)
+        if not unread and bridge is not None and bridge.state == CONNECTED and link:
             return "RC connected", link, []
         if time.monotonic() >= deadline:
             break
         pacing.sleep(pacing.poll)
+    if unread:
+        who = session.name or session.ref
+        note = (
+            f"could not check Remote Control: {unread}. {who} HAS started, so do not start it "
+            f"again; `ccs ls` shows RC once it connects"
+        )
+        return "RC pending", None, [note]
     if bridge is not None and bridge.state == CONNECTED:
         note = "bridge connected, but claude has not recorded the session's phone link yet"
     elif bridge is not None and bridge.connected:
@@ -2012,7 +2061,10 @@ def _wait_for_rc(
 def _with_pane_attach(ctx: Context, result: NewResult) -> NewResult:
     """`result` with how to attach to its tmux session from here; a refusal becomes a note."""
     session = result.session
-    target = _pane_attach(ctx, session.session_id, session.name or session.ref)
+    try:
+        target = _pane_attach(ctx, session.session_id, session.name or session.ref)
+    except (CcError, OSError) as error:  # it has started: never a failed launch
+        target = str(error)
     if isinstance(target, str):
         return replace(result, notes=(*result.notes, f"not attaching: {target}"))
     return replace(result, attach=target.argv, attach_env=target.env, attach_switch=target.switch)
@@ -2874,23 +2926,54 @@ def _launch(
             f"both transcripts. `ccs resume {launch.uuid}` tries again"
         )
         raise CcError(msg)
+    debug_log = _settled(ctx, launch, session, (pending, since), notes)
+    return Started(launch, session, debug_log, since, tuple(notes))
+
+
+def _settled(
+    ctx: Context,
+    launch: Launch,
+    session: Session,
+    began: tuple[Path | None, float],
+    notes: list[str],
+) -> Path:
+    """Name the debug file and record the session `--bg` started; its debug file's path.
+
+    The session has started: from here a failure is a note on the result, never an error (a
+    caller told "failed" starts the same work a second time).
+    """
+    pending, since = began
     if pending is not None:
         debug_log = ctx.paths.debug_log(session.session_id or session.id)
-        _settle_debug_log(pending, debug_log)
+        try:
+            _settle_debug_log(pending, debug_log)
+        except OSError as error:
+            debug_log = pending  # claude still writes there
+            notes.append(
+                f"{session.id} started, but its debug file could not be renamed ({error}); it is "
+                f"still written to {pending}"
+            )
     else:
         debug_log = debug_log_of(ctx.paths, session)
     if session.session_id:
         # A resume's caller holds the uuid's lock. A new conversation's uuid was unknown to
         # anyone until claude printed it, so there is nothing to exclude yet: no lock to take.
-        _record_launch(
-            ctx,
-            launch,
-            session.session_id,
-            session,
-            keep_argv=pending is None,
-            starting_since=None if session.live else since,
-        )
-    return Started(launch, session, debug_log, since, tuple(notes))
+        try:
+            _record_launch(
+                ctx,
+                launch,
+                session.session_id,
+                session,
+                keep_argv=pending is None,
+                starting_since=None if session.live else since,
+            )
+        except (CcError, OSError) as error:
+            notes.append(
+                f"{session.id} started, but cc could not record it ({error}). It runs, but cc "
+                f"does not manage it yet, so `ccs stop`, `ccs move` and the supervisor leave it "
+                f"alone; do not start it again. `claude stop {session.id}` stops it"
+            )
+    return debug_log
 
 
 @dataclass(frozen=True)
@@ -3070,8 +3153,21 @@ def _launch_tmux(
         crew=launch.crew,
     )
     # The background job it was moved from stays stopped: see `effective_state`.
-    sessions.commit(ctx.paths, uuid, record, preserve_stop=True)
+    _refresh_record(ctx, uuid, record, pane, notes)
     return Started(launch, session, debug_log, since, tuple(notes), pane=pane)
+
+
+def _refresh_record(
+    ctx: Context, uuid: str, record: sessions.Record, pane: str, notes: list[str]
+) -> None:
+    """Write the record of what registered; it runs, and was recorded before it started."""
+    try:
+        sessions.commit(ctx.paths, uuid, record, preserve_stop=True)
+    except (CcError, OSError) as error:
+        notes.append(
+            f"{uuid} started in pane {pane}, but cc could not refresh its record ({error}); "
+            f"the record written before the start stands. Do not start it again"
+        )
 
 
 class _DiedError(CcError):
@@ -3234,11 +3330,23 @@ def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
             account=launch.account.name if launch.account else "",
         )
         return result if launch.detach else _with_pane_attach(ctx, result)
+    unlisted = ""
     if not session.live:  # it was still starting: look once more
-        session = _listed_again(ctx, session, launch.account)
-        if not session.live and session.state is not State.DEAD:
-            raise _ended_at_once(claude, session, launch.name)
-    if session.state is State.DEAD:
+        try:
+            session = _listed_again(ctx, session, launch.account)
+        except (CcError, OSError) as error:
+            unlisted = str(error)
+        else:
+            if not session.live and session.state is not State.DEAD:
+                raise _ended_at_once(claude, session, launch.name)
+    if unlisted:
+        outcome = STARTING
+        rc_notes.append(
+            f"claude started {session.id} but cc could not read its session list again "
+            f"({unlisted}), so cannot tell yet whether it runs. cc manages it; do not start it "
+            f"again, `ccs ls` shows when it runs"
+        )
+    elif session.state is State.DEAD:
         outcome = STARTING
         rc_notes.append(
             f"claude lists {session.id} with no process yet: it may still be starting. cc manages "
@@ -3500,7 +3608,15 @@ def _resume_finish(
     done = started.done
     result = done if isinstance(done, NewResult) else _finish(ctx, done, pacing)
     if started.audit_id is not None and result.outcome != "already running":
-        lifecycle_event(ctx, "resume", started.audit_id, audit_by, started.audit_id)
+        try:
+            lifecycle_event(ctx, "resume", started.audit_id, audit_by, started.audit_id)
+        except (CcError, OSError) as error:  # it has started: the audit is what is missing
+            who = result.session.name or result.session.ref
+            note = (
+                f"{who} resumed, but its audit event could not be written ({error}); "
+                f"do not resume it again"
+            )
+            result = replace(result, notes=(*result.notes, note))
     return result
 
 
@@ -5387,8 +5503,13 @@ def restart_session(
         stop_held(ctx, session.session_id, account, pacing)
         result = new_session_held(ctx, request, pacing)
         if entry is not None:
-            keepalive.bind(ctx.paths, entry.key, result.session)
+            result = _bound(ctx, entry, result)
     return result
+
+
+def _shown_session(session: Session) -> str:
+    """A bg session's short id; a tmux session's conversation id (it has no short id)."""
+    return session.id or session.session_id
 
 
 def _refuse_from_inside(session: Session) -> None:
@@ -5482,7 +5603,21 @@ def _apply_entry(
     if failed and (isinstance(done, NewResult) or done.launch.pending is None):
         msg = f"{who} runs again, but with its old flags: {failed}"
         raise CcError(msg)
-    keepalive.bind(ctx.paths, entry.key, result.session)
+    return _bound(ctx, entry, result)
+
+
+def _bound(ctx: Context, entry: Keepalive, result: NewResult) -> NewResult:
+    """Bind a keepalive entry to the session its restart started; a failure is a note on it."""
+    try:
+        keepalive.bind(ctx.paths, entry.key, result.session)
+    except (CcError, OSError) as error:
+        who = result.session.name or result.session.ref
+        note = (
+            f"{who} runs again as {_shown_session(result.session)}, but cc could not bind it to "
+            f"keepalive entry {entry.key!r} ({error}); repair that file and `ccs keep "
+            f"{shlex.quote(entry.key)}` shows its state. Do not restart it again"
+        )
+        return replace(result, notes=(*result.notes, note))
     return result
 
 
@@ -5641,7 +5776,8 @@ def move_session(
     identity check, the folder's trust, tmux answering) is checked BEFORE the stop, so a refusal
     leaves it running where it was. `backend` is recorded first: interrupted after that, the
     session is either still where it was, stopped (`ccs resume` starts it on `to`), or moved.
-    A stopped session is only re-pointed and started.
+    A stopped session is only re-pointed and started. A running one is refused, also with `force`,
+    from inside itself (`_refuse_from_inside`): the move would kill ccs before it starts it again.
     """
     if to not in sessions.BACKENDS:
         msg = f"--to must be one of {', '.join(sessions.BACKENDS)}, not {to!r}"
@@ -5666,6 +5802,8 @@ def move_session(
             raise CcError(msg)
         if seen.where.value == to:
             return _already_running(ctx, target, seen, owner, detach=True)
+        if seen.live is not None:  # before the record changes or anything stops, even with force
+            _refuse_from_inside(seen.live)
         if seen.running and not force:
             _refuse_busy_or_attached(seen, who)
         _preflight_move(ctx, record, owner, to, who)

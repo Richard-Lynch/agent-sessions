@@ -413,10 +413,11 @@ class Server:
         listing, however many panes there are). A pane tmux refuses is skipped and the next one
         tried; a pane tmux does not answer for ends the pass. Each pass begins at a random pane
         (`start`, by default `secrets.randbelow`, so it does not depend on when listings run: a
-        fixed interval cannot keep choosing the same one). A pane that always times out therefore
-        ends only the passes that begin at it, about one in `len(panes)`: the others are labelled
-        by the other passes, with probability one over enough listings. There is no fixed number
-        of listings after which every pane is certain to be labelled.
+        fixed interval cannot keep choosing the same one). A pane that always times out ends the
+        pass that reaches it, but only the passes that begin at it make no progress, about one in
+        the number of pending eligible panes: the others label the panes before it, so every
+        pane is labelled with probability one over enough listings. There is no fixed number of
+        listings after which every pane is certain to be labelled.
         """
         todo = [p for p in panes if p.uuid and not p.dead and not p.labelled]
         if not todo:

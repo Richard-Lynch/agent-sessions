@@ -100,8 +100,11 @@ def _started(ctx: core.Context, result: core.NewResult) -> dict[str, object]:
         and row["state"] == core.State.DEAD.value
     ):  # no process yet, which is not "went away"
         about["session"] = {**row, "state": core.State.STARTING.value}
+    # `started` is always true: a result means the session runs or is starting. A step after the
+    # start that failed is a note, never an error, and never a reason to start it again.
     return {
         **about,
+        "started": True,
         "outcome": result.outcome,
         "phone_link": result.link,
         "notes": list(result.notes),
@@ -176,9 +179,12 @@ def new_session(
     `directory` is a path, a repo name under `[new] code_dir`, `owner/repo` or a git URL (the
     config's detached default when omitted). The outcome is `RC connected` only when the bridge
     reported connected AND Claude has recorded the session's phone link; otherwise
-    `RC pending`, with notes. The outcome `starting` means Claude has the session but no process
-    for it yet (a slow machine): it exists and cc manages it, so never start it again; check it
-    with `list_sessions`. Pass
+    `RC pending`, with notes. A result (`started: true`) means the session was started: a `notes`
+    entry about a step after the start (Remote Control could not be checked, the record could not
+    be written) is a warning to act on, never a reason to start it again. Only a tool error means
+    it did not start, unless its message says the session may still be starting. The outcome
+    `starting` means Claude has the session but no process for it yet (a slow machine): it exists
+    and cc manages it, so never start it again; check it with `list_sessions`. Pass
     `trust=true` only when the user asked for a session in that directory: it pre-accepts
     Claude's workspace trust and records the folder in `~/.config/cc/trusted-dirs`. With
     `[trust] auto = true` in the config, every folder is trusted without it.

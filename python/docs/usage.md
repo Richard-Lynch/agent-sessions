@@ -92,7 +92,9 @@ ccs resume SESSION --tmux       # a stopped session: resume it there, and from n
 A move stops the session where it runs and resumes the same conversation on the other backend:
 same id, name, folder, launch options and account, and Remote Control comes back. It is refused
 for a keepalive session (always bg), for a session cc does not manage (`ccs adopt` it first), and
-mid-turn or with a terminal attached unless `--force`. What the start needs (the account's login,
+mid-turn or with a terminal attached unless `--force`, and, even with `--force`, when run from
+inside the session being moved (the stop would kill `ccs` before the start; `move` by another
+session or from your own terminal is fine). What the start needs (the account's login,
 the folder's trust, tmux answering) is checked before anything stops, so a refusal leaves the
 session running where it was. If ccs is interrupted mid-move the session is either still where it
 was, or stopped and recorded to resume on the new backend: `ccs resume SESSION` finishes it.
@@ -148,6 +150,13 @@ link once Remote Control's bridge reports connected. It waits up to `[new] rc_wa
 that. On a slow machine a background session can also be **starting**: Claude has it, but lists no
 process for it after 30 seconds. ccs manages it already, so do not start it again; `ccs ls` shows
 when it runs. `resume` and `adopt` report the same, and `stop` works on it too.
+
+Once a session has started, a step that fails after it (reading claude's session list, the debug
+file or the phone link, recording the session, writing the audit event, binding a keepalive entry)
+never turns the result into a failure: the command exits 0 and prints a note saying what failed and
+what to do next, and the MCP result says `started: true` with the same note under `notes`. A caller
+that sees an error knows the session did not start, unless the message says it may still be
+starting (claude printed the session's id, but ccs cannot list it): then look in `ccs ls` first.
 
 ### A git worktree per session
 
