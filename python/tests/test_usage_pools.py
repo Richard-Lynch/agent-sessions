@@ -109,6 +109,23 @@ def test_a_pool_picks(case: tuple[str, str, str, str, str, str | None]) -> None:
         assert any(note in line for line in notes), (row, notes)
 
 
+ORDERS = ["SUA", "SAU", "USA", "UAS", "ASU", "AUS"]
+
+
+@pytest.mark.parametrize("pool", ["p", "q"])
+@pytest.mark.parametrize("states", ORDERS)
+def test_one_cooling_one_unknown_one_available_in_every_order(pool: str, states: str) -> None:
+    """The first usable account in the pool's order wins; cooling ones before it are named."""
+    order = "abc" if pool == "p" else "cba"
+    by_name = dict(zip("abc", states, strict=True))
+    first = next(name for name in order if by_name[name] != "S")
+    name, notes = run(pool, states)
+    assert name == first
+    cooling_before = [n for n in order[: order.index(first)] if by_name[n] == "S"]
+    assert len(notes) == len(cooling_before)
+    assert all(any(f"skipped {n} (cooling until" in line for line in notes) for n in cooling_before)
+
+
 REFUSALS = [
     ("R1 nothing can be told", "p", "TTT", "", ["a: usage cannot tell", "b: usage cannot tell"]),
     ("R2 identity fails everywhere", "p", "AAA", "abc", ["a: not logged in", "c: not logged in"]),

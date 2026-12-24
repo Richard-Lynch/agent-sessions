@@ -36,6 +36,7 @@ from agent_sessions import (
     root_options,
     sessions,
     shell_init,
+    tab,
     title,
     usage,
 )
@@ -357,41 +358,48 @@ def _completing_on(ctx: typer.Context) -> str:
 
 
 def _complete_live(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
-    return core.completion_candidates(
-        core.CompletionKind.LIVE, incomplete, account=_completing_on(ctx)
+    return tab.safe(
+        core.completion_candidates(
+            core.CompletionKind.LIVE, incomplete, account=_completing_on(ctx)
+        )
     )
 
 
 def _complete_stopped(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
-    return core.completion_candidates(
-        core.CompletionKind.RESUMABLE, incomplete, account=_completing_on(ctx)
+    return tab.safe(
+        core.completion_candidates(
+            core.CompletionKind.RESUMABLE, incomplete, account=_completing_on(ctx)
+        )
     )
 
 
 def _complete_adoptable(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
-    return core.completion_candidates(
-        core.CompletionKind.ADOPTABLE, incomplete, account=_completing_on(ctx)
+    return tab.safe(
+        core.completion_candidates(
+            core.CompletionKind.ADOPTABLE, incomplete, account=_completing_on(ctx)
+        )
     )
 
 
 def _complete_account(incomplete: str) -> list[tuple[str, str]]:
-    return core.account_candidates(incomplete, pools=False)
+    return tab.safe(core.account_candidates(incomplete, pools=False))
 
 
 def _complete_target(incomplete: str) -> list[tuple[str, str]]:
-    return core.account_candidates(incomplete, pools=True)
+    return tab.safe(core.account_candidates(incomplete, pools=True))
 
 
 def _complete_pool(incomplete: str) -> list[tuple[str, str]]:
-    return [c for c in core.account_candidates(incomplete, pools=True) if c[1].startswith("pool")]
+    found = core.account_candidates(incomplete, pools=True)
+    return tab.safe([c for c in found if c[1].startswith("pool")])
 
 
 def _complete_keepalive(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
-    return core.keepalive_candidates(incomplete, only=_completing_on(ctx))
+    return tab.safe(core.keepalive_candidates(incomplete, only=_completing_on(ctx)))
 
 
 def _complete_dir(incomplete: str) -> list[tuple[str, str]]:
-    return core.dir_candidates(incomplete)
+    return tab.safe(core.dir_candidates(incomplete))
 
 
 SessionRef = Annotated[
