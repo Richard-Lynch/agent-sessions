@@ -657,6 +657,9 @@ waiting_alert = 5             # minutes a non-keepalive session may wait at a pr
 waiting_repeat = [5, 30, 60]  # minutes between repeats of an unanswered alert; the last gap
                               # repeats until the session moves on; [] turns repeats off
 
+[heavy]
+slots = 1                     # how many `ccs heavy` commands run at once on this Mac (see "Heavy jobs")
+
 # One table per always-on session (see "Keepalive sessions"). `key` and `permission` are required.
 [aliases]                     # commands of your own: ccs with arguments in front (see Aliases)
 agents = []                   # `agents ARGS` is `ccs ARGS`
@@ -777,6 +780,77 @@ NAME on` hands it back to the supervisor.
 **After upgrading `ccs`**, a supervisor or MCP server that is already running keeps the old code
 until it restarts: restart the LaunchAgent (`launchctl kickstart -k gui/$(id -u)/<label>`) and any
 keepalive session whose MCP server you want on the new version (`ccs restart SESSION`).
+
+## Heavy jobs: `ccs heavy`
+
+Test matrices, devcontainer builds and `make check` from many sessions at once can saturate the
+Docker VM. `ccs heavy -- COMMAND` runs COMMAND once one of the machine's slots is free, across
+accounts, repos and terminals. Nothing calls it for you: a hook, a wrapper or a line in a Makefile
+does, and a command nobody wraps is never limited.
+
+```bash
+ccs heavy -- make check               # waits its turn, then runs make check
+ccs heavy --max-wait 120 -- make e2e  # gives up after 2 minutes: exit 75, make not started
+ccs heavy                             # who holds the slots and who waits (add --json for scripts)
+```
+
+COMMAND is a program and its arguments, not a shell line (`ccs heavy -- sh -c '…'` for one).
+`[heavy] slots` in the config file is how many run at once (default 1); changing it applies to jobs
+already waiting, and lowering it never stops a running job: new jobs wait until fewer than the new
+number run.
+
+**It behaves as if ccs were not there.** Once a slot is free ccs *becomes* COMMAND: the same
+process, so the same exit status, signals, Ctrl+C, terminal, input, output, working directory and
+signal mask, and nothing of ccs left running. It leaves no environment variable and no open file
+behind. One limit: Python starts with SIGPIPE and SIGXFSZ ignored, so ccs puts those two back to
+the default before it runs COMMAND; a caller that had deliberately ignored them loses that. ccs's
+own lines go to stderr only, and never delay COMMAND (a closed or full stderr is skipped): while a
+job waits it says once, then every two minutes, who holds the slot (session, repo, command, since
+when) and how many are ahead; a job that starts at once prints nothing.
+
+**What it stores and shows.** Only the program's name and, for `make`, its target names, and only
+when every option on the line is one ccs can read exactly (`-j 4`, `-C dir`, `--no-print-directory`
+and the like; `NAME=value` words are skipped); any other `make` line shows just `make`. A first word
+holding `=` shows as `command`. Arguments can hold secrets, so the command line never reaches a
+file or a message, and a record read back is cleaned (control characters, line breaks, length)
+before it is shown. State is under `~/.local/state/cc/heavy/`, files 0600 in a folder 0700 that
+must belong to you and not be a link; otherwise it is a queue fault.
+
+**The slot is a process.** A slot is a small record: the process id of the job and that process's
+start time, as text exactly as the system reports it (never converted, so a different `TZ` does not
+matter). The slot is taken while that exact process lives and free otherwise, so it is freed the
+moment COMMAND ends however it ends (`kill -9`, the terminal closing, a crash), with no daemon,
+timeout or clean-up run, and a recycled process id is not mistaken for the job. A start time that
+cannot be read is a queue fault. What this gives up, stated plainly:
+
+- Children that outlive COMMAND (a server it started, the children of a `make` that was killed) do
+  not hold the slot: they may still be using the machine while the next job starts.
+- The limit is not exact if someone deletes or edits the state files: a missing or damaged record
+  counts as a free slot, so new jobs may start while the old ones run.
+
+**Order.** Waiting jobs are let in by arrival order, and nobody is passed: a job takes a slot only
+when fewer live jobs are ahead of it than there are free slots. With several free slots two waiting
+jobs may start in either order. A waiting job that has stopped answering for ten seconds (suspended
+with Ctrl+Z, or the laptop slept) is skipped until it wakes and then keeps its place.
+
+**Nesting.** A wrapped command that wraps another (make calling make, a script calling
+`subprocess.run`) does not wait for itself: the inner `ccs heavy` sees that one of its ancestor
+processes holds a slot and runs at once. There is nothing to inherit, so a process that has left the
+job (a server it started, a session started from inside it) is no longer inside it and queues like
+any other.
+
+**If the queue itself is broken** (no state folder, a folder that is a link or not yours, an
+unreadable config file, no lock support, the queue lock stuck, an unreadable start time or process
+table) `ccs heavy` says so once and runs COMMAND anyway. It never needs the network or a running
+ccs service. `ccs list` shows one line, `heavy jobs: …`, only while something holds a slot or
+waits, and whatever the state holds cannot break it.
+
+| Exit status | Meaning |
+| ----------- | ------- |
+| COMMAND's own | the command ran (a signal ends `ccs heavy` as it would end COMMAND) |
+| 75 | `--max-wait` ran out; COMMAND did not start |
+| 126, 127 | COMMAND is not executable, or was not found |
+| 2 | wrong options |
 
 ## Crew
 
@@ -1273,6 +1347,7 @@ command does exactly one of three things with it:
 | `~/.local/state/cc/keepalive.json`             | Keepalive bindings (key to session id).                                                                                                                                                                                 |
 | `~/.local/state/cc/sessions.json`              | One record per conversation cc manages: where `resume` starts it, its folder, name, launch options and account. Never anything about a process. 0.8's `started.json` is folded into it on first use and then only read. |
 | `~/.local/state/cc/paused/<key>`               | A keepalive entry's pause flag.                                                                                                                                                                                         |
+| `~/.local/state/cc/heavy/`                     | `ccs heavy`: one record per slot, one ticket per waiting job, and `queue.lock`. Deleting them frees the slots at once: running jobs no longer count (see "Heavy jobs"). |
 | `~/.local/state/cc/locks/`                     | One lifecycle lock per conversation (`<uuid>.lock`), so a stop, restart or resume never races another.                                                                                                                  |
 | `~/.config/cc/overrides.toml`                  | The default override (`ccs account use`); written only by cc, mode 0600.                                                                                                                                                |
 | `~/.local/state/cc/accounts.json`              | Each account's pinned login fingerprint (a hash), mode 0600.                                                                                                                                                            |
