@@ -547,6 +547,7 @@ def test_every_completion_in_the_command_tree_hands_over_plain_text_only(
 ) -> None:
     hostile = [(text.format(m="M"), text.format(m="M")) for text in HOSTILE]
     hostile += [("a  b", "x"), (" lead", "x"), ("trail ", "x")]
+    hostile += [(f"{text.format(m='M')}", f"pool {text.format(m='M')}") for text in HOSTILE]
     ordinary = [("alpha", "pool · fine text")]  # (the pool completer keeps "pool" notes)
 
     def hostile_list(*_a: object, **_k: object) -> list[tuple[str, str]]:
@@ -585,6 +586,7 @@ def valid_body(**change: object) -> dict[str, object]:
     body: dict[str, object] = {
         "v": tab.VERSION,
         "written": time.time(),
+        "began": time.time(),
         "scope": "live",
         "multi": False,
         "entries": [row],
@@ -594,9 +596,8 @@ def valid_body(**change: object) -> dict[str, object]:
 
 def file_written(written: str) -> str:
     version = tab.VERSION
-    return (
-        f'{{"v": {version}, "written": {written}, "scope": "live", "multi": false, "entries": []}}'
-    )
+    times = f'"written": {written}, "began": {written}'
+    return f'{{"v": {version}, {times}, "scope": "live", "multi": false, "entries": []}}'
 
 
 @pytest.mark.parametrize(
@@ -719,3 +720,38 @@ def test_load_refuses_a_file_whose_listing_began_before_the_last_change(ctx: cor
     os.utime(stamp, ns=(time.time_ns(), time.time_ns()))
     assert tab.cache_file(ctx.paths.home).exists()
     assert tab.load(ctx.paths.home, scope="live") is None
+
+
+def test_a_listing_that_took_twelve_seconds_is_used_by_the_next_tab(ctx: core.Context) -> None:
+    tab.save(
+        ctx.paths.home,
+        [entry_for("alpha")],
+        multi=False,
+        scope="live",
+        started=time.time() - 12,  # a slow machine: the listing began 12 s before it was saved
+    )
+    saved = tab.load(ctx.paths.home, scope="live")
+    assert saved is not None  # the lifetime counts from when the file was written
+    assert saved.began < saved.written - 11
+
+
+def test_a_slow_listing_that_began_before_a_change_is_still_refused(ctx: core.Context) -> None:
+    began = time.time() - 12
+    tab.save(ctx.paths.home, [entry_for("alpha")], multi=False, scope="live", started=began)
+    stamp = tab.cache_file(ctx.paths.home).with_name("completion.invalidated")
+    stamp.touch()
+    os.utime(stamp, ns=(int((began + 5) * 1e9),) * 2)  # a change 7 s ago, in the middle of it
+    assert tab.load(ctx.paths.home, scope="live") is None
+    records = tab._records_file(ctx.paths.home)
+    stamp.unlink()
+    records.parent.mkdir(parents=True, exist_ok=True)
+    records.write_text("{}")
+    os.utime(records, ns=(int((began + 5) * 1e9),) * 2)  # sessions.json changed during it
+    assert tab.load(ctx.paths.home, scope="live") is None
+
+
+def test_a_file_from_before_the_listing_start_was_kept_counts_as_absent(ctx: core.Context) -> None:
+    old = valid_body()
+    del old["began"]
+    written_file(ctx, json.dumps(old))
+    assert tab.load(ctx.paths.home, scope="live") is None  # not an error, just not usable

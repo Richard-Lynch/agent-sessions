@@ -180,7 +180,8 @@ def save(
         return  # a stop, a new session... finished since this listing began
     body = {
         "v": VERSION,
-        "written": started,
+        "written": time.time(),  # when the file was written: its lifetime counts from here
+        "began": started,  # when the listing began: nothing older than a change survives
         "scope": scope,
         "multi": multi,
         "entries": [
@@ -223,8 +224,8 @@ class Saved:
     entries: list[Entry]
     multi: bool
     scope: str  # "live": only what was running; "all": every record (also stopped ones)
-    written: float  # epoch seconds
-    modified_ns: int  # the file's own modified time
+    written: float  # epoch seconds, when the file was written
+    began: float  # epoch seconds, when the listing it holds began
 
 
 def load(home: Path, *, scope: str, now: float | None = None) -> Saved | None:
@@ -233,10 +234,10 @@ def load(home: Path, *, scope: str, now: float | None = None) -> Saved | None:
     try:
         saved = _read(cache_file(home))
         records = _records_file(home)
-        newer = records.exists() and records.stat().st_mtime_ns >= saved.modified_ns
+        newer = records.exists() and records.stat().st_mtime_ns >= int(saved.began * 1e9)
     except (OSError, ValueError, KeyError, TypeError, IndexError, OverflowError, RecursionError):
         return None  # (a damaged file is a file that cannot be used, however it is damaged)
-    if _invalidated_ns(home) >= int(saved.written * 1e9):
+    if _invalidated_ns(home) >= int(saved.began * 1e9):
         return None  # something changed since the listing it holds began
     if newer or not (0 <= now - saved.written <= FRESH):
         return None  # a change ccs made since, or too old (or from the future)
@@ -262,19 +263,22 @@ def _read(path: Path) -> Saved:
         os.close(fd)
     if not isinstance(data, dict) or data.get("v") != VERSION:
         raise ValueError(path)
-    written, rows = data["written"], data["entries"]
+    written, began, rows = data["written"], data["began"], data["entries"]  # (no "began": old)
     scope, multi = data["scope"], data["multi"]
     if (
         isinstance(written, bool)
         or not isinstance(written, int | float)
         or not 0 <= written <= _MAX_EPOCH
+        or isinstance(began, bool)
+        or not isinstance(began, int | float)
+        or not 0 <= began <= _MAX_EPOCH
         or not isinstance(rows, list)
         or scope not in {"live", "all"}
         or not isinstance(multi, bool)
     ):
         raise ValueError(path)
     entries = [_entry(row) for row in rows]  # every row well formed, or none is trusted
-    return Saved(entries, multi, scope, float(written), info.st_mtime_ns)
+    return Saved(entries, multi, scope, float(written), float(began))
 
 
 _MAX_EPOCH = 1e12  # seconds: far beyond any real clock, far below what a float cannot hold
