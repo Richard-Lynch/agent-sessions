@@ -44,7 +44,7 @@ from agent_sessions.crew import (
     results,
     rooms,
 )
-from agent_sessions.errors import CcError
+from agent_sessions.errors import CcError, StartUnknownError
 
 server: FastMCP = FastMCP("agent-sessions")
 _caller: ContextVar[identity.Caller | None] = ContextVar("crew_caller", default=None)
@@ -89,6 +89,26 @@ def _about(ctx: core.Context, session: Session) -> dict[str, object]:
         about = core.session_result(row, {"row": f"not read again: {error}"})
         unknown = {"state": core.State.UNKNOWN.value, "managed": None}
         return {**about, "session": {**row.as_dict(raw=False), **unknown}}
+
+
+def _unknown(error: StartUnknownError) -> dict[str, object]:
+    """A start ccs cannot confirm: a result, never a tool error that an agent would retry."""
+    return {
+        "started": None,
+        "start_unknown": True,
+        "do_not_start_again": True,
+        "message": str(error),
+        "next": "Look for the session with `list_sessions`; start it again only if the message "
+        "says to, or nothing runs after the grace period it names.",
+    }
+
+
+def _start(call: Callable[[], dict[str, object]]) -> dict[str, object]:
+    """Run a tool that starts a session: started is a result, cannot tell is one too."""
+    try:
+        return call()
+    except StartUnknownError as error:
+        return _unknown(error)
 
 
 def _started(ctx: core.Context, result: core.NewResult) -> dict[str, object]:
@@ -182,8 +202,9 @@ def new_session(
     `RC pending`, with notes. A result (`started: true`) means the session was started: a `notes`
     entry about a step after the start (Remote Control could not be checked, the record could not
     be written) is a warning to act on, never a reason to start it again. Only a tool error means
-    it did not start, unless its message says the session may still be starting: then look
-    for it with `list_sessions` before starting it again. The outcome
+    it did not start. A result with `start_unknown: true` (and `started: null`) means ccs could
+    not confirm whether it started: it is NOT a failure, so do not start it again; look for it
+    with `list_sessions` first. The outcome
     `starting` means Claude has the session but no process for it yet (a slow machine): it exists
     and cc manages it, so never start it again; check it with `list_sessions`. Pass
     `trust=true` only when the user asked for a session in that directory: it pre-accepts
@@ -219,7 +240,7 @@ def new_session(
         backend=backend,
     )
     ctx = core.Context.load()
-    return _started(ctx, core.new_session(ctx, request))
+    return _start(lambda: _started(ctx, core.new_session(ctx, request)))
 
 
 @server.tool
@@ -237,16 +258,18 @@ def resume_session(
     """
     ctx = core.Context.load()
     caller = _caller.get()
-    return _started(
-        ctx,
-        core.resume_session(
+    return _start(
+        lambda: _started(
             ctx,
-            session,
-            detach=True,
-            trust=trust,
-            account=account,
-            audit_by=core.caller_label(caller),
-        ),
+            core.resume_session(
+                ctx,
+                session,
+                detach=True,
+                trust=trust,
+                account=account,
+                audit_by=core.caller_label(caller),
+            ),
+        )
     )
 
 
@@ -346,7 +369,7 @@ def crew_resume(session: str) -> dict[str, object]:
     """Resume one managed descendant."""
     ctx = core.Context.load()
     caller = _acting_crew_caller(ctx, "resume", session)
-    return _started(ctx, core.crew_resume(ctx, caller, session))
+    return _start(lambda: _started(ctx, core.crew_resume(ctx, caller, session)))
 
 
 @server.tool
@@ -368,7 +391,7 @@ def move_session(session: str, to: str) -> dict[str, object]:
     always runs on bg), mid-turn, or with a terminal attached.
     """
     ctx = core.Context.load()
-    return _started(ctx, core.move_session(ctx, session, to))
+    return _start(lambda: _started(ctx, core.move_session(ctx, session, to)))
 
 
 @server.tool
@@ -548,10 +571,14 @@ def crew_spawn(
         independent,
     )
     ctx = core.Context.load()
-    result = core.crew_spawn(ctx, lambda: _spawning_session(ctx), request)
-    data = _started(ctx, result.started)
-    data["crew"] = result.crew
-    return data
+
+    def spawn() -> dict[str, object]:
+        result = core.crew_spawn(ctx, lambda: _spawning_session(ctx), request)
+        data = _started(ctx, result.started)
+        data["crew"] = result.crew
+        return data
+
+    return _start(spawn)
 
 
 @server.tool

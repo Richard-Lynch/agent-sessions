@@ -31,3 +31,10 @@ class NotConfirmedError(CcError):
 
 class NotTypedError(CcError):
     """Typing failed before its first byte: nothing arrived, so sending again is safe."""
+
+
+class StartUnknownError(CcError):
+    """A start that ccs cannot confirm: not a failure, so never a reason to start it again.
+
+    The CLI exits 4 for it, and MCP returns it as a result, not an error.
+    """

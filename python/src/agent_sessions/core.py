@@ -25,7 +25,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NoReturn
 
 from agent_sessions import (
     __version__,
@@ -97,8 +97,10 @@ from agent_sessions.errors import (
     NotConfirmedError,
     NotTypedError,
     SourceUnreadableError,
+    StartUnknownError,
     UntrustedError,
 )
+from agent_sessions.start_outcome import Look, Outcome, decide
 
 # `claude --bg` prints `backgrounded · <id> · <name> (<status>)` first (after a possible
 # `Starting background service…`), then hints such as `claude attach <id>` (spike, 2.1.311).
@@ -1118,13 +1120,26 @@ def lifecycle_event(
     )
 
 
+def raise_audited(error: CcError, write: Callable[[], object]) -> NoReturn:
+    """Write the audit line for a failure, then raise `error` itself.
+
+    A write that fails adds a line to the message; it never changes the error's type or exit code
+    (a "cannot tell" start must stay one: https://github.com/Richard-Lynch/agent-sessions/issues/204).
+    """
+    try:
+        write()
+    except (CcError, OSError) as audit_error:
+        error.args = (f"{error}; additionally, audit persistence failed: {audit_error}",)
+    raise error
+
+
 @contextlib.contextmanager
 def audit_lifecycle_failure(ctx: Context, kind: str, ref: str, by: str) -> Generator[None]:
     try:
         yield
     except CcError as error:
-        lifecycle_event(ctx, kind, ref, by, ref, str(error))
-        raise
+        reason = str(error)
+        raise_audited(error, lambda: lifecycle_event(ctx, kind, ref, by, ref, reason))
 
 
 def stop_session(
@@ -1907,19 +1922,51 @@ class _Expected:
         )
 
 
-class _EndedError(CcError):
-    """A listing showed the session ended as it started: a definite failure, never forgotten."""
-
-
 def _ended_at_once(claude: Claude, ended: Session, name: str) -> CcError:
     """The error for a session that ended as it started, with its last output."""
     tail = claude.run("logs", ended.id, timeout=10.0).stdout.strip()[-1500:]
     what = f"{ended.state.value} right after starting"
-    return _EndedError(f"session {ended.id} ({name}) is {what}\n{tail}")
+    return CcError(f"session {ended.id} ({name}) is {what}\n{tail}")
 
 
-class _NotListedError(CcError):
-    """claude said it started the session, but nothing shows it yet: it may still come up."""
+@dataclass
+class _Seen:
+    """What `_find_started` and the last look saw: the facts `start_outcome.decide` is given."""
+
+    printed: str | None  # the job id `--bg` printed
+    looks: list[Look] = field(default_factory=list)
+    live: Session | None = None  # the session, once it runs (or a copy of a resumed one)
+    listed: Session | None = None  # listed without a process
+    ended: Session | None = None  # listed as failed or ended
+    unread: CcError | None = None  # why a look could not read the list
+
+    def add(self, look: Look, job: Session | None = None) -> None:
+        self.looks.append(look)
+        if look is Look.LIVE:
+            self.live = job
+        elif look is Look.NO_PROCESS:
+            self.listed = job
+        elif look is Look.ENDED:
+            self.ended = job
+
+
+def _look_at(
+    matched: list[Session], expected: _Expected, seen: _Seen, unread: CcError | None
+) -> tuple[Look, Session | None]:
+    """What one listing showed of the session being started, and the job it showed."""
+    live = next((s for s in matched if s.live), None)
+    if unread is not None:
+        return Look.UNREADABLE, None
+    if live is not None:
+        return Look.LIVE, live
+    if not matched:
+        return Look.ABSENT, None
+    job = matched[-1]
+    if seen.printed and job == expected.before:  # a resume: the old job, nothing new yet
+        return Look.UNCHANGED, job
+    if seen.printed and job.state is State.DEAD:  # an id was printed: no process is not failed
+        return Look.NO_PROCESS, job
+    return Look.ENDED, job
 
 
 def _find_started(
@@ -1928,55 +1975,32 @@ def _find_started(
     expected: _Expected,
     pacing: Pacing,
     account: Account | None = None,
-) -> Session:
-    """The record of the session `--bg` just started: by the id it printed, by uuid, or by name.
+) -> _Seen:
+    """Look for the session `--bg` just started, by the id it printed, by uuid, or by name.
 
-    A live match wins; an ended one is remembered. Failing that, once the wait is over, a live
-    copy of the resumed conversation is the session: calling it a failure would leave it running
-    unbound (#35).
-
-    A session whose id claude printed has started unless claude says it ended since: with no process
-    listed yet it is waited for longer, then returned as it is (not `live`), never called dead. A
-    caller told that starts a second one (https://github.com/Richard-Lynch/agent-sessions/issues/157).
-
-    Raises:
-        _NotListedError: claude printed an id, but the session is not listed (or the listing could
-            not be read), or a resumed job is still listed as it was before.
-        CcError: it ended as it started, or claude printed no id and nothing appeared.
+    Only gathers: each look at the list is one `Look`, and `start_outcome.decide` says what they
+    mean. An id claude printed is waited for longer (`SLOW_START`) unless a look showed it ended.
+    Failing a live match once the wait is over, a live copy of the resumed conversation is the
+    session: calling it a failure would leave it running unbound (#35).
     """
     match = BACKGROUNDED_RE.search(output.stdout)
     short_id = match["id"] if match else None
+    seen = _Seen(short_id)
     began = time.monotonic()
-    started = bool(short_id)
-    ended: Session | None = None
-    unread: CcError | None = None
-    claude = ctx.claude_for(account)
     while True:
-        found, unread = _listing(ctx, account, started=started)
+        found, unread = _listing(ctx, account, started=bool(short_id))
+        seen.unread = unread or seen.unread
         matched = [s for s in found if expected.matches(s, short_id)]
-        live = [s for s in matched if s.live]
-        if live:
-            return live[0]
-        # A session whose record went away is not listed, not starting. A list that cannot be read
-        # says nothing: evidence that it ended or failed is never forgotten for it.
-        if unread is None and (matched or started):
-            ended = matched[-1] if matched else None
-        unchanged = ended is None or ended == expected.before
-        if started and (unchanged or (ended is not None and ended.state is State.DEAD)):
-            deadline = began + pacing.find_wait * SLOW_START
-        else:
-            deadline = began + pacing.find_wait
-        if time.monotonic() >= deadline:
+        seen.add(*_look_at(matched, expected, seen, unread))
+        if seen.live:
+            return seen
+        slow = short_id and Look.ENDED not in seen.looks
+        if time.monotonic() >= began + pacing.find_wait * (SLOW_START if slow else 1):
             copies = [s for s in found if expected.is_copy(s, short_id)]
             if copies:
-                return copies[0]
-            break
+                seen.add(Look.LIVE, copies[0])
+            return seen
         pacing.sleep(pacing.poll)
-    if started and ended is not None and ended.state is State.DEAD:
-        return ended
-    if ended is not None and not (started and ended == expected.before):
-        raise _ended_at_once(claude, ended, expected.name)
-    raise _never_listed(output, expected, short_id, unread)
 
 
 def _listing(
@@ -1994,33 +2018,6 @@ def _listing(
             raise
         return [], error
     return [s for s in found if s.background], None
-
-
-def _never_listed(
-    output: Output, expected: _Expected, short_id: str | None, unread: CcError | None
-) -> CcError:
-    """The error for a `--bg` that exited 0 but whose session was never confirmed.
-
-    With an id printed it says what is not known, and to look before starting again: no more.
-    """
-    printed = output.stdout.strip() or "(nothing)"
-    who = short_id or repr(expected.name)
-    if short_id is None:
-        return CcError(
-            f"`claude --bg` exited 0 but no session {who} appeared; it printed: {printed}"
-        )
-    recorded = "" if expected.session_id else ", and cc has not recorded it"
-    if unread is not None:
-        msg = (
-            f"`claude --bg` printed {who}, but cc cannot read claude's session list ({unread}), "
-            f"so it cannot tell whether {who} started{recorded}"
-        )
-    else:
-        msg = f"`claude --bg` exited 0 but no session {who} appeared; it printed: {printed}"
-    return _NotListedError(
-        f"{msg}\nIt may still be starting{recorded}: look for {who} in `ccs ls` before starting "
-        f"it again"
-    )
 
 
 def phone_link(ctx: Context, session: Session) -> str | None:
@@ -2233,12 +2230,7 @@ def crew_spawn(
             result = _crew_spawn(ctx, caller, request, event, locks.close)
     except CcError as error:
         event["error"] = str(error)
-        try:
-            events.append(ctx.paths, event)
-        except CcError as audit_error:
-            msg = f"{error}; additionally, audit persistence failed: {audit_error}"
-            raise CcError(msg) from error
-        raise
+        raise_audited(error, lambda: events.append(ctx.paths, event))
     try:
         events.append(ctx.paths, event)
     except CcError as error:
@@ -3017,7 +3009,7 @@ def _settled(
                 session.session_id,
                 session,
                 keep_argv=pending is None,
-                starting_since=None if session.live else since,
+                starting=None if session.live else (since, False),
             )
         except (CcError, OSError) as error:
             notes.append(_not_recorded(ctx, session, error))
@@ -3053,38 +3045,88 @@ class _Running:
 
 
 def _await_start(ctx: Context, running: _Running, notes: list[str], pacing: Pacing) -> Session:
-    """The session a launch started; a resume is looked for once more before it is an error."""
+    """The session a launch started, as `decide` rules on what was seen of it.
+
+    A resume that is still not listed is looked at once more, after the wait.
+    """
     launch = running.launch
     uuid = "" if launch.fork else launch.uuid  # the conversation being resumed
     expected = _Expected(
         launch.name, uuid, running.since, str(launch.work_dir), before=running.before
     )
-    try:
-        session = _find_started(ctx, running.output, expected, pacing, launch.account)
-    except CcError as error:
-        if uuid and (isinstance(error, _NotListedError) or sessions.get(ctx.paths, uuid) is None):
-            # Adopt has ended the original by now: never leave the conversation unrecorded.
+    seen = _find_started(ctx, running.output, expected, pacing, launch.account)
+    outcome = decide(printed_id=bool(seen.printed), looks=seen.looks, resume=bool(uuid))
+    if uuid and outcome in {Outcome.FAILED, Outcome.UNKNOWN}:
+        if _last_look(ctx, launch, expected, seen) is not None:
+            notes.append("started slowly: its record appeared after the wait")
+        outcome = decide(printed_id=bool(seen.printed), looks=seen.looks, resume=True)
+    if outcome is Outcome.STARTED and seen.live is not None:
+        return seen.live
+    session = seen.listed
+    if outcome is Outcome.STARTED_NOTED and session is not None:
+        if uuid and not session.session_id:
+            return replace(session, session_id=uuid)  # its record is not filled in yet
+        return session
+    error = _not_started(ctx, running, expected, seen, outcome)
+    if uuid and (outcome is Outcome.UNKNOWN or sessions.get(ctx.paths, uuid) is None):
+        # Adopt has ended the original by now: never leave the conversation unrecorded. A record
+        # that cannot be saved never changes the outcome, only adds a line to it.
+        try:
             _record_launch(
                 ctx,
                 launch,
                 uuid,
                 None,
                 keep_argv=running.keep_argv,
-                starting_since=running.since if isinstance(error, _NotListedError) else None,
+                starting=(running.since, True) if outcome is Outcome.UNKNOWN else None,
             )
-        try:
-            late = _started_slowly(ctx, launch, running.before) if uuid else None
-        except SourceUnreadableError:
-            if isinstance(error, _EndedError):
-                raise error from None  # a failure already seen is not undone by a last look
-            raise
-        if late is None:
-            raise
-        notes.append("started slowly: its record appeared after the wait")
-        return late
-    if uuid and not session.live and not session.session_id:
-        return replace(session, session_id=uuid)  # its record is not filled in yet
-    return session
+        except (CcError, OSError) as saving:
+            error.args = (f"{error}\nAlso: cc could not record this attempt ({saving}).",)
+    raise error
+
+
+def _last_look(ctx: Context, launch: Launch, expected: _Expected, seen: _Seen) -> Session | None:
+    """Issue #13 §4 step 6: after the wait, look once more. Adds the look; a live job on bg."""
+    now = observe(ctx, launch.uuid, launch.account)
+    job = now.job
+    if now.where is Where.UNKNOWN:
+        seen.unread = SourceUnreadableError(now.why)
+        seen.add(Look.UNREADABLE)
+    elif now.where is Where.BG and now.live is not None:
+        seen.add(Look.LIVE, now.live)
+        return now.live
+    elif job is None:
+        seen.add(Look.ABSENT)
+    elif job == expected.before:
+        seen.add(Look.UNCHANGED, job)
+    else:
+        seen.add(Look.NO_PROCESS if job.state is State.DEAD and seen.printed else Look.ENDED, job)
+    return None
+
+
+def _not_started(
+    ctx: Context, running: _Running, expected: _Expected, seen: _Seen, outcome: Outcome
+) -> CcError:
+    """The error for a start that `decide` ruled failed, or could not rule on."""
+    who = seen.printed or repr(expected.name)
+    printed = running.output.stdout.strip() or "(nothing)"
+    if outcome is Outcome.UNKNOWN:
+        known = (
+            f"cannot read claude's session list ({seen.unread})"
+            if Look.UNREADABLE in seen.looks
+            else "claude still lists the old job as it was"
+            if Look.UNCHANGED in seen.looks
+            else f"no session {who} is listed"
+        )
+        recorded = "" if expected.session_id else " cc has not recorded it."
+        return StartUnknownError(
+            f"START UNKNOWN: `claude --bg` printed {who}, but ccs cannot tell whether it started: "
+            f"{known}.{recorded}\nCheck: look for {who} in `ccs ls`.\n"
+            f"It may still be starting: do not start it again yet."
+        )
+    if seen.ended is not None:
+        return _ended_at_once(ctx.claude_for(running.launch.account), seen.ended, expected.name)
+    return CcError(f"`claude --bg` exited 0 but no session {who} appeared; it printed: {printed}")
 
 
 def _record_launch(
@@ -3094,15 +3136,17 @@ def _record_launch(
     session: Session | None,
     *,
     keep_argv: bool,
-    starting_since: float | None,
+    starting: tuple[float, bool] | None,
 ) -> None:
     """Record what `launch` started; `session` is None when claude does not list it yet.
 
-    `starting_since` is when it was launched, if it has no process yet.
+    `starting` is when it was launched and whether claude printed an id that cc never saw listed
+    (a retry inside the grace is then "cannot tell"), if it has no process yet.
     """
-    noted = ""
-    if starting_since is not None:
-        noted = datetime.fromtimestamp(starting_since, tz=UTC).isoformat(timespec="seconds")
+    noted, unconfirmed = "", False
+    if starting is not None:
+        began, unconfirmed = starting
+        noted = datetime.fromtimestamp(began, tz=UTC).isoformat(timespec="seconds")
     record = sessions.Record(
         backend=launch.backend,
         dir=(session.cwd if session else "") or str(launch.work_dir),
@@ -3112,6 +3156,7 @@ def _record_launch(
         chosen_by=launch.chosen_by,
         crew=launch.crew,
         starting_since=noted,
+        unconfirmed=noted if unconfirmed else "",
     )
     sessions.commit(ctx.paths, uuid, record, keep_argv=keep_argv)
 
@@ -3192,18 +3237,7 @@ def _launch_tmux(
         if not resuming:  # no pane, no claude: nothing to manage
             sessions.update(ctx.paths, uuid, lambda _: None)
         raise
-    try:
-        session = _registered(ctx, server, pane, uuid, account, pacing)
-    except _DiedError:
-        if not resuming:  # it never ran: no conversation to manage
-            sessions.update(ctx.paths, uuid, lambda _: None)
-        raise
-    except CcError as error:
-        msg = (
-            f"{error}. It is recorded as {uuid} ({launch.name}): `ccs ls` shows it once claude "
-            f"registers, and `ccs stop {uuid}` stops it"
-        )
-        raise type(error)(msg) from error
+    session = _registered_recorded(ctx, (server, pane), launch, (uuid, since), pacing)
     if session.session_id != uuid:
         stop_process(
             session.pid or 0, process_tree.started_at(session.pid or 0) or "", sleep=pacing.sleep
@@ -3225,6 +3259,47 @@ def _launch_tmux(
     # The background job it was moved from stays stopped: see `effective_state`.
     _refresh_record(ctx, uuid, record, pane, notes)
     return Started(launch, session, debug_log, since, tuple(notes), pane=pane)
+
+
+def _registered_recorded(
+    ctx: Context,
+    where: tuple[tmux.Server, str],
+    launch: Launch,
+    began: tuple[str, float],
+    pacing: Pacing,
+) -> Session:
+    """`_registered`, with what a start that did not register leaves behind in cc's record."""
+    (server, pane), (uuid, since) = where, began
+    try:
+        return _registered(ctx, server, pane, uuid, launch.account, pacing)
+    except _DiedError:
+        if not launch.uuid:  # it never ran: no conversation to manage
+            sessions.update(ctx.paths, uuid, lambda _: None)
+        raise
+    except CcError as error:
+        if isinstance(error, StartUnknownError):
+            _note_unconfirmed(ctx, uuid, since, error)
+        msg = (
+            f"{error}. It is recorded as {uuid} ({launch.name}): `ccs ls` shows it once claude "
+            f"registers, and `ccs stop {uuid}` stops it"
+        )
+        raise type(error)(msg) from error
+
+
+def _note_unconfirmed(ctx: Context, uuid: str, since: float, error: StartUnknownError) -> None:
+    """Record a tmux start that could not be confirmed, as a background one is: a retry waits.
+
+    A record that cannot be saved adds a line to the message and changes nothing else.
+    """
+    noted = datetime.fromtimestamp(since, tz=UTC).isoformat(timespec="seconds")
+    try:
+        sessions.update(
+            ctx.paths,
+            uuid,
+            lambda r: None if r is None else replace(r, starting_since=noted, unconfirmed=noted),
+        )
+    except (CcError, OSError) as saving:
+        error.args = (f"{error}\nAlso: cc could not record this attempt ({saving}).",)
 
 
 def _refresh_record(
@@ -3362,47 +3437,79 @@ def _registered(
     conversation is observed once more: live on tmux is the session, anything else fails.
     """
     deadline = time.monotonic() + pacing.find_wait
+    looks: list[Look] = []
+    why = ""
     while True:
-        found = next((p for p in server.panes() or () if p.id == pane), None)
-        if found is None or found.dead:
-            status = f"exited {found.dead_status}" if found is not None else "exited"
-            screen_tail = server.capture(pane)[-1500:] if found is not None else ""
-            msg = f"claude in tmux pane {pane} {status} right after starting\n{screen_tail}"
-            raise _DiedError(msg)
-        listed = read_account_sessions(ctx, account, include_all=False)
-        mine = next((s for s in listed if s.pid == found.pid and not s.background), None)
+        look, mine, said = _tmux_look(ctx, server, pane, account)
         if mine is not None:
             return mine
+        looks.append(look)
+        why = said or why
         if time.monotonic() >= deadline:
             break
         pacing.sleep(pacing.poll)
     seen = observe(ctx, uuid, account)
     if seen.where is Where.TMUX and seen.live is not None:
         return seen.live
+    if seen.where is Where.STOPPED and (seen.pane is None or seen.pane.dead):
+        raise _pane_gone(server, pane, seen.pane)  # it died after the last look: a failure
     if seen.where is Where.UNKNOWN:
-        msg = f"cannot tell whether claude started in tmux pane {pane} ({seen.why}); `ccs ls`"
-        raise SourceUnreadableError(msg)
+        looks.append(Look.UNREADABLE)
+        why = seen.why
+    else:
+        looks.append(Look.ABSENT)
+    # The pane is up: a claude that is not listed, or a list that cannot be read, is not a failure.
+    if decide(printed_id=True, looks=looks, resume=bool(uuid)) is Outcome.UNKNOWN:
+        known = f"cannot read claude's session list ({why})" if why else "claude has not listed it"
+        msg = (
+            f"START UNKNOWN: claude in tmux pane {pane} has not registered within "
+            f"{pacing.find_wait:g} s: {known}.\nCheck: `ccs ls`.\n"
+            f"It may still be starting: do not start it again yet."
+        )
+        raise StartUnknownError(msg)
     msg = f"claude in tmux pane {pane} did not register within {pacing.find_wait:g} s"
     raise CcError(msg)
 
 
-def _started_slowly(ctx: Context, launch: Launch, before: Session | None) -> Session | None:
-    """Issue #13 §4 step 6: after the wait, observe once more. Live on bg: that is the session.
+def _tmux_look(
+    ctx: Context, server: tmux.Server, pane: str, account: Account | None
+) -> tuple[Look, Session | None, str]:
+    """One look at a started pane: its claude's record, or why the look could not be read.
 
-    A job listed as ended with no process since the launch, first seen now, is a failure that says
-    so (never "may still be starting"). Otherwise None, and the caller's error stands. Cannot tell:
-    say so; nothing here ever suggests starting it again by hand.
+    Raises:
+        _DiedError: the pane is gone or dead (a failure for sure). tmux or `claude agents` not
+            answering is a look that was not read, never a failure.
     """
-    seen = observe(ctx, launch.uuid, launch.account)
-    if seen.where is Where.UNKNOWN:
-        msg = f"cannot tell whether {launch.name or launch.uuid} started ({seen.why}); `ccs ls`"
-        raise SourceUnreadableError(msg)
-    if seen.where is Where.BG:
-        return seen.live
-    job = seen.job
-    if job is not None and job != before and not job.live and job.state is not State.DEAD:
-        raise _ended_at_once(ctx.claude_for(launch.account), job, launch.name or launch.uuid)
-    return None
+    try:
+        found = next((p for p in server.panes() or () if p.id == pane), None)
+    except CcError as error:
+        return Look.UNREADABLE, None, str(error)
+    if found is None or found.dead:
+        raise _pane_gone(server, pane, found)
+    try:
+        listed = read_account_sessions(ctx, account, include_all=False)
+    except CcError as error:
+        return Look.UNREADABLE, None, str(error)
+    mine = next((s for s in listed if s.pid == found.pid and not s.background), None)
+    return (Look.LIVE, mine, "") if mine is not None else (Look.ABSENT, None, "")
+
+
+def _pane_gone(server: tmux.Server, pane: str, found: tmux.Pane | None) -> _DiedError:
+    """The failure for a pane that is gone or dead (`found`), with its screen if there is one.
+
+    Both `_tmux_look` and the last observation judge a pane with this.
+    """
+    status = f"exited {found.dead_status}" if found is not None else "exited"
+    tail = _pane_screen(server, pane) if found is not None else ""
+    return _DiedError(f"claude in tmux pane {pane} {status} right after starting\n{tail}")
+
+
+def _pane_screen(server: tmux.Server, pane: str) -> str:
+    """The last of a dead pane's screen; empty if tmux cannot say (the pane is dead either way)."""
+    try:
+        return server.capture(pane)[-1500:]
+    except CcError:
+        return ""
 
 
 def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
@@ -3845,6 +3952,18 @@ def _already_running(
     )
 
 
+def _earlier_attempt(who: str, record: sessions.Record | None) -> StartUnknownError:
+    """A retry while an earlier start of `who` is unconfirmed: unknown again, never a second one."""
+    began = datetime.fromisoformat(record.starting_since).timestamp() if record else 0.0
+    left = max(0, round(began + START_GRACE - time.time()))
+    return StartUnknownError(
+        f"START UNKNOWN: an earlier start of {who} printed a job id that ccs could not confirm, "
+        f"and no running session shows for it yet.\nCheck: look for {who} in `ccs ls`.\n"
+        f"Not starting a second one for another {left} s; after that `ccs resume {who}` starts "
+        f"it again if nothing runs."
+    )
+
+
 def _resume_held(
     ctx: Context,
     target: Session,
@@ -3864,7 +3983,17 @@ def _resume_held(
         return _already_running(ctx, target, seen, owner, detach=detach)
     # cc's note counts whatever claude lists: it can still show the job as it was before.
     failed = seen.job is not None and seen.job.state is State.FAILED
-    if _is_starting(seen.job, record) or (_launch_noted(record) and not failed):
+    noted = _launch_noted(record) and not failed
+    # An unconfirmed attempt inside its grace wins over whatever a job that is not running shows
+    # (absent, stopped, dead, failed, no process): only a running one changes that, above.
+    earlier = _launch_noted(record) and record is not None and bool(record.unconfirmed)
+    earlier = earlier and not (seen.pane is not None and seen.pane.dead)  # seen dead: it failed
+    listed = not earlier and (_is_starting(seen.job, record) or noted)  # no process yet
+    look = Look.NO_PROCESS if listed else Look.ABSENT
+    outcome = decide(printed_id=False, looks=[look], resume=True, earlier_attempt=earlier)
+    if outcome is Outcome.UNKNOWN:
+        raise _earlier_attempt(who, record)
+    if outcome is Outcome.STARTED_NOTED:
         starting = seen.job or target
         return NewResult(
             session=starting,
@@ -5809,6 +5938,8 @@ def _apply_entry(
         failed = _drop_job(ctx, uuid, account, job, pacing)
         try:
             done = _resume_held(ctx, session, account, detach=True, trust=False, pacing=pacing)
+        except StartUnknownError:
+            raise  # cannot tell is not a failure: it keeps its own wording and exit code
         except CcError as error:
             msg = (
                 f"restarting {who} with its entry's flags failed: {error}; its conversation is "

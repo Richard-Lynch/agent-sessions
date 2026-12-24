@@ -20,7 +20,12 @@ from typer.testing import CliRunner
 from agent_sessions import cli, config, core, keepalive, sessions
 from agent_sessions.config import Account, Accounts
 from agent_sessions.crew import identity, mailbox
-from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
+from agent_sessions.errors import (
+    CcError,
+    NotConfirmedError,
+    SourceUnreadableError,
+    StartUnknownError,
+)
 from tests.conftest import FakeClaude, fixture_json, land, landing, pasted
 from tests.test_core_new import record as live_record
 from tests.test_crew import record
@@ -358,6 +363,32 @@ def test_resume_failure_and_corrupt_retry(
     with pytest.raises(SourceUnreadableError):
         mailbox.retry(ctx, time.time())
     assert mailbox._messages(ctx, ids[2])[-1]["status"] == "delivered"
+
+
+def test_a_resume_that_cannot_tell_leaves_the_message_unsent_and_it_is_delivered_once(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Through the real files: cannot tell, reload, the recipient becomes idle, delivered once."""
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = identity.Caller(ids[0], "session", "env")
+    live[2] = replace(live[2], kind="transcript", pid=None)
+
+    def unknown(*args: object, **kwargs: object) -> None:
+        msg = "START UNKNOWN: not sure"
+        raise StartUnknownError(msg)
+
+    monkeypatch.setattr(mailbox, "_resume", unknown)
+    result = mailbox.send(ctx, who, ids[2], "hello", "resume")
+    assert result["status"] == "pending"
+    (message,) = mailbox._messages(ctx, ids[2])  # reloaded from the file
+    assert "attempt_at" not in message  # never typed: nothing says it was pasted
+    live[2] = replace(live[2], kind="interactive", pid=1, status="idle")
+    mailbox.retry(ctx, time.time())
+    mailbox.retry(ctx, time.time())
+    (message,) = mailbox._messages(ctx, ids[2])
+    assert message["delivery_status"] == "delivered"
+    delivered = [r for r in mailbox._read(ctx, ids[2]) if r.get("status") == "delivered"]
+    assert len(delivered) == 1
 
 
 def test_failed_resume_retries_while_recipient_stays_stopped(ctx, fake_claude, monkeypatch):

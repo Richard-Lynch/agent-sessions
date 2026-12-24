@@ -1534,3 +1534,26 @@ def test_writing_with_links_adds_only_the_probe(
     assert [s.status for s in aliases.sync(changed, home, ccs)] == ["written"]
     # main: open, open (the placeholder), replace, unlink, link, unlink. Now also the probe.
     assert seen == ["open", "link", "unlink", "open", "replace", "unlink", "link", "unlink"]
+
+
+def test_create_closes_the_file_when_setting_its_mode_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[int] = []
+    real_open = os.open
+
+    def remember(path: Path, flags: int, mode: int = 0o777) -> int:
+        fd = real_open(path, flags, mode)
+        opened.append(fd)
+        return fd
+
+    def refuse(_fd: int, _mode: int) -> None:
+        raise OSError(errno.EPERM, "no")
+
+    monkeypatch.setattr(os, "open", remember)
+    monkeypatch.setattr(os, "fchmod", refuse)
+    with pytest.raises(OSError, match="could not finish writing"):
+        aliases._create(tmp_path / "shim", "text")
+    (fd,) = opened
+    with pytest.raises(OSError, match="Bad file descriptor"):
+        os.fstat(fd)
