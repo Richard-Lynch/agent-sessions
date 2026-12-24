@@ -7,6 +7,16 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.45.0] - 2026-12-24
+
+### Added
+
+- A pool can choose its account by remaining quota: set `choose = "quota"` on `[pools.NAME]` (default `"order"`, as before) and a new session takes the account with the most weekly allowance left per day until its reset, so allowance about to reset gets used. An optional `weight` per `[accounts.NAME]` counts a bigger plan for more. `ccs new --explain`, the start's notes and `ccs usage` (text and `--json`, which only gains a `quota` field) say which account and why. (#300)
+
+### Fixed
+
+- Tab completion is sturdier: a saved list with an absurd number or nesting is treated as damaged (the next Tab lists as usual), a session whose name has doubled, leading or trailing spaces is offered by its id because zsh would fold them into another name, and a Tab whose listing began before a `ccs stop`, `new` or `resume` finished no longer saves its out-of-date list. (#301)
+
 ## [0.44.2] - 2026-12-24
 
 ### Fixed
