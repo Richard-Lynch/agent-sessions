@@ -540,6 +540,9 @@ fi
 ```
 
 `rename` types `/rename NEW` through the same gate and is refused for keepalive sessions.
+A session keeps its latest name when it stops and is resumed, however it was renamed: ccs saves a
+`/rename` typed in Claude or on the phone the next time it reads the sessions (the supervisor does
+every 15 s), and reads it from the conversation file if it stopped before that.
 
 ## Stop, resume and adopt
 

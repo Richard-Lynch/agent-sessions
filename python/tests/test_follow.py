@@ -13,7 +13,7 @@ from agent_sessions import core, keepalive, sessions
 from agent_sessions.claude import tmux
 from agent_sessions.errors import CcError
 from tests.conftest import FakeClaude
-from tests.test_tmux_backend import PACE, UUID, agents, pane_pid, start, state
+from tests.test_tmux_backend import PACE, UUID, agents, claude_call, pane_pid, start, state
 
 __all__ = ["agents"]  # the fixture
 
@@ -42,6 +42,96 @@ def record(backend: str = sessions.BG, **extra: object) -> sessions.Record:
 
 def keep(ctx: core.Context, uuid: str, made: sessions.Record) -> None:
     sessions.update(ctx.paths, uuid, lambda _: made)
+
+
+def renamed(fake: FakeClaude, name: str) -> None:
+    """`/rename` typed in the running tmux claude: only claude's own record changes."""
+    (path,) = (fake.root / "interactive").glob("*.json")
+    path.write_text(json.dumps({**json.loads(path.read_text()), "name": name}))
+
+
+def titled(ctx: core.Context, uuid: str, *titles: str) -> Path:
+    folder = ctx.paths.projects_dir / "-w"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{uuid}.jsonl"
+    lines = [json.dumps({"type": "custom-title", "customTitle": t}) for t in titles]
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+# --- names (issue 283) ----------------------------------------------------------------------------
+
+
+def test_a_session_renamed_in_claude_keeps_the_name_when_it_is_resumed(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    renamed(fake_claude, "better")
+    core.read_sessions(ctx, include_all=False)
+    assert sessions.read(ctx.paths)[UUID].name == "better"
+    core.stop_session(ctx, "better", pacing=PACE)
+    (row,) = core.list_sessions(ctx, include_all=True).rows
+    assert row.session.name == "better"
+    result = core.resume_session(ctx, "better", detach=True, pacing=PACE)
+    assert result.session.session_id == UUID
+    argv, _ = claude_call(fake_claude, "--resume")
+    assert argv[argv.index("--name") + 1] == "better"
+
+
+def test_a_rename_ccs_never_saw_is_read_from_the_conversation_on_resume(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    core.stop_session(ctx, "t1", pacing=PACE)
+    titled(ctx, UUID, "t1", "better")
+    core.resume_session(ctx, UUID, detach=True, pacing=PACE)
+    argv, _ = claude_call(fake_claude, "--resume")
+    assert argv[argv.index("--name") + 1] == "better"
+    assert sessions.read(ctx.paths)[UUID].name == "better"
+
+
+def test_a_background_sessions_new_name_is_saved_and_an_empty_one_is_not(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    keep(ctx, JOB_UUID, record())
+    fake_claude.agents([job(JOB_UUID, name="")])
+    core.read_sessions(ctx, include_all=False)
+    assert sessions.read(ctx.paths)[JOB_UUID].name == "b1"
+    fake_claude.agents([job(JOB_UUID, name="better")])
+    core.read_sessions(ctx, include_all=False)
+    assert sessions.read(ctx.paths)[JOB_UUID] == record(name="better")
+
+
+def test_a_name_is_left_for_later_while_a_command_holds_the_session(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    keep(ctx, JOB_UUID, record())
+    fake_claude.agents([job(JOB_UUID, name="better")])
+    with keepalive.session_lock(ctx.paths, JOB_UUID):
+        (listed,) = core.read_sessions(ctx, include_all=False)
+    assert listed.name == "better"
+    assert sessions.read(ctx.paths)[JOB_UUID].name == "b1"
+
+
+def test_refresh_names_saves_what_stopped_tmux_sessions_were_last_called(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    del fake_claude
+    keep(ctx, UUID, record(sessions.TMUX))
+    keep(ctx, CLEARED, record(sessions.TMUX))  # no conversation file: its name stays
+    keep(ctx, AGAIN, record(sessions.TMUX, conflict=("a", "b")))
+    titled(ctx, UUID, "b1", "better")
+    titled(ctx, AGAIN, "nobody's")
+    core.refresh_names(ctx)
+    names = {uuid: r.name for uuid, r in sessions.read(ctx.paths).items()}
+    assert names == {UUID: "better", CLEARED: "b1", AGAIN: "b1"}
+
+
+def test_refresh_names_survives_records_that_cannot_be_read(ctx: core.Context) -> None:
+    ctx.paths.sessions_file.parent.mkdir(parents=True, exist_ok=True)
+    ctx.paths.sessions_file.write_text("not json")
+    core.refresh_names(ctx)
+    assert ctx.paths.sessions_file.read_text() == "not json"
 
 
 # --- tmux -----------------------------------------------------------------------------------------

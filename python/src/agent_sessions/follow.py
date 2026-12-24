@@ -6,12 +6,16 @@ by, does not. So whenever cc reads claude's listing, it looks for its own sessio
 another id, and moves what is kept by id: the record, the keepalive binding, the debug log's name,
 and the tmux session's name and tag.
 
+The record's name is a cache too: a `/rename` typed in Claude (or on the phone) is saved here, so
+the session keeps its name once it has stopped (agent-sessions issue 283).
+
 A `/resume` into a conversation that is another session's is not followed: see
 `sessions.is_same_session`.
 """
 
 import contextlib
 from collections import Counter
+from dataclasses import replace
 
 from agent_sessions import keepalive, sessions
 from agent_sessions.claude import tmux
@@ -39,7 +43,7 @@ def follow(
     running = Counter(s.session_id for s in live)
     panes = _panes(server, live, records)
     server.label_all(panes)
-    moved = False
+    moved = _save_names(paths, records, live, home_account)
     for session in live:
         new = session.session_id
         pane = _live_pane(panes, session.pid)
@@ -71,6 +75,25 @@ def follow(
         return sessions.read(paths)
     except SourceUnreadableError:
         return None
+
+
+def _save_names(paths: Paths, records: Records, live: list[Session], home_account: str) -> bool:
+    """Save each live session's name where cc's record has another; whether any was tried."""
+    tried = False
+    for session in live:
+        uuid, name = session.session_id, session.name
+        if not name or not sessions.managed(records, uuid, session.account, home_account):
+            continue
+        if records[uuid].name != name:
+            tried = True
+            save_name(paths, uuid, name)
+    return tried
+
+
+def save_name(paths: Paths, uuid: str, name: str) -> None:
+    """Record the session's new name; left for later when a command holds it or it cannot be."""
+    with contextlib.suppress(CcError, OSError), keepalive.session_lock(paths, uuid, wait=0):
+        sessions.update(paths, uuid, lambda r: None if r is None else replace(r, name=name))
 
 
 def _same_owner(records: Records, old: str, session: Session, home_account: str) -> bool:

@@ -150,6 +150,43 @@ def message_times(chunk: bytes) -> tuple[str, str]:
     return agent, user
 
 
+def latest_title(path: Path) -> str:
+    """The conversation's newest name (`/rename` appends a `custom-title`), or "" for none.
+
+    Read backwards a chunk at a time, so an early title never stands in for a later one that is
+    far from both ends of the file.
+
+    Raises:
+        SourceUnreadableError: the file could not be read, so "none" would be a guess.
+    """
+    try:
+        with path.open("rb") as handle:
+            pos = handle.seek(0, os.SEEK_END)
+            carry = b""  # the start of a line the chunk before it holds the rest of
+            while pos:
+                start = max(0, pos - BACK_BYTES)
+                handle.seek(start)
+                data = handle.read(pos - start) + carry
+                pos = start
+                carry, whole = _split_first_line(data) if start else (b"", data)
+                title = _last_title(whole)
+                if title:
+                    return title
+    except OSError as error:
+        raise _unreadable(error) from error
+    return ""
+
+
+def _last_title(chunk: bytes) -> str:
+    lines = [line for line in chunk.split(b"\n") if b"custom-title" in line]
+    for record in reversed(_records(b"\n".join(lines))):
+        if record.get("type") == "custom-title":
+            title = " ".join(_text(record.get("customTitle")).split())
+            if title:
+                return title
+    return ""
+
+
 def _split_first_line(data: bytes) -> tuple[bytes, bytes]:
     """A chunk that starts mid-file: (its first, possibly cut, line; the whole lines after it)."""
     first, _, rest = data.partition(b"\n")

@@ -888,6 +888,7 @@ def run(
     supervisor.tmux_seen = read_tmux_seen(ctx.paths.log_dir / "supervise-state.json")
     try:
         supervisor.log(f"supervising {len(ctx.config.keepalive)} keepalive entries every {tick:g}s")
+        core.refresh_names(ctx)
         while True:
             supervisor.tick()
             if once:

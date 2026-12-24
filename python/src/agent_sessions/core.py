@@ -3986,6 +3986,41 @@ def _earlier_attempt(who: str, record: sessions.Record | None) -> StartUnknownEr
     )
 
 
+def _latest_name(ctx: Context, uuid: str, directory: str, account: Account | None) -> str:
+    """The name the conversation itself has, "" when it has none or cannot be read.
+
+    Newer than the record's when it was renamed in Claude and stopped before cc next looked.
+    """
+    projects = ctx.lister(account).projects_dir if account else ctx.paths.projects_dir
+    try:
+        path = transcripts.transcript_path(projects, uuid, directory)
+        return transcripts.latest_title(path) if path else ""
+    except SourceUnreadableError:
+        return ""
+
+
+def refresh_names(ctx: Context) -> None:
+    """Save the names stopped tmux sessions were last given in Claude.
+
+    Claude does not list those, so cc's record is the only name they are shown and found by. For
+    the supervisor's start: a crash can come between a rename and the next look at the session.
+    """
+    try:
+        records = sessions.read(ctx.paths)
+    except SourceUnreadableError:
+        return
+    for uuid, record in records.items():
+        if record.backend != sessions.TMUX or record.conflict:
+            continue
+        try:
+            account = ctx.account(record.owner(_home_name(ctx)))
+        except CcError:  # an account that is no longer configured
+            continue
+        name = _latest_name(ctx, uuid, record.dir, account)
+        if name and name != record.name:
+            follow.save_name(ctx.paths, uuid, name)
+
+
 def _resume_held(
     ctx: Context,
     target: Session,
@@ -4037,7 +4072,7 @@ def _resume_held(
     if record is not None and record.backend == sessions.TMUX:
         launch = Launch(
             work_dir=work_dir,
-            name=target.name or record.name,
+            name=_latest_name(ctx, uuid, record.dir, owner) or target.name or record.name,
             args=(),
             options=record.argv,
             pending=None,
