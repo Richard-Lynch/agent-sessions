@@ -22,6 +22,7 @@ from agent_sessions.crew import identity, mailbox, results
 from agent_sessions.errors import CcError, SourceUnreadableError
 from tests.conftest import FakeClaude
 from tests.test_crew import record
+from tests.test_crew_access import _granted_with_missing_mirror, _mirrors
 from tests.test_crew_mailbox import setup_mail
 from tests.test_mcp import call, refused
 
@@ -911,6 +912,7 @@ def test_transcript_discovery_surfaces_unreadable_projects(
 
 
 JOIN_LIMIT = 30  # only guards against a hung test
+LISTINGS_PER_ONE_POLL_WAIT = 4
 
 
 class Workers:
@@ -1225,18 +1227,6 @@ def test_a_busy_refusal_whose_audit_cannot_be_written_in_time_is_an_error(
     assert all(thread.daemon for thread in workers.threads)
 
 
-def test_a_full_write_lane_fails_the_wait_instead_of_dropping_the_record(
-    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    who, request = _blocked_wait(ctx, fake_claude, monkeypatch, "busy")
-    monkeypatch.setattr(results, "_in_flight", {})
-    monkeypatch.setattr(results, "MAX_WRITES", 0)
-    audit = ctx.paths.state_dir / "crew" / "events.jsonl"
-    with pytest.raises(CcError, match="crew audit could not be written"):
-        asyncio.run(results.wait(ctx, who, request, _no_progress))
-    assert not audit.exists() or b"failure" not in audit.read_bytes()
-
-
 def test_exit_waits_for_a_started_write_but_not_for_ever(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(results, "_in_flight", {})
     assert results.drain_writes(0.0)  # nothing started
@@ -1292,7 +1282,7 @@ def test_a_ref_that_names_nothing_readable_uses_no_target_allowance(
     monkeypatch.setattr(results, "_reserve", spy)
     with pytest.raises(CcError):
         asyncio.run(results.wait(ctx, who, replace(request, ref=ref), _no_progress))
-    reads = {key for key in keys if key != results.WRITES_KEY}
+    reads = {key for key in keys if key not in (results.WRITES_KEY, results.CALLER_KEY)}
     assert reads == {f"{results.CALLER_KEY}:{who.uuid}"}
     assert not results._in_flight
 
@@ -1311,7 +1301,10 @@ def test_an_authorized_wait_reads_under_its_target_not_the_ref(
     monkeypatch.setattr(results, "_reserve", spy)
     for ref in ("node1", request.ref):
         asyncio.run(results.wait(ctx, who, replace(request, ref=ref), _no_progress))
-    assert keys - {results.WRITES_KEY} == {f"{results.CALLER_KEY}:{who.uuid}", request.ref}
+    assert keys - {results.WRITES_KEY, results.CALLER_KEY} == {
+        f"{results.CALLER_KEY}:{who.uuid}",
+        request.ref,
+    }
 
 
 def _caller_listing_is_slow(
@@ -1433,25 +1426,85 @@ def _mismatch(caller_uuid: str) -> dict[str, object]:
     }
 
 
-def test_a_mismatch_that_cannot_be_recorded_fails_the_wait_without_data(
+def _spy_writes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """What the wait asked the write lane for (its keys), so a test shows it got that far."""
+    asked: list[str] = []
+    reserve = results._reserve
+
+    def spy(key: str) -> bool:
+        asked.append(key)
+        return reserve(key)
+
+    monkeypatch.setattr(results, "_reserve", spy)
+    return asked
+
+
+def test_a_mismatch_that_cannot_be_written_fails_the_wait_at_that_write(
     ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, ids = setup_mail(ctx, fake_claude, monkeypatch)
     who = identity.Caller(ids[0], "session", "env")
     monkeypatch.setattr(identity, "observe", lambda *args: (who, _mismatch(ids[0])))
-    _writes_refused(monkeypatch)
     request = results.WaitRequest("session", ids[1], "idle", "any", 2)
-    with pytest.raises(CcError, match="crew audit could not be written"):
+
+    def refuse(*_: object) -> None:
+        msg = "the mismatch write failed"
+        raise CcError(msg)
+
+    monkeypatch.setattr(identity, "write_audit", refuse)
+    with pytest.raises(CcError, match="the mismatch write failed"):
         asyncio.run(results.wait_as_caller(ctx, request, _no_progress))
 
 
-def test_a_busy_refusal_that_cannot_be_audited_is_an_error_not_a_log_line(
+def test_a_mismatch_with_no_room_to_write_it_fails_the_wait_without_data(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = identity.Caller(ids[0], "session", "env")
+    monkeypatch.setattr(identity, "observe", lambda *args: (who, _mismatch(ids[0])))
+    written: list[object] = []
+    monkeypatch.setattr(identity, "write_audit", lambda *args: written.append(args))
+    _writes_refused(monkeypatch)
+    asked = _spy_writes(monkeypatch)
+    request = results.WaitRequest("session", ids[1], "idle", "any", 2)
+    with pytest.raises(CcError, match="crew audit could not be written"):
+        asyncio.run(results.wait_as_caller(ctx, request, _no_progress))
+    assert asked == [results.CALLER_KEY, results.CALLER_KEY, results.WRITES_KEY]  # the lane: once
+    assert not written
+
+
+def test_a_busy_refusal_whose_audit_write_fails_is_that_error(
     ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     who, request = _blocked_wait(ctx, fake_claude, monkeypatch, "busy")
-    monkeypatch.setattr(results, "_reserve", lambda key: False)
+    reserve = results._reserve
+    # The migration check fits; the reads of the wait itself do not: its refusal is what is audited.
+    monkeypatch.setattr(
+        results,
+        "_reserve",
+        lambda key: key in (results.CALLER_KEY, results.WRITES_KEY) and reserve(key),
+    )
+
+    def refuse(*_: object) -> None:
+        msg = "the refusal audit failed"
+        raise CcError(msg)
+
+    monkeypatch.setattr(mailbox, "audit_refusal", refuse)
+    with pytest.raises(CcError, match="the refusal audit failed"):
+        asyncio.run(results.wait(ctx, who, request, _no_progress))
+
+
+def test_a_busy_refusal_with_no_room_to_audit_it_is_an_error_not_a_log_line(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    who, request = _blocked_wait(ctx, fake_claude, monkeypatch, "busy")
+    reserve = results._reserve
+    monkeypatch.setattr(results, "_reserve", lambda key: key == results.CALLER_KEY and reserve(key))
+    audited: list[object] = []
+    monkeypatch.setattr(mailbox, "audit_refusal", lambda *args: audited.append(args))
     with pytest.raises(CcError, match="crew audit could not be written"):
         asyncio.run(results.wait(ctx, who, request, _no_progress))
+    assert not audited
 
 
 def test_an_abandoned_caller_read_still_records_the_mismatch_it_found(
@@ -1509,3 +1562,64 @@ def test_a_busy_refusal_after_the_caller_is_found_names_the_caller(
     (refusal,) = [r for r in rows if r.get("record_kind") == "failure"]
     assert ids[0] in str(refusal["from"])
     assert refusal["to"] == f"session:{ids[0]}"
+
+
+def test_an_abandoned_access_check_still_mirrors_what_it_found(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    workers: Workers,
+) -> None:
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = _granted_with_missing_mirror(ctx, ids, ["wait"], monkeypatch)
+    entered, release = threading.Event(), threading.Event()
+    workers.releases.append(release)
+    recheck = results._recheck_wait_scope
+
+    def blocked_after_finding(
+        ctx: core.Context,
+        records: dict[str, sessions.Record],
+        who: identity.Caller,
+        targets: list[str],
+        pending: list[dict[str, object]] | None = None,
+    ) -> None:
+        entered.set()  # the grant was found without its mirror; validation stalls after that
+        assert release.wait(JOIN_LIMIT)
+        recheck(ctx, records, who, targets, pending)
+
+    monkeypatch.setattr(results, "_recheck_wait_scope", blocked_after_finding)
+    _clock(monkeypatch, entered)
+    request = results.WaitRequest("session", ids[1], "idle", "any", 2)
+    answer = asyncio.run(results.wait(ctx, who, request, _no_progress))
+    assert answer["outcome"] == "timeout"
+    assert not _mirrors(ctx, "grant")
+    release.set()  # the check finishes after the wait gave up: its mirror is still written
+    for thread in list(workers.threads):
+        thread.join(JOIN_LIMIT)
+    assert results.drain_writes(JOIN_LIMIT)
+    assert len(_mirrors(ctx, "grant")) == 1
+
+
+def test_a_wait_adds_no_listing_and_takes_no_write_slot_for_reads(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    who, request = _blocked_wait(ctx, fake_claude, monkeypatch, "idle")
+    listed: list[bool] = []
+    listing = core.read_sessions
+
+    def counting(c: core.Context, *, include_all: bool) -> list[core.Session]:
+        listed.append(include_all)
+        return listing(c, include_all=include_all)
+
+    monkeypatch.setattr(core, "read_sessions", counting)
+    asked: list[str] = []
+    reserve = results._reserve if hasattr(results, "_reserve") else None
+
+    def spy(key: str) -> bool:
+        asked.append(key)
+        return bool(reserve and reserve(key))
+
+    monkeypatch.setattr(results, "_reserve", spy)
+    assert asyncio.run(results.wait(ctx, who, request, _no_progress))["outcome"] == "satisfied"
+    assert len(listed) == LISTINGS_PER_ONE_POLL_WAIT  # what origin/main does for the same wait
+    assert "writes" not in asked  # nothing here writes: listings and reads take no write slot

@@ -460,14 +460,38 @@ def transcript_path(
     return find(projects_dir, session_id) if search else None
 
 
+def _locate(
+    projects_dir: Path,
+    session_id: str,
+    cwd: str,
+    known: Path | None,
+    missing: dict[str, float],
+    now: float,
+) -> tuple[Path | None, bool, bool]:
+    """(where the transcript is, whether every folder was searched, whether one could not be read).
+
+    The place the cache knows is tried first; a conversation found nowhere is not searched for
+    again for `MISSING_TTL` (its encoded-cwd folder is still checked).
+    """
+    if known is not None and known.is_file():
+        return known, False, False
+    missed_at = missing.get(session_id)
+    searched = missed_at is None or now - missed_at >= MISSING_TTL
+    try:
+        return transcript_path(projects_dir, session_id, cwd, search=searched), searched, False
+    except SourceUnreadableError:
+        return None, searched, True
+
+
 def lookup(
     projects_dir: Path, cache: Path, wanted: dict[str, str], now: float | None = None
 ) -> dict[str, Transcript]:
     """The transcripts of the conversations in `wanted` (session id → cwd), mostly from the cache.
 
-    A conversation with no transcript, or one that cannot be read, is left out. A transcript the
-    cache already knows is looked for where it was; one found nowhere is not searched for again
-    for `MISSING_TTL` (its encoded-cwd folder is still checked). The cache keeps its other entries.
+    A conversation with no transcript, or one that cannot be read (its folder or its file), is left
+    out, and only that one. A transcript the cache already knows is looked for where it was; one
+    found nowhere is not searched for again for `MISSING_TTL` (its encoded-cwd folder is still
+    checked). The cache keeps its other entries.
     """
     if not wanted or not projects_dir.is_dir():
         return {}
@@ -481,12 +505,11 @@ def lookup(
     found: dict[str, Transcript] = {}
     changed = False
     for session_id, cwd in wanted.items():
-        path = known.get(session_id)
-        searched = False
-        if path is None or not path.is_file():
-            missed_at = cached.missing.get(session_id)
-            searched = missed_at is None or now - missed_at >= MISSING_TTL
-            path = transcript_path(projects_dir, session_id, cwd, search=searched)
+        path, searched, unreadable = _locate(
+            projects_dir, session_id, cwd, known.get(session_id), cached.missing, now
+        )
+        if unreadable:
+            continue  # this one is left out (not marked missing); the others keep theirs
         if path is None:
             if searched and UUID.match(session_id):
                 cached.missing[session_id] = now  # searched everywhere: not again for a while

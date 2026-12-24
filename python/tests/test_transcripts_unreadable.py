@@ -241,3 +241,17 @@ def test_another_accounts_unreadable_folder_does_not_matter_to_this_one(
             core._has_transcript(multi, OTHER, sub2)  # its own folder: refused
         session = multi.read(include_all=True).sessions
         assert session is not None  # listing every account still works
+
+
+def test_one_sessions_unreadable_lookup_leaves_the_others_their_times(tmp_path: Path) -> None:
+    projects = tmp_path / "projects"
+    healthy = write_transcript(projects)  # SID, in a folder named for its cwd
+    broken = projects / "-aaa-broken"
+    broken.mkdir()
+    lost = "00000000-0000-4000-8000-0000000000cc"  # in no readable folder: its search must read it
+    with unreadable(broken):
+        found = transcripts.lookup(
+            projects, tmp_path / "cache.json", {lost: "", SID: "/home/user/project"}
+        )
+    assert list(found) == [SID]
+    assert found[SID].path == str(healthy)

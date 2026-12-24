@@ -474,6 +474,10 @@ CALLER_KEY = "caller"
 WRITES_KEY = "writes"
 
 
+# What an abandoned read that finishes after all leaves to be recorded: the write to run, if any.
+type Late[T] = Callable[[Future[T]], Callable[[], None] | None]
+
+
 class _BusyError(CcError):
     """Every read slot for this key (or the process) is taken: refused, retryable."""
 
@@ -560,15 +564,15 @@ async def _off_thread[T](
     tick: Callable[[], Awaitable[float]],
     left: Callable[[], float],
     key: str,
-    late: Callable[[T], None] | None = None,
+    late: Late[T] | None = None,
 ) -> T:
     """Run a blocking read in a worker while progress notices and the deadline keep their schedule.
 
     A thread cannot be killed, so a read that outlives the deadline (`_DeadlineError`) or the
     caller (cancellation, a failing progress notice) is abandoned: it finishes on its own, frees
     its slot, and its outcome is logged. A read that has finished always wins over the deadline,
-    so an authorization failure it raised is never hidden. `late` gets the value of an abandoned
-    read that finishes after all, on a write thread that an exit waits for.
+    so an authorization failure it raised is never hidden. `late` is asked what an abandoned read
+    that finishes after all has to record, and that is written on a thread an exit waits for.
     """
     if not _reserve(key):
         msg = "too many crew reads in flight for this target; retry shortly"
@@ -602,26 +606,21 @@ async def _off_thread[T](
         raise
 
 
-def _abandon[T](pending: Future[T], late: Callable[[T], None] | None) -> None:
-    """Log what an abandoned read raises, and hand `late` its value if it has one."""
+def _abandon[T](pending: Future[T], late: Late[T] | None) -> None:
+    """Log what an abandoned read raises, and let `late` record what it found when it is done."""
     pending.add_done_callback(_log_failure)  # runs now if it is done already
     if late is not None:
         pending.add_done_callback(_finish_late(late))
 
 
-def _finish_late[T](late: Callable[[T], None]) -> Callable[[Future[T]], None]:
+def _finish_late[T](late: Late[T]) -> Callable[[Future[T]], None]:
     def finish(done: Future[T]) -> None:
-        if done.cancelled() or done.exception() is not None:
-            return
-        value = done.result()
-        _hold_write()
-        _log_late(_spawn(lambda: late(value), WRITES_KEY))
+        todo = late(done)
+        if todo is not None:
+            _hold_write()
+            _spawn(todo, WRITES_KEY).add_done_callback(_log_failure)
 
     return finish
-
-
-def _log_late[T](pending: Future[T]) -> None:
-    pending.add_done_callback(_log_failure)
 
 
 class _Poller:
@@ -808,25 +807,19 @@ class _Run:
         except _DeadlineError:
             raise CcError(AUDIT_FAILED.format(why="it took longer than the wait's time")) from None
 
-    async def follow(self) -> None:
-        """List the sessions as every other command does, so a moved session is followed.
+    async def follow(self, seen: list[Session]) -> None:
+        """Follow the sessions moved to another conversation (`/clear`), from a listing in hand.
 
-        A session that changed conversation (`/clear`, a move) gets its new record before anything
-        reads the records.
-
-        It writes, so it is not a read that can be abandoned: it runs on the write lane, inside
-        the wait's deadline (a deadline that passes first is the wait's timeout).
+        Following writes cc's records, so it is not done by a read that can be abandoned: it runs
+        on the write lane, inside the wait's deadline. It is best effort, as it is for every
+        command: with no room on the lane it is left for the next one.
         """
+        if not seen:
+            return
         try:
-            await _off_thread(
-                lambda: core.read_sessions(self.ctx, include_all=True),
-                self.tick,
-                self.left,
-                WRITES_KEY,
-            )
-        except _BusyError as busy:
-            msg = "too many crew writes in flight; retry shortly"
-            raise CcError(msg) from busy
+            await _off_thread(lambda: self.ctx.follow(seen), self.tick, self.left, WRITES_KEY)
+        except _BusyError:
+            _log.warning("crew_wait did not follow moved sessions: too many writes in flight")
 
     async def mirror(self, gaps: list[dict[str, object]]) -> None:
         """Write the audit mirrors the abandonable reads found missing."""
@@ -839,10 +832,30 @@ class _Run:
         key: str,
         read: Callable[[], T],
         gaps: list[dict[str, object]] | None = None,
-        late: Callable[[T], None] | None = None,
+        found: Late[T] | None = None,
     ) -> T:
-        """`_off_thread`, then the writes the read asked for; an overload refusal is audited."""
+        """`_off_thread`, then the writes the read asked for; an overload refusal is audited.
+
+        Whatever an abandoned read found to record (`gaps`, and `found`'s) is written when it
+        finishes after all: one mechanism for every read.
+        """
         sink = [] if gaps is None else gaps
+
+        def late(done: Future[T]) -> Callable[[], None] | None:
+            more = found(done) if found is not None else None
+            if not sink and more is None:
+                return None
+            missing = bool(sink)
+            sink.clear()
+
+            def write() -> None:
+                if missing:
+                    access.mirror(self.ctx)  # idempotent: what is missing is written
+                if more is not None:
+                    more()
+
+            return write
+
         try:
             value = await _off_thread(read, self.tick, self.left, key, late)
         except _BusyError as busy:
@@ -912,7 +925,6 @@ async def _wait(
         key, gaps = poller.key, poller.audit_gaps
         await run.guarded(key, poller.setup, gaps)
         while True:
-            await run.follow()  # a target that moved to another conversation is followed
             result, room_message = await run.guarded(key, poller.poll, gaps)
             elapsed = time.monotonic() - started
             targets, satisfied = poller.targets, poller.satisfied
@@ -938,23 +950,29 @@ async def _wait(
 async def _prepare(run: _Run) -> tuple[_Run, _Poller]:
     """Find the caller, then the wait's target (its canonical key), before any baseline is read."""
     ctx = run.ctx
-    # Finish a legacy migration of cc's records, and follow moved sessions, here: nothing that can
-    # be abandoned does either, and the reads below rely on both.
-    await run.record(lambda: sessions.read(ctx.paths))
-    await run.follow()
+    # A legacy migration of cc's records is a write: it is finished here, so no read that can be
+    # abandoned does it. Nothing to migrate (the usual case) takes no write slot.
+    if await run.guarded(CALLER_KEY, lambda: sessions.migration_pending(ctx.paths)):
+        await run.record(lambda: sessions.read(ctx.paths))
     who = run.who
     if who is None:
         reader = replace(ctx, following=False)  # a listing that is abandoned must not write
+        seen: list[Session] = []
 
-        def record_mismatch(found: tuple[identity.Caller, dict[str, object] | None]) -> None:
-            if found[1] is not None:
-                identity.write_audit(ctx, found[1])
+        def mismatch_of(
+            done: Future[tuple[identity.Caller, dict[str, object] | None]],
+        ) -> Callable[[], None] | None:
+            if done.cancelled() or done.exception() is not None:
+                return None
+            record = done.result()[1]
+            return None if record is None else lambda: identity.write_audit(ctx, record)
 
-        found = await run.guarded(
-            CALLER_KEY, lambda: identity.observe(reader), late=record_mismatch
+        who, mismatch = await run.guarded(
+            CALLER_KEY, lambda: identity.observe(reader, seen), found=mismatch_of
         )
-        who, mismatch = found
         run = run.as_caller(who)
+        # The one listing of the wait's start finds the caller and follows what moved.
+        await run.follow(seen)
         if mismatch is not None:
             await run.record(lambda: identity.write_audit(ctx, mismatch))
     poller = _Poller(ctx, who, run.request)
