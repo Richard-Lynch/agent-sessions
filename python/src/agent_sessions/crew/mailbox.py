@@ -453,26 +453,16 @@ def validate_caller(
     core.session_account(ctx, matches[0])
 
 
-def _recent_room_history(ctx: core.Context, sender: str) -> list[dict[str, object]]:
-    recent = []
-    try:
-        files = rooms.files(ctx, ".jsonl")
-        for file in files:
-            recent.extend(
-                message
-                for message in rooms.history(ctx, file.stem)
-                if message.get("from") == sender
-                and datetime.fromisoformat(str(message["at"]))
-                > datetime.now(tz=UTC) - timedelta(seconds=60)
-            )
-    except (OSError, KeyError, ValueError, TypeError) as error:
-        msg = f"cannot read room history for throttling: {error}; repair it"
-        raise SourceUnreadableError(msg) from error
-    return recent
+def _room_files(ctx: core.Context, suffix: str, only: str | None) -> list[Path]:
+    return [f for f in rooms.files(ctx, suffix) if only is None or f.stem == only]
 
 
-def _reconcile_rooms(ctx: core.Context) -> None:
-    """Complete durable room plans under the events lock."""
+def _reconcile_rooms(ctx: core.Context, only: str | None = None) -> None:
+    """Complete durable room plans under the events lock; `only` limits it to one room.
+
+    A send reconciles just its own room, so an unrelated room's unreadable log cannot block it; the
+    retry loop reconciles them all and reports each one that is unreadable.
+    """
     audit_path = ctx.paths.state_dir / "crew" / "events.jsonl"
     try:
         content = audit_path.read_bytes()
@@ -486,14 +476,14 @@ def _reconcile_rooms(ctx: core.Context) -> None:
     errors: list[str] = []
     reconciled: set[str] = set()
     failed: dict[str, str] = {}
-    for file in rooms.files(ctx, ".json"):
+    for file in _room_files(ctx, ".json", only):
         try:
             data = rooms.read(ctx, file.stem)
             if data is not None:
                 rooms.reconcile(ctx, file.stem, data)
         except (CcError, OSError) as error:
             errors.append(f"room {file.stem}: {error}")
-    for file in rooms.files(ctx, ".jsonl"):
+    for file in _room_files(ctx, ".jsonl", only):
         try:
             errors.extend(_reconcile_history(ctx, file, events, reconciled, failed))
         except (CcError, OSError) as error:
@@ -685,14 +675,18 @@ def _throttle_record(
     else:
         kept = [{k: v for k, v in r.items() if k != "refused"} for r in rows]
         kept.extend({"release": str(r["id"])} for r in rows if r["refused"])
-        kept.append(
-            {
-                "id": str(message["id"]),
-                "at": message["at"],
-                "to": message.get("to"),
-                "body": message.get("body"),
-            }
-        )
+        row: dict[str, object] = {
+            "id": str(message["id"]),
+            "at": message["at"],
+            "to": message.get("to"),
+            "body": message.get("body"),
+        }
+        if message.get("room"):
+            # A room send is one row however many members it reaches; the room and its message id
+            # let a repeat of the same text be recognised without reading any room history.
+            row["room"] = message["room"]
+            row["room_msg_id"] = message.get("room_msg_id") or message["id"]
+        kept.append(row)
     _throttle_write(ctx, sender, kept)
 
 
@@ -719,9 +713,6 @@ def check_sender_limits_locked(ctx: core.Context, uuid: str, message: dict[str, 
     """Check sender limits while holding the events lock."""
     sender = str(message["from"])
     recent = _throttle_recent(ctx, sender)
-    recent.extend(_recent_room_history(ctx, sender))
-    unique = {str(old.get("room_msg_id") or old["id"]): old for old in recent}
-    recent = list(unique.values())
     duplicate = any(
         old.get("to") == uuid and old.get("body") == message["body"] and not old.get("refused")
         for old in recent
@@ -1004,14 +995,44 @@ def _send(
 def _check_room_throttle(ctx: core.Context, who: identity.Caller, name: str, text: str) -> None:
     sender = who.uuid or ""
     recent = _throttle_recent(ctx, sender)
-    recent.extend(_recent_room_history(ctx, sender))
-    unique = {str(old.get("room_msg_id") or old["id"]): old for old in recent}
-    counted = [old for old in unique.values() if not old.get("refused")]
+    counted = [old for old in recent if not old.get("refused")]
     if len(counted) >= ctx.config.crew.max_sends_per_minute or any(
-        old.get("room") == name and old.get("body") == text for old in unique.values()
+        old.get("room") == name and old.get("body") == text and not old.get("refused")
+        for old in recent
     ):
         msg = "room send throttled; wait before retrying"
         raise CcError(msg)
+
+
+def _room_history_has(ctx: core.Context, name: str, room_msg_id: str) -> bool:
+    """Is the room send in its log? Unreadable counts as present (keep the slot)."""
+    try:
+        return any(m.get("room_msg_id") == room_msg_id for m in rooms.history(ctx, name))
+    except CcError:
+        return True
+
+
+def _reserve_and_log_room_send(ctx: core.Context, name: str, base: dict[str, object]) -> None:
+    """Reserve the sender's throttle slot, then log the room send and complete its plan.
+
+    The slot comes first, as for a direct send: a crash after the room log is written can then
+    never leave a send the throttle has not counted. A reservation with no log entry (a crash in
+    between) only over-counts, which is the safe side.
+    """
+    _throttle_record(ctx, str(base["from"]), base)
+    try:
+        _append(rooms.path(ctx, name).with_suffix(".jsonl"), base)
+    except OSError as error:
+        # Give the slot back only when the log visibly lacks the entry; unreadable keeps it.
+        if not _room_history_has(ctx, name, str(base["id"])):
+            release_send_locked(ctx, base)
+        msg = f"cannot write room mail: {error}; inspect room before retrying"
+        raise CcError(msg) from error
+    try:
+        _reconcile_rooms(ctx, name)
+    except OSError as error:
+        msg = f"cannot write room mail: {error}; inspect room before retrying"
+        raise CcError(msg) from error
 
 
 def _send_room(
@@ -1029,7 +1050,7 @@ def _send_room(
     room_id = str(uuid4())
     now = _now()
     with keepalive.crew_events_lock(ctx.paths):
-        _reconcile_rooms(ctx)
+        _reconcile_rooms(ctx, name)
         data = rooms.read(ctx, name)
         if data is None:
             msg = "room does not exist; join it first"
@@ -1058,12 +1079,7 @@ def _send_room(
             "on_stopped": "queue",
             "recipients": {target: str(uuid4()) for target in targets},
         }
-        try:
-            _append(rooms.path(ctx, name).with_suffix(".jsonl"), base)
-            _reconcile_rooms(ctx)
-        except OSError as error:
-            msg = f"cannot write room mail: {error}; inspect room before retrying"
-            raise CcError(msg) from error
+        _reserve_and_log_room_send(ctx, name, base)
     results = []
     for target in targets:
         row = by_id.get(target)

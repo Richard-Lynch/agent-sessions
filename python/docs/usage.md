@@ -752,6 +752,17 @@ The message remains available in the inbox; do not send it again. Read mail is n
 pending mail is not delivered. Messages and status changes are recorded in the crew audit log.
 The sender limit defaults to 30 messages per minute; set `[crew]` and
 `max_sends_per_minute = 60` in `config.toml` to change it to 60. The value must be positive.
+A direct message, an access request and a room message each count once (a room message counts
+once however many members it reaches), and they share the one limit. Each is recorded in the
+sender's own throttle file before it is stored, so an unreadable room history other than the room
+being sent to never blocks a send; a send to a room whose own history is unreadable is refused and
+names it.
+
+Upgrading: a room message sent from a session that still runs an older `ccs mcp` server is counted
+only in the room's history, which the limit no longer reads, so for up to a minute the new server
+does not count it and a sender mixing the two can send up to the limit again. The older server
+counts everything the new one sends, so it never allows more. Restart the session's MCP server (or
+the session) to close the gap.
 
 Crew describes sessions that work together. A child has a parent, and a team is a session
 and its descendants. Lineage also includes ancestors and siblings. An independent child is
