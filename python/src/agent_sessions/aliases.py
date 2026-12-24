@@ -282,20 +282,20 @@ class Look:
 def _judge(path: Path) -> Look:
     """One look at `path`: which file is there, what it says, and which file is there after.
 
-    Every combination of what a look can see has one meaning:
-    - a valid shim was read: `shim`, whatever the file was before and after;
-    - a file was read, is not a shim, and the same file was there before and after: `foreign`;
-    - anything else is `unknown`, to be looked at again: a missing file (another ccs run may have
-      it set aside for a moment, `_remove`, and puts back the same file), a file that is another
-      one by now, or none before and one after. `empty` marks the look that found nothing at all.
+    A read counts only when a file was there before and the same file is there after. Then it is
+    `shim` (a valid shim) or `foreign` (anything else). Everything else is `unknown`, to be looked
+    at again: a missing file (another ccs run may have it set aside for a moment, `_remove`, and
+    puts back the same file), a file that became another one during the look, or none before and
+    one after. `empty` marks the look that found nothing at all.
+
+    The answer is true for the moment of the look. A file that changes after it is seen by the
+    next run; writing and removing have their own checks (`_write`, `_remove`).
     """
     before = _file_id(path)
     shim, gone = _look(path)
     after = _file_id(path)
-    if shim is not None:
-        return Look("shim", shim)
     if not gone and before is not None and before == after:
-        return Look("foreign")
+        return Look("shim", shim) if shim is not None else Look("foreign")
     return Look("unknown", empty=gone and before is None and after is None)
 
 

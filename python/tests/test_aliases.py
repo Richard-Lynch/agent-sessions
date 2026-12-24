@@ -725,6 +725,47 @@ def test_a_foreign_file_put_back_between_the_id_and_the_read_is_a_collision(
     assert path.read_text(encoding="utf-8") == "mine\n"
 
 
+def swap_after_the_first_read(monkeypatch: pytest.MonkeyPatch, home: Path, path: Path) -> None:
+    """A file that is not a shim takes the name once `path` has first been read, before the look
+    takes the file id again."""
+    read = aliases._small_text
+    reads: list[Path] = []
+
+    def read_then_swap(asked: Path) -> str | None:
+        text = read(asked)
+        if asked == path:
+            reads.append(asked)
+            if len(reads) == 1:
+                swap_for_another_foreign_file(home, path)
+        return text
+
+    monkeypatch.setattr(aliases, "_small_text", read_then_swap)
+
+
+def test_a_stale_shim_replaced_by_a_foreign_file_after_the_read_is_a_collision(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = ccs.parent / "cc1"
+    path.write_text(aliases.shim_text(["newer"], ccs, home), encoding="utf-8")
+    monkeypatch.setattr(aliases, "_stale", lambda *_args: [(path, SEEN)])  # an older one was seen
+    swap_after_the_first_read(monkeypatch, home, path)
+    shims = aliases.sync(parse_config(""), home, ccs)
+    assert [(s.alias, s.status) for s in shims] == [("cc1", "collision")]
+    assert path.read_text(encoding="utf-8") == "theirs\n"
+
+
+def test_a_wanted_shim_replaced_by_a_foreign_file_after_the_read_is_a_collision(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = ccs.parent / "cc1"
+    path.write_text(aliases.shim_text(["older"], ccs, home), encoding="utf-8")
+    path.chmod(aliases.SHIM_MODE)
+    swap_after_the_first_read(monkeypatch, home, path)
+    shims = aliases.sync(config(), home, ccs, write=False)
+    assert next((s.alias, s.status) for s in shims) == ("cc1", "collision")
+    assert path.read_text(encoding="utf-8") == "theirs\n"
+
+
 def test_a_file_that_keeps_changing_is_reported_after_the_same_number_of_looks(
     home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -751,16 +792,16 @@ LOOKS = [
     # each row: the id before, the read, the id after, the answer, whether it found nothing
     (None, "gone", None, "unknown", True),
     (None, "gone", A, "unknown", False),
-    (None, "shim", None, "shim", False),
-    (None, "shim", A, "shim", False),
+    (None, "shim", None, "unknown", False),
+    (None, "shim", A, "unknown", False),
     (None, "other", None, "unknown", False),
     (None, "other", A, "unknown", False),
     (A, "gone", None, "unknown", False),
     (A, "gone", A, "unknown", False),  # set aside by another run, put back as the same file
     (A, "gone", B, "unknown", False),
-    (A, "shim", None, "shim", False),
+    (A, "shim", None, "unknown", False),
     (A, "shim", A, "shim", False),
-    (A, "shim", B, "shim", False),
+    (A, "shim", B, "unknown", False),
     (A, "other", None, "unknown", False),
     (A, "other", A, "foreign", False),
     (A, "other", B, "unknown", False),
@@ -781,7 +822,8 @@ def test_one_look_gives_one_answer_for_what_it_saw(
     result = {"gone": (None, True), "shim": (written, False), "other": (None, False)}[read]
     monkeypatch.setattr(aliases, "_file_id", lambda _path: next(ids))
     monkeypatch.setattr(aliases, "_look", lambda _path: result)
-    assert aliases._judge(Path("/x/cc1")) == aliases.Look(answer, result[0], empty)
+    shim = result[0] if answer == "shim" else None
+    assert aliases._judge(Path("/x/cc1")) == aliases.Look(answer, shim, empty)
 
 
 def test_a_file_that_is_not_a_shim_is_still_a_collision_when_read_twice(
