@@ -51,7 +51,8 @@ def resolve_dir(
 ) -> tuple[Path, list[str]]:
     """The directory a session will run in, and notes about anything done to get it.
 
-    `clone=False` only says where a URL or `owner/repo` would be cloned: nothing is fetched.
+    `clone=False` is for a check made before something is stopped: a URL or `owner/repo` that is
+    not cloned yet is refused (nothing is fetched or created) instead of cloned.
 
     Raises:
         CcError: the target is unsafe, missing (without `create`) or cannot be cloned.
@@ -75,7 +76,13 @@ def resolve_dir(
         dest = code_dir / repo
         if dest.exists():
             return dest, [f"using existing clone: {dest}"]
-        return dest, _clone(target, dest, is_url=is_url) if clone else []
+        if not clone:
+            msg = (
+                f"{target} is not cloned yet ({dest} does not exist): clone it first, "
+                f"for example with `ccs new {target}`, then restart"
+            )
+            raise CcError(msg)
+        return dest, _clone(target, dest, is_url=is_url)
 
     path = candidate
     if not path.is_absolute() and not path.exists() and (code_dir / target).exists():

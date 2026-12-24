@@ -15,6 +15,7 @@ from fastmcp.exceptions import ToolError
 from typer.testing import CliRunner
 
 from agent_sessions import account_ops, accounts, cli, core, keepalive, picker, sessions, supervise
+from agent_sessions.claude.state import State
 from agent_sessions.config import PickerConfig, config_path
 from agent_sessions.crew import identity
 from agent_sessions.errors import CcError
@@ -1088,9 +1089,11 @@ def twin_sessions(
 
     The two are different conversations unless `shared_conversation`. Returns sub2's.
     """
-    twin = record("t2") if shared_conversation else record("t2", sessionId=OTHER_SID)
+    twin = record("t2", pid=1002)  # a process of its own: stopping one must not end the other
+    if not shared_conversation:
+        twin["sessionId"] = OTHER_SID
     fake.agents([twin])
-    agents_on(fake, [record("t1")], include_all=False)
+    agents_on(fake, [record("t1", status="busy", state="working")], include_all=False)
     mine = next(s for s in core.read_sessions(ctx, include_all=False) if s.account == "sub2")
     core._record_started(ctx.paths, mine, "sub2")
     return mine
@@ -1107,12 +1110,12 @@ def test_stopping_a_session_already_found_never_looks_it_up_again(
     with pytest.raises(CcError, match=r"sub1, sub2.*will not guess"):
         core.stop_session(multi, ID)  # as typed, the id is ambiguous: still refused
     assert not stops_on(fake_claude)
-    stopped = core.stop_session(multi, ID, found=mine, pacing=FAST)
+    stopped = core.stop_session(multi, ID, found=core.Chosen(mine), pacing=FAST)
     assert (stopped.account, stopped.session_id) == ("sub2", SID)
     assert stops_on(fake_claude) == [str(home / SUB2_DIR)]  # the other account is left alone
 
 
-def test_mcp_stop_by_name_with_the_same_short_id_on_two_accounts(
+def test_mcp_stop_by_name_with_the_same_short_id_on_two_accounts(  # a guard: passes before too
     multi: core.Context, fake_claude: FakeClaude, home: Path
 ) -> None:
     twin_sessions(multi, fake_claude)
@@ -1120,6 +1123,8 @@ def test_mcp_stop_by_name_with_the_same_short_id_on_two_accounts(
     assert isinstance(stopped, dict)
     assert stopped["stopped"] is True
     assert stops_on(fake_claude) == [str(home / SUB2_DIR)]
+    live = {(s.account, s.name): s.live for s in core.read_sessions(multi, include_all=False)}
+    assert live == {("sub1", "t2"): True, ("sub2", "t1"): False}  # the other one still runs
     assert "sub1, sub2" in refused("stop_session", session=ID)  # typed: still ambiguous
 
 
@@ -1138,7 +1143,8 @@ def test_wait_idle_follows_the_session_on_its_own_account(
     multi: core.Context, fake_claude: FakeClaude
 ) -> None:
     mine = twin_sessions(multi, fake_claude)
-    again = core._wait_idle(multi, mine, 1.0, FAST)  # the ref is the short id both accounts hold
+    assert mine.state is not State.IDLE  # so the wait polls: the ref is the id both hold
+    again = core._wait_idle(multi, mine, 0.2, FAST)
     assert (again.account, again.name) == ("sub2", "t1")
 
 
@@ -1239,3 +1245,69 @@ def test_without_accounts_a_missing_folder_is_not_looked_up_early(
 ) -> None:
     session = core.parse_agents(json.dumps([record("t1")]))[0]
     core.check_replacement_account(ctx, session, core.NewRequest(dir="/nowhere/at/all"))
+
+
+def test_the_restart_command_refuses_a_missing_folder_before_stopping(
+    multi: core.Context, fake_claude: FakeClaude, home: Path
+) -> None:
+    ctx = fresh_entry(home, "gone")
+    agents_on(fake_claude, [record("t1")], include_all=False)
+    session = core.read_sessions(ctx, include_all=False)[0]
+    core._record_started(ctx.paths, session, "sub2")
+    keepalive.bind(ctx.paths, "k", session)
+    result = runner.invoke(cli.app, ["restart", "t1", "--fresh", "--force"])
+    assert result.exit_code == 1
+    assert f"directory does not exist: {Path('gone').resolve()}" in result.output  # as `new` says
+    assert not calls_of(fake_claude, ["stop"])
+
+
+def test_the_restart_command_refuses_a_repo_not_cloned_yet_before_stopping(
+    multi: core.Context, fake_claude: FakeClaude, home: Path
+) -> None:
+    ctx = fresh_entry(home, "owner/repo")
+    agents_on(fake_claude, [record("t1")], include_all=False)
+    session = core.read_sessions(ctx, include_all=False)[0]
+    core._record_started(ctx.paths, session, "sub2")
+    keepalive.bind(ctx.paths, "k", session)
+    result = runner.invoke(cli.app, ["restart", "t1", "--fresh", "--force"])
+    assert result.exit_code == 1
+    assert "is not cloned yet" in result.output
+    assert "clone it first" in result.output
+    assert not calls_of(fake_claude, ["stop"])
+    assert not (home / "code" / "repo").exists()  # nothing cloned or created
+
+
+def test_a_refused_supervisor_restart_keeps_the_ladder_and_backs_off(
+    multi: core.Context, fake_claude: FakeClaude, home: Path
+) -> None:
+    ctx = fresh_entry(home, "gone")
+    agents_on(fake_claude, [record("t1")], include_all=False)
+    session = core.read_sessions(ctx, include_all=False)[0]
+    sup = supervise.Supervisor(ctx, online=lambda: True, pacing=FAST)
+    entry = ctx.config.keepalive[0]
+    mem = sup.memory("k")
+    mem.respawns, mem.healed_at, mem.restarts = supervise.RESPAWN_ATTEMPTS, 50.0, 1
+    now = 1000.0
+    for _ in range(3):  # several passes: the first is refused, the rest wait out the back-off
+        obs = supervise.Observation(
+            now, alive=True, online=True, busy=False, attached=False, bridge=None
+        )
+        action, why = supervise._decide_unhealthy(obs, mem, "problem")
+        if action == supervise.RESTART:
+            with pytest.raises(CcError, match="directory does not exist"):
+                sup.act(entry, session, action, now)
+        else:
+            assert action == supervise.WAIT
+            assert "backing off" in why
+        assert (mem.respawns, mem.healed_at, mem.restarts) == (
+            supervise.RESPAWN_ATTEMPTS,
+            50.0,
+            1,
+        )
+        now += 1.0
+    assert mem.next_restart_at > now
+    assert not calls_of(fake_claude, ["respawn", "stop"])
+    obs = supervise.Observation(
+        mem.next_restart_at + 1, alive=True, online=True, busy=False, attached=False, bridge=None
+    )
+    assert supervise._decide_unhealthy(obs, mem, "problem")[0] == supervise.RESTART  # not RESPAWN

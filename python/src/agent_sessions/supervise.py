@@ -323,6 +323,19 @@ def is_online(timeout: float = 5.0) -> bool:
         return False
 
 
+def _extra_of(session: Session, bound: Session) -> bool:
+    """Whether `session` is still an unbound live copy of `bound` (the stop's re-check)."""
+    return (
+        session.background
+        and session.live
+        and session.id != bound.id
+        and session.account == bound.account
+        and bool(bound.name)
+        and session.name == bound.name
+        and session.cwd == bound.cwd
+    )
+
+
 def backoff(restarts: int) -> float:
     return min(BACKOFF_MAX, BACKOFF_BASE * 2 ** max(0, restarts - 1))
 
@@ -424,7 +437,11 @@ class Supervisor:
                 and s.cwd == bound.cwd
             ):
                 try:
-                    core.stop_session(self.ctx, s.id, found=s)
+                    core.stop_session(
+                        self.ctx,
+                        s.id,
+                        found=core.Chosen(s, lambda fresh, bound=bound: _extra_of(fresh, bound)),
+                    )
                     self.log(f"{entry.key}: stopped {s.id}, an unbound copy of {bound.id}")
                 except CcError as error:
                     self.log(f"{entry.key}: could not stop {s.id}, a copy of {bound.id}: {error}")
@@ -504,15 +521,23 @@ class Supervisor:
 
         So no tick resumes the old conversation while the replacement is still starting.
         """
+        # The replacement's account and folder are checked BEFORE the stop and before any counter
+        # moves: a refusal leaves the session running with its ladder as it was (its respawns
+        # stay counted, so the next pass waits for the back-off instead of respawning again).
+        try:
+            if entry.restart == "fresh":
+                core.check_replacement_account(
+                    self.ctx, session, self._fresh_request(entry, session)
+                )
+            else:
+                core.check_session_account(self.ctx, session)
+        except CcError:
+            mem.next_restart_at = now + backoff(mem.restarts + 1)
+            raise
         mem.restarts += 1
         mem.next_restart_at = now + backoff(mem.restarts)
         mem.respawns = 0
         mem.healed_at = 0.0
-        # The replacement's account is checked BEFORE the stop: a refusal leaves it running.
-        if entry.restart == "fresh":
-            core.check_replacement_account(self.ctx, session, self._fresh_request(entry, session))
-        else:
-            core.check_session_account(self.ctx, session)
         account = self.ctx.account(session.account)
         core.stop_held(self.ctx, session.session_id, account, self.pacing)
         if entry.restart == "fresh":

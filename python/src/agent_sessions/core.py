@@ -1115,13 +1115,14 @@ def stop_session(
     force: bool = False,
     pacing: Pacing | None = None,
     result: StopResult | None = None,
-    found: Session | None = None,
+    found: Chosen | None = None,
 ) -> Session:
     """Stop descendants first, then the target; preserve the target's historical return value.
 
-    `found` is a session the caller already resolved: it is stopped as it is, never looked up
-    again by `ref` (a conversation id two accounts share would be refused as ambiguous, or worse
-    resolve to the other one).
+    `found` is a session the caller already resolved. It is not looked up again by `ref`, but
+    once the lifecycle lock is held it is found again in the fresh listing by its account and
+    job id (a tmux row has none: its conversation id), and refused, before any descendant is
+    stopped, when that job has ended, moved account, or its conversation runs as another job.
     """
     outcome = result if result is not None else StopResult()
     with contextlib.ExitStack() as stack:
@@ -1132,6 +1133,45 @@ def stop_session(
         )
 
 
+@dataclass(frozen=True)
+class Chosen:
+    """A session a caller picked before the stop: the stop checks it is still that job.
+
+    `still` is the caller's own test that the fresh row is still what it meant to stop.
+    """
+
+    session: Session
+    still: Callable[[Session], bool] | None = None
+
+
+def _same_job(ctx: Context, picked: Chosen, found: list[Session]) -> Session:
+    """`chosen` as the fresh listing now shows it: the same job on the same account, or a refusal.
+
+    Found by account and job id, never by the id alone (another account can hold it), and among
+    the starting sessions too, as `resolve_stoppable` does.
+    """
+    ids = {s.id for s in found if s.id}
+    starting = [s for s in _running_or_starting(ctx) if not s.live and s.id not in ids]
+    chosen, still = picked.session, picked.still
+    who = chosen.name or chosen.ref
+    for session in (*found, *starting):
+        if (
+            session.account == chosen.account
+            and session.background == chosen.background
+            and session.id == chosen.id
+            and (not chosen.session_id or session.session_id == chosen.session_id)
+        ):
+            if still is not None and not still(session):
+                msg = f"not stopping {who}: it is no longer what was chosen (`ccs ls`)"
+                raise CcError(msg)
+            return session
+    msg = (
+        f"not stopping {who}: that job has ended, moved to another account or been replaced "
+        f"since it was chosen; `ccs ls` shows what runs now"
+    )
+    raise CcError(msg)
+
+
 def _stop_session_locked(
     ctx: Context,
     ref: str,
@@ -1139,12 +1179,12 @@ def _stop_session_locked(
     force: bool,
     pacing: Pacing | None,
     outcome: StopResult,
-    resolved: Session | None = None,
+    resolved: Chosen | None = None,
 ) -> Session:
     with audit_lifecycle_failure(ctx, "stop-failed", ref, outcome.by):
         found = read_sessions(ctx, include_all=False)
         if resolved is not None:
-            target = resolved
+            target = _same_job(ctx, resolved, found)
         else:
             try:
                 target = resolve_stoppable(ctx, ref, found)
@@ -2210,7 +2250,8 @@ def launch_dir(ctx: Context, request: NewRequest) -> Path:
     """The folder a launch of `request` runs in: `_plan_new`'s own lookup, nothing created.
 
     Raises:
-        CcError: the folder does not exist, so the launch would be refused as well.
+        CcError: the folder does not exist (the launch would be refused as well), or is a
+            repository the launch would first have to clone: clone it before restarting.
     """
     code_dir = expand(ctx.config.new.code_dir, ctx.paths.home)
     return resolve_dir(_launch_target(ctx, request), code_dir, create=False, clone=False)[0]

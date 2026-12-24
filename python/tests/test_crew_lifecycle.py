@@ -379,7 +379,7 @@ def test_mcp_stop_reports_cascade_results(ctx, monkeypatch):
     monkeypatch.setattr(mcp_server, "_about", lambda *args: {})
 
     def stop(ctx, ref, *, result, found):
-        assert found is target  # the session MCP resolved, never looked up again
+        assert found.session is target  # the session MCP resolved, never looked up again
         result.stopped.append("root")
         result.failed.append({"session": "child", "reason": "failed"})
         result.skipped_independent.append("ind")
@@ -675,3 +675,67 @@ def test_caller_label_never_calls_an_mcp_caller_cli():
     assert core.caller_label(identity.Caller(None, "cli", "env")) == "cli"
     assert core.caller_label(identity.Caller(None, "unknown", "env")) == "unknown"
     assert core.caller_label(None) == "unknown"
+
+
+def _job(job_id, uuid, account="", name="job", pid=1, kind="background"):
+    return Session(kind, job_id, uuid, name, "/", pid, None, None, None, account)
+
+
+def _stale_stop_setup(ctx, monkeypatch, fresh):
+    """Root `r` (job `a1`) with a child; the listing the stop reads under the lock is `fresh`."""
+    for uuid, parent in [("r", None), ("c", "r")]:
+        crew = sessions.Crew(parent, "session", 1, False, "now", "task")
+        sessions.update(ctx.paths, uuid, lambda _, c=crew: sessions.Record("bg", "/", "n", crew=c))
+    monkeypatch.setattr(core, "read_sessions", lambda *args, **kwargs: fresh)
+    monkeypatch.setattr(core, "keepalive_entry", lambda *args: None)
+    stopped = []
+    monkeypatch.setattr(core, "_stop_one", lambda ctx, s, **kw: stopped.append(s.session_id))
+    monkeypatch.setattr(core, "_running_or_starting", lambda ctx: [s for s in fresh if s.live])
+    return stopped
+
+
+CHILD = _job("c1", "c")
+
+
+@pytest.mark.parametrize(
+    "fresh",
+    [
+        [CHILD],  # the job ended
+        [_job("b2", "r"), CHILD],  # its conversation now runs as another job
+        [_job("a1", "r", account="other"), CHILD],  # the id is now on another account
+        [_job("a1", "r2"), CHILD],  # the id now belongs to another conversation
+    ],
+    ids=["ended", "replaced", "moved-account", "other-conversation"],
+)
+def test_a_stop_refuses_a_job_that_changed_since_it_was_chosen(ctx, monkeypatch, fresh):
+    stopped = _stale_stop_setup(ctx, monkeypatch, fresh)
+    chosen = _job("a1", "r")
+    with pytest.raises(CcError, match="not stopping job"):
+        core.stop_session(ctx, "r", found=core.Chosen(chosen))
+    assert stopped == []  # the child is not stopped either
+
+
+def test_a_stop_of_the_same_job_goes_ahead_with_the_fresh_row(ctx, monkeypatch):
+    stopped = _stale_stop_setup(ctx, monkeypatch, [_job("a1", "r", name="renamed"), CHILD])
+    result = core.stop_session(ctx, "r", found=core.Chosen(_job("a1", "r")))
+    assert result.name == "renamed"
+    assert stopped == ["c", "r"]
+
+
+def test_a_tmux_row_is_found_again_by_its_conversation_id(ctx, monkeypatch):
+    row = _job("", "r", kind="interactive")
+    stopped = _stale_stop_setup(ctx, monkeypatch, [row, CHILD])
+    core.stop_session(ctx, "r", found=core.Chosen(row))
+    assert stopped == ["c", "r"]
+    stopped.clear()
+    monkeypatch.setattr(core, "read_sessions", lambda *a, **k: [CHILD])
+    with pytest.raises(CcError, match="not stopping"):
+        core.stop_session(ctx, "r", found=core.Chosen(row))
+    assert stopped == []
+
+
+def test_a_stop_asks_the_callers_own_test_of_the_fresh_row(ctx, monkeypatch):
+    stopped = _stale_stop_setup(ctx, monkeypatch, [_job("a1", "r", name="other"), CHILD])
+    with pytest.raises(CcError, match="no longer what was chosen"):
+        core.stop_session(ctx, "r", found=core.Chosen(_job("a1", "r"), lambda s: s.name == "job"))
+    assert stopped == []
