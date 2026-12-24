@@ -572,7 +572,7 @@ def test_n3_a_pane_seen_dead_at_the_last_observation_is_a_failure_with_its_scree
         stopped_tmux_session(ctx, agents)
     fake_claude.set("interactive", rc=3)  # claude dies at once
     monkeypatch.setattr(
-        core, "_tmux_look", lambda *_a: (Look.ABSENT, None, "")
+        core, "_tmux_look", lambda *_a, **_k: (Look.ABSENT, None, "")
     )  # the polls miss it
 
     def launch() -> object:

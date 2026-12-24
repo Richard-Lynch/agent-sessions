@@ -53,29 +53,47 @@ def parse_bridge(text: str, since: float = 0.0) -> Bridge:
 
 
 def _fold(lines: list[str], since: float) -> Bridge:
+    """The bridge a run of lines describes.
+
+    A line whose timestamp is not a real time (the pattern is looser than the calendar) is skipped
+    as an unreadable one: it never fails the caller.
+    """
     state: str | None = None
     heartbeat: float | None = None
     connected = False
     seen = 0
     for line in lines:
-        match = _HEARTBEAT_RE.match(line) or _STATE_RE.match(line) or _TEARDOWN_RE.match(line)
-        if match is None or _epoch(match["ts"]) < since:
+        match = next((m for pattern in _PATTERNS if (m := pattern.match(line))), None)
+        if match is None:
+            continue
+        try:
+            at = _epoch(match["ts"])
+        except ValueError:
+            continue
+        if at < since:
             continue
         seen += 1
-        if "Heartbeat sent" in line:
-            heartbeat = _epoch(match["ts"])
-        elif match.re is _STATE_RE:  # (a torn-down line with a state line run onto it is torn down)
+        if match.re is _HEARTBEAT_RE:
+            heartbeat = at
+        elif match.re is _STATE_RE:  # a COMPLETE state line wins, even with a teardown before it
             state = match["state"]
             connected = connected or state == CONNECTED
-        else:
+        else:  # a teardown, also one with only part of a state line run onto it
             state = TORN_DOWN
     return Bridge(state=state, heartbeat=heartbeat, connected=connected, lines=seen)
 
 
-# A line can only say anything about the bridge if it holds one of these (each is a literal of the
-# patterns above). Searching bytes for them is far cheaper than matching every line of a log that
-# is mostly something else, and the lines it finds are then read exactly as the whole file's are.
-_MARKERS = (b"Heartbeat sent", b"handleStateChange state=", b"Torn down", b"Hook cleanup")
+# One table, so a pattern and the literals that can only be in its lines never drift apart: a line
+# can only say anything about the bridge if it holds one of the markers. Searching bytes for them
+# is far cheaper than matching every line of a log that is mostly something else, and the lines it
+# finds are then read exactly as the whole file's are. In `_fold`'s order of precedence.
+_TABLE: tuple[tuple[re.Pattern[str], tuple[bytes, ...]], ...] = (
+    (_HEARTBEAT_RE, (b"Heartbeat sent",)),
+    (_STATE_RE, (b"handleStateChange state=",)),
+    (_TEARDOWN_RE, (b"Torn down", b"Hook cleanup")),
+)
+_PATTERNS = tuple(pattern for pattern, _ in _TABLE)
+_MARKERS = tuple(marker for _, markers in _TABLE for marker in markers)
 
 
 def bridge_segments(data: bytes) -> list[bytes]:
