@@ -2,6 +2,7 @@
 
 from itertools import pairwise
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -246,3 +247,123 @@ def test_a_permission_prompt_taller_than_the_pane_keeps_its_question() -> None:
     assert rows[0] == display.WAITING
     assert rows[1].strip() == "Do you want to create hello.txt?"
     assert len(rows) == 6
+
+
+def shown_plain(rows: list[str], screen_columns: int, columns: int) -> list[str]:
+    return display.pane(screen_of(rows, screen_columns), columns=columns, lines=60, colour=False)
+
+
+def test_uncoloured_code_after_a_line_at_the_edge_is_not_joined() -> None:
+    rows = [
+        "⏺ Run it like this:",
+        "  print('a call whose line runs right up to the edge of the')",
+        "  return result",
+        "  import os, sys",
+        "─" * 60,
+    ]
+    shown = shown_plain(rows, 80, 70)
+    assert "  print('a call whose line runs right up to the edge of the')" in shown
+    assert "  return result" in shown
+    assert "  import os, sys" in shown
+
+
+@pytest.mark.parametrize("pane_columns", [20, 31, 44, 60, 90])
+def test_code_tables_lists_and_quotes_are_never_joined_at_any_pane_width(
+    pane_columns: int,
+) -> None:
+    rows = [
+        "⏺ Some text that is long enough to run right up to the edge of it",
+        "  x = compute(alpha, beta, gamma, delta, epsilon, zeta, eta, th)",
+        "  while_loop_body_continues_here",
+        "  - a list item that is long enough to run right up to the edge",
+        "  continues_like_code_not_text",
+        "  > a quote that is long enough to run right up to the edge of it",
+        "  > second quoted line",
+        "  | a | table row that is long enough to run right up to the edge |",
+        "  | b | second row |",
+        "─" * 66,
+    ]
+    shown = shown_plain(rows, 80, pane_columns)
+    for needle in ("x = compute(", "while_loop", "continues_like", "> second", "| b |"):
+        assert any(row.lstrip().startswith(needle) for row in shown), needle
+    assert all(display.width(row) <= pane_columns for row in shown)
+
+
+def test_a_long_path_or_link_row_is_not_joined_to_its_neighbours() -> None:
+    link = "https://example.invalid/a/very/long/link/that/fills/the/whole/row/of/the/screen"
+    rows = [
+        "⏺ The files are listed below, in the order they changed in the last run.",
+        f"  {link}",
+        "  next line of the reply",
+        "─" * 78,
+    ]
+    shown = shown_plain(rows, 90, 90)
+    assert f"  {link}" in shown
+    assert "  next line of the reply" in shown
+
+
+def test_prose_in_wide_characters_is_never_given_a_space() -> None:
+    line = "漢" * 29
+    rows = [f"⏺ {line}", f"  {line}", "─" * 60]
+    shown = shown_plain(rows, 70, 200)
+    assert shown[:2] == [f"⏺ {line}", f"  {line}"]  # two rows, no space made up between them
+
+
+@pytest.mark.parametrize("pane_columns", [24, 40, 62, 100])
+def test_a_soft_wrapped_reply_is_joined_at_any_pane_width(pane_columns: int) -> None:
+    rows = [
+        "⏺ The deploy finished and every service answered its health check within a",
+        "  few seconds, so the rollout can continue with the next region after the",
+        "  usual wait.",
+        "─" * 76,
+    ]
+    shown = shown_plain(rows, 80, pane_columns)
+    body = [row for row in shown if not row.startswith("─")]
+    joined = " ".join(row.strip() for row in body).replace("⏺ ", "")
+    assert joined == " ".join(r.strip() for r in rows[:3]).replace("⏺ ", "")
+    assert all(display.width(row) <= pane_columns for row in shown)
+
+
+def test_hints_are_found_by_their_words_on_a_narrow_screen() -> None:
+    # 40 columns: the hint's indent is under 20, so only its words tell it from a reply.
+    rows = [
+        "⏺ done",
+        "",
+        " " * 10 + "new task? /clear to save 1k",
+        " " * 19 + "◐ medium · /effort",
+        "─" * 40,
+        "❯ x",
+        "─" * 40,
+    ]
+    shown = shown_plain(rows, 40, 40)
+    assert not any("new task?" in row or "/effort" in row for row in shown)
+
+
+def test_a_reply_line_that_only_resembles_a_hint_is_kept() -> None:
+    rows = [
+        "⏺ Claude Code shows these hints:",
+        "  new task? /clear to save 1k tokens",  # in the reply, not right-aligned
+        "      ◐ medium · /effort",  # indented, but ends far from the edge
+        "─" * 40,
+        "❯ x",
+        "─" * 40,
+    ]
+    shown = shown_plain(rows, 40, 40)
+    assert any("new task?" in row for row in shown)
+    assert any("/effort" in row for row in shown)
+
+
+@pytest.mark.parametrize("pane_columns", [30, 50, 100])
+def test_a_synthetic_soft_wrapped_reply_is_rejoined_but_its_code_line_is_not(
+    pane_columns: int,
+) -> None:
+    # Not a recording: see the fixtures README.
+    shown = pane_of("soft_wrapped_synthetic", pane_columns, 40, colour=False)
+    text = " ".join(row.strip() for row in shown)
+    assert "within a few seconds, so the next region can start" in text
+    assert "metrics moved, and the error budget" in text
+    assert "and then exit" in [
+        row.strip() for row in shown
+    ]  # the code's next line, a row of its own
+    assert not any("new task?" in row for row in shown)
+    assert all(display.width(row) <= pane_columns for row in shown)

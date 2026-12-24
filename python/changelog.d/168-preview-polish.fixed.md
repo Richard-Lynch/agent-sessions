@@ -1,0 +1,1 @@
+The picker's session preview joins fewer code lines by mistake (a row is joined to the one above only when both read as prose), and hides the hints on a narrow pane (a right-aligned `new task? /clear …` or `◐ medium · /effort` row is recognised by its words as well as its position, while a reply line that only resembles one stays).

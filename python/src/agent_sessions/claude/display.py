@@ -393,6 +393,35 @@ _NEW_ITEM_RE = re.compile(r"^(?:[•*-]\s|\d+[.)]\s|#|\||```|[│┌├└┬┼
 _BOX_RE = re.compile(r"^[│┌├└┬┼┴┐┘┤╭╰─]")  # a table or box Claude Code drew: never prose
 
 
+# Characters code is full of and prose is not; a row holding one is never joined to another.
+_CODE_CHARS = frozenset("{}[]=<>$\\|;")
+# A row ending like this ends a statement or opens a block, not a wrapped sentence.
+_CODE_ENDS = (":", "{", "(", "[", ";", "\\")
+# `name(` (a call; prose puts a space before its parenthesis) or a word only code starts a row with.
+_CODE_RE = re.compile(
+    r"\w\(|^(?:def|class|import|return|const|var|function|elif|async|await|yield|lambda|print"
+    r"|sudo|npm|pip)\b"
+)
+
+
+def _prose_like(text: str) -> bool:
+    """Could `text` (a row, its indent and mark cut) be a row of a wrapped sentence?
+
+    It needs two or more words (a lone path, link or CJK run has no wrap point to tell by), and
+    no code or table character; a row ending in a colon or an opening bracket is no
+    wrapped row either. Doubtful rows are not prose: an extra line break shows better than a
+    code line joined to its neighbour.
+    """
+    body = text.strip()
+    return (
+        " " in body
+        and not any(ch in _CODE_CHARS for ch in body)
+        and not body.endswith(_CODE_ENDS)
+        and _CODE_RE.search(body) is None
+        and sum(ch.isalpha() for ch in body) * 2 >= len(body)
+    )
+
+
 def _text_indent(text: str) -> int:
     """Where a row's text starts: past its indent and any mark or list bullet."""
     stripped = text.lstrip(" ")
@@ -406,6 +435,8 @@ def _reflowed(cells: list[Cells], edge: int) -> list[Cells]:
     A row is joined to the one above when it continues under that row's text (same indent, not a
     new list item, heading or table row) and its first word could not have fitted on that row:
     so Claude Code wrapped there, rather than the text ending (a short code line, a table row).
+    Both rows must also read as prose, and the one above must run past the screen's middle (see
+    `_prose_like`): code that happens to end at the edge is not joined to the line below it.
     """
     out: list[Cells] = []
     above = ""  # the screen row last added (to `out[-1]`, which may hold several)
@@ -422,6 +453,9 @@ def _reflowed(cells: list[Cells], edge: int) -> list[Cells]:
             and start == indent
             and not _NEW_ITEM_RE.match(stripped)
             and not _BOX_RE.match(above.lstrip(" "))
+            and width(above) * 2 >= edge
+            and _prose_like(above[indent:])
+            and _prose_like(stripped)
             # Highlighted code after prose starts in another colour than the prose ended in.
             and row[start].style.fg == out[-1][-1].style.fg
         )
