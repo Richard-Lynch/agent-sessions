@@ -1,0 +1,1 @@
+`ccs account rm NAME` removes an account's config entry and the links cc made for it (never its folder, Keychain item or transcripts), refusing with a list while anything uses it; `ccs list --json` and `list_sessions` give each session's stored `chosen_by`; `account status`, `account ls`, the list notices and a started result warn when Remote Control runs as another login.

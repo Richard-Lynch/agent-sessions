@@ -1079,7 +1079,27 @@ ccs account ls --json
 ccs account status sub2       # check login and pin it on the first check
 ccs account status sub2 --repin  # after a deliberate re-login
 ccs account relink sub2       # recreate missing links; never replace a diverged entry
+ccs account rm sub2           # remove its config entry and the links cc made; never its folder
 ```
+
+`ccs account rm NAME` is `add` in reverse. It removes the `[accounts.NAME]` table from
+`config.toml` (every other line and comment stays; the file is replaced through a temp file, and the
+result is parsed again and must be the old config less that account) and the links cc made in the
+account's folder: a link `NAME` to `~/.claude/NAME` for a name `share` can list, and only while it
+still points there. A plain file or a link elsewhere at one of those names is left and named. It
+never touches the folder (its login, history, transcripts), the Keychain item, a transcript, the
+pinned login in `accounts.json` or the transcript cache. It refuses, with one line per reason, while a
+running or starting session, the active default override (the account or a pool holding it), a pool,
+a `[repos]` rule, a `[[keepalive]]` entry, an `[aliases]` entry or `accounts.default` names the
+account, for the home account, and whenever it cannot tell whether a session uses it (an account's
+session list or cc's session records cannot be read). Stopped sessions do not refuse; the count of
+recorded ones is shown, since `ccs resume` cannot start them until the account is configured again.
+An account's `cli_alias` shim goes at the next cc run.
+
+If `config.toml` says another tool writes it (a leading comment such as "Managed by … Do not edit")
+or is a link, an entry removed there would come back at the next render, so `rm` refuses. Remove
+`[accounts.NAME]` at its source and converge; `ccs account rm NAME --links-only` first removes the
+links alone (it cannot afterwards, once the account is no longer configured).
 
 Before every launch in multi-account mode cc runs `claude auth status --json` in the session's
 exact environment and folder. It refuses unless Claude is logged in with `authMethod` `claude.ai`,
@@ -1140,6 +1160,17 @@ same rules as `new` for the current folder, applies. The identity check runs
 first. Register the MCP server per account with `ccs mcp install --account NAME` or
 `ccs mcp install --all`.
 
+A job's Remote Control can run as another login than the account's. `ccs doctor` says so as
+`bridge owner: differs`; `ccs account status`, `ccs account ls` and the notices of `ccs list` (and
+its `--json` `notices`) say the same line, and a session started on that account (CLI and MCP) gets
+it as a note: the session has started, so it is never a failure. Each reads local job files once
+per account, makes no `claude` call, and says nothing when the files cannot tell.
+
+`ccs list --json` and MCP `list_sessions` give each session's `chosen_by` with `[accounts]`: why its
+account was chosen, as cc recorded it when it started the session (`cli`, `override`, `repo`,
+`rule`, `default`, `pool:NAME+…`, `session`, `adopt`). A session with none recorded, such as one cc
+did not start, has `null`. No email, organisation or account id is in any JSON.
+
 `ccs doctor` reports each account's login, `configDirectory`, whether its fingerprint is pinned,
 matches and is unique, and whether links are ok, missing or diverged. It checks that per-account
 entries are not symlinks, and reports the global config file, cc MCP registration and bridge owner.
@@ -1164,7 +1195,7 @@ command does exactly one of three things with it:
 | ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Runs on it**                      | `ccs` alone, `ccs DIR`, `new`, `claude`, `mcp install`, `crew spawn`, `account login`, `account status`, `account relink`                                                                           |
 | **Is limited to its sessions**      | `list`, `attach`, `resume`, `stop`, `peek`, `send`, `rename`, `move`, `tmux`, `bg`, `heal`, `restart`, `adopt`, `keep`, `crew tree`, `crew send`, `crew inbox`, `crew replies`                       |
-| **Refuses**, naming what to run     | `mcp`, `shell-init`, `supervise`, `doctor`, `account ls`, `account add`, `account use`, `account aliases`, and the `crew` commands about requests, rooms and the log                                |
+| **Refuses**, naming what to run     | `mcp`, `shell-init`, `supervise`, `doctor`, `account ls`, `account add`, `account rm`, `account use`, `account aliases`, and the `crew` commands about requests, rooms and the log                                |
 
 - The command's own `--account`, `--pool`, `mcp install --all` or account NAME wins over it.
 - A limited command lists, offers in its picker and matches only that account's sessions. A name

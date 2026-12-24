@@ -22,6 +22,7 @@ from typer.core import TyperGroup
 from agent_sessions import (
     __version__,
     account_ops,
+    account_remove,
     aliases,
     core,
     foreground,
@@ -1859,7 +1860,7 @@ def mcp_install(
 
 account_app = typer.Typer(
     name="account",
-    help="Several Claude subscription accounts: add, log in, check, list, the default override.",
+    help="Several Claude accounts: add, remove, log in, check, list, the default override.",
     no_args_is_help=True,
 )
 app.add_typer(account_app, name="account")
@@ -1892,6 +1893,29 @@ def account_add(
     """Create an account's directory (0700) and its links to ~/.claude's configuration."""
     with _reporting():
         lines = account_ops.account_add(core.Context.load(), name, config_dir)
+    typer.echo("\n".join(lines))
+
+
+@account_app.command("rm")
+def account_rm(
+    name: Annotated[str, typer.Argument(metavar="NAME", autocompletion=_complete_account)],
+    *,
+    links_only: Annotated[
+        bool,
+        typer.Option(
+            "--links-only", help="Leave config.toml alone (it is managed elsewhere): links only."
+        ),
+    ] = False,
+) -> None:
+    """Remove an account's config entry and the links ccs made for it; never its folder.
+
+    Refuses, listing why, while a session or the default override uses it, or a pool, repo rule,
+    keepalive entry or alias names it, or when that cannot be told. Never touches the account's
+    folder (login, history, transcripts) or its Keychain item. A config.toml that says another
+    tool writes it is left alone: remove the entry at its source.
+    """
+    with _reporting():
+        lines = account_remove.account_rm(core.Context.load(), name, links_only=links_only)
     typer.echo("\n".join(lines))
 
 

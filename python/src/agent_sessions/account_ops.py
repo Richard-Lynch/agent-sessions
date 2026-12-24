@@ -15,7 +15,7 @@ from pathlib import Path
 
 from agent_sessions import accounts
 from agent_sessions.config import SHAREABLE, Account, Accounts, expand
-from agent_sessions.core import Context, read_sessions_tolerant
+from agent_sessions.core import Context, bridge_problem, read_sessions_tolerant
 from agent_sessions.errors import CcError
 
 LOGIN_TIMEOUT = 1800.0  # an interactive browser login
@@ -97,6 +97,8 @@ def _row(
         else "not logged in"
     )
     problems += accounts.identity_problems(account, home, status, pins.get(account.name))
+    bridge = bridge_problem(ctx, account)
+    problems += [bridge] if bridge else []
     return AccountRow(
         **base,
         login=login,
@@ -256,6 +258,8 @@ def account_status(ctx: Context, name: str, *, repin: bool = False) -> StatusRep
     problems = accounts.identity_problems(account, home, status, pinned)
     problems += accounts.physical_problems(accounts.table(ctx.config), home)
     problems += accounts.entry_problems(account, home)
+    bridge = bridge_problem(ctx, account)
+    problems += [bridge] if bridge else []
     if others:
         problems.append(f"{name}: the same login as {', '.join(others)}")
     return StatusReport(name, tuple(lines), tuple(problems))

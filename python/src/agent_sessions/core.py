@@ -258,6 +258,9 @@ class Row:
     # Its `claude attach` clients, by pid (a live background session's; () for any other); None
     # when they could not be read.
     attached: tuple[registry.Client, ...] | None = ()
+    # Why its account was chosen, as cc recorded it when it started the session (`cli`, `override`,
+    # `repo`, `rule`, `default`, `pool:NAME+…`, `session`, `adopt`); None when no record has one.
+    chosen_by: str | None = None
     repo: str = field(init=False)  # the REPO column: the folder's name, a worktree's repo's
     worktree: bool = field(init=False)  # it runs in a claude worktree (the card's `worktree`)
     age_s: int | None = field(init=False)  # seconds since it started (STARTED); None: unknown
@@ -306,6 +309,8 @@ class Row:
         data.update(asdict(self.session))
         if not self.multi:
             data.pop("account", None)
+        else:
+            data["chosen_by"] = self.chosen_by
         if not raw:
             for name in RAW_CLAUDE_FIELDS:
                 data.pop(name, None)
@@ -532,7 +537,9 @@ def _account_notices(ctx: Context) -> list[str]:
             status = accounts.auth_status(ctx.claude_for(account), ctx.paths.home)
         except CcError as error:
             return [f"{account.name}: cannot read its login ({error})"]
-        return accounts.identity_problems(account, ctx.paths.home, status, pins.get(account.name))
+        found = accounts.identity_problems(account, ctx.paths.home, status, pins.get(account.name))
+        bridge = bridge_problem(ctx, account)
+        return [*found, bridge] if bridge else found
 
     with ThreadPoolExecutor(max_workers=len(table.accounts)) as pool:
         results = list(pool.map(health, table.accounts))
@@ -658,6 +665,36 @@ def _running_or_starting(ctx: Context) -> list[Session]:
     ]
 
 
+def account_in_use(ctx: Context, name: str) -> tuple[list[str], str]:
+    """Labels of the sessions running or starting on account `name`, and why that cannot be told.
+
+    A session still to get its process counts (cc's own note of a launch moments ago). Stopped
+    sessions do not: they only wait to be resumed. An account whose list, or cc's records, cannot be
+    read gives a reason: whether it is in use is then unknown, and the caller refuses.
+    """
+    found, unreadable = read_sessions_tolerant(ctx, include_all=True)
+    if name in unreadable:
+        return [], f"its session list cannot be read ({unreadable[name]})"
+    try:
+        records = sessions.read(ctx.paths)
+    except SourceUnreadableError as error:
+        return [], f"cc's session records cannot be read ({error})"
+    home = _home_name(ctx)
+    using = [
+        s
+        for s in found
+        if s.account == name and (s.live or settled_state(ctx, s, records) is State.STARTING)
+    ]
+    listed = {s.session_id for s in found if s.account == name}
+    labels = [s.name or s.ref for s in using]
+    labels += [
+        record.name or uuid[:8]
+        for uuid, record in records.items()
+        if record.owner(home) == name and uuid not in listed and _launch_noted(record)
+    ]
+    return labels, ""
+
+
 def resolve_stoppable(ctx: Context, ref: str, found: list[Session]) -> Session:
     """`resolve_session` among the live sessions `found` and those still starting, together.
 
@@ -719,6 +756,7 @@ def _row(
         crew=crew,
         agents=reg.agents.get(session.ref, 0),
         attached=_attached_of(reg, session),
+        chosen_by=(record.chosen_by or None) if record else None,
         last_agent_at=agent_at,
         last_user_at=user_at,
         now=now,
@@ -3392,6 +3430,9 @@ def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
     launch, session = started.launch, started.session
     claude = ctx.claude_for(launch.account)
     outcome, link, rc_notes = _wait_for_rc(ctx, started, pacing)
+    if launch.account is not None and ctx.multi:
+        bridge = bridge_problem(ctx, launch.account)  # a note only: it has started
+        rc_notes.extend([bridge] if bridge else [])
     if launch.backend == sessions.TMUX:
         result = NewResult(
             session=session,
@@ -4605,6 +4646,20 @@ def _bridge_line(ctx: Context, account: Account, global_config: Path) -> tuple[s
     if owners == {mine}:
         return f"{prefix}: matches", False
     return f"{prefix}: differs (a job's Remote Control runs as another login)", True
+
+
+def bridge_problem(ctx: Context, account: Account) -> str:
+    """`ccs doctor`'s bridge-owner check for one account: its line when it differs, else "".
+
+    Two local file reads (the account's jobs and its global config), no `claude` call. Whatever
+    cannot be read or compared says nothing: this only ever adds a warning.
+    """
+    try:
+        paths = accounts.claude_paths(ctx.config, account, ctx.paths.home)
+        line, problem = _bridge_line(ctx, account, paths.global_config)
+    except (CcError, OSError, ValueError):
+        return ""
+    return line if problem else ""
 
 
 Finding = tuple[str, bool]  # a doctor line, and whether it is a problem
