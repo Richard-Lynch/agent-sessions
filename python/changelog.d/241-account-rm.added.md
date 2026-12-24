@@ -1,1 +1,0 @@
-`ccs account rm NAME` removes the links ccs made in an account's folder (never the folder, login or transcripts) after checking that nothing uses it, and prints which config entries to take out: ccs never writes `config.toml`, so the account stays configured until you do.

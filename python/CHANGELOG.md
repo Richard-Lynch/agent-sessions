@@ -7,6 +7,19 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.42.0] - 2026-12-24
+
+### Added
+
+- `ccs list --json` and `list_sessions` give each session's stored `chosen_by`; `account status`, `account ls`, the list notices and a started result warn when a running job's Remote Control runs as another login, and `ccs doctor` no longer counts stopped jobs. (#270)
+- `ccs heavy -- COMMAND` runs a heavy command (`make check`, a test matrix) once a machine-wide slot is free, so jobs from many sessions no longer pile up: `[heavy] slots` (default 1) run at once across accounts, repos and terminals, and a waiting job says who holds the slot. It becomes the command (same exit status, signals and terminal, nothing inherited), and a slot is just the job's process id and start time, so it frees however the job dies with no daemon. Arguments are never stored or shown, and the command runs anyway if the queue is broken. `ccs heavy` lists holders and waiters, and `ccs list` shows one line while any exist. Nothing calls it yet. (#272)
+- `ccs account rm NAME` removes the links ccs made in an account's folder (never the folder, login or transcripts) after checking that nothing uses it, and prints which config entries to take out: ccs never writes `config.toml`, so the account stays configured until you do. (#273)
+
+### Fixed
+
+- Alias shims are still created and updated where the file system has no hard links (exFAT): ccs checks for links before moving anything, and without them creates the shim exclusively, keeping the old one aside and making it again if the new one cannot be written. Setting a file aside no longer leaves an empty placeholder when ccs is killed. `ccs doctor` now says when every running session started with Remote Control that it can judge has no phone link field in Claude's process file; it stays silent when any session has a link, was turned off, or cannot be judged. (#267)
+- A job id with a NUL in Claude's list no longer stops the Remote Control account check for the account's other jobs. (#273)
+
 ## [0.41.1] - 2026-12-24
 
 ### Changed
