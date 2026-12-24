@@ -7,6 +7,19 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.41.1] - 2026-12-24
+
+### Changed
+
+- Where you land after leaving an attached session now depends on the key. Ctrl+Z and prefix+d detach to the shell (they used to open the agents view). In a tmux session Shift+Ctrl+Z, or Ctrl+Backslash for a terminal that cannot report Shift, detach and open the agents view: ccs binds both on its tmux server for its own panes (a key you bound yourself is left alone) and reads the client's exit status, which only a client ccs ran with the view on can end with, so a crash, a lost connection or a session ending by itself is never taken for the key. A background session cannot show which key left, so it lands on the shell with a line saying `ccs` opens the agents view. Ctrl+C twice on an empty prompt closes a tmux session because Claude quits; a background session is never closed by a key. `ccs attach --help` and the usage guide describe each case. (#265)
+
+### Fixed
+
+- `crew_wait` keeps its progress notices, timeout and the server's other calls moving while the caller's own session listing is slow, and a read it gives up on writes no record: the audit records it finds are written by the wait itself before it answers, and a record that cannot be written ends the call in an error instead of an answer. A session's uuid, name and job alias share one read allowance (a name that matches nothing, or nothing the caller may read, takes none), a busy refusal is audited under the wait's deadline, and a wait started by a caller that used `/clear` follows it to its new conversation (by its job alias; a name both conversations carry is refused as ambiguous, as before). (#261)
+- A transcript folder cc may not read is now an error instead of "no transcript": `ccs ls` lists the transcripts it can read and shows the folder as an unreadable source (live sessions and other accounts are unaffected), the picker preview falls back to the card, the doctor's keepalive line says what it could not check, and a new tmux session is refused only when the folder of the account it starts on cannot be checked. A missing folder still counts as empty. (#261)
+- a step that fails after a session has started (reading claude's list, the debug file or the phone link, recording it, the audit event, the keepalive binding) is now a note on a started result, with what to do next, over the CLI and MCP, instead of a failed launch that invites starting it twice; the MCP result says `started: true`; a failure ccs saw (claude refused, or the session listed as ended with no process) is never undone by a later unreadable listing, and one first seen at the last look says what was seen; `claude agents` exiting non-zero is waited on like an unreadable one; a fresh keepalive restart checks it can save the new binding before the old session stops; the Remote Control wait stays within `rc_wait` plus one listing; `ccs move` run by a session on itself is refused before anything stops, like `restart` (#263)
+- Two `ccs` runs that sync the alias shims at the same moment no longer print a false "exists and is not a ccs shim; left alone" for a shim that is one. One run sets a shim aside for a moment to check it (and puts it back as it was) when the other has just rewritten it; a run that looked in that moment took the empty place for a foreign file. A look now counts only when the same file was there before and after it was read; a look at a missing or changing file is made again, up to ten times, and a file that keeps changing is reported as such. Nothing is ever replaced or removed that ccs cannot show it wrote. (#266)
+
 ## [0.41.0] - 2026-12-24
 
 ### Added
