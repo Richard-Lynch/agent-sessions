@@ -1186,9 +1186,9 @@ run in each place shows which folder that caller uses.
 **Permission checks never follow the variable.** The crew permission ceiling and a parent's
 approvals read `~/.claude/settings.json`, and a crew session's transcripts are read from
 `~/.claude/projects`, because a session could otherwise point the variable at a folder of its own
-(looser settings, none, forged files). With the variable naming another folder, those commands
+(looser settings, none, forged files). With the variable set (whichever folder it names, `~/.claude` spelt out too), those commands
 refuse and say why; run them without it, or configure `[accounts]`. The trust check does not accept
-a non-default folder's own "trusted" mark in place of the `trusted-dirs` list (`--trust` or `[trust]
+the variable's folder's own "trusted" mark in place of the `trusted-dirs` list (`--trust` or `[trust]
 auto` still approve and record it there). Tying these checks to the folder a session was launched
 with would lift the refusal; it is not built.
 

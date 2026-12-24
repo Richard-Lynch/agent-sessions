@@ -2495,15 +2495,16 @@ def fixed_claude_dir(ctx: Context, account: Account | None, what: str) -> Path:
     """The Claude folder a security decision (`what`) may read: never a caller's own choice.
 
     With `[accounts]` it is the account's folder. With none it is `~/.claude`, and a caller whose
-    `CLAUDE_CONFIG_DIR` names another folder is refused: a session could otherwise point the
-    variable at a folder with looser settings, no settings, or forged job and transcript files,
+    environment sets a usable `CLAUDE_CONFIG_DIR` is refused, whatever folder it names: a
+    session could otherwise point the variable at a folder with looser settings, no settings, or
+    forged job and transcript files,
     and the check would read the caller's folder in place of the owner's. (Tying the policy to the
     folder a session was launched with is a possible follow-up, not built.)
     """
     if account is not None or ctx.config.accounts is not None:
         return accounts.claude_paths(ctx.config, account, ctx.paths.home).dir
     fixed = ctx.paths.home / ".claude"
-    if ctx.paths.claude_folder != fixed:
+    if ctx.paths.claude_from_env:  # even when it names `~/.claude` itself, spelt any way
         msg = (
             f"CLAUDE_CONFIG_DIR names {ctx.paths.claude_folder}, not {fixed}; {what} cannot be "
             f"tied to the folder this session was launched with, so it is refused. Run it "

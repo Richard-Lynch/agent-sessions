@@ -894,6 +894,8 @@ class Paths:
     # Claude's own folder, and why it is that one (`claude.folder`); None: `~/.claude`.
     claude_dir: Path | None = None
     claude_dir_why: str = ""
+    # True when the caller's CLAUDE_CONFIG_DIR chose the folder: never "own" for a security check.
+    claude_from_env: bool = False
 
     @classmethod
     def build(cls, home: Path, config: Config, environ: Mapping[str, str] | None = None) -> "Paths":
@@ -913,6 +915,7 @@ class Paths:
             claude_json=folder.global_config(home, found, env),
             claude_dir=found.path,
             claude_dir_why=found.why,
+            claude_from_env=found.from_env,
             log_dir=expand(config.logs.dir, home),
             state_dir=home / ".local" / "state" / "cc",
         )
