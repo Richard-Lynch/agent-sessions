@@ -166,7 +166,7 @@ def test_records_tree_listing_and_doctor(
     without_parent = replace(reg, sessions=[s for s in reg.sessions if s.session_id != p])
     assert core._row(ctx, without_parent, child.session, sessions.read(ctx.paths), 0).crew == {
         "parent": p,
-        "parent_name": "parent",
+        "parent_name": parent.session.name,  # the record's: the listings above saved it there
         "depth": 1,
         "independent": False,
         "children": 0,
