@@ -737,24 +737,126 @@ def test_throttle_checks_read_no_room_history(ctx, fake_claude, monkeypatch):
         mailbox._check_room_throttle(ctx, callers[0], "review", "seed")
 
 
-@pytest.mark.parametrize("last", ["direct", "room", "access"])
-def test_send_limits_are_unchanged_alone_and_mixed(ctx, fake_claude, monkeypatch, last):
-    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch, limit=3)
-    who = callers[0]
-    sends = {
+def _sends(ctx, ids, who):
+    return {
         "direct": lambda text: mailbox.send(ctx, who, ids[1], text),
         "room": lambda text: mailbox.send(ctx, who, "room:review", text),
         "access": lambda text: access.request(ctx, who, ids[2], ["send"], text, 1),
     }
-    first, second = [kind for kind in sends if kind != last]
-    sends[first]("one")
-    sends[second]("two")
-    sends[last]("three")  # exactly at the limit: allowed
-    assert len(_ledger(ctx, ids[0])) == 3
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        ("direct", "direct", "direct"),
+        ("room", "room", "room"),
+        ("access", "access", "access"),
+        ("room", "access", "direct"),
+        ("access", "direct", "room"),
+        ("direct", "room", "access"),
+    ],
+)
+def test_send_limits_behave_as_before_alone_and_mixed(ctx, fake_claude, monkeypatch, plan):
+    """Behaviour only (no storage): the same answers on the previous release's mailbox.py."""
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch, limit=3)
+    sends = _sends(ctx, ids, callers[0])
+    for number, kind in enumerate(plan):  # up to and including the limit: allowed
+        sends[kind](f"send {number}")
     for kind, send in sends.items():  # one over: every kind is refused
         with pytest.raises(CcError, match=r"max_sends_per_minute|throttled"):
             send(f"over {kind}")
+
+
+def test_every_kind_of_send_is_one_ledger_row(ctx, fake_claude, monkeypatch):
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch, limit=3)
+    for kind, send in _sends(ctx, ids, callers[0]).items():
+        send(kind)
     assert len(_ledger(ctx, ids[0])) == 3
+
+
+def _recent_row(**extra):
+    return json.dumps({"id": "r1", "at": mailbox._now(), "to": None, "body": "b", **extra})
+
+
+DAMAGED = {
+    "null": "null\n",
+    "list": "[]\n",
+    "number": "7\n",
+    "string": '"x"\n',
+    "empty object": "{}\n",
+    "blank line": "\n",
+    "no id": json.dumps({"at": "2999-01-01T00:00:00+00:00"}) + "\n",
+    "id not text": json.dumps({"id": 5, "at": "2999-01-01T00:00:00+00:00"}) + "\n",
+    "no at": '{"id": "x"}\n',
+    "at not text": '{"id": "x", "at": 5}\n',
+    "at invalid": '{"id": "x", "at": "never"}\n',
+    "body not text": json.dumps({"id": "x", "at": "2999-01-01T00:00:00+00:00", "body": 5}) + "\n",
+    "room not text": json.dumps({"id": "x", "at": "2999-01-01T00:00:00+00:00", "room": 5}) + "\n",
+    "release not text": '{"release": 5}\n',
+    "release null": '{"release": null}\n',
+    "not json": "garbage\n",
+    "no final newline": '{"id": "x", "at": "2999-01-01T00:00:00+00:00"}',
+    "truncated row": '{"id": "x", "at": "2999-01-01T00:0',
+    "old expired row then null": '{"id": "o", "at": "2000-01-01T00:00:00+00:00"}\nnull\n',
+    "null then old expired row": 'null\n{"id": "o", "at": "2000-01-01T00:00:00+00:00"}\n',
+    "expired release then list": '{"release": "gone"}\n[]\n',
+}
+
+
+@pytest.mark.parametrize("kind", ["direct", "room", "access"])
+@pytest.mark.parametrize("damage", list(DAMAGED))
+def test_a_damaged_throttle_row_refuses_every_send_and_is_left_alone(
+    ctx, fake_claude, monkeypatch, damage, kind
+):
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch)
+    path = mailbox._throttle_path(ctx, ids[0])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(DAMAGED[damage].encode())
+    before = path.read_bytes()
+    with pytest.raises(SourceUnreadableError, match="cannot read crew mailbox timestamp"):
+        _sends(ctx, ids, callers[0])[kind]("hello")
+    assert path.read_bytes() == before
+
+
+def test_well_formed_rows_still_count_prune_and_release(ctx, fake_claude, monkeypatch):
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch, limit=2)
+    path = mailbox._throttle_path(ctx, ids[0])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    expired = json.dumps({"id": "o", "at": "2000-01-01T00:00:00+00:00", "to": None, "body": "o"})
+    released = _recent_row(id="gone")
+    lines = [expired, _recent_row(), released, json.dumps({"release": "gone"})]
+    path.write_text("\n".join(lines) + "\n")  # a previous-release row, an expired one, a release
+    sends = _sends(ctx, ids, callers[0])
+    sends["direct"]("fits")  # one counted row + this one = the limit
+    with pytest.raises(CcError, match="max_sends_per_minute"):
+        sends["direct"]("over")
+    assert "2000-01-01" not in path.read_text()
+
+
+@pytest.mark.parametrize("written", ["all", "part"])
+def test_an_ambiguous_room_log_write_keeps_the_slot(ctx, fake_claude, monkeypatch, written):
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch, limit=1)
+    real = mailbox._append
+
+    def write_then_fail(path, record):
+        if written == "all":
+            real(path, record)
+        else:
+            data = (json.dumps(record) + "\n").encode()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data[: len(data) // 2])
+        msg = "connection lost"
+        raise OSError(msg)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(mailbox, "_append", write_then_fail)
+        with pytest.raises(CcError, match="cannot write room mail"):
+            mailbox.send(ctx, callers[0], "room:review", "hello")
+    assert len(_ledger(ctx, ids[0])) == 1
+    for text in ("hello", "another"):  # a repeat and a different text are both refused
+        with pytest.raises((CcError, SourceUnreadableError)):
+            mailbox.send(ctx, callers[0], "room:review", text)
+    assert len(_ledger(ctx, ids[0])) == 1
 
 
 def test_a_room_send_counts_once_however_many_members_it_reaches(ctx, fake_claude, monkeypatch):

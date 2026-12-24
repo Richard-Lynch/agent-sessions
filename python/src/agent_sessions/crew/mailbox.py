@@ -601,6 +601,28 @@ def _throttle_window() -> datetime:
     return datetime.now(tz=UTC) - timedelta(seconds=60)
 
 
+def _throttle_row(row: object) -> dict[str, object]:
+    """A well-formed throttle row: a release `{"release": id}` or a send with an id and a time."""
+    if not isinstance(row, dict):
+        msg = "row is not an object"
+        raise TypeError(msg)
+    if "release" in row:
+        if not isinstance(row["release"], str):
+            msg = "release is not a string"
+            raise TypeError(msg)
+        return row
+    for key in ("id", "at"):
+        if not isinstance(row.get(key), str):
+            msg = f"row has no text {key}"
+            raise TypeError(msg)
+    for key in ("to", "body", "room", "room_msg_id"):
+        if not isinstance(row.get(key), str | None):
+            msg = f"row {key} is not text"
+            raise TypeError(msg)
+    datetime.fromisoformat(str(row["at"]))
+    return row
+
+
 def _throttle_recent(ctx: core.Context, sender: str) -> list[dict[str, object]]:
     """The sender's sends in the last minute; an unreadable line refuses the send."""
     try:
@@ -613,16 +635,22 @@ def _throttle_recent(ctx: core.Context, sender: str) -> list[dict[str, object]]:
     sends: dict[str, dict[str, object]] = {}
     released: set[str] = set()
     window = _throttle_window()
-    for line in content.splitlines():
-        try:
-            row = json.loads(line)
-            if isinstance(row, dict) and isinstance(row.get("release"), str):
-                released.add(row["release"])
-            elif isinstance(row, dict) and datetime.fromisoformat(str(row["at"])) > window:
+    if content and not content.endswith(b"\n"):
+        detail = "incomplete final line"
+        msg = f"cannot read crew mailbox timestamp in the send throttle for {sender}: {detail}"
+        raise SourceUnreadableError(msg)
+    try:
+        # Check every line's shape before filtering or pruning by age: a line that is not a
+        # well-formed row must refuse the send, never be skipped and later rewritten away.
+        rows = [_throttle_row(json.loads(line)) for line in content.splitlines()]
+        for row in rows:
+            if isinstance(row.get("release"), str):
+                released.add(str(row["release"]))
+            elif datetime.fromisoformat(str(row["at"])) > window:
                 sends[str(row["id"])] = row
-        except (ValueError, KeyError, TypeError) as error:
-            msg = f"cannot read crew mailbox timestamp in the send throttle for {sender}: {error}"
-            raise SourceUnreadableError(msg) from error
+    except (ValueError, KeyError, TypeError) as error:
+        msg = f"cannot read crew mailbox timestamp in the send throttle for {sender}: {error}"
+        raise SourceUnreadableError(msg) from error
     return [{**row, "refused": row["id"] in released} for row in sends.values()]
 
 
