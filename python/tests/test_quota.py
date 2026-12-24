@@ -676,6 +676,17 @@ def test_only_new_and_explain_and_ccs_claude_ever_choose() -> None:
         "accounts.py:quota_orders",  # `ccs usage`, which only reads
     }
     assert callers_of("_plan_new") == {"core.py:new_session", "core.py:new_session_held"}
+    assert callers_of("new_session") == {  # a new conversation only
+        "cli.py:_start_picked",
+        "cli.py:new",
+        "mcp_server.py:new_session",
+    }
+    assert callers_of("new_session_held") == {  # held starts: the crew's spawn, and the
+        "core.py:_crew_spawn",  # restart paths, which name the account they already have
+        "core.py:_restart_pane",
+        "core.py:restart_session",
+        "supervise.py:_fresh",
+    }
     assert callers_of("allocate") == {"core.py:choose_account"}
 
 
@@ -757,3 +768,15 @@ def test_a_note_for_an_account_that_was_passed_over_says_what_happened(
         "its weekly window nearly used (4% left, resets in 2 days)"
     ) in chosen.notes
     assert not any("by quota" in n and "passed over" in n for n in chosen.notes)
+
+
+def test_explain_for_a_passed_over_account_says_what_the_start_says(
+    quota_ctx: core.Context, work: Path
+) -> None:
+    write_week(quota_ctx, "sub1", 97, 2)  # 3% left
+    write_week(quota_ctx, "sub2", 96, 2)  # 4% left
+    lines = explain(quota_ctx, work, pool="subs")
+    assert launches(lines) == (
+        "launches on: sub2 (no better account could be used; "
+        "its weekly window nearly used (4% left, resets in 2 days))"
+    )

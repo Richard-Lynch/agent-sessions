@@ -2335,6 +2335,8 @@ def choose_account(
         ranking,
     )
     why = ranking.reason_of(account.name) if ranking else ""
+    if ranking is not None and ranking.is_passed_over(account.name):
+        why = f"no better account could be used; its {why.removesuffix(', passed over')}"
     if ranking is not None:
         notes = [*notes, *_quota_notes(choice.target, account.name, ranking)]
     pool = accounts.table(ctx.config).pool(choice.target) is not None
