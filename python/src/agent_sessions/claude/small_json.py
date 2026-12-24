@@ -24,7 +24,7 @@ def read_small_json(path: Path, limit: int) -> object | None:
     """
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
-    except OSError:
+    except (OSError, ValueError):  # ValueError: a NUL in the path (an odd job id)
         return None
     try:
         info = os.fstat(fd)
