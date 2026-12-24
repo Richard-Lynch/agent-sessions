@@ -7,7 +7,9 @@ one of Claude Code's own background sessions (`claude --bg`), and moves between 
 conversation; every session it starts has Remote Control on, so it shows up in the Claude app on
 your phone, and you attach to it, detach (Ctrl+Z) and leave it running (Shift+Ctrl+Z opens the agents view from a tmux session). It adds names, defaults, a picker,
 safe message delivery, supervision of always-on "keepalive" sessions, and an MCP surface so one
-Claude session can start and manage others.
+Claude session can start and manage others. `ccs heavy -- COMMAND` is a machine-wide queue for
+heavy jobs (`make check`, test matrices): only `[heavy] slots` of them run at once, whichever
+session, repo or terminal starts them.
 
 Requires macOS (the only platform it is tested on), Python 3.13+ and Claude Code 2.1.311 or later.
 `fzf` is optional and turns `ccs list` into a picker.

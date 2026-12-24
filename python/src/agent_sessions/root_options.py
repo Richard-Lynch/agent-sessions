@@ -78,6 +78,7 @@ USES: dict[str, Use] = {
     "shell-init": Use.REFUSED,
     "supervise": Use.REFUSED,
     "doctor": Use.REFUSED,
+    "heavy": Use.REFUSED,
     "account ls": Use.REFUSED,
     "account list": Use.REFUSED,
     "account add": Use.REFUSED,

@@ -25,6 +25,7 @@ from agent_sessions import (
     aliases,
     core,
     foreground,
+    heavy,
     picker,
     picker_keys,
     root_options,
@@ -1232,6 +1233,9 @@ def _list(
         listing = core.list_sessions(
             context, include_all=include_all, account=account, caller=caller
         )
+        busy = heavy.dashboard_line(context.paths.home)
+        if busy:
+            listing = replace(listing, notices=(*listing.notices, busy))
     fzf = _fzf()
     if as_json:
         typer.echo(json.dumps(listing.as_dict(), indent=2))
@@ -1992,6 +1996,24 @@ def account_aliases(
         raise typer.Exit(EXIT_PROBLEMS)
 
 
+@app.command(
+    "heavy",
+    context_settings={
+        "allow_extra_args": True,
+        "ignore_unknown_options": True,
+        "help_option_names": [],
+    },
+)
+def heavy_command(ctx: typer.Context) -> None:
+    """Run COMMAND once a machine-wide heavy-job slot is free; with no COMMAND, list who has them.
+
+    `ccs heavy [--max-wait SECONDS] -- COMMAND ARGS…` waits its turn, says who holds the slot, then
+    becomes COMMAND: its exit status, signals, terminal and folder are its own. `ccs heavy [--json]`
+    lists the holders and waiters. The config's `slots` under `heavy` is how many run at once.
+    """
+    heavy.main(ctx.args)
+
+
 @app.command("shell-init")
 def shell_init_command() -> None:
     """Print the zsh init file: completion for ccs, cc and each alias, no Python per TAB.
@@ -2045,6 +2067,7 @@ COMMANDS = frozenset(
         "_help",
         "_exec",
         "shell-init",
+        "heavy",
     }
 )
 
@@ -2079,6 +2102,11 @@ def _refresh_init(run: aliases.Run) -> list[str]:
 
 def entry() -> None:
     """The `ccs` console script: `app`, after the `ccs DIR` rewrite, the shims and the zsh init."""
+    if sys.argv[1:2] == ["heavy"]:
+        # Before anything else is set up: the wrapped command must not wait for, or fail on, ccs's
+        # own housekeeping, and its environment stays exactly as it was.
+        heavy.main(sys.argv[2:])
+        return
     process.forget_leave_marker()  # before anything starts: only this ccs may set the marker
     argv = root_options.name_the_account(rewrite_argv(sys.argv[1:], COMMANDS))
     command = argv[root_options.scan(argv).command :]

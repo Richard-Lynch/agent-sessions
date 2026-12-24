@@ -218,6 +218,13 @@ class SuperviseConfig:
 
 
 @dataclass(frozen=True)
+class HeavyConfig:
+    """`[heavy]`: the machine-wide limit `ccs heavy -- COMMAND` keeps."""
+
+    slots: int = 1  # how many wrapped commands run at once, across accounts, repos and terminals
+
+
+@dataclass(frozen=True)
 class CrewConfig:
     """Limits for crew mail and delegated worker sessions."""
 
@@ -310,6 +317,7 @@ class Config:
     crew: CrewConfig = field(default_factory=CrewConfig)
     # `[aliases]` as written, in file order; `aliases.configured` adds each account's `cli_alias`.
     aliases: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    heavy: HeavyConfig = field(default_factory=HeavyConfig)
 
 
 def config_path(home: Path) -> Path:
@@ -349,6 +357,7 @@ def _fill[
         LogsConfig,
         SuperviseConfig,
         CrewConfig,
+        HeavyConfig,
         Keepalive,
     )
 ](cls: type[T], raw: dict[str, object], where: str) -> T:
@@ -743,6 +752,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         "pools",
         "repos",
         "aliases",
+        "heavy",
     }
     unknown = sorted(set(data) - sections)
     if unknown:
@@ -783,6 +793,10 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         raise ConfigError(msg)
     supervise = _fill(SuperviseConfig, _table(data.get("supervise", {}), "supervise"), "supervise")
     _check_supervise(supervise)
+    heavy = _fill(HeavyConfig, _table(data.get("heavy", {}), "heavy"), "heavy")
+    if heavy.slots < 1:
+        msg = "config: heavy.slots must be at least 1"
+        raise ConfigError(msg)
     return Config(
         new=new,
         list=_fill(ListDefaults, _table(data.get("list", {}), "list"), "list"),
@@ -797,6 +811,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         accounts=accounts,
         crew=crew,
         aliases=_aliases(data.get("aliases", {}), accounts),
+        heavy=heavy,
         path=path,
     )
 
