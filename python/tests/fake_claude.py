@@ -186,8 +186,10 @@ def _agents(root: Path, data_root: Path, argv: list[str]) -> None:
     if not data.exists():  # `--all` lists the live sessions too: none staged, the live ones
         data = data_root / "agents.json"
     text = data.read_text(encoding="utf-8") if data.exists() else "[]"
+    # A call's own spec (`agents_all_cmd.3`) wins, then the base's (`agents_all_cmd`: every `--all`
+    # call), then `agents_cmd`: every listing.
     _answer(
-        _spec(root, "agents_cmd"),
+        _spec(root, f"{base}_cmd.{n}") or _spec(root, f"{base}_cmd") or _spec(root, "agents_cmd"),
         _with_interactive(data_root, _after_rm(root, _after_stops(root, data_root, text))),
     )
 

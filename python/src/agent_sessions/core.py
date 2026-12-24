@@ -90,9 +90,11 @@ from agent_sessions.dirs import resolve_dir
 from agent_sessions.errors import (
     AttachUnknownError,
     CcError,
+    ClaudeFailedError,
     NotConfirmedError,
     NotTypedError,
     SourceUnreadableError,
+    StartUnknownError,
     UntrustedError,
 )
 
@@ -1896,8 +1898,8 @@ def _ended_at_once(claude: Claude, ended: Session, name: str) -> CcError:
     return CcError(f"session {ended.id} ({name}) is {what}\n{tail}")
 
 
-class _NotListedError(CcError):
-    """claude said it started the session, but nothing shows it yet: it may still come up."""
+class _NotListedError(StartUnknownError):
+    """claude printed an id, but nothing confirms the session: it may still come up (or not)."""
 
 
 def _find_started(
@@ -1927,7 +1929,7 @@ def _find_started(
     began = time.monotonic()
     started = bool(short_id)
     ended: Session | None = None
-    unread: SourceUnreadableError | None = None
+    unread: CcError | None = None
     claude = ctx.claude_for(account)
     while True:
         found, unread = _listing(ctx, account, started=started)
@@ -1935,7 +1937,9 @@ def _find_started(
         live = [s for s in matched if s.live]
         if live:
             return live[0]
-        if matched or started:  # a session whose record went away is not listed, not starting
+        # A session whose record went away is not listed, not starting. A list that cannot be read
+        # says nothing: evidence that it ended or failed is never forgotten for it.
+        if unread is None and (matched or started):
             ended = matched[-1] if matched else None
         unchanged = ended is None or ended == expected.before
         if started and (unchanged or (ended is not None and ended.state is State.DEAD)):
@@ -1957,7 +1961,7 @@ def _find_started(
 
 def _listing(
     ctx: Context, account: Account | None, *, started: bool
-) -> tuple[list[Session], SourceUnreadableError | None]:
+) -> tuple[list[Session], CcError | None]:
     """The background records, or none and why not.
 
     Once claude printed the session's id, a list that cannot be read is waited on, not a failed
@@ -1965,7 +1969,7 @@ def _listing(
     """
     try:
         found = read_account_sessions(ctx, account, include_all=True)
-    except SourceUnreadableError as error:
+    except (SourceUnreadableError, ClaudeFailedError) as error:  # `claude agents` exiting non-zero
         if not started:  # nothing printed, nothing known: the listing is all there is
             raise
         return [], error
@@ -1973,24 +1977,30 @@ def _listing(
 
 
 def _never_listed(
-    output: Output, expected: _Expected, short_id: str | None, unread: SourceUnreadableError | None
+    output: Output, expected: _Expected, short_id: str | None, unread: CcError | None
 ) -> CcError:
-    """The error for a `--bg` that exited 0 but whose session was never listed."""
+    """The error for a `--bg` that exited 0 but whose session was never confirmed.
+
+    With an id printed it is `START UNKNOWN` (exit 2): not a failure, and not claimed to run.
+    """
     printed = output.stdout.strip() or "(nothing)"
     who = short_id or repr(expected.name)
-    recorded = "" if expected.session_id else ", and cc has not recorded it"
+    recorded = "" if expected.session_id else " cc has not recorded it."
     if unread is not None:
         msg = (
-            f"`claude --bg` started session {who}, but cc cannot read claude's session list to "
-            f"see it ({unread}).\nIt is running or starting{recorded}: look for {who} in "
-            f"`ccs ls` once claude answers, and do not start it again"
+            f"START UNKNOWN: `claude --bg` printed {who}, but ccs cannot confirm the session "
+            f"started: it cannot read claude's session list ({unread}).{recorded}\n"
+            f"Check: look for {who} in `ccs ls` before starting it again"
         )
         return _NotListedError(msg)
-    msg = f"`claude --bg` exited 0 but no session {who} appeared; it printed: {printed}"
     if short_id is None:
-        return CcError(msg)
-    msg += (
-        f"\nIt may still be starting{recorded}: look for {who} in `ccs ls` before starting it again"
+        return CcError(
+            f"`claude --bg` exited 0 but no session {who} appeared; it printed: {printed}"
+        )
+    msg = (
+        f"START UNKNOWN: `claude --bg` printed {who}, but ccs cannot confirm the session started: "
+        f"no session {who} appeared; it printed: {printed}.\nIt may still be starting, but ccs "
+        f"cannot confirm it.{recorded}\nCheck: look for {who} in `ccs ls` before starting it again"
     )
     return _NotListedError(msg)
 
@@ -2026,12 +2036,18 @@ def _wait_for_rc(
     bridge: Bridge | None = None
     link: str | None = None
     unread = ""
+    ended: Session | None = None  # what the last readable listing said, if the session is gone
+    # Each pass makes one listing (with its own timeout) at most, and none starts after the
+    # deadline: the wait takes `rc_wait` plus one listing's timeout, never more.
     while True:
         # The session has started: a source that cannot be read now is waited on, then reported
         # as a note, never as a failed launch (a caller told that starts it a second time).
         try:
             if not session.live:  # it has no process yet: the link comes with one
                 session = _listed_again(ctx, session, started.launch.account)
+                # Evidence that it ended is kept: a listing that fails later says nothing.
+                gone = not session.live and session.state is not State.DEAD
+                ended = session if gone else None
             bridge = read_bridge(started.debug_log, started.since)
             link = phone_link(ctx, session)
             unread = ""
@@ -2039,9 +2055,14 @@ def _wait_for_rc(
             unread = str(error)
         if not unread and bridge is not None and bridge.state == CONNECTED and link:
             return "RC connected", link, []
-        if time.monotonic() >= deadline:
+        left = deadline - time.monotonic()
+        if left <= 0 or (ended is not None and not unread):
             break
-        pacing.sleep(pacing.poll)
+        pacing.sleep(min(pacing.poll, left))
+        if time.monotonic() >= deadline:  # no listing starts after the deadline
+            break
+    if ended is not None:
+        raise _ended_at_once(ctx.claude_for(started.launch.account), ended, started.launch.name)
     if unread:
         who = session.name or session.ref
         note = (
@@ -2049,13 +2070,16 @@ def _wait_for_rc(
             f"again; `ccs ls` shows RC once it connects"
         )
         return "RC pending", None, [note]
+    return "RC pending", link, [_rc_pending_note(bridge)]
+
+
+def _rc_pending_note(bridge: Bridge | None) -> str:
+    """Why Remote Control is not reported connected, from what the debug file said."""
     if bridge is not None and bridge.state == CONNECTED:
-        note = "bridge connected, but claude has not recorded the session's phone link yet"
-    elif bridge is not None and bridge.connected:
-        note = f"bridge connected then went {bridge.state}; not reporting connected"
-    else:
-        note = "no `state=connected` in the debug log yet"
-    return "RC pending", link, [note]
+        return "bridge connected, but claude has not recorded the session's phone link yet"
+    if bridge is not None and bridge.connected:
+        return f"bridge connected then went {bridge.state}; not reporting connected"
+    return "no `state=connected` in the debug log yet"
 
 
 def _with_pane_attach(ctx: Context, result: NewResult) -> NewResult:
@@ -2948,10 +2972,11 @@ def _settled(
         try:
             _settle_debug_log(pending, debug_log)
         except OSError as error:
-            debug_log = pending  # claude still writes there
+            # Only the path that exists is claude's: the rename may have happened before it failed.
+            debug_log = debug_log if debug_log.exists() else pending
             notes.append(
-                f"{session.id} started, but its debug file could not be renamed ({error}); it is "
-                f"still written to {pending}"
+                f"{session.id} started, but its debug file could not be settled ({error}); it is "
+                f"at {debug_log}"
             )
     else:
         debug_log = debug_log_of(ctx.paths, session)
@@ -2968,12 +2993,24 @@ def _settled(
                 starting_since=None if session.live else since,
             )
         except (CcError, OSError) as error:
-            notes.append(
-                f"{session.id} started, but cc could not record it ({error}). It runs, but cc "
-                f"does not manage it yet, so `ccs stop`, `ccs move` and the supervisor leave it "
-                f"alone; do not start it again. `claude stop {session.id}` stops it"
-            )
+            notes.append(_not_recorded(ctx, session, error))
     return debug_log
+
+
+def _not_recorded(ctx: Context, session: Session, error: CcError | OSError) -> str:
+    """The note for a started session whose record could not be written: what is true of it."""
+    head = f"{session.id} started, but cc could not record it ({error}). "
+    stop = f"`claude stop {session.id}` stops it"
+    if _records_or_none(ctx.paths).get(session.session_id) is None:
+        return (
+            f"{head}It runs, but cc does not manage it yet, so `ccs stop`, `ccs move` and the "
+            f"supervisor leave it alone; do not start it again. {stop}"
+        )
+    return (
+        f"{head}It runs, and the record and keepalive binding it already had stand, so cc still "
+        f"manages it, but they may be out of date (name, folder, options); do not start it "
+        f"again. {stop}"
+    )
 
 
 @dataclass(frozen=True)
@@ -5500,11 +5537,10 @@ def restart_session(
         _refuse_from_inside(session)
         request = _replacement(ctx, session, entry)
         check_replacement_account(ctx, session, request)
-        stop_held(ctx, session.session_id, account, pacing)
-        result = new_session_held(ctx, request, pacing)
         if entry is not None:
-            result = _bound(ctx, entry, result)
-    return result
+            return _replace_bound(ctx, session, entry, request, pacing)
+        stop_held(ctx, session.session_id, account, pacing)
+        return new_session_held(ctx, request, pacing)
 
 
 def _shown_session(session: Session) -> str:
@@ -5601,24 +5637,104 @@ def _apply_entry(
     # What counts is what the resume found: with the job still there it was a bare one, which runs
     # it again as it was. `claude rm` can fail and have dropped the job all the same.
     if failed and (isinstance(done, NewResult) or done.launch.pending is None):
-        msg = f"{who} runs again, but with its old flags: {failed}"
+        msg = (
+            f"{who} runs again, but with its old flags: {failed}. "
+            f"It is running as {_shown_session(result.session)}: do not start it again. The "
+            f"entry's flags were not applied; {_restart_command(session)} tries again once "
+            f"that is cleared"
+        )
         raise CcError(msg)
     return _bound(ctx, entry, result)
 
 
 def _bound(ctx: Context, entry: Keepalive, result: NewResult) -> NewResult:
-    """Bind a keepalive entry to the session its restart started; a failure is a note on it."""
+    """After a restart of the same conversation: a binding that cannot be saved is a note.
+
+    The binding still names the conversation, which the supervisor finds by it: nothing is lost.
+    """
     try:
         keepalive.bind(ctx.paths, entry.key, result.session)
     except (CcError, OSError) as error:
         who = result.session.name or result.session.ref
         note = (
-            f"{who} runs again as {_shown_session(result.session)}, but cc could not bind it to "
-            f"keepalive entry {entry.key!r} ({error}); repair that file and `ccs keep "
-            f"{shlex.quote(entry.key)}` shows its state. Do not restart it again"
+            f"{who} runs again as {_shown_session(result.session)}, but cc could not save its new "
+            f"job id in keepalive entry {entry.key!r} ({error}). The binding still names its "
+            f"conversation, so the supervisor still finds it; do not restart it again"
         )
         return replace(result, notes=(*result.notes, note))
     return result
+
+
+def _replace_bound(
+    ctx: Context, session: Session, entry: Keepalive, request: NewRequest, pacing: Pacing
+) -> NewResult:
+    """`restart --fresh` of a keepalive session: a NEW conversation, so the binding must move.
+
+    The state is checked BEFORE the old session stops: a binding file that cannot be written
+    refuses the restart with the session still running. The old binding is then dropped, so no
+    supervisor pass resumes the stopped conversation (the lock an unbound entry's pass takes is
+    held too). If the new binding still cannot be saved the entry is paused: the supervisor then
+    does nothing, and `ccs keep KEY on` lets it bind the live session of the entry's name.
+    """
+    uuid, account = session.session_id, ctx.account(session.account)
+    with keepalive.session_lock(ctx.paths, entry.key):
+        keepalive.check_writable(ctx.paths)
+        previous = keepalive.read_bindings(ctx.paths).get(entry.key)
+        keepalive.unbind(ctx.paths, entry.key)
+        try:
+            stop_held(ctx, uuid, account, pacing)
+            result = new_session_held(ctx, request, pacing)
+        except StartUnknownError:  # a replacement may be running: nothing may start another
+            _pause_entry(ctx, entry)
+            raise
+        except CcError:
+            if previous is not None:  # nothing new started: the old conversation resumes as before
+                _restore_binding(ctx, entry.key, previous)
+            raise
+        try:
+            keepalive.bind(ctx.paths, entry.key, result.session)
+        except (CcError, OSError) as error:
+            return replace(
+                result, notes=(*result.notes, _unbound_note(ctx, entry, result.session, error))
+            )
+    return result
+
+
+def _restore_binding(ctx: Context, key: str, previous: keepalive.Binding) -> None:
+    # Best effort: the restart's own error stands.
+    with contextlib.suppress(CcError, OSError), keepalive.bindings_lock(ctx.paths):
+        bindings = keepalive.read_bindings(ctx.paths)
+        keepalive.write_bindings(ctx.paths, {**bindings, key: previous})
+
+
+def _pause_entry(ctx: Context, entry: Keepalive) -> str:
+    """Pause the entry so the supervisor does nothing; what failed, or ""."""
+    try:
+        keepalive.set_paused(ctx.paths, entry.key, paused=True)
+    except (CcError, OSError) as error:
+        return str(error)
+    return ""
+
+
+def _unbound_note(ctx: Context, entry: Keepalive, new: Session, error: CcError | OSError) -> str:
+    """What to tell a caller whose replacement runs but could not be bound to its entry."""
+    who = new.name or new.ref
+    head = f"{who} runs as {_shown_session(new)}, but cc could not bind it to keepalive entry "
+    head += f"{entry.key!r} ({error}). "
+    key = shlex.quote(entry.key)
+    failed = _pause_entry(ctx, entry)
+    if failed:
+        return (
+            f"{head}It could not pause the entry either ({failed}), so with nothing bound the "
+            f"supervisor may start a second {entry.name or entry.key} while this one is not "
+            f"listed yet. Do not restart it again; stop `ccs supervise` until `ccs keep {key} on` "
+            f"works"
+        )
+    return (
+        f"{head}The entry is paused, so the supervisor does nothing. Do not restart it again. "
+        f"Repair the file, then `ccs keep {key} on`: the supervisor binds the live session "
+        f"named {entry.name or entry.key!r} by itself"
+    )
 
 
 def _drop_job(

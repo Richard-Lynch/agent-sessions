@@ -13,6 +13,14 @@ class SourceUnreadableError(CcError):
     """A source cc reads (claude's CLI, a file) did not answer: reported, never an empty set."""
 
 
+class StartUnknownError(SourceUnreadableError):
+    """`claude --bg` printed a session id, but ccs cannot confirm the session started.
+
+    Neither started nor failed: the CLI exits 2, like any source that could not be read, and the
+    message begins `START UNKNOWN:` so that a script or an agent can tell it from a failure.
+    """
+
+
 class AttachUnknownError(SourceUnreadableError):
     """`ps` could not be read, so whether a terminal is attached is unknown: never "nobody"."""
 

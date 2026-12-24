@@ -130,6 +130,12 @@ def rebind(paths: Paths, old: str, new: str) -> None:
             write_bindings(paths, {**bindings, **moved})
 
 
+def check_writable(paths: Paths) -> None:
+    """Raise `CcError` unless the bindings can be read and written back; nothing changes."""
+    with bindings_lock(paths):
+        write_bindings(paths, read_bindings(paths))
+
+
 def unbind(paths: Paths, key: str) -> bool:
     with bindings_lock(paths):
         bindings = read_bindings(paths)
