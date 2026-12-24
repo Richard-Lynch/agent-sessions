@@ -19,7 +19,7 @@ import pytest
 
 from agent_sessions import core, keepalive
 from agent_sessions.crew import auditlog, identity, mailbox
-from agent_sessions.errors import CcError
+from agent_sessions.errors import CcError, SourceUnreadableError
 from tests.conftest import FakeClaude, landing
 from tests.test_crew import record
 from tests.test_crew_mailbox import setup_mail
@@ -240,7 +240,35 @@ def test_a_pass_reads_and_decodes_the_log_once(
 
     monkeypatch.setattr(auditlog, "scope", spy)
     size = (crew / "events.jsonl").stat().st_size
+    reads: list[int] = []  # every way the file could be read whole, and the bytes of each
+    target = crew / "events.jsonl"
+    real_pread, real_read_bytes, real_read_text = os.pread, Path.read_bytes, Path.read_text
+    real_path_open = Path.open
+
+    def pread(fd: int, length: int, offset: int) -> bytes:
+        reads.append(length)
+        return real_pread(fd, length, offset)
+
+    def read_bytes(self: Path) -> bytes:
+        reads.append(-1 if self == target else 0)
+        return real_read_bytes(self)
+
+    def read_text(self: Path, *args: object, **kwargs: object) -> str:
+        reads.append(-1 if self == target else 0)
+        return real_read_text(self, *args, **kwargs)  # type: ignore[arg-type] forwarded
+
+    def path_open(self: Path, *args: object, **kwargs: object) -> object:
+        reads.append(-1 if self == target else 0)
+        return real_path_open(self, *args, **kwargs)  # type: ignore[arg-type] forwarded
+
+    monkeypatch.setattr(os, "pread", pread)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(Path, "open", path_open)
     mailbox.retry(ctx, time.time())
+    final_size = target.stat().st_size
+    assert -1 not in reads  # never read whole by another way
+    assert sum(r for r in reads if r > 0) == final_size  # each byte once: the log, then the tails
     # Each line was decoded once, and so were the 20 `stored` lines the pass itself wrote.
     final = (crew / "events.jsonl").stat().st_size
     assert (seen[0].decoded, seen[0].reads) == (10_020, final)
@@ -259,12 +287,18 @@ def mail_lines(ctx: core.Context) -> Counter[str]:
 def test_mail_written_by_another_process_during_a_pass_is_neither_lost_nor_doubled(
     ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Between two conversations the locks are free: a send lands whole, another one is torn."""
+    """Between two conversations the locks are free: a send lands whole, another is torn.
+
+    The other process writes behind the view's back, with its own appends. The torn line is
+    refused until it is completed; then it is matched, not written again.
+    """
     _, ids = setup_mail(ctx, fake_claude, monkeypatch)
     for uuid in ids:
         mailbox._append(mailbox._path(ctx, uuid), message(uuid, 0))  # an interrupted send each
     others = [str(UUID(int=900 + i)) for i in range(2)]
+    audit = ctx.paths.state_dir / "crew" / "events.jsonl"
     steps = iter(range(2))
+    torn: list[bytes] = []
     real = mailbox._retry_recipient
 
     def meanwhile(*args: object, **kwargs: object) -> None:
@@ -275,13 +309,22 @@ def test_mail_written_by_another_process_during_a_pass_is_neither_lost_nor_doubl
         with keepalive.crew_events_lock(ctx.paths):
             mail = message(others[step], 1)
             mailbox._append(mailbox._path(ctx, others[step]), mail)  # the mail line first
-            if step == 0:  # the whole send; the other one stops before its audit line
-                mailbox._audit(ctx, {**mail, "session": others[step]})
+            event = mailbox._audit_record({**mail, "session": others[step]})
+            if step == 0:  # the whole send
+                identity.append_audit_locked(ctx, event)
+            else:  # the other one is mid-write: half of its audit line is there
+                line = json.dumps(event).encode() + b"\n"
+                torn.append(line[len(line) // 2 :])
+                with audit.open("ab") as stream:
+                    stream.write(line[: len(line) // 2])
 
     monkeypatch.setattr(mailbox, "_retry_recipient", meanwhile)
     monkeypatch.setattr(mailbox.sessions, "read", lambda _p: {k: record() for k in [*ids, *others]})
+    with pytest.raises(CcError, match="unreadable"):  # the torn line, until it is completed
+        mailbox.retry(ctx, time.time())
+    with audit.open("ab") as stream:
+        stream.write(torn[0])
     mailbox.retry(ctx, time.time())
-    mailbox.retry(ctx, time.time())  # the next pass completes the torn one
     counts = mail_lines(ctx)
     expected = {f"{u}/m0/message" for u in ids} | {f"{u}/m1/message" for u in others}
     assert set(counts) >= expected
@@ -301,7 +344,7 @@ def test_one_unreadable_mailbox_does_not_stop_the_others(
     assert counts[f"{ids[1]}/m0/message"] == counts[f"{ids[2]}/m0/message"] == 1
 
 
-ATTACHED_TEXT = "a terminal is attached to node1 in tmux (iTerm, pid 7); the text would land"
+ATTACHED_TEXT = f"a {core.GATE_ATTACHED} node1 in tmux (iTerm, pid 7); the text would land"
 
 
 def refusing(text: str, tries: list[int]) -> Callable[..., object]:
@@ -360,7 +403,10 @@ def attached_reading(monkeypatch: pytest.MonkeyPatch, answer: bool | None) -> li
     ("text", "most_tries"),
     [
         ("not sending: the session shows a prompt", 65),  # clears by itself: at most a minute
-        ("not sending: the input box holds text ('x'); never cleared", 20),  # needs someone: five
+        (
+            f"not sending: the {core.GATE_INPUT_TEXT} ('x'); never cleared",
+            20,
+        ),  # needs someone: five
     ],
 )
 def test_a_message_the_gate_keeps_refusing_waits_as_long_as_its_refusal_needs(
@@ -460,10 +506,11 @@ def test_what_each_refusal_waits() -> None:
         60,
         60,
     ]
-    assert wait("gate refused: x is the keepalive session 'k'; --force sends anyway", 9) == 300
-    assert wait("gate refused: not sending: the input box holds text ('x')", 9) == 300
+    assert wait(f"gate refused: x {core.GATE_KEEPALIVE} 'k'; --force sends anyway", 9) == 300
+    assert wait(f"gate refused: not sending: the {core.GATE_INPUT_TEXT} ('x')", 9) == 300
+    assert wait(f"gate refused: x (a transcript {core.GATE_COPIED}?)", 9) == 300
     assert wait("gate refused: cannot tell whether a terminal is attached (ps)", 9) == 60
-    assert wait("gate refused: a terminal is attached to x in tmux", 9) == 300  # no reading
+    assert wait(f"gate refused: a {core.GATE_ATTACHED} x in tmux", 9) == 300  # no reading
 
 
 def test_a_different_refusal_is_tried_at_once(
@@ -485,3 +532,62 @@ def test_a_different_refusal_is_tried_at_once(
         r["detail"] for r in mailbox._read(ctx, ids[1]) if str(r.get("detail")).startswith("gate")
     ]
     assert details == ["gate refused: first", "gate refused: second", "gate refused: second"]
+
+
+def test_the_gate_sentences_are_built_from_the_phrases_the_wait_is_chosen_by() -> None:
+    """Rewording a send refusal in core.py moves the phrase with it; the wait follows."""
+    source = Path(core.__file__).read_text()
+    for name, uses in (
+        ("GATE_ATTACHED", 2),
+        ("GATE_KEEPALIVE", 1),
+        ("GATE_INPUT_TEXT", 2),
+        ("GATE_COPIED", 2),
+    ):
+        assert source.count("{" + name + "}") == uses, name
+
+
+def test_turning_while_attached_on_ends_the_wait_for_a_terminal(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With `[send] while_attached` the gate sends into the attached terminal's view."""
+    hour = Hour(ctx, fake_claude, monkeypatch)
+    attached_reading(monkeypatch, True)
+    hour.refuse(ATTACHED_TEXT)
+    hour.send()
+    hour.passes(10)
+    assert len(hour.tries) == 2  # waiting for the terminal to leave
+    send = replace(ctx.config.send, while_attached=True)
+    hour.ctx = replace(ctx, config=replace(ctx.config, send=send))
+    hour.passes(1)
+    assert len(hour.tries) == 3  # the next pass asks the gate, which now decides
+
+
+def test_a_clock_set_back_does_not_hold_a_message(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hour = Hour(ctx, fake_claude, monkeypatch)
+    hour.refuse("not sending: the session shows a prompt")
+    hour.send()
+    hour.passes(40)  # refused at later and later times, waiting a minute between tries
+    tries = len(hour.tries)
+    hour.clock -= 3600  # the clock is set back an hour
+    hour.passes(1)
+    assert len(hour.tries) == tries + 1  # not held until the clock catches up
+
+
+def test_an_audit_log_that_cannot_be_opened_is_unreadable_to_a_reader(
+    ctx: core.Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = ctx.paths.state_dir / "crew" / "events.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("")
+    real = os.open
+
+    def opening(candidate: object, *args: object, **kwargs: object) -> int:
+        if Path(str(candidate)) == path:
+            raise PermissionError
+        return real(candidate, *args, **kwargs)  # type: ignore[arg-type] forwarded
+
+    monkeypatch.setattr(os, "open", opening)
+    with pytest.raises(SourceUnreadableError):
+        auditlog.view(ctx, create=False)

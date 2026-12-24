@@ -374,6 +374,13 @@ def age_seconds(started_at_ms: int, now: float) -> int:
 
 NOBODY = "-"  # the ATTACHED cell of a session no terminal is attached to
 
+# Phrases of the send gate's refusals that the crew mail retry sorts them by (how long to wait
+# before asking again). The sentences are built from them, so rewording one moves both.
+GATE_ATTACHED = "terminal is attached to"
+GATE_KEEPALIVE = "is the keepalive session"
+GATE_INPUT_TEXT = "input box holds text"
+GATE_COPIED = "copied by hand"
+
 
 def attached_cell(clients: tuple[registry.Client, ...] | None) -> str:
     """`iterm+tmux:cc` (each place once), `-` for nobody, `?` when unreadable."""
@@ -3998,7 +4005,7 @@ def session_account(ctx: Context, session: Session, wanted: str | None = None) -
     if recorded and found.name not in recorded:
         msg = (
             f"{who} was started on {', '.join(sorted(recorded))} but is seen on {found.name} "
-            f"(a transcript copied by hand?); cc refuses to act on it"
+            f"(a transcript {GATE_COPIED}?); cc refuses to act on it"
         )
         raise CcError(msg)
     return found
@@ -4009,7 +4016,7 @@ def _record_of(ctx: Context, uuid: str, who: str) -> sessions.Record | None:
     record = sessions.get(ctx.paths, uuid)
     if record is not None and record.conflict:
         msg = (
-            f"{who} was recorded on {', '.join(record.conflict)} (a transcript copied by hand?); "
+            f"{who} was recorded on {', '.join(record.conflict)} (a transcript {GATE_COPIED}?); "
             f"cc refuses to act on it"
         )
         raise CcError(msg)
@@ -5443,7 +5450,7 @@ def send_message(
     entry = keepalive_entry(ctx, session)
     if entry is not None and not request.force:
         who = session.name or session.ref
-        msg = f"{who} is the keepalive session {entry.key!r}; --force sends anyway"
+        msg = f"{who} {GATE_KEEPALIVE} {entry.key!r}; --force sends anyway"
         raise CcError(msg)
     if request.wait_idle:  # before the lock: a stop must not wait on someone's turn
         session = _wait_idle(ctx, session, request.wait_idle, pacing)
@@ -5483,7 +5490,7 @@ def send_message_held(
             return _send_shared(ctx, _Shared(session, request, where), box, pacing, expect)
     if others:
         msg = (
-            f"another terminal is attached to {session.name or session.ref} "
+            f"another {GATE_ATTACHED} {session.name or session.ref} "
             f"({describe_clients(ctx, others)}); the text would land in its view. {ATTACHED_HINT}"
         )
         raise CcError(msg)
@@ -5500,7 +5507,7 @@ def send_message_held(
             msg = f"not sending: the session shows a {before.kind}"
             raise CcError(msg)
         if not before.input_empty:
-            msg = f"not sending: the input box holds text ({before.input_text!r}); never cleared"
+            msg = f"not sending: the {GATE_INPUT_TEXT} ({before.input_text!r}); never cleared"
             raise CcError(msg)
         with _typing_may_have_started():
             attachment.paste(text)
@@ -5714,7 +5721,7 @@ def _send_pane(
                 box = _PaneBox(ctx, pane)
                 return _send_shared(ctx, _Shared(session, request, where), box, pacing, expect)
         msg = (
-            f"a terminal is attached to {who} in tmux ({where}); the text would land in its view."
+            f"a {GATE_ATTACHED} {who} in tmux ({where}); the text would land in its view."
             f" {ATTACHED_HINT}"
         )
         raise CcError(msg)
@@ -5758,7 +5765,7 @@ def _ready_view(before: view.View, who: str) -> view.View:
         msg = f"not sending: the session shows a {before.kind}"
         raise CcError(msg)
     if not before.input_empty:
-        msg = f"not sending: the input box holds text ({before.input_text!r}); never cleared"
+        msg = f"not sending: the {GATE_INPUT_TEXT} ({before.input_text!r}); never cleared"
         raise CcError(msg)
     return before
 

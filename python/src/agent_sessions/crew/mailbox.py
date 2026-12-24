@@ -1536,14 +1536,12 @@ def _refusals(records: list[dict[str, object]]) -> dict[str, tuple[str, int, str
 
 
 # What the gate says when it needs someone to act: a longer wait does no harm.
-NEEDS_ACTION = (
-    "is the keepalive session",
-    "input box holds text",
-    "copied by hand",
-    "conflicting accounts",
-    "multiple transcripts",
-)
-ATTACHED = ("terminal is attached to", "another terminal is attached")
+def _needs_action(detail: str) -> bool:
+    return any(w in detail for w in (core.GATE_KEEPALIVE, core.GATE_INPUT_TEXT, core.GATE_COPIED))
+
+
+def _is_attached(detail: str) -> bool:
+    return core.GATE_ATTACHED in detail
 
 
 class Attachments:
@@ -1561,6 +1559,11 @@ class Attachments:
         self.tmux: dict[str, tuple[object, ...]] | None = None
         self.failed: set[str] = set()
         self.reads = 0
+
+    @property
+    def shared(self) -> bool:
+        """Whether the gate sends into an attached terminal's view: nothing to wait for then."""
+        return self.ctx.config.send.while_attached
 
     def _ps(self) -> dict[str, list[int]] | None:
         if self.ps is None and "ps" not in self.failed:
@@ -1606,8 +1609,8 @@ class Waits:
 
 def _refusal_wait(detail: str, count: int) -> float:
     """Seconds to leave a message that was refused `count` times the same way."""
-    cap = REFUSAL_BACKOFF_MAX if any(w in detail for w in NEEDS_ACTION) else REFUSAL_CLEARS_MAX
-    if any(w in detail for w in ATTACHED):
+    cap = REFUSAL_BACKOFF_MAX if _needs_action(detail) else REFUSAL_CLEARS_MAX
+    if _is_attached(detail):
         cap = REFUSAL_BACKOFF_MAX  # only reached when the reading cannot say
     return min(REFUSAL_BACKOFF_BASE * 2 ** (count - 1), cap)
 
@@ -1628,7 +1631,9 @@ def _backing_off(
     detail, count, at = refusal
     if count < REFUSAL_FREE_TRIES:
         return False
-    if attachments is not None and session is not None and any(w in detail for w in ATTACHED):
+    if attachments is not None and session is not None and _is_attached(detail):
+        if attachments.shared:
+            return False  # `[send] while_attached` was turned on: the gate delivers now
         attached = attachments.attached(session)
         if attached is not None:
             return attached
@@ -1636,7 +1641,8 @@ def _backing_off(
         refused = datetime.fromisoformat(at).timestamp()
     except ValueError:
         return False
-    return now < refused + _refusal_wait(detail, count)
+    # A refusal dated later than now means the clock was set back: nothing to count from.
+    return refused <= now < refused + _refusal_wait(detail, count)
 
 
 def _retry_needed(ctx: core.Context, uuid: str, message: dict[str, object]) -> bool:

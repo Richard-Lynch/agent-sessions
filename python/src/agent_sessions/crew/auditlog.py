@@ -4,7 +4,9 @@
 refresh, made while the crew events lock is held, reads and decodes only what was appended since
 (by this process or any other). It checks the new bytes the way `identity.validate_audit` checks a
 whole log, so a damaged log is refused exactly as before and is looked at again on the next call.
-If the file was replaced or shortened, the view starts again from the top.
+If the file was replaced or shortened, the view starts again from the top (one cut short by hand
+and grown past its old end again within one pass goes unnoticed until the next replacement; the
+log is never rewritten by cc).
 
 Outside a `scope` every caller gets a fresh view, which is a full read: that is what the code did
 before, and what a send or an inbox call still does. Inside one (the supervisor's pass) the views
@@ -23,7 +25,7 @@ from pathlib import Path
 
 from agent_sessions import core
 from agent_sessions.crew import identity
-from agent_sessions.errors import CcError
+from agent_sessions.errors import CcError, SourceUnreadableError
 
 
 def canonical(event: object) -> str:
@@ -80,7 +82,7 @@ class AuditLog:
         except OSError as error:
             verb = "write" if create else "read"
             msg = f"cannot {verb} crew audit at {self.path}: {error}; repair its permissions"
-            raise CcError(msg) from error
+            raise (CcError if create else SourceUnreadableError)(msg) from error
 
     def _take(self, tail: bytes) -> None:
         """Decode the new lines once, with `identity.validate_audit`'s checks and message."""
