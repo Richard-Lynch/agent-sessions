@@ -11,6 +11,7 @@ from agent_sessions.errors import CcError, NotTypedError
 from tests.conftest import FakeClaude
 
 ID = "0a0a0a0a"
+WAIT_FOR_READS = 20_000  # a 0.4 s drain of a busy client reads about 500 times
 
 
 def open_attach(fake: FakeClaude) -> attach_pty.Attachment:
@@ -39,18 +40,39 @@ def test_type_submit_and_detach(fake_claude: FakeClaude) -> None:
     assert not att.alive
 
 
-def test_drain_stops_at_its_deadline_when_the_client_never_pauses(fake_claude: FakeClaude) -> None:
+def test_drain_stops_at_its_deadline_when_the_client_never_pauses(
+    fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A client that redraws without pause cannot keep the caller attached past its deadline.
+
+    The deadline is judged by the code, not by how long a loaded machine took to run it: the test
+    gives a deadline that is already past and counts the reads, so no real-time limit is involved.
+    """
     (fake_claude.bin_dir / "claude").write_text("#!/bin/sh\nwhile :; do echo busy; done\n")
     att = open_attach(fake_claude)
+    reads, limit = 0, 1_000
+    pump = attach_pty.Attachment.pump
+
+    def counting(self: attach_pty.Attachment, timeout: float) -> bool:
+        nonlocal reads
+        reads += 1
+        assert reads < limit, "drain kept reading past its deadline"
+        return pump(self, timeout)
+
     try:
         started = time.monotonic()
-        att.drain(quiet=0.5, deadline=time.monotonic() + 0.6)
-        assert time.monotonic() - started < 2.0
-        started = time.monotonic()
-        assert att.wait_for(lambda rows: "never" in rows, 0.6) is False
-        assert time.monotonic() - started < 3.0
+        while not att.received:  # the client has started drawing, however slowly
+            att.pump(0.1)
+            assert time.monotonic() - started < 60, "the client never drew anything"
+        with monkeypatch.context() as patch:  # undoes only this patch, not the test's HOME
+            patch.setattr(attach_pty.Attachment, "pump", counting)
+            att.drain(quiet=30.0, deadline=time.monotonic() - 1.0)
+            assert reads == 1  # the first read that brought data was the last
+            reads, limit = 0, WAIT_FOR_READS  # the last drain of a timed-out wait ends by clock
+            assert att.wait_for(lambda rows: "never" in rows, 0.0) is False
     finally:
-        att.detach(timeout=0.5)
+        att.process.kill()  # the busy client never stops by itself: no limit on reaping it
+        att.detach(timeout=30.0)
 
 
 def test_the_client_gets_the_filtered_environment(
@@ -91,13 +113,13 @@ def test_a_write_the_client_never_accepts_times_out(
         del fd, data
         raise BlockingIOError
 
-    monkeypatch.setattr(attach_pty.os, "write", full)
     try:
-        with pytest.raises(NotTypedError, match=r"did not accept 20 bytes within 0\.5 s"):
-            att.write(b"y" * 20, timeout=0.5)
+        with monkeypatch.context() as patch:  # undoes only these patches, not the test's HOME
+            patch.setattr(attach_pty.os, "write", full)
+            with pytest.raises(NotTypedError, match=r"did not accept 20 bytes within 0\.5 s"):
+                att.write(b"y" * 20, timeout=0.5)
     finally:
-        monkeypatch.undo()
-        att.detach(timeout=0.5)
+        att.detach(timeout=10.0)
 
 
 def test_a_write_that_stops_part_way_or_at_enter_may_have_typed(
@@ -113,17 +135,17 @@ def test_a_write_that_stops_part_way_or_at_enter_may_have_typed(
             raise OSError
         return left.pop()
 
-    monkeypatch.setattr(attach_pty.os, "write", partial)
     try:
-        for step in (lambda: att.write(b"y" * 20), att.enter):
-            with pytest.raises(CcError, match="went away") as caught:
-                step()
-            assert not isinstance(caught.value, NotTypedError)
-        with pytest.raises(NotTypedError, match="went away"):
-            att.paste("hello")
+        with monkeypatch.context() as patch:
+            patch.setattr(attach_pty.os, "write", partial)
+            for step in (lambda: att.write(b"y" * 20), att.enter):
+                with pytest.raises(CcError, match="went away") as caught:
+                    step()
+                assert not isinstance(caught.value, NotTypedError)
+            with pytest.raises(NotTypedError, match="went away"):
+                att.paste("hello")
     finally:
-        monkeypatch.undo()
-        att.detach(timeout=0.5)
+        att.detach(timeout=10.0)
 
 
 def test_a_client_that_draws_nothing_times_out(fake_claude: FakeClaude) -> None:
