@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -76,8 +77,10 @@ def shell(script: str) -> list[str]:
     return ["--", "sh", "-c", script]
 
 
-def hold(start: Callable[..., subprocess.Popen[str]], path: Path) -> subprocess.Popen[str]:
-    child = start(shell(f"echo started > {shlex.quote(str(path))}; exec sleep 3"))
+def hold(
+    start: Callable[..., subprocess.Popen[str]], path: Path, seconds: int = 3
+) -> subprocess.Popen[str]:
+    child = start(shell(f"echo started > {shlex.quote(str(path))}; exec sleep {seconds}"))
     wait_for(path.exists)
     return child
 
@@ -428,13 +431,14 @@ def test_flock_refused_is_a_queue_fault(home: Path, monkeypatch: pytest.MonkeyPa
 def test_slots_and_reduction(processes: Start, home: Path, tmp_path: Path) -> None:
     """Two slots run two jobs; lowering the number waits for the running ones."""
     set_slots(home, 2)
-    a, b = hold(processes, tmp_path / "a"), hold(processes, tmp_path / "b")
+    a, b = hold(processes, tmp_path / "a", 3), hold(processes, tmp_path / "b", 30)
     assert finish(processes(["--max-wait", "0", "--", "true"]))[0] == 75
     set_slots(home, 1)
     assert finish(processes(["--max-wait", "0", "--", "true"]))[0] == 75
     assert finish(a)[0] == 0
     assert finish(processes(["--max-wait", "0", "--", "true"]))[0] == 75  # one still runs
-    assert finish(b)[0] == 0
+    b.kill()
+    b.wait(timeout=20)
     assert finish(processes(["--max-wait", "0", "--", "true"]))[0] == 0
 
 
@@ -750,16 +754,86 @@ def test_start_times_fall_back_to_ps_with_a_fixed_environment(
         seen_env.append(env)
         pid = command[-1]
         if pid == "1":
-            return subprocess.CompletedProcess(command, 0, "Thu Dec 24 10:33:41 2026\n", "")
+            return subprocess.CompletedProcess(command, 0, "Thu Dec 24 10:33:41 2026 Ss+\n", "")
         return subprocess.CompletedProcess(command, 1, "", "")
 
     monkeypatch.setattr(heavy, "_proc_available", lambda: False)
     monkeypatch.setattr(heavy.subprocess, "run", fake_run)
     monkeypatch.setattr(heavy.shutil, "which", lambda _name: "/bin/ps")
     assert heavy.started_text(1) == "ps:Thu Dec 24 10:33:41 2026"
-    assert heavy.started_text(2) is None
+    assert heavy.started_text(2) is None  # `ps` found nothing and there is no such process
+    monkeypatch.setattr(heavy, "_pid_exists", lambda _pid: True)
+    with pytest.raises(heavy.QueueFaultError):  # nothing from `ps` for a process that exists
+        heavy.started_text(2)
     assert seen_env[0]["TZ"] == "UTC"
     assert seen_env[0]["LC_ALL"] == "C"
     monkeypatch.setattr(heavy.shutil, "which", lambda _name: None)
     with pytest.raises(heavy.QueueFaultError):
         heavy.started_text(1)
+
+
+def test_an_unreaped_child_is_gone(home: Path) -> None:
+    """A killed job whose parent has not reaped it (a zombie) no longer holds its slot."""
+    child = subprocess.Popen(["/bin/sleep", "30"])
+    try:
+        job = heavy.this_job(["x"], home, {})
+        job = replace(job, pid=child.pid, started=heavy.started_text(child.pid) or "")
+        assert heavy.Liveness().alive(job)
+        child.kill()
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)  # dead, still not reaped
+        assert heavy._pid_exists(child.pid)
+        assert heavy.started_text(child.pid) is None
+        assert not heavy.Liveness().alive(job)
+    finally:
+        child.kill()
+        child.wait(timeout=20)
+
+
+def test_a_pipe_or_a_link_named_like_a_record_cannot_hang_anything(
+    processes: Start, home: Path, tmp_path: Path
+) -> None:
+    """`ccs heavy` and the `ccs list` line, each in a process under a time limit."""
+    directory = heavy.state_dir(home)
+    directory.mkdir(parents=True, mode=0o700)
+    os.mkfifo(directory / "slot-0.json")
+    real = tmp_path / "real.json"
+    real.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+    (directory / "slot-1.json").symlink_to(real)
+    assert heavy._read(directory / "slot-0.json") is None
+    assert heavy._read(directory / "slot-1.json") is None
+    assert finish(processes(["--max-wait", "5", "--", "true"]))[0] == 0
+    code = (
+        "from pathlib import Path; from agent_sessions import heavy; "
+        "print(repr(heavy.dashboard_line(Path.home())))"
+    )
+    env = {"PATH": ambient_env().get("PATH", ""), "HOME": str(home)}
+    done = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert (done.returncode, done.stdout) == (0, "''\n")
+
+
+def test_a_config_edit_during_the_read_is_seen_next_time(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = home / ".config/cc/config.toml"
+    path.parent.mkdir(parents=True)
+    path.write_text("[heavy]\nslots = 1\n", encoding="utf-8")
+    real = heavy.load_config
+
+    def edit_while_reading(where: Path) -> config.Config:
+        loaded = real(where)
+        path.write_text("[heavy]\nslots = 3\n", encoding="utf-8")
+        os.utime(path, ns=(1, 1))  # a time stamp unlike any before
+        return loaded
+
+    monkeypatch.setattr(heavy, "load_config", edit_while_reading)
+    cfg = heavy.Config.load(home)
+    assert cfg.slots == 1
+    cfg.refresh()
+    assert cfg.slots == 3
