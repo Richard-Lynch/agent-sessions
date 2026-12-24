@@ -858,17 +858,23 @@ def usage_notices(config: Config, paths: Paths, now: datetime | None = None) -> 
         }
     except Exception:  # ruff: ignore[blind-except] a listing never fails for a usage file
         return []
-    free = [n for n, s in states.items() if s.kind in {usage.Kind.AVAILABLE, usage.Kind.UNKNOWN}]
+    kinds = (usage.Kind.AVAILABLE, usage.Kind.UNKNOWN)  # a known account first
+    free = [n for k in kinds for n, s in states.items() if s.kind is k]
     lines: list[str] = []
     for name, status in states.items():
         if status.kind is usage.Kind.COOLING:
             other = next((n for n in free if n != name), None)
-            hint = (
-                f"; {other} has usage left: `ccs new --account {other}` or "
-                f"`ccs account use {other} --for 5h`"
+            how = (
+                f"`ccs new --account {other}` or `ccs account use {other} --for 5h`"
                 if other
-                else "; no other account is free"
+                else ""
             )
+            if other and states[other].kind is usage.Kind.AVAILABLE:
+                hint = f"; {other} has usage left: {how}"
+            elif other:
+                hint = f"; {other}'s usage is not known, it can be tried: {how}"
+            else:
+                hint = "; no other account is free"
             lines.append(f"{name}: {status}{hint}")
         elif status.kind is usage.Kind.CANNOT_TELL:
             lines.append(f"{name}: usage evidence unreadable, pools skip it; {status.why}")
