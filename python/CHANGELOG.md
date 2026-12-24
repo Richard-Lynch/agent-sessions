@@ -7,6 +7,20 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.43.0] - 2026-12-24
+
+### Added
+
+- `ccs usage` shows what each Claude account has left (available, cooling until when, unknown, or cannot tell) from the usage windows a statusline passes to `ccs usage ingest` and from `ccs usage mark` / `ccs usage clear`; `[accounts] limit_percent` sets the percent at which a window counts as cooling. Nothing chooses an account by it yet. (#277)
+- `ccs attach` on a stopped session offers to resume it, and `new`, `resume` and `adopt` print the `ccs resume` command under `attach:`. (#284)
+
+### Fixed
+
+- `ccs heavy`: a killed job its parent has not reaped no longer keeps its slot, a pipe or link named like a state file cannot hang `ccs heavy` or `ccs list`, a warning is never longer than one atomic write, and a config edit made while it was being read is seen on the next look. (#275)
+- A start that ccs cannot confirm (claude printed a job id, but the session is not listed or the list cannot be read) is now its own result, `START UNKNOWN`: exit 4 on the command line, and a result with `start_unknown: true` over MCP, never an error to retry. A second start of the same session inside two minutes starts nothing; after that a new start works. The supervisor waits out the two minutes instead of treating it as a failure. (#276)
+- A start that ccs could not confirm no longer blocks a restart after the session is stopped, no longer says "still starting" for a pane seen dead, and keeps blocking a second start when the session was stopped earlier on another backend. (#281)
+- A session renamed in Claude (`/rename`) keeps its new name when it stops and is resumed, and is listed and found by it. (#285)
+
 ## [0.42.0] - 2026-12-24
 
 ### Added
