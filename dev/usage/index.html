@@ -593,6 +593,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Choose an account">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#choosing-by-quota-choose-quota" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Choosing by quota: <code>choose = "quota"</code>
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
         
           <li class="md-nav__item">
@@ -950,6 +967,23 @@
       </span>
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="Choose an account">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#choosing-by-quota-choose-quota" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Choosing by quota: <code>choose = "quota"</code>
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
         
@@ -2480,6 +2514,7 @@ is read. To configure accounts in <code>~/.config/cc/config.toml</code>:</p>
 <span class="n">config_dir</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">""</span><span class="w">              </span><span class="c1"># home: your existing ~/.claude login</span>
 <span class="n">label</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"Max, personal"</span>
 <span class="n">cli_alias</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"cc1"</span><span class="w">            </span><span class="c1"># optional; short for `cc1 = ["--account", "sub1"]` in [aliases]</span>
+<span class="c1"># weight = 1                 # optional; a plan twice the size is 2 (only for a pool that chooses by quota)</span>
 
 <span class="k">[accounts.sub2]</span>
 <span class="n">config_dir</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"~/.claude-sub2"</span>
@@ -2488,6 +2523,7 @@ is read. To configure accounts in <code>~/.config/cc/config.toml</code>:</p>
 
 <span class="k">[pools.subs]</span>
 <span class="n">accounts</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"sub1"</span><span class="p">,</span><span class="w"> </span><span class="s2">"sub2"</span><span class="p">]</span>
+<span class="c1"># choose = "quota"           # optional; "order" (default): the first usable account; see below</span>
 
 <span class="k">[repos]</span>
 <span class="s2">"~/code/myrepo"</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"sub2"</span>
@@ -2602,6 +2638,87 @@ it keeps choosing a pool's first account that passes the identity check, with no
 account is cooling it says so on stderr and names <code>--account</code>; its notes also go to stderr, so
 what claude prints is unchanged. <code>chosen_by</code> keeps its form
 (<code>pool:&lt;name&gt;+&lt;rule&gt;</code>); the skipped accounts are in the <code>new</code> notes and <code>--explain</code>.</p>
+<h4 id="choosing-by-quota-choose-quota">Choosing by quota: <code>choose = "quota"</code></h4>
+<p>By default a pool takes its first usable account, so <code>sub1</code> is used up before <code>sub2</code> is touched. With
+<code>choose = "quota"</code> on a pool (<code>"order"</code>, the default, is exactly what is described above) a new
+session takes the account whose usage is best spent now: the one with the most weekly allowance left
+per day until its weekly reset. Allowance that is about to reset gets used instead of lost, and no
+account runs out early while another sits idle. It is one rule, worked out from each account's stored
+numbers (see <code>ccs usage</code>), its <code>weight</code>, the pool's order and the time:</p>
+<ol>
+<li>Accounts that are cooling, signed out or unreadable are left out, and the identity check is made,
+   exactly as above. If the rule cannot decide for any reason, the pool's order is used with a
+   note: choosing never stops a start that would have worked.</li>
+<li>An account whose five-hour window is nearly used (under 15% left, unless it resets within 30
+   minutes), or whose weekly window is (under 5% left, unless it resets within 30 minutes), goes to
+   the back, the one with most left first; it is used only when no better account can be, and the
+   start says so ("chose sub1: no better account could be used; its weekly window nearly used
+   (3% left, resets in 2 days)"). Without this, 3% left resetting in an hour would beat 60% left in
+   6 days and a new session would stop almost at once. A five-hour window that is not known
+   (Claude Code reports only the weekly window today) neither rules an account out nor counts as
+   free; the reason says "5-hour not known".</li>
+<li>The rest are ranked by weekly allowance per day: percent left, times <code>weight</code>, divided by the
+   days until the weekly reset. The days left never count as fewer than a quarter of a day (6
+   hours), so a reset minutes away cannot make the figure huge; the reason says "counted as 6 h".
+   A weekly window whose reset has passed counts as unused: 100% over a fresh week. An account with
+   no weekly numbers is not assumed to be free: it comes after every account that has them, in pool
+   order.</li>
+<li>Accounts within 10% of the best allowance per day (of those still to place) count as equal, and
+   the earliest of them in the pool's order goes first, so the choice does not jump about. "Close" is
+   measured against the best one, never account against account, so it does not depend on the
+   order they are compared in.</li>
+</ol>
+<table>
+<thead>
+<tr>
+<th>Account</th>
+<th>Weekly left</th>
+<th>Resets in</th>
+<th>Left per day</th>
+<th>Chosen</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>sub1</code></td>
+<td>60%</td>
+<td>6 days</td>
+<td>10%</td>
+<td></td>
+</tr>
+<tr>
+<td><code>sub2</code></td>
+<td>30%</td>
+<td>1 day</td>
+<td>30%</td>
+<td>yes</td>
+</tr>
+</tbody>
+</table>
+<p><code>weight</code> (an <code>[accounts.NAME]</code> key, a number above 0, default 1) is for plans of different sizes:
+a percentage of a plan twice the size is worth twice as much, so it is <code>weight = 2</code>. It only scales
+the weekly allowance. A wrong <code>choose</code> or <code>weight</code> is a config error that names the key.</p>
+<p>The start says why, in one line: <code>ccs new --explain</code> ends with
+<code>launches on: sub2 (30% left, resets in 1 day; 5-hour not known)</code>, preceded by a <code>quota order:</code>
+line with every account's reason, and <code>ccs new</code> prints <code>pool subs: chose sub2 by quota (...)</code>.
+<code>ccs usage</code> adds, for each pool that chooses by quota, the order a new session would use with a
+reason per account (and the accounts a start would leave out); <code>ccs usage --json</code> gains a <code>quota</code>
+list on each account (<code>pool</code>, <code>rank</code>, <code>reason</code>, <code>per_day</code>) and changes nothing else.</p>
+<p>Things to know:</p>
+<ul>
+<li><strong>Several sessions started in a row all go to the same account</strong> until the numbers change. The
+  numbers only change while a session on that account is open and its statusline reports them, so
+  ten <code>ccs new</code> in a minute land on one account. This is accepted; name <code>--account</code> to spread them.</li>
+<li>Only new conversations (<code>ccs new</code>, <code>--explain</code>, and a crew spawn) use the rule. <code>--account</code> always
+  wins; resume, move, restart, heal and the supervisor keep a session's account; <code>ccs claude</code> keeps
+  taking the pool's first account that passes the identity check.</li>
+<li><code>ccs usage</code> reads local files only and makes no identity check, so an account that is signed out
+  can show as first while a start skips it (the start's notes say so).</li>
+<li>When every account is cooling, <code>ccs usage</code> says "a start would use X (cooling until …)", the one
+  whose cooling ends first.</li>
+<li>Numbers can be old. A window past its reset counts as unused, but a window that has not reset is
+  taken as stored, though a session elsewhere may have used more since.</li>
+</ul>
 <p><code>ccs list</code> and <code>ccs account ls</code> add a line for each account that is cooling, only while it is, with
 the time, the reason and another account to try (<code>ccs new --account OTHER</code>, or
 <code>ccs account use OTHER --for 5h</code>): one with usage left comes first ("OTHER has usage left"); an
