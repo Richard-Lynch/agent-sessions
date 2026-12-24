@@ -1516,7 +1516,8 @@ def crew_repair_command(
     Owner only. This version refuses every send from the sender for a full minute whatever limit
     it is configured with. A ccs that predates this only counts the rows the repair leaves, one per
     send allowed by the limit in force when you ran it, so it waits a full minute only if its own
-    limit is no higher.
+    limit is no higher. Like every send limit it runs on the clock: a jump forward ends the wait
+    early, and a row dated more than a minute ahead counts as damage.
     """
     with _reporting():
         ctx = core.Context.load()

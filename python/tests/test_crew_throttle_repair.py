@@ -338,18 +338,180 @@ def test_repair_never_touches_anything_but_a_throttle_file_it_made(
     assert _state_snapshot(ctx) == before
 
 
-def test_repair_refuses_a_linked_throttle_folder(ctx, fake_claude, monkeypatch):
+def test_repair_refuses_a_linked_throttle_folder_but_not_a_linked_parent(
+    ctx, fake_claude, monkeypatch
+):
     ctx, ids, _ = _room_setup(ctx, fake_claude, monkeypatch)
-    real = mailbox._throttle_dir(ctx)
-    real.mkdir(parents=True, exist_ok=True)
-    moved = real.with_name("moved")
-    real.rename(moved)
-    real.symlink_to(moved)
-    (moved / f"{ids[0]}.jsonl").write_bytes(DAMAGED)
+    throttle = mailbox._throttle_dir(ctx)
+    throttle.mkdir(parents=True, exist_ok=True)
+    (throttle / f"{ids[0]}.jsonl").write_bytes(DAMAGED)
+    # the throttle folder itself linked elsewhere: refused, nothing changes
+    moved = throttle.with_name("moved")
+    throttle.rename(moved)
+    throttle.symlink_to(moved)
     before = _state_snapshot(ctx)
     with pytest.raises(CcError, match="link"):
         mailbox.repair_throttle(ctx, ids[0])
     assert _state_snapshot(ctx) == before
+    throttle.unlink()
+    moved.rename(throttle)
+    # a linked parent (`crew` moved elsewhere on purpose) is the owner's choice: repair works
+    crew = ctx.paths.state_dir / "crew"
+    elsewhere = ctx.paths.state_dir.parent / "crew-elsewhere"
+    crew.rename(elsewhere)
+    crew.symlink_to(elsewhere)
+    assert mailbox.repair_throttle(ctx, ids[0]).state == "repaired"
+
+
+def test_the_replacement_never_writes_through_a_planted_link(ctx, fake_claude, monkeypatch):
+    ctx, ids, _ = _room_setup(ctx, fake_claude, monkeypatch)
+    path = _damage(ctx, ids[0])
+    target = ctx.paths.state_dir / "crew" / "events.jsonl"
+    target.write_text("audit\n")
+    for guess in (f".{path.name}.{os.getpid()}.tmp", f"{path.name}.{os.getpid()}.tmp"):
+        (path.parent / guess).symlink_to(target)
+    mailbox.repair_throttle(ctx, ids[0])
+    assert target.read_text() == "audit\n"
+    mailbox.repair_throttle(ctx, ids[0])  # a second repair of the healthy file leaves no temp
+    assert not [p for p in path.parent.iterdir() if p.name.endswith(".tmp") and not p.is_symlink()]
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_the_replacement_is_exclusive_and_removed_on_failure(ctx, fake_claude, monkeypatch):
+    ctx, ids, _ = _room_setup(ctx, fake_claude, monkeypatch)
+    path = _damage(ctx, ids[0])
+
+    def fail(self, target):
+        msg = "disk gone"
+        raise OSError(msg)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(type(path), "replace", fail)
+        with pytest.raises(CcError, match="cannot write send throttle"):
+            mailbox.repair_throttle(ctx, ids[0])
+    assert [p.name for p in path.parent.iterdir() if p.name.endswith(".tmp")] == []
+    assert path.read_bytes() == DAMAGED
+
+
+def _repaired_row_at(ctx, ids, shift):
+    path = mailbox._throttle_path(ctx, ids[0])
+    rows = mailbox._throttle_parse(path.read_bytes())
+    moved = (datetime.now(tz=UTC) + shift).isoformat()
+    path.write_text("".join(json.dumps({**r, "at": moved}) + "\n" for r in rows))
+    return path
+
+
+def test_a_row_more_than_a_window_ahead_is_damage_everywhere_and_repairable(
+    ctx, fake_claude, monkeypatch
+):
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch)
+    year = '{"id": "x", "at": "2999-01-01T00:00:00+00:00"}\n'
+    _damage(ctx, ids[0], year.encode())
+    with pytest.raises(SourceUnreadableError, match="is damaged"):
+        mailbox.send(ctx, callers[0], ids[1], "hello")
+    assert [t for _, t in mailbox.damaged_throttles(ctx)]
+    assert mailbox.repair_throttle(ctx, ids[0]).state == "repaired"
+    # the clock set back an hour after a repair: reported and repairable, not blocked for an hour
+    path = _repaired_row_at(ctx, ids, timedelta(hours=1))
+    assert [t for _, t in mailbox.damaged_throttles(ctx)]
+    with pytest.raises(SourceUnreadableError, match="is damaged"):
+        mailbox.send(ctx, callers[0], ids[1], "hello")
+    assert mailbox.repair_throttle(ctx, ids[0]).state == "repaired"
+    assert len(_copies(path)) == 2
+
+
+def test_a_row_thirty_seconds_ahead_behaves_as_before(ctx, fake_claude, monkeypatch):
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch, limit=3)
+    mailbox.send(ctx, callers[0], ids[1], "first")
+    path = _repaired_row_at(ctx, ids, timedelta(seconds=30))
+    assert mailbox.damaged_throttles(ctx) == []
+    mailbox.send(ctx, callers[0], ids[1], "second")  # counted, under the limit
+    assert len(mailbox._throttle_parse(path.read_bytes())) == 2
+
+
+@pytest.mark.parametrize("mark", ["true", '"false"', "1", "null", "false"])
+def test_a_cooldown_mark_is_only_valid_as_true_on_a_repair_row(ctx, fake_claude, monkeypatch, mark):
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch)
+    now = datetime.now(tz=UTC).isoformat()
+    row = f'{{"id": "x", "at": "{now}", "to": null, "body": null, "cooldown": {mark}}}\n'
+    _damage(ctx, ids[0], row.encode())
+    assert mailbox.damaged_throttles(ctx)  # an ordinary row carrying the mark is damage
+    with pytest.raises(SourceUnreadableError, match="is damaged"):
+        mailbox.send(ctx, callers[0], ids[1], "hello")
+    assert mailbox.repair_throttle(ctx, ids[0]).state == "repaired"
+    for kind, send in _sends(ctx, ids, callers[0]).items():
+        with pytest.raises(CcError, match=r"repaired|throttled"):
+            send(kind)
+
+
+def test_a_repair_row_with_the_mark_true_is_healthy(ctx, fake_claude, monkeypatch):
+    ctx, ids, _ = _room_setup(ctx, fake_claude, monkeypatch)
+    _damage(ctx, ids[0])
+    mailbox.repair_throttle(ctx, ids[0])
+    assert mailbox.damaged_throttles(ctx) == []
+    assert mailbox.repair_throttle(ctx, ids[0]).state == "healthy"
+
+
+def test_the_mark_survives_rewrites_within_the_minute_and_goes_after_it(
+    ctx, fake_claude, monkeypatch
+):
+    ctx, ids, callers = _room_setup(ctx, fake_claude, monkeypatch, limit=3)
+    _damage(ctx, ids[0])
+    mailbox.repair_throttle(ctx, ids[0])
+    path = mailbox._throttle_path(ctx, ids[0])
+
+    def marked():
+        return [r for r in mailbox._throttle_parse(path.read_bytes()) if r.get("cooldown") is True]
+
+    assert len(marked()) == 3
+    mailbox.send(ctx, callers[1], ids[0], "another sender")  # another sender's send
+    assert len(marked()) == 3
+    message: dict[str, object] = {
+        "id": "m1",
+        "at": mailbox._now(),
+        "to": ids[1],
+        "body": "b",
+        "from": ids[0],
+    }
+    mailbox._throttle_record(ctx, ids[0], message)  # the same sender's reservation ...
+    mailbox._throttle_record(ctx, ids[0], message, refused=True)  # ... and its release
+    assert len(marked()) == 3
+    with pytest.raises(CcError, match="repaired"):
+        mailbox.send(ctx, callers[0], ids[1], "hello")
+    old = (datetime.now(tz=UTC) - timedelta(seconds=61)).isoformat()
+    rows = mailbox._throttle_parse(path.read_bytes())
+    path.write_text("".join(json.dumps({**r, "at": old}) + "\n" for r in rows))
+    mailbox.send(ctx, callers[0], ids[1], "after the minute")
+    assert marked() == []
+
+
+def test_a_named_pipe_in_place_of_a_throttle_file_hangs_nothing(ctx, fake_claude, monkeypatch):
+    ctx, ids, _ = _room_setup(ctx, fake_claude, monkeypatch)
+    path = mailbox._throttle_path(ctx, ids[0])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(path)
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    outcome: list[object] = []
+
+    def run():
+        try:
+            mailbox.repair_throttle(ctx, ids[0])
+        except SourceUnreadableError as error:
+            outcome.append(error)
+        try:
+            mailbox._throttle_recent(ctx, ids[0])
+        except SourceUnreadableError as error:
+            outcome.append(error)
+        outcome.append(mailbox.damaged_throttles(ctx))
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(10)
+    assert not worker.is_alive()  # nothing blocked on the pipe
+    assert len(outcome) == 3
+    assert "not a regular file" in str(outcome[0])
+    assert "not a regular file" in str(outcome[1])
+    assert path.is_fifo()
 
 
 def test_a_repaired_sender_waits_a_full_window_whatever_limit_the_reader_has(

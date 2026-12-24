@@ -636,7 +636,12 @@ def _throttle_row(row: object) -> dict[str, object]:
             msg = f"row {key} is not text"
             raise TypeError(msg)
     if _throttle_fresh(str(row["at"])) is None:
-        msg = "row time is not a time with a timezone"
+        msg = "row time is not a time with a timezone, or is more than a minute ahead"
+        raise ValueError(msg)
+    if "cooldown" in row and (
+        row["cooldown"] is not True or not str(row["id"]).startswith("repair-")
+    ):
+        msg = "cooldown mark is not true on a repair row"
         raise ValueError(msg)
     return row
 
@@ -646,6 +651,10 @@ def _throttle_fresh(text: str) -> bool | None:
     try:
         at = datetime.fromisoformat(text)
         if at.utcoffset() is None:
+            return None
+        # More than a window ahead means the clock was set back (or the row is wrong): damage the
+        # owner can repair, not a block that lasts until the clock catches up.
+        if at > datetime.now(tz=UTC) + timedelta(seconds=60):
             return None
         return at > _throttle_window()
     except (ValueError, OverflowError):
@@ -693,7 +702,7 @@ def _throttle_recent(ctx: core.Context, sender: str) -> list[dict[str, object]]:
     """The sender's sends in the last minute; an unreadable line refuses the send."""
     path = _throttle_path(ctx, sender)
     try:
-        content = path.read_bytes()
+        content = _read_regular(path, follow=True)
     except FileNotFoundError:
         return []
     except OSError as error:
@@ -737,19 +746,22 @@ def _throttle_replace(path: Path, rows: list[dict[str, object]]) -> None:
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         path.parent.chmod(0o700)
-        temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        fd = os.open(temp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+        # A name nobody can predict, created exclusively and without following a link: a planted
+        # link at the name is never written through.
+        temp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+        fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
         try:
             os.fchmod(fd, 0o600)
             _write_all(fd, "".join(json.dumps(row) + "\n" for row in rows).encode())
+            os.close(fd)
+            temp.replace(path)
         except BaseException:
             # Keep the previous throttle file: never publish a partial replacement.
-            os.close(fd)
+            with suppress(OSError):
+                os.close(fd)
             with suppress(OSError):
                 temp.unlink()
             raise
-        os.close(fd)
-        temp.replace(path)
     except OSError as error:
         msg = f"cannot write send throttle: {error}; repair permissions and retry"
         raise CcError(msg) from error
@@ -834,12 +846,18 @@ def _quarantine_copy(path: Path, content: bytes) -> Path:
     raise CcError(msg)
 
 
-def _read_regular(path: Path) -> bytes:
-    """The bytes of a regular file that is not a link; FileNotFoundError if there is none."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)  # a link fails here (ELOOP), never followed
+def _read_regular(path: Path, *, follow: bool = False) -> bytes:
+    """The bytes of a regular file; FileNotFoundError if there is none.
+
+    Opened without blocking and checked afterwards, so a named pipe fails instead of hanging. A
+    link fails (ELOOP) unless `follow`: only the ordinary send reads through one, as it always did.
+    """
+    flags = os.O_RDONLY | os.O_NONBLOCK | (0 if follow else os.O_NOFOLLOW)
+    fd = os.open(path, flags)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise IsADirectoryError(path)
+            msg = f"{path} is not a regular file"
+            raise OSError(msg)
         with os.fdopen(os.dup(fd), "rb") as handle:
             return handle.read()
     finally:
@@ -993,7 +1011,7 @@ def check_sender_limits_locked(ctx: core.Context, uuid: str, message: dict[str, 
         for old in recent
     )
     counted = [old for old in recent if not old.get("refused")]
-    cooling = any(old.get("cooldown") for old in counted)
+    cooling = any(old.get("cooldown") is True for old in counted)
     if duplicate or cooling or len(counted) >= ctx.config.crew.max_sends_per_minute:
         detail = (
             "duplicate message within 60 seconds"
@@ -1278,7 +1296,7 @@ def _check_room_throttle(ctx: core.Context, who: identity.Caller, name: str, tex
     counted = [old for old in recent if not old.get("refused")]
     if (
         len(counted) >= ctx.config.crew.max_sends_per_minute
-        or any(old.get("cooldown") for old in counted)
+        or any(old.get("cooldown") is True for old in counted)
     ) or any(
         old.get("room") == name and old.get("body") == text and not old.get("refused")
         for old in recent
