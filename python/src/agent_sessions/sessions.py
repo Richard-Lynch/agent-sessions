@@ -290,13 +290,17 @@ def get(paths: Paths, uuid: str) -> Record | None:
 
 
 def update(
-    paths: Paths, uuid: str, change: Callable[[Record | None], Record | None]
+    paths: Paths,
+    uuid: str,
+    change: Callable[[Record | None], Record | None],
+    *,
+    wait: float = keepalive.LOCK_WAIT,
 ) -> Record | None:
     """Replace `uuid`'s record with `change(current)` (None removes it); returns the new one.
 
     The caller holds the uuid's lifecycle lock (issue #13 §4): this only serialises the file.
     """
-    with keepalive.sessions_lock(paths):
+    with keepalive.sessions_lock(paths, wait=wait):
         records = _migrated(paths)
         new = change(records.get(uuid))
         if new is None:

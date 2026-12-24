@@ -5,6 +5,7 @@ changes, as Claude Code 2.1 does.
 """
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -100,6 +101,28 @@ def test_a_background_sessions_new_name_is_saved_and_an_empty_one_is_not(
     fake_claude.agents([job(JOB_UUID, name="better")])
     core.read_sessions(ctx, include_all=False)
     assert sessions.read(ctx.paths)[JOB_UUID] == record(name="better")
+
+
+def test_a_listing_older_than_a_rename_does_not_bring_the_old_name_back(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    keep(ctx, JOB_UUID, record(name="better"))
+    titled(ctx, JOB_UUID, "b1", "better")
+    fake_claude.agents([job(JOB_UUID, name="b1")])  # read just before the rename
+    core.read_sessions(ctx, include_all=False)
+    assert sessions.read(ctx.paths)[JOB_UUID].name == "better"
+
+
+def test_a_name_is_not_waited_for_while_the_records_are_being_written(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    keep(ctx, JOB_UUID, record())
+    fake_claude.agents([job(JOB_UUID, name="better")])
+    with keepalive.sessions_lock(ctx.paths):
+        began = time.monotonic()
+        core.read_sessions(ctx, include_all=False)
+        assert time.monotonic() - began < keepalive.LOCK_WAIT / 2
+    assert sessions.read(ctx.paths)[JOB_UUID].name == "b1"
 
 
 def test_a_name_is_left_for_later_while_a_command_holds_the_session(

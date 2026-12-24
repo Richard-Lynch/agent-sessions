@@ -181,7 +181,7 @@ def _last_title(chunk: bytes) -> str:
     lines = [line for line in chunk.split(b"\n") if b"custom-title" in line]
     for record in reversed(_records(b"\n".join(lines))):
         if record.get("type") == "custom-title":
-            title = " ".join(_text(record.get("customTitle")).split())
+            title = " ".join(printable(_text(record.get("customTitle"))).split())
             if title:
                 return title
     return ""

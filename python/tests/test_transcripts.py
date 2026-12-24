@@ -560,7 +560,7 @@ def test_latest_title_is_found_far_from_both_ends(
 ) -> None:
     path = tmp_path / "t.jsonl"
     filler = record(type="assistant", message={"content": "custom-title " + "x" * 500})
-    old, new = (record(type="custom-title", customTitle=t) for t in ("old", " new  name "))
+    old, new = (record(type="custom-title", customTitle=t) for t in ("old", " new\x1b  name "))
     path.write_text("\n".join([old, *[filler] * 20, new, *[filler] * 20, "{cut"]))
     for size in (7, 100, 4096, 1024 * 1024):
         monkeypatch.setattr(transcripts, "BACK_BYTES", size)

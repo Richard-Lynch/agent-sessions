@@ -15,6 +15,7 @@ A `/resume` into a conversation that is another session's is not followed: see
 
 import contextlib
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import replace
 
 from agent_sessions import keepalive, sessions
@@ -27,9 +28,15 @@ Records = dict[str, sessions.Record]
 
 
 def follow(
-    paths: Paths, server: tmux.Server, found: list[Session], home_account: str = ""
+    paths: Paths,
+    server: tmux.Server,
+    found: list[Session],
+    home_account: str = "",
+    titled: Callable[[Session], str] = lambda _: "",
 ) -> Records | None:
     """Move what cc keeps for each session in `found` that runs another conversation now.
+
+    `titled` reads the newest name in a session's conversation file; asked only when a name differs.
 
     Returns the records afterwards; None when they cannot be read. It never fails the caller's
     read: a session another command holds, or a file that cannot be written, is left for the next
@@ -43,7 +50,7 @@ def follow(
     running = Counter(s.session_id for s in live)
     panes = _panes(server, live, records)
     server.label_all(panes)
-    moved = _save_names(paths, records, live, home_account)
+    moved = _save_names(paths, records, live, home_account, titled)
     for session in live:
         new = session.session_id
         pane = _live_pane(panes, session.pid)
@@ -77,13 +84,26 @@ def follow(
         return None
 
 
-def _save_names(paths: Paths, records: Records, live: list[Session], home_account: str) -> bool:
-    """Save each live session's name where cc's record has another; whether any was tried."""
+def _save_names(
+    paths: Paths,
+    records: Records,
+    live: list[Session],
+    home_account: str,
+    titled: Callable[[Session], str],
+) -> bool:
+    """Save each live session's name where cc's record has another; whether any was tried.
+
+    The listing can be older than the record (a rename since it was read), so the conversation
+    file says which of the two names is the newer; the listing's counts only when it has none.
+    """
     tried = False
     for session in live:
         uuid, name = session.session_id, session.name
         if not name or not sessions.managed(records, uuid, session.account, home_account):
             continue
+        if records[uuid].name == name:
+            continue
+        name = titled(session) or name
         if records[uuid].name != name:
             tried = True
             save_name(paths, uuid, name)
@@ -93,7 +113,7 @@ def _save_names(paths: Paths, records: Records, live: list[Session], home_accoun
 def save_name(paths: Paths, uuid: str, name: str) -> None:
     """Record the session's new name; left for later when a command holds it or it cannot be."""
     with contextlib.suppress(CcError, OSError), keepalive.session_lock(paths, uuid, wait=0):
-        sessions.update(paths, uuid, lambda r: None if r is None else replace(r, name=name))
+        sessions.update(paths, uuid, lambda r: None if r is None else replace(r, name=name), wait=0)
 
 
 def _same_owner(records: Records, old: str, session: Session, home_account: str) -> bool:
