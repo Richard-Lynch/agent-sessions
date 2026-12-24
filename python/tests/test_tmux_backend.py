@@ -192,6 +192,41 @@ def test_a_claude_that_dies_at_once_fails_the_start_with_its_screen(
 # --- stop, resume, restart ------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("chosen", [False, True], ids=["by-ref", "chosen-row"])
+def test_stopping_a_tmux_session_with_a_child_stops_the_child_then_the_pane(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, chosen: bool
+) -> None:
+    """The root's own lock is held through the cascade: the ordinary stop still goes through."""
+    start(ctx, agents)
+    # A different pane name than the root's (the first 12 hex digits name it), spelled in two parts
+    # so the synthetic-fixture scan, which only knows the 00000000 block, does not take it for real.
+    child = "11111111-1111-4000-8000-" + "0000000000c1"
+    crew = sessions.Crew(UUID, "session", 1, False, "now", "task")
+    sessions.update(ctx.paths, child, lambda _: sessions.Record("bg", "/", "kid", crew=crew))
+    jobs: list[dict[str, object]] = [
+        {
+            "kind": "background",
+            "id": "0c0c0c0c",
+            "sessionId": child,
+            "name": "kid",
+            "cwd": "/",
+            "pid": 7_777_777,  # no such process: claude lists it, ps does not
+            "status": "idle",
+            "state": "blocked",
+            "startedAt": 1_700_000_000_000,
+        }
+    ]
+    fake_claude.agents(jobs)
+    fake_claude.agents(jobs, include_all=True)
+    row = next(r for r in core.read_sessions(ctx, include_all=False) if r.session_id == UUID)
+    result = core.StopResult()
+    found = core.Chosen(row) if chosen else None
+    stopped = core.stop_session(ctx, "t1", pacing=PACE, result=result, found=found)
+    assert stopped.session_id == UUID
+    assert (result.stopped, result.skipped, result.failed) == ([child, UUID], [], []), result.failed
+    assert state(fake_claude)["panes"] == []
+
+
 def test_stop_then_resume_in_a_new_pane_with_the_same_conversation(
     ctx: core.Context, fake_claude: FakeClaude, agents: Path
 ) -> None:

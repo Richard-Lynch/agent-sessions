@@ -5,8 +5,9 @@ Two accounts: `sub1` (the home account, `~/.claude`, CLAUDE_CONFIG_DIR unset) an
 """
 
 import asyncio
+import contextlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from pathlib import Path
 
 import pytest
@@ -16,7 +17,7 @@ from typer.testing import CliRunner
 
 from agent_sessions import account_ops, accounts, cli, core, keepalive, picker, sessions, supervise
 from agent_sessions.claude.state import State
-from agent_sessions.config import PickerConfig, config_path
+from agent_sessions.config import Paths, PickerConfig, config_path
 from agent_sessions.crew import identity
 from agent_sessions.errors import CcError
 from agent_sessions.mcp_server import server
@@ -1311,3 +1312,135 @@ def test_a_refused_supervisor_restart_keeps_the_ladder_and_backs_off(
         mem.next_restart_at + 1, alive=True, online=True, busy=False, attached=False, bridge=None
     )
     assert supervise._decide_unhealthy(obs, mem, "problem")[0] == supervise.RESTART  # not RESPAWN
+
+
+# --- a stop acts on the job that was chosen, through the real stop path (issue #18) ---------------
+
+CHILD_SID = SID.replace("a", "c")
+CHILD_ID = "0c0c0c0c"
+
+
+def root_job(**extra: object) -> dict[str, object]:
+    return record("t1", **extra)
+
+
+def child_job() -> dict[str, object]:
+    return record("kid", id=CHILD_ID, sessionId=CHILD_SID, pid=1003)
+
+
+def crew_pair(ctx: core.Context, fake: FakeClaude) -> core.Session:
+    """Root `t1` and its child `kid`, both live on sub2 and both started by cc there."""
+    agents_on(fake, [root_job(), child_job()], include_all=False)
+    for uuid, parent, name in ((SID, None, "t1"), (CHILD_SID, SID, "kid")):
+        crew = sessions.Crew(parent, "session", 1, False, "now", "task")
+        sessions.update(
+            ctx.paths,
+            uuid,
+            lambda _, c=crew, n=name: sessions.Record("bg", "/", n, account="sub2", crew=c),
+        )
+    return next(s for s in core.read_sessions(ctx, include_all=False) if s.name == "t1")
+
+
+def swap_when_root_is_locked(
+    monkeypatch: pytest.MonkeyPatch, swap: Callable[[], None], *, in_cascade: bool = False
+) -> None:
+    """Run `swap` (a job change made outside ccs) as the stop reaches the root's lock or cascade."""
+    done: list[bool] = []
+    real_lock = keepalive.session_lock
+    real_cascade = core._cascade
+
+    @contextlib.contextmanager
+    def lock(paths: Paths, session_id: str, *, wait: float = 30.0) -> Generator[None]:
+        if session_id == SID and not done and not in_cascade:
+            done.append(True)  # it waited for the lock, and the job changed meanwhile
+            swap()
+        with real_lock(paths, session_id, wait=wait):
+            yield
+
+    def cascade(
+        ctx: core.Context,
+        target: core.Session,
+        found: list[core.Session],
+        outcome: core.StopResult,
+        pacing: core.Pacing | None,
+    ) -> None:
+        if in_cascade and not done:
+            done.append(True)
+            swap()
+        real_cascade(ctx, target, found, outcome, pacing)
+
+    monkeypatch.setattr(keepalive, "session_lock", lock)
+    monkeypatch.setattr(core, "_cascade", cascade)
+
+
+def stopped_jobs(fake: FakeClaude) -> list[str]:
+    return [str(c["argv"][1]) for c in calls_of(fake, ["stop"]) if isinstance(c["argv"], list)]
+
+
+def renamed_extra(session: core.Session) -> bool:
+    return session.name == "t1"
+
+
+@pytest.mark.parametrize("scenario", ["replaced", "renamed", "two-accounts", "ended"])
+def test_a_stop_refuses_the_job_that_changed_before_its_lock(
+    multi: core.Context,
+    fake_claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    chosen = crew_pair(multi, fake_claude)
+    changes: dict[str, Callable[[], None]] = {
+        "replaced": lambda: agents_on(
+            fake_claude,
+            [root_job(id="0b0b0b0b", pid=1004, startedAt=1_800_000_000_000), child_job()],
+            include_all=False,
+        ),
+        "renamed": lambda: agents_on(
+            fake_claude, [record("elsewhere"), child_job()], include_all=False
+        ),
+        "two-accounts": lambda: fake_claude.agents([record("t1", id="0f0f0f0f", pid=1005)]),
+        "ended": lambda: agents_on(fake_claude, [child_job()], include_all=False),
+    }
+    swap_when_root_is_locked(monkeypatch, changes[scenario])
+    with pytest.raises(CcError):
+        core.stop_session(multi, SID, found=core.Chosen(chosen, renamed_extra), pacing=FAST)
+    assert stopped_jobs(fake_claude) == []  # nothing: not the child, not whatever runs now
+
+
+def test_a_job_swapped_after_the_last_check_is_refused_by_the_stop_itself(
+    multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Claude can change jobs outside ccs's locks: the window is the cascade, and `stop_held`
+    refuses the new job (the child is already stopped by then, which is the window left open)."""
+    chosen = crew_pair(multi, fake_claude)
+    swap_when_root_is_locked(
+        monkeypatch,
+        lambda: agents_on(
+            fake_claude,
+            [root_job(id="0b0b0b0b", pid=1004), child_job()],
+            include_all=False,
+        ),
+        in_cascade=True,
+    )
+    with pytest.raises(CcError, match="now runs as job 0b0b0b0b"):
+        core.stop_session(multi, SID, found=core.Chosen(chosen), pacing=FAST)
+    assert "0b0b0b0b" not in stopped_jobs(fake_claude)
+
+
+def test_an_ordinary_stop_with_children_still_stops_them_first(
+    multi: core.Context, fake_claude: FakeClaude
+) -> None:
+    chosen = crew_pair(multi, fake_claude)
+    result = core.StopResult()
+    stopped = core.stop_session(multi, SID, found=core.Chosen(chosen), pacing=FAST, result=result)
+    assert stopped.session_id == SID
+    assert stopped_jobs(fake_claude) == [CHILD_ID, ID]
+    assert result.stopped == [CHILD_SID, SID]
+
+
+def test_a_stop_by_ref_with_children_still_works(
+    multi: core.Context, fake_claude: FakeClaude
+) -> None:
+    crew_pair(multi, fake_claude)
+    core.stop_session(multi, "t1", pacing=FAST)
+    assert stopped_jobs(fake_claude) == [CHILD_ID, ID]

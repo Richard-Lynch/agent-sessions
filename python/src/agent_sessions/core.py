@@ -1172,6 +1172,23 @@ def _same_job(ctx: Context, picked: Chosen, found: list[Session]) -> Session:
     raise CcError(msg)
 
 
+def _confirm_root(ctx: Context, target: Session, picked: Chosen | None) -> Session:
+    """Under the root's lock, before any descendant is stopped: a chosen job is still the job.
+
+    It is found again in a fresh listing (and the caller's test asked again); its conversation
+    must be readable and on one account only, as `stop_held` will insist. A root the caller
+    resolved by `ref` is checked by `stop_held` alone, as before.
+    """
+    if picked is None:
+        return target
+    target = _same_job(ctx, picked, read_sessions(ctx, include_all=False))
+    if target.session_id:
+        observe(ctx, target.session_id, ctx.account(target.account)).refuse_unsure(
+            target.name or target.ref
+        )
+    return target
+
+
 def _stop_session_locked(
     ctx: Context,
     ref: str,
@@ -1201,14 +1218,29 @@ def _stop_session_locked(
         )
         lifecycle_event(ctx, "stop-skipped", root, outcome.by, root, msg)
         raise CcError(msg)
-    with audit_lifecycle_failure(ctx, "stop-failed", root, outcome.by):
-        events.validate(ctx.paths)
-        _cascade(ctx, target, found, outcome, pacing)
-    try:
-        _stop_one(ctx, target, force=force, pacing=pacing)
-    except CcError as error:
-        lifecycle_event(ctx, "stop-failed", root, outcome.by, root, str(error))
-        raise
+    # The root's own lock is held from the last check to its stop, children included (lock order:
+    # crew lifecycle, then this one, then each child's: no one takes a child's lock and then the
+    # root's, and the crew lock already serializes every other cascade). Holding it keeps ccs's own
+    # actors from swapping the job meanwhile; only claude itself can, outside our locks, and
+    # `stop_held` refuses the job it observes if that is not the chosen one.
+    with contextlib.ExitStack() as held:
+        with audit_lifecycle_failure(ctx, "stop-failed", root, outcome.by):
+            held.enter_context(keepalive.session_lock(ctx.paths, root))
+            events.validate(ctx.paths)
+            target = _confirm_root(ctx, target, resolved)
+            _cascade(ctx, target, found, outcome, pacing)
+        try:
+            _stop_one(
+                ctx,
+                target,
+                force=force,
+                pacing=pacing,
+                held=True,
+                job=target.id if resolved is not None else "",
+            )
+        except CcError as error:
+            lifecycle_event(ctx, "stop-failed", root, outcome.by, root, str(error))
+            raise
     outcome.stopped.append(root)
     lifecycle_event(ctx, "stop", root, outcome.by, root)
     return target
@@ -1288,7 +1320,19 @@ def _cascade_order(ctx: Context, root: str, outcome: StopResult) -> list[str]:
     return ordered
 
 
-def _stop_one(ctx: Context, session: Session, *, force: bool, pacing: Pacing | None) -> None:
+def _stop_one(
+    ctx: Context,
+    session: Session,
+    *,
+    force: bool,
+    pacing: Pacing | None,
+    held: bool = False,
+    job: str = "",
+) -> None:
+    """Stop one session under its own lock (`held`: the caller already holds it).
+
+    `job`, when given, is the only job that may be stopped.
+    """
     entry = keepalive_entry(ctx, session)
     if entry is not None:
         if not force:
@@ -1301,8 +1345,12 @@ def _stop_one(ctx: Context, session: Session, *, force: bool, pacing: Pacing | N
     if not session.live and not session.session_id:  # nothing to observe it by
         msg = f"{session.name or session.ref} has no conversation id yet; stop it again shortly"
         raise CcError(msg)
-    with keepalive.session_lock(ctx.paths, session.session_id or session.id):
-        stop_held(ctx, session.session_id, ctx.account(session.account), pacing or Pacing())
+    with contextlib.ExitStack() as stack:
+        if not held:
+            stack.enter_context(keepalive.session_lock(ctx.paths, session.session_id or session.id))
+        stop_held(
+            ctx, session.session_id, ctx.account(session.account), pacing or Pacing(), job=job
+        )
 
 
 def crew_target(ctx: Context, caller: Caller, ref: str) -> str:
@@ -2546,8 +2594,12 @@ def _stop_starting(
 ENDED_READS = 2
 
 
-def stop_held(ctx: Context, uuid: str, account: Account | None, pacing: Pacing = Pacing()) -> str:
+def stop_held(
+    ctx: Context, uuid: str, account: Account | None, pacing: Pacing = Pacing(), *, job: str = ""
+) -> str:
     """`stop(uuid)` (issue #13 §4) for a caller holding the uuid's lock; returns the evidence.
+
+    With `job`, only that job is stopped: the one the conversation runs as now must be it.
 
     On bg: `claude stop` with the account's claude, then the pid gone and no pid listed. Outside
     cc: refused (that is `adopt`). Stopped: nothing to do. Cannot tell: refused.
@@ -2557,6 +2609,9 @@ def stop_held(ctx: Context, uuid: str, account: Account | None, pacing: Pacing =
     who = (shown.name or shown.ref) if shown else uuid
     record = _record_of(ctx, uuid, who)  # unreadable or a conflict: refused
     seen.refuse_unsure(who)
+    if job and shown is not None and shown.id != job:
+        msg = f"not stopping {who}: it now runs as job {shown.id}, not the chosen {job}"
+        raise CcError(msg)
     if seen.where is Where.STOPPED and _is_starting(seen.job, record):
         starting = seen.job
         seen = _stop_starting(ctx, seen, account, who, pacing)
