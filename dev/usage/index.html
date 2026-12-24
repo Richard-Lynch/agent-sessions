@@ -1720,6 +1720,8 @@ does not know, or a value of the wrong type, is an error rather than silently ig
 <span class="n">tick</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">15</span><span class="w">                     </span><span class="c1"># seconds between supervisor passes</span>
 <span class="n">waiting_alert</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">5</span><span class="w">             </span><span class="c1"># minutes a non-keepalive session may wait at a prompt before one</span>
 <span class="w">                              </span><span class="c1"># macOS notification (see "Waiting alert"); 0 turns it off</span>
+<span class="n">waiting_repeat</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="mi">5</span><span class="p">,</span><span class="w"> </span><span class="mi">30</span><span class="p">,</span><span class="w"> </span><span class="mi">60</span><span class="p">]</span><span class="w">  </span><span class="c1"># minutes between repeats of an unanswered alert; the last gap</span>
+<span class="w">                              </span><span class="c1"># repeats until the session moves on; [] turns repeats off</span>
 
 <span class="c1"># One table per always-on session (see "Keepalive sessions"). `key` and `permission` are required.</span>
 <span class="k">[aliases]</span><span class="w">                     </span><span class="c1"># commands of your own: ccs with arguments in front (see Aliases)</span>
@@ -1758,12 +1760,21 @@ health from the session's own debug log and climbs a ladder, one step per pass:<
 </ol>
 <p><strong>Waiting alert.</strong> Each pass also looks at every other session: one that has sat at a prompt
 (state <code>waiting</code>, such as a permission prompt in <code>auto</code> mode) for longer than <code>[supervise]
-waiting_alert</code> minutes (default 5; 0 turns it off) gets one macOS notification, naming the session
-and the prompt's first line from <code>peek</code>. A stall is the session plus the pass that first saw it
-waiting, recorded in <code>supervise-state.json</code>, so it is told once, even across a supervisor restart;
-once the session moves on, its next stall is told again. Keepalive sessions, <code>idle</code> or <code>busy</code>
-ones, and crew children (their parent gets the escalation) are never told; a child detached from
-its crew is told like any top-level session. There is no phone push yet.</p>
+waiting_alert</code> minutes (default 5; 0 turns it off) gets a macOS notification, naming the session,
+the prompt's first line from <code>peek</code> and how long it has waited (<code>Bash command: rm -rf build (5
+min)</code>). While nobody answers it repeats: <code>[supervise] waiting_repeat</code> lists the minutes between
+alerts, 5, then 30, then every 60 by default (the last gap repeats); <code>waiting_repeat = []</code> turns
+repeats off, and <code>waiting_alert = 0</code> still turns every alert off. A stall is the session plus the
+pass that first saw it waiting; its alert count and the time of the last one are recorded in
+<code>supervise-state.json</code>, so a supervisor restart carries on the series instead of starting it
+again. A pass sends at most one alert per session, so a Mac that slept through several repeats
+gets one on waking, and the next comes a full gap later. An alert that could not be shown (<code>osascript</code> missing or failing) uses up no step: it is retried
+about a minute later, with one log line for the run of failures. macOS itself can still drop a
+shown one (notifications off for <code>osascript</code>, a Focus mode), and ccs cannot tell. A long prompt is
+shortened, never the wait. Once the session moves on the series
+stops, and its next stall starts a new one. Keepalive sessions, <code>idle</code> or <code>busy</code> ones, and crew
+children (their parent gets the escalation) are never told; a child detached from its crew is told
+like any top-level session. There is no phone push.</p>
 <p><strong>tmux server watch.</strong> Every pass also records the agents tmux server's pid and start time (and
 its sessions) under the <code>tmux</code> key of <code>supervise-state.json</code>. When the server is gone or replaced
 by another process, <code>supervise.log</code> gets one line, even with no <code>[[keepalive]]</code> entry:
