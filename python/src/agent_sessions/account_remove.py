@@ -17,7 +17,9 @@ run moved and read. Leftovers of a killed run are never deleted, only named. A p
 to this run's own random name on purpose is out of scope. Each name is handled on its own: an
 error on one is reported, the others are still done, and the run says it is not finished.
 
-The check for use only reads: it uses a context that does not follow or reconcile sessions.
+The check for use does not follow, label or rename sessions: it uses a context that does not
+follow (it does not claim to write nothing: reading cc's records may do the one-time move of
+`started.json` to `sessions.json`, as any command that reads them).
 
 Not locked against a launch or `ccs account use` at the same moment: nothing but links goes, and
 the account stays configured, so the worst result is a session that starts without some shared
@@ -25,13 +27,14 @@ settings (`ccs account relink` makes the links again, `ccs doctor` says they are
 """
 
 import dataclasses
+import errno
 import os
 import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from agent_sessions import accounts, core, root_options, sessions
+from agent_sessions import accounts, core, sessions
 from agent_sessions.claude import terminal_text, tmux
 from agent_sessions.config import Account
 from agent_sessions.core import Context, Where
@@ -58,7 +61,7 @@ def in_use(ctx: Context, account: Account) -> list[str]:
     recorded session whose pane is on the tmux server, as `core.observe` reads it: a pane that runs
     with no Claude record is "cannot tell", never "stopped".
     """
-    ctx = dataclasses.replace(ctx, following=False)  # only read: never label, move or rename
+    ctx = dataclasses.replace(ctx, following=False)  # does not follow, label or rename sessions
     try:
         records = sessions.read(ctx.paths)
         panes = core.agents_server(ctx).panes() or ()
@@ -73,7 +76,7 @@ def in_use(ctx: Context, account: Account) -> list[str]:
         starting = core.settled_state(ctx, session, records) is core.State.STARTING
         if session.account == account.name and (session.live or starting):
             used.add(session.session_id)
-            out.append(f"session {safe(session.name or session.ref)} is running or starting on it")
+            out.append(f"session {session.name or session.ref} is running or starting on it")
     shown = {p.session for p in panes if not p.dead}
     home = accounts.table(ctx.config).home.name
     for uuid, record in records.items():
@@ -86,7 +89,7 @@ def _recorded(
     ctx: Context, account: Account, uuid: str, record: sessions.Record, shown: set[str]
 ) -> list[str]:
     """Whether a recorded session that is not running by the list is in use, or cannot be told."""
-    who = safe(record.name or uuid[:8])
+    who = record.name or uuid[:8]
     if core.launch_noted(record):
         return [f"session {who} was started moments ago and is not listed yet"]
     if tmux.session_name(uuid) not in shown:
@@ -104,7 +107,7 @@ def _override(ctx: Context, name: str) -> list[str]:
     try:
         override = accounts.read_override(ctx.paths)
     except accounts.OverrideError as error:
-        return [f"cannot tell whether the default override names it ({safe(error)})"]
+        return [f"cannot tell whether the default override names it ({error})"]
     if (
         override is not None
         and override.active(datetime.now(tz=UTC))
@@ -131,7 +134,11 @@ def take_link(path: Path, target: Path) -> str:
     except (NotADirectoryError, IsADirectoryError):  # a folder took its place: it did not move
         aside.unlink()
         return "left (a folder of its own now)"
-    moved = _target(aside)
+    try:
+        moved = _target(aside)
+    except OSError as error:
+        msg = f"it could not be read ({error.strerror}); what was moved is {aside}"
+        raise OSError(error.errno, msg) from error
     if moved == target:
         aside.unlink()
         return "removed"
@@ -148,17 +155,19 @@ def take_link(path: Path, target: Path) -> str:
 
 
 def _target(path: Path) -> Path | None:
-    """Where the link `path` points; None when it is not a link (or is gone)."""
+    """Where the link `path` points; None if it is not a link or is gone; other errors raise."""
     try:
         return path.readlink()
-    except OSError:
-        return None
+    except OSError as error:
+        if error.errno in {errno.EINVAL, errno.ENOENT}:
+            return None
+        raise
 
 
 def _name_leftovers(base: Path, name: str) -> list[str]:
     """Name what a killed run left (`.NAME.xxxx`); never delete it."""
     return [
-        f"{safe(p.name)} (set aside by an interrupted run; ccs does not delete it: look at it, "
+        f"{p.name} (set aside by an interrupted run; ccs does not delete it: look at it, "
         "and delete it or `mv` it back)"
         for p in sorted(base.glob(f".{name}.*"))
     ]
@@ -174,7 +183,7 @@ def _one(base: Path, name: str, target: Path) -> tuple[bool, list[str]]:
             left.append(f"{name} (a file or folder of its own, not ccs's)")
         return False, left
     if found != target:
-        left.append(f"{name} (a link to {safe(found)}, not ccs's)")
+        left.append(f"{name} (a link to {found}, not ccs's)")
         return False, left
     result = take_link(path, target)
     if result not in {"removed", "gone"}:
@@ -188,7 +197,7 @@ def _links(
     """Remove ccs's links from the account's folder: (removed names, what is left, all handled)."""
     base = accounts.account_dir(account, home)
     if base.is_symlink():
-        return [], [f"{safe(base)} is itself a link: nothing inside it was touched"], True
+        return [], [f"{base} is itself a link: nothing inside it was touched"], True
     removed: list[str] = []
     left: list[str] = []
     done = True
@@ -196,7 +205,7 @@ def _links(
         try:
             gone, notes = _one(base, name, home / ".claude" / name)
         except OSError as error:
-            left.append(f"{name} (not finished: {safe(error.strerror or error)}; run it again)")
+            left.append(f"{name} (not finished: {error.strerror or error}; run it again)")
             done = False
             continue
         left += notes
@@ -229,10 +238,11 @@ def entries_to_remove(ctx: Context, account: Account) -> list[str]:
     lines += [
         f"[[keepalive]] key {e.key!r} runs on it" for e in ctx.config.keepalive if e.account == name
     ]
+    named = {name, *(p for p, members in table.pools if members == (name,))}
     lines += [
-        f"[aliases] {alias} passes it"
+        f"[aliases] {alias} mentions {name} or a pool of only it: check it"
         for alias, args in ctx.config.aliases
-        if root_options.scan(list(args)).account == name
+        if any(w in named or (w.rpartition("=")[2] in named and "=" in w) for w in args)
     ]
     if table.default == name:
         lines.append(f'[accounts] default = "{name}": name another account or pool')
@@ -257,16 +267,16 @@ def account_rm(ctx: Context, name: str) -> Removal:
         raise CcError(msg)
     using = in_use(ctx, account)
     if using:
-        msg = f"cannot remove {name}, nothing was changed:\n" + "\n".join(f"  - {u}" for u in using)
-        raise CcError(msg)
+        lines = [f"cannot remove {name}, nothing was changed:", *(f"  - {u}" for u in using)]
+        raise CcError("\n".join(safe(line) for line in lines))
     table, home = accounts.table(ctx.config), ctx.paths.home
     removed, left, done = _links(account, table.share, home)
     folder = accounts.account_dir(account, home)
-    path = safe(ctx.paths.config_file)
+    path = ctx.paths.config_file
     lines = [f"account {name}: links removed: {', '.join(removed) if removed else 'none'}"]
     lines += [f"   link left: {item}" for item in left]
     lines += [
-        f"   kept: {safe(folder)} (its login, history and transcripts) and its Keychain item",
+        f"   kept: {folder} (its login, history and transcripts) and its Keychain item",
         "",
         f"{name} is STILL CONFIGURED: ccs never writes the config. Take these out of {path}",
         "(or of the file that renders it, such as ansible-mac's; an edit to a rendered file is",
@@ -275,4 +285,4 @@ def account_rm(ctx: Context, name: str) -> Removal:
     ]
     if not done:
         lines.insert(1, "   NOT FINISHED: a link could not be handled (see below); run it again")
-    return Removal(lines, done)
+    return Removal([safe(line) for line in lines], done)

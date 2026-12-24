@@ -201,7 +201,7 @@ def test_config_entries_that_name_it_are_listed_not_refused(
         "[pools.subs]: take sub2 out of its accounts",
         '[repos] "~/code/*" = "sub2"',
         "[[keepalive]] key 'k' runs on it",
-        "[aliases] agents2 passes it",
+        "[aliases] agents2 mentions sub2 or a pool of only it: check it",
         '[accounts] default = "sub2"',
     ):
         assert line in out
@@ -539,19 +539,70 @@ def with_config(multi: core.Context, home: Path, text: str) -> core.Context:
     return core.Context.load(home, tmux_dir=multi.tmux_dir)
 
 
-def test_aliases_are_matched_by_their_parsed_account_in_both_forms(
+def test_an_alias_is_listed_when_any_word_mentions_the_account_or_its_only_pool(
     multi: core.Context, home: Path
 ) -> None:
-    text = CLEAN + (
-        '[aliases]\ncc2 = ["--account=sub2"]\ncc3 = ["--account", "sub2"]\n'
-        'cc4 = ["new", "sub2"]\ncc5 = ["--account", "sub1"]\n'
+    text = (
+        CLEAN
+        + '[pools.solo]\naccounts = ["sub2"]\n'
+        + '[aliases]\ncc1 = ["new", "--account", "sub2"]\ncc2 = ["--account=sub2"]\n'
+        + 'cc3 = ["new", "--pool", "solo"]\ncc4 = ["--account", "sub1"]\ncc5 = ["new", "sub20"]\n'
     )
     out = "\n".join(account_remove.account_rm(with_config(multi, home, text), "sub2").lines)
-    assert "[aliases] cc2 passes it" in out
-    assert "[aliases] cc3 passes it" in out
+    for alias in ("cc1", "cc2", "cc3"):
+        assert f"[aliases] {alias} mentions sub2 or a pool of only it: check it" in out
     assert "cc4" not in out
     assert "cc5" not in out
     assert "a repo's own .cc.toml may name it too; ccs does not search for those" in out
+
+
+def test_a_repo_rule_with_an_escape_and_a_line_break_cannot_forge_output(
+    multi: core.Context, home: Path
+) -> None:
+    text = CLEAN + '[repos]\n"~/x\\u001b[31m\\nforged" = "sub2"\n'
+    lines = account_remove.account_rm(with_config(multi, home, text), "sub2").lines
+    assert not any("\x1b" in line or "\n" in line for line in lines)
+    assert any("~/x[31m forged" in line for line in lines)
+
+
+def readlink_fails_for(monkeypatch: pytest.MonkeyPatch, *, only_aside: bool) -> None:
+    real = Path.readlink
+
+    def readlink(self: Path) -> Path:
+        if self.name.startswith(".skills.") or not only_aside:
+            raise PermissionError(13, "Permission denied")
+        return real(self)
+
+    monkeypatch.setattr(Path, "readlink", readlink)
+
+
+def test_a_failing_first_look_is_not_finished_not_a_normal_answer(
+    solo: core.Context, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = folder_of(home)
+    readlink_fails_for(monkeypatch, only_aside=False)
+    result = account_remove.account_rm(solo, "sub2")
+    out = "\n".join(result.lines)
+    assert not result.done
+    assert "NOT FINISHED" in out
+    assert "settings.json (not finished: Permission denied; run it again)" in out
+    assert (folder / "skills").is_symlink()
+
+
+def test_a_failing_read_after_the_move_keeps_what_was_moved_and_says_where(
+    solo: core.Context, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = folder_of(home)
+    (folder / "settings.json").unlink()
+    readlink_fails_for(monkeypatch, only_aside=True)
+    result = account_remove.account_rm(solo, "sub2")
+    out = "\n".join(result.lines)
+    assert not result.done
+    assert "NOT FINISHED" in out
+    assert "it could not be read (Permission denied); what was moved is " in out
+    (aside,) = [p for p in folder.iterdir() if p.name.startswith(".skills.")]
+    assert aside.name in out
+    assert not (folder / "skills").exists()
 
 
 def test_a_pool_of_only_this_account_says_replace_the_member_or_remove_the_pool(
