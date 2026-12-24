@@ -36,7 +36,7 @@ def agents(
     fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> Iterator[Path]:
     """The tmux backend tests' fixture: the agents server's folder, a fixed uuid, a claude."""
-    yield from test_tmux_backend.agents.__wrapped__(fake_claude, monkeypatch, tmp_path)
+    yield from test_tmux_backend.agents_server(fake_claude, monkeypatch, tmp_path)
 
 
 GIT = shutil.which("git") or "git"
