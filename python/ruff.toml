@@ -20,6 +20,7 @@ ignore = [
 # The preview draws Claude Code's own glyphs (❯ ⏺ ⎿) the way Claude Code does.
 "src/agent_sessions/claude/display.py" = ["RUF001", "RUF002", "RUF003"]
 "tests/test_display.py" = ["RUF001", "RUF002", "RUF003"]
+"tests/reflow_corpus.py" = ["RUF001", "RUF002", "RUF003"]  # prose in Greek, glyphs of Claude Code
 # The cli_alias sync must stay out of shell completion, which Typer signals in the environment.
 "src/agent_sessions/aliases.py" = ["TID251"]
 # Public command and MCP signatures reflect their explicit user-facing options.

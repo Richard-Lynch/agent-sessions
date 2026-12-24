@@ -8,6 +8,7 @@ from hypothesis import strategies as st
 
 from agent_sessions.claude import display, screen, transcripts, view
 from agent_sessions.claude.transcripts import Turn
+from tests import reflow_corpus
 from tests.conftest import FIXTURES, screen_fixture
 
 CARD_END = "it runs in iterm, outside cc: attach there, or `ccs adopt` it"
@@ -289,24 +290,23 @@ def test_code_tables_lists_and_quotes_are_never_joined_at_any_pane_width(
     assert all(display.width(row) <= pane_columns for row in shown)
 
 
-def test_a_long_path_or_link_row_is_not_joined_to_its_neighbours() -> None:
+def test_a_link_that_did_not_fit_is_joined_to_the_prose_before_it() -> None:
     link = "https://example.invalid/a/very/long/link/that/fills/the/whole/row/of/the/screen"
     rows = [
-        "⏺ The files are listed below, in the order they changed in the last run.",
+        "⏺ The files are listed below, in the order they changed in the last run, see",
         f"  {link}",
         "  next line of the reply",
-        "─" * 78,
+        "─" * 90,
     ]
-    shown = shown_plain(rows, 90, 90)
-    assert f"  {link}" in shown
-    assert "  next line of the reply" in shown
+    shown = shown_plain(rows, 90, 200)
+    assert shown[0].endswith(f"see {link}")  # Claude Code wrapped before the link
 
 
-def test_prose_in_wide_characters_is_never_given_a_space() -> None:
+def test_wide_characters_wrapped_at_the_edge_are_joined_without_a_space() -> None:
     line = "漢" * 29
     rows = [f"⏺ {line}", f"  {line}", "─" * 60]
     shown = shown_plain(rows, 70, 200)
-    assert shown[:2] == [f"⏺ {line}", f"  {line}"]  # two rows, no space made up between them
+    assert shown[0] == f"⏺ {line}{line}"
 
 
 @pytest.mark.parametrize("pane_columns", [24, 40, 62, 100])
@@ -367,3 +367,59 @@ def test_a_synthetic_soft_wrapped_reply_is_rejoined_but_its_code_line_is_not(
     ]  # the code's next line, a row of its own
     assert not any("new task?" in row for row in shown)
     assert all(display.width(row) <= pane_columns for row in shown)
+
+
+def test_technical_prose_joins_like_before_and_code_stays_apart() -> None:
+    # Made-up text at screen widths 80 to 160 (tests/reflow_corpus.py): the rule is judged on
+    # the numbers, so one odd row cannot decide it.
+    (joined, points), (apart, pairs) = reflow_corpus.join_rates()
+    assert points > 60
+    assert pairs > 50
+    assert joined >= points * 0.95
+    assert apart >= pairs * 0.9
+
+
+@pytest.mark.parametrize("columns", reflow_corpus.WIDTHS)
+def test_no_prose_is_joined_to_a_different_paragraph_or_loses_a_word(columns: int) -> None:
+    for text in reflow_corpus.PARAGRAPHS:
+        rows = reflow_corpus.paragraph_rows(text, columns)
+        shown = reflow_corpus.shown_rows([*rows, "", "  Another paragraph follows."], columns)
+        assert " ".join(row.strip() for row in shown if row).replace("⏺ ", "") == (
+            text + " Another paragraph follows."
+        )
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "the first half is fine; the second half needs another look before merge",
+        "The file(s) below changed and the test(s) for them were run again today",
+        "see the notes (above) and the list [1] of open items for the details",
+        "which costs about $5 a month, and is still well within the budget we set",
+        "the retry loop calls fetch_all() twice and then gives up after a short wait",
+        "I set timeout = 30 in the config and the suite still took twelve minutes",
+        "return values are checked at the call site, and errors are reported once",
+        "print statements were removed from the hot path in all of the 14 places",
+        "class names follow the module they live in, as listed in the notes below:",
+        "https://example.invalid/search?x=1 was opened and nothing in it had moved",
+    ],
+)
+def test_a_technical_sentence_is_not_a_code_row(row: str) -> None:
+    assert not display._is_code_row(row)
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "x = compute(alpha, beta, gamma, delta, epsilon, zeta, eta, theta)",
+        "print('a call whose line runs right up to the edge of the screen')",
+        "if (total > limit) {",
+        "SELECT id, name FROM users WHERE active = 1 AND age > 18;",
+        "git push origin main --force-with-lease --follow-tags --atomic",
+        "return a + b + c",
+        "import os",
+        'fmt.Println("hello")',
+    ],
+)
+def test_a_statement_is_a_code_row(row: str) -> None:
+    assert display._is_code_row(row)

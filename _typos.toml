@@ -8,6 +8,7 @@
 ser = "ser" # pydantic-core's `ser_json_*` settings, `SerializerFunctionWrapHandler`
 
 # Raw pty recordings of Claude Code screens: escape sequences butt against words there. Recorded
-# tmux pane listings: session names are uuid hex (`agents-d2e246afe835`).
+# tmux pane listings: session names are uuid hex (`agents-d2e246afe835`). The reflow corpus has
+# German, French and Greek prose (words typos reads as English misspellings).
 [files]
-extend-exclude = ["python/tests/fixtures/screens/*.bin", "python/tests/fixtures/tmux_panes_*.txt"]
+extend-exclude = ["python/tests/fixtures/screens/*.bin", "python/tests/fixtures/tmux_panes_*.txt", "python/tests/reflow_corpus.py"]

@@ -48,11 +48,14 @@ _CARD_LABEL_RE = re.compile(rf"^(?:{_CARD_LABELS}) +(?=\S)")
 _ZERO_WIDTH = frozenset(map(chr, (0x200B, 0x200D, 0xFE0F)))
 
 
+WIDE = 2  # the cells a wide (East Asian) character takes
+
+
 def cell_width(char: str) -> int:
     """The terminal cells `char` takes: 2 for a wide (East Asian) one, 0 for a combining one."""
     if unicodedata.combining(char) or char in _ZERO_WIDTH:
         return 0
-    return 2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1
+    return WIDE if unicodedata.east_asian_width(char) in {"W", "F"} else 1
 
 
 def width(text: str) -> int:
@@ -393,33 +396,96 @@ _NEW_ITEM_RE = re.compile(r"^(?:[•*-]\s|\d+[.)]\s|#|\||```|[│┌├└┬┼
 _BOX_RE = re.compile(r"^[│┌├└┬┼┴┐┘┤╭╰─]")  # a table or box Claude Code drew: never prose
 
 
-# Characters code is full of and prose is not; a row holding one is never joined to another.
-_CODE_CHARS = frozenset("{}[]=<>$\\|;")
-# A row ending like this ends a statement or opens a block, not a wrapped sentence.
-_CODE_ENDS = (":", "{", "(", "[", ";", "\\")
-# `name(` (a call; prose puts a space before its parenthesis) or a word only code starts a row with.
-_CODE_RE = re.compile(
-    r"\w\(|^(?:def|class|import|return|const|var|function|elif|async|await|yield|lambda|print"
-    r"|sudo|npm|pip)\b"
+# Signs that a row is code, not a sentence. A lone character is no sign: prose names `fetch_all()`,
+# writes `timeout = 30`, quotes `[1]` and `$5`, ends a row in `;` and starts one with `return`.
+_OPERATORS = frozenset(
+    [
+        "=",
+        "==",
+        "!=",
+        "<=",
+        ">=",
+        "+=",
+        "-=",
+        "*=",
+        "/=",
+        "->",
+        "=>",
+        "&&",
+        "||",
+        "+",
+        "*",
+        "/",
+        "%",
+        "|",
+        "&",
+        "<",
+        ">",
+        ":=",
+        "::",
+    ]
 )
+# A plain word, or a number (`12`, `$5`, `[1]`, `09:30`): what a sentence is made of.
+_WORD_RE = re.compile(
+    r"^(?:\(?[^\W\d_]+(?:['’-][^\W\d_]+)*|[\[(]?[$€£]?\d[\d.,:%/]*[\])]?)[.,;:!?)]*$"
+)
+_CALL_RE = re.compile(r"^[\w.]+\(.*\)[;:]?$")  # a whole row that is `name(...)`
+_ASSIGN_RE = re.compile(r"^[A-Za-z_][\w.\[\]]*\s*(?:[-+*/%|&^]|\*\*|//|<<|>>)?=(?!=)\s*\S")
+_FLAG_RE = re.compile(r"^-{1,2}[A-Za-z]")
+_KEYWORD_RE = re.compile(
+    r"^(?:def|class|import|from|return|const|let|var|function|fn|func|elif|else|async|await"
+    r"|yield|lambda|print|sudo|npm|pip|git|SELECT|INSERT|CREATE|UPDATE|DELETE|package|use|pub)\b"
+)
+_KEY_RE = re.compile(r"^(?:[\w-]+|\"[\w-]+\"):(?:\s|$)")  # `key: value` (YAML, JSON), weak
+_CODE_STARTS = ("}", "{", "$ ", "//", "#!")
+_CODE_ENDS = ("{", "\\", "(")
+# How far from a row its neighbours' signs count, and how many weak signs make a block.
+_NEIGHBOURS = 2
+# A row of at least this many tokens, this share of them plain words, has the shape of a sentence.
+_SENTENCE_TOKENS = 5
+_SENTENCE_WORDS = 0.85
+_WEAK_ROWS = 2
 
 
-def _prose_like(text: str) -> bool:
-    """Could `text` (a row, its indent and mark cut) be a row of a wrapped sentence?
-
-    It needs two or more words (a lone path, link or CJK run has no wrap point to tell by), and
-    no code or table character; a row ending in a colon or an opening bracket is no
-    wrapped row either. Doubtful rows are not prose: an extra line break shows better than a
-    code line joined to its neighbour.
-    """
+def _is_code_row(text: str) -> bool:
+    """Does this one row (its indent and mark cut) carry a strong sign of being code?"""
     body = text.strip()
+    tokens = body.split()
+    if not tokens:
+        return False
+    words = sum(_WORD_RE.match(t) is not None for t in tokens)
+    sentence = len(tokens) >= _SENTENCE_TOKENS and words >= len(tokens) * _SENTENCE_WORDS
+    operators = sum(t in _OPERATORS for t in tokens)
     return (
-        " " in body
-        and not any(ch in _CODE_CHARS for ch in body)
-        and not body.endswith(_CODE_ENDS)
-        and _CODE_RE.search(body) is None
-        and sum(ch.isalpha() for ch in body) * 2 >= len(body)
+        body.endswith(_CODE_ENDS)
+        or (body.endswith(";") and not sentence)
+        or body.startswith(_CODE_STARTS)
+        or _CALL_RE.match(body) is not None
+        or (_ASSIGN_RE.match(body) is not None and not sentence)
+        or operators >= _WEAK_ROWS + 1
+        or (operators >= 1 and not sentence)
+        or sum(_FLAG_RE.match(t) is not None for t in tokens) >= _WEAK_ROWS
+        or (_KEYWORD_RE.match(body) is not None and not sentence)
     )
+
+
+def _code_rows(texts: list[str]) -> list[bool]:
+    """Which rows are code: a strong sign, or a run of `key: value` rows, in a row or near it.
+
+    A row is code when it, or a row within `_NEIGHBOURS` of it, has a strong sign: a statement
+    or call, a line ending in an opening bracket or a backslash, flags, operators with no
+    sentence around them (a keyword at the start counts only without the shape of a sentence).
+    A sentence that merely
+    names `fetch_all()` or ends in `;` is prose, and its neighbours stay prose.
+    """
+    bodies = [t[_text_indent(t) :] for t in texts]
+    strong = [_is_code_row(b) for b in bodies]
+    weak = [_KEY_RE.match(b.strip()) is not None for b in bodies]
+    out: list[bool] = []
+    for i in range(len(texts)):
+        near = range(max(i - _NEIGHBOURS, 0), min(i + _NEIGHBOURS, len(texts) - 1) + 1)
+        out.append(any(strong[j] for j in near) or sum(weak[j] for j in near) >= _WEAK_ROWS)
+    return out
 
 
 def _text_indent(text: str) -> int:
@@ -435,13 +501,15 @@ def _reflowed(cells: list[Cells], edge: int) -> list[Cells]:
     A row is joined to the one above when it continues under that row's text (same indent, not a
     new list item, heading or table row) and its first word could not have fitted on that row:
     so Claude Code wrapped there, rather than the text ending (a short code line, a table row).
-    Both rows must also read as prose, and the one above must run past the screen's middle (see
-    `_prose_like`): code that happens to end at the edge is not joined to the line below it.
+    Rows with strong signs of code, or next to rows that have (see `_code_rows`), are not joined:
+    code that happens to end at the edge stays on its own rows. Two wide characters meeting at a
+    join get no space between them.
     """
     out: list[Cells] = []
     above = ""  # the screen row last added (to `out[-1]`, which may hold several)
     indent = 0  # where the text of `out[-1]` starts
-    for row in cells:
+    code = _code_rows([screen.plain(row) for row in cells])
+    for n, row in enumerate(cells):
         text = screen.plain(row)
         stripped = text.lstrip(" ")
         start = len(text) - len(stripped)
@@ -453,14 +521,15 @@ def _reflowed(cells: list[Cells], edge: int) -> list[Cells]:
             and start == indent
             and not _NEW_ITEM_RE.match(stripped)
             and not _BOX_RE.match(above.lstrip(" "))
-            and width(above) * 2 >= edge
-            and _prose_like(above[indent:])
-            and _prose_like(stripped)
+            and not code[n]
+            and not code[n - 1]
             # Highlighted code after prose starts in another colour than the prose ended in.
             and row[start].style.fg == out[-1][-1].style.fg
         )
         if continues:
-            out[-1] = (*out[-1], screen.Cell(" ", screen.DEFAULT_STYLE), *row[start:])
+            wide = cell_width(above[-1]) == WIDE and cell_width(stripped[0]) == WIDE
+            gap = () if wide else (screen.Cell(" ", screen.DEFAULT_STYLE),)
+            out[-1] = (*out[-1], *gap, *row[start:])
         else:
             out.append(row)
             indent = _text_indent(text)

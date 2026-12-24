@@ -16,6 +16,5 @@ background subagents are still running.
 
 `soft_wrapped_synthetic.bin` is **not a recording**. It is hand-built (invented text, no private
 content) in the same form as the recordings: a 100-column pty stream holding a reply that Claude
-Code soft-wrapped at the screen's width, a code line at the same indent that nearly reaches the
-edge, a right-aligned hint, the input box and the status line. A recording of a real soft-wrapped
+Code soft-wrapped at the screen's width, a code line at the same indent that reaches the edge (99 of 100 columns), a right-aligned hint, the input box and the status line. A recording of a real soft-wrapped
 reply is still missing: take one from a throwaway session and swap it in.
