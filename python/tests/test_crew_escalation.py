@@ -365,7 +365,9 @@ def test_picker_reload_preserves_caller_scope(
     fake_claude.agents(fixture_json("agents_live.json"))
     who = identity.Caller(ids[0], "session", "ppid")
     seen: list[identity.Caller | None] = []
-    monkeypatch.setattr(escalation, "pending", lambda _ctx, caller: seen.append(caller) or [])
+    monkeypatch.setattr(
+        escalation, "pending", lambda _ctx, caller, _reads=None: seen.append(caller) or []
+    )
     listing = picker.relist(ctx, picker.Scope(), who)
     assert seen == [who]
     monkeypatch.setattr(picker, "fzf_version", lambda _fzf: (0, 0))
