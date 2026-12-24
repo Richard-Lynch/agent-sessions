@@ -7,6 +7,18 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.45.1] - 2026-12-24
+
+### Changed
+
+- With no `[accounts]` set up, ccs now reads and writes the Claude folder that `claude` itself uses when `CLAUDE_CONFIG_DIR` is set: its transcripts, background jobs and Remote Control files come from that folder, and folder trust is recorded in that folder's own config file (`.claude.json`, or `.config.json` where Claude uses that) instead of `~/.claude.json`. With the variable unset, or with accounts configured, nothing changes. A value that is empty or a relative path is not used, and `ccs doctor` now says which Claude folder is in use and why. A ccs started without the variable (the launchd supervisor, a hook) still uses `~/.claude`. (#309)
+
+### Fixed
+
+- The picker's session preview no longer joins code lines that end at the screen's edge (a row stays apart when it, or a row next to it, has strong signs of code such as a call, a statement, flags or a line ending in `{`; technical prose with `;`, `name()`, `[1]`, `$5` or `=` still joins as before), and it hides the hints on a narrow pane (a right-aligned `new task? /clear …` or `◐ medium · /effort` row is recognised by its words as well as its position, while a reply line that only resembles one stays). (#307)
+- When `CLAUDE_CONFIG_DIR` is set, a folder that is already trusted there and listed in `trusted-dirs` is no longer rewritten (and slept on) at every launch, and a folder trusted only there now gets an error that says to approve it with `--trust`. Trust is recorded through a symlinked global config file instead of replacing the link, and refuses clearly when the target can't be written. The message for refused permission checks now says the variable is set and how to fix that, including for an MCP server. (#310)
+- A sentence naming a call with spaces between its arguments, such as `fetch_all(client, urls)`, is no longer taken for code by the preview's soft-wrap rule. (#311)
+
 ## [0.45.0] - 2026-12-24
 
 ### Added
