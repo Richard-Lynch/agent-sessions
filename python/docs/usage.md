@@ -569,6 +569,36 @@ One process per conversation, always:
 - Each conversation has one lifecycle lock (`~/.local/state/cc/locks/<uuid>.lock`), held by
   `new`, `resume`, `stop`, `restart`, `adopt`, `send`, `rename`, `heal` and the supervisor.
 
+### After a restart or a crash: `ccs restore`
+
+```bash
+ccs restore                         # list what was lost, then ask which to resume
+ccs restore --all                   # every one except crew workers (--crew: those too)
+ccs restore SESSION...              # just these, by name or id
+ccs restore --json                  # list them as JSON
+ccs restore --forget                # stop offering them (or just the ones named)
+```
+
+The supervisor writes down what is running every 15 s. When the Mac restarts, or cc's tmux server
+or an account's background daemon goes down, the sessions that ran in it are **lost**: a Mac
+notification says how many, once (after 30 s), and `ccs restore` lists them with their folder, account, backend,
+last activity and whether each was busy or waiting. At the prompt, enter takes all but the crew
+workers (their parent decides about those); `1,3-5`, `all` and `none` work too.
+
+Each comes back as `ccs resume` would bring it: the same id, account, backend and folder, with the
+same checks. It sits idle: nothing is sent to it. They start one after another, so they don't
+overload the Mac. One that fails doesn't stop the rest: it is reported with the reason and the
+command to run next, stays on the list, and the exit status is 1. A session where Claude asks
+whether to resume from a summary is named at the end; ccs never answers for you.
+
+Not listed: a session you quit or stopped, one retired for being idle, a keepalive session (the
+supervisor brings those back), and a claude you run in a terminal of your own. A lost session is
+offered for 7 days, or until it runs again. Known limits: the supervisor must have been running
+before the crash; when you quit sessions within seconds of a crash, or quit the last few in the
+tmux server within seconds of each other, ccs can tell only if Claude has a `SessionEnd` hook to
+log, and otherwise lists them as lost (`tmux kill-server` always does); and the last session left in the tmux server is not counted as lost
+when only that server goes, because the server also ends when you close its last session.
+
 `adopt` moves an interactive session (VS Code, a plain terminal tab, a legacy tmux pane) into a
 background session. It takes only sessions cc does not manage; a conversation cc started is
 refused, even when someone opened it in a terminal by hand. It stops exactly that process (SIGTERM, then SIGKILL after 10 s, checking the
@@ -1432,6 +1462,7 @@ command does exactly one of three things with it:
 | `[logs] dir`, default `~/.local/state/cc/logs` | `<uuid>.debug.log` per conversation (Remote Control evidence; sessions started before 0.10 keep `<id>.debug.log`), `supervise.log`, `supervise-state.json`.                                                             |
 | `~/.local/state/cc/keepalive.json`             | Keepalive bindings (key to session id).                                                                                                                                                                                 |
 | `~/.local/state/cc/sessions.json`              | One record per conversation cc manages: where `resume` starts it, its folder, name, launch options and account. Never anything about a process. 0.8's `started.json` is folded into it on first use and then only read. |
+| `~/.local/state/cc/running.json`               | What was running at the last look, and the sessions lost since and not yet back (`ccs restore`). |
 | `~/.local/state/cc/paused/<key>`               | A keepalive entry's pause flag.                                                                                                                                                                                         |
 | `~/.local/state/cc/heavy/`                     | `ccs heavy`: one record per slot, one ticket per waiting job, and `queue.lock`. Deleting them frees the slots at once: running jobs no longer count (see "Heavy jobs"). |
 | `~/.local/state/cc/locks/`                     | One lifecycle lock per conversation (`<uuid>.lock`), so a stop, restart or resume never races another.                                                                                                                  |

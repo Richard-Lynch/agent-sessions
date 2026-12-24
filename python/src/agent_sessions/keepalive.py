@@ -16,7 +16,7 @@ import fcntl
 import json
 import os
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
@@ -274,6 +274,25 @@ def sessions_lock(paths: Paths, *, wait: float = LOCK_WAIT) -> Generator[None]:
     """`sessions.json`'s writer lock: the innermost lock, never held while waiting for another."""
     with _flock(paths.state_dir / "sessions.lock", wait=wait, what="sessions.json"):
         yield
+
+
+@contextmanager
+def recovery_lock(paths: Paths, *, wait: float = LOCK_WAIT) -> Generator[None]:
+    """`running.json`'s writer lock (`recovery`); never held while waiting for another."""
+    with _flock(paths.state_dir / "running.lock", wait=wait, what="running.json"):
+        yield
+
+
+def owned_ids(entries: Iterable[Keepalive], paths: Paths, found: Iterable[Session]) -> set[str]:
+    """Every id (short and conversation) of a session a `[[keepalive]]` entry owns."""
+    entries = tuple(entries)
+    if not entries:
+        return set()
+    bindings = read_bindings(paths)
+    ids = {i for b in bindings.values() for i in (b.id, b.session_id) if i}
+    unbound = {e.name for e in entries if e.name and e.key not in bindings}
+    ids.update(s.session_id or s.id for s in found if s.name and s.name in unbound)
+    return ids
 
 
 @contextmanager
