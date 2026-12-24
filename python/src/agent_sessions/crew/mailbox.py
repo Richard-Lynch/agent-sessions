@@ -456,7 +456,7 @@ def validate_caller(
     listed = (
         core.read_sessions(ctx, include_all=True)
         if reads is None
-        else core.read_sessions(ctx, include_all=True, reads=reads)
+        else core.read_sessions(ctx, include_all=True, reads=reads, live_only=True)
     )
     matches = [s for s in listed if s.session_id == who.uuid and s.live]
     if who.session is not None:

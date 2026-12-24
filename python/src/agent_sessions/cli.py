@@ -1376,7 +1376,9 @@ def _list(
     account = account or root_options.current().account
     with _reporting():
         context = core.Context.load()  # not limited: the picker's 1, 2… show other accounts
-        reads = registry.Reading()  # this command's one reading of `claude agents`
+        reads = registry.Reading(
+            include_all=include_all
+        )  # this command's one reading of `claude agents`
         caller = identity.caller(context, reads)
         listing = core.list_sessions(
             context, include_all=include_all, account=account, caller=caller, reads=reads

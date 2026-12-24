@@ -211,7 +211,7 @@ class Context:
             records=records,
             home_account=self.config.accounts.home.name if self.config.accounts else "",
             with_subagents=with_subagents,
-            follow=self.follow,
+            follow=self.follow if reads is None or reads.claim_follow() else None,
             reads=reads,
         )
 
@@ -489,23 +489,35 @@ class Listing:
 
 
 def read_sessions(
-    ctx: Context, *, include_all: bool, reads: registry.Reading | None = None
+    ctx: Context,
+    *,
+    include_all: bool,
+    reads: registry.Reading | None = None,
+    live_only: bool = False,
 ) -> list[Session]:
     """Every record `claude agents --json [--all]` returns, parsed (every account's).
 
     In multi-account mode an account whose listing cannot be read makes this unreadable too: a
     session there could be the one asked for, and "not found" would be a guess.
+
+    With `reads`, the records come from its one list. `live_only` asks for the live ones alone
+    (who a caller is): that is the same in either mode, so it is taken from whichever list the
+    reading holds.
     """
     if not ctx.multi:
         if reads is None:
             found = parse_agents(ctx.claude.agents_json(include_all=include_all))
         else:
             found = reads.agents(
-                registry.Lister("", ctx.claude, Path(), Path()), include_all=include_all
+                registry.Lister("", ctx.claude, Path(), Path()),
+                include_all=reads.include_all if live_only else include_all,
             )
-        ctx.follow(found)
-        return found
-    sessions, unreadable = read_sessions_tolerant(ctx, include_all=include_all, reads=reads)
+        if reads is None or reads.claim_follow():
+            ctx.follow(found)
+        return [s for s in found if s.live] if live_only else found
+    sessions, unreadable = read_sessions_tolerant(
+        ctx, include_all=include_all, reads=reads, live_only=live_only
+    )
     if unreadable:
         reasons = "; ".join(f"{name}: {why}" for name, why in unreadable.items())
         msg = f"cannot read every account's sessions ({reasons})"
@@ -514,19 +526,25 @@ def read_sessions(
 
 
 def read_sessions_tolerant(
-    ctx: Context, *, include_all: bool, reads: registry.Reading | None = None
+    ctx: Context,
+    *,
+    include_all: bool,
+    reads: registry.Reading | None = None,
+    live_only: bool = False,
 ) -> tuple[list[Session], dict[str, str]]:
     """Every readable account's records, and why each unreadable account could not be read."""
     listers = ctx.listers() or (registry.Lister("", ctx.claude, Path(), Path()),)
     sources: dict[str, str] = {}
-    found = registry._agents(listers, include_all=include_all, sources=sources, reads=reads)  # ruff: ignore[private-member-access] the registry's own reader
+    mode = reads.include_all if reads is not None and live_only else include_all
+    found = registry._agents(listers, include_all=mode, sources=sources, reads=reads)  # ruff: ignore[private-member-access] the registry's own reader
     unreadable = {
         lister.account: sources[lister.source(AGENTS_SOURCE)]
         for lister in listers
         if sources[lister.source(AGENTS_SOURCE)] != "ok"
     }
-    ctx.follow(found)
-    return found, unreadable
+    if reads is None or reads.claim_follow():
+        ctx.follow(found)
+    return ([s for s in found if s.live] if live_only else found), unreadable
 
 
 def read_account_sessions(
@@ -874,7 +892,7 @@ def list_sessions(  # ruff: ignore[too-many-arguments] one keyword per input of 
     own, so its parts share one reading of `claude agents` and `ps` and no more.
     """
     now = time.time() if now is None else now
-    reads = reads or registry.Reading()
+    reads = reads or registry.Reading(include_all=include_all)
     if account:
         accounts.get(ctx.config, account)
     notices: list[str] = []

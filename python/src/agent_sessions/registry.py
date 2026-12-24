@@ -124,30 +124,46 @@ class _Slot[T]:
 class Reading:
     """What ONE read-only command read of `claude agents` and `ps`, shared by its parts.
 
-    A command makes one and passes it, explicitly, to every part that would read the same source
-    (`list_sessions`, the caller's identity, the crew approvals); each source is then read once.
-    Pass none and the part reads for itself, so nothing shares by accident.
+    A command makes one, for the one mode it lists in (`include_all`), and passes it, explicitly,
+    to every part that would read the same source (`list_sessions`, the caller's identity, the
+    crew approvals): `claude agents` then runs once per account. A part that needs only the live
+    sessions (who the caller is) asks for them from that one list, which holds the same live
+    records, with the same fields, in either mode. Pass none and the part reads for itself, so
+    nothing shares by accident.
 
     Never keep one past its command, never store it on a long-lived object (the MCP server, the
     supervisor) and never use it where a command acts: after a start, stop, resume, send, move,
     heal or remove, and inside a waiting loop, read the real state again. It saves nothing to disk.
+    The listing reconciles moved conversations (`follow`) once per reading, with the first list.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, include_all: bool) -> None:
+        self.include_all = include_all
         self._lock = threading.Lock()
-        self._agents: dict[tuple[str, bool], _Slot[list[Session]]] = {}
+        self._agents: dict[str, _Slot[list[Session]]] = {}
+        self._followed = False
         self._table: _Slot[process_tree.ProcessTable] = _Slot()
         self._lines: _Slot[dict[int, str]] = _Slot()
 
     def agents(self, lister: "Lister", *, include_all: bool) -> list[Session]:
-        """`lister`'s account's records, read at most once for this `include_all`."""
+        """`lister`'s account's records, read at most once; only in the mode this reading is for."""
+        if include_all != self.include_all:
+            msg = f"a reading made for include_all={self.include_all} was asked for {include_all}"
+            raise ValueError(msg)
         with self._lock:
-            slot = self._agents.setdefault((lister.account, include_all), _Slot())
+            slot = self._agents.setdefault(lister.account, _Slot())
         return list(
             slot.get(
                 lambda: read_agents(lister.claude, include_all=include_all, account=lister.account)
             )
         )
+
+    def claim_follow(self) -> bool:
+        """True once: the one part that reconciles moved conversations with the list as read."""
+        with self._lock:
+            first = not self._followed
+            self._followed = True
+        return first
 
     def process_table(self) -> process_tree.ProcessTable:
         return self._table.get(process_tree.read_process_table)

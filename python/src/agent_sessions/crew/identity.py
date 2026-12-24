@@ -103,7 +103,7 @@ def _observe(
         listing = (
             core.read_sessions(ctx, include_all=False)
             if reads is None
-            else core.read_sessions(ctx, include_all=False, reads=reads)
+            else core.read_sessions(ctx, include_all=False, reads=reads, live_only=True)
         )
         if seen is not None:
             seen.extend(listing)
