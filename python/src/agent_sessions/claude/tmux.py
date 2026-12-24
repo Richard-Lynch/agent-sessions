@@ -13,7 +13,6 @@ Every command has a timeout: a server that does not answer is unreadable ("canno
 
 import contextlib
 import os
-import re
 import secrets
 import stat
 import subprocess
@@ -22,7 +21,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
-from agent_sessions.claude import legacy_tmux
+from agent_sessions.claude import legacy_tmux, process
 from agent_sessions.errors import CcError, NotTypedError, SourceUnreadableError
 
 TIMEOUT = 3.0
@@ -70,19 +69,19 @@ CTRL_Z_BINDING = (
 # environment (update-environment never lists it). Nothing is written anywhere: another client,
 # another session, an earlier press or a reused pid cannot be taken for it, and a crash, a lost
 # connection, `ccs stop` or a session ending by itself ends with some other status. The command
-# runs in tmux's `default-shell` (sh, bash, zsh and fish read it alike); a startup file that stops
+# runs in tmux's `default-shell` (sh, bash and zsh are tested); a startup file that stops
 # `exit` from running makes the client end with that failure's status: the shell, never the view.
 # In any pane that is not cc's the key is passed on unchanged (`send-keys` of the same key: checked
 # byte for byte against the unbound key, with and without extended keys asked for by the pane).
-# ccs binds a key only when it is unbound or already cc's own (it mentions `@agents_uuid`): a key
-# the owner bound is left alone, and the leave key then does what the owner bound.
+# ccs binds a key only when the root table has no binding for it at all, whoever made it, and sets
+# nothing for a key it cannot read. Between that read and the bind a configuration reload could add
+# one: a short gap that is accepted (tmux has no bind-if-unbound).
 LEAVE_VIEW_STATUS = 211
-LEAVE_VIEW_ENV = "CCS_LEAVE_VIEW"
+LEAVE_VIEW_ENV = process.LEAVE_VIEW_ENV
 LEAVE_KEYS = ("C-S-z", "C-\\")
 _LEAVE_COMMAND = (
     f"detach-client -E 'test -n \"${LEAVE_VIEW_ENV}\" && exit {LEAVE_VIEW_STATUS}; exit 0'"
 )
-_ROOT_BINDING = re.compile(r"^bind-key\s+(?:-\S+\s+)*?-T\s+root\s+(\S+)\s*(.*)$")
 
 
 def leave_binding(key: str) -> tuple[str, ...]:
@@ -99,23 +98,9 @@ def leave_binding(key: str) -> tuple[str, ...]:
     )
 
 
-def leave_keys_to_bind(root_listing: str) -> tuple[str, ...]:
-    """The leave keys to bind given `list-keys -T root`: those unbound or already cc's own.
-
-    A key cc already bound in this form is left as it is (nothing to do); in an earlier form it is
-    bound again; one the owner bound (no `@agents_uuid` in it) is never touched.
-    """
-    found = {}
-    for line in root_listing.splitlines():
-        match = _ROOT_BINDING.match(line)
-        if match:
-            found[match[1].replace("\\\\", "\\")] = match[2]
-    wanted = []
-    for key in LEAVE_KEYS:
-        command = found.get(key)
-        if command is None or (UUID_OPTION in command and LEAVE_VIEW_ENV not in command):
-            wanted.append(key)
-    return tuple(wanted)
+def is_unbound(failure: str, key: str) -> bool:
+    """Whether a failed `list-keys -T root KEY` says the root table has no binding for KEY."""
+    return failure.strip().endswith(f"unknown key: {key}")
 
 
 def leave_bindings(keys: tuple[str, ...] = LEAVE_KEYS) -> tuple[str, ...]:
@@ -548,14 +533,20 @@ class Server:
         self.run("select-pane", "-t", pane)
 
     def set_leave_bindings(self) -> None:
-        """Bind the leave keys that are unbound or cc's own (best effort, one tmux call to set).
+        """Bind the leave keys that have no binding at all (best effort, one tmux call to set).
 
-        A failure to read the bindings sets nothing; a key the owner bound is left alone.
+        A key with any binding stays as it is, and so does one that cannot be read.
         """
         with contextlib.suppress(SourceUnreadableError):
-            wanted = leave_keys_to_bind(self.run("list-keys", "-T", "root"))
-            if wanted:
-                self.run(*leave_bindings(wanted))
+            free: list[str] = []
+            for key in LEAVE_KEYS:
+                try:
+                    self.run("list-keys", "-T", "root", key)
+                except TmuxFailedError as failure:
+                    if is_unbound(str(failure), key):
+                        free.append(key)
+            if free:
+                self.run(*leave_bindings(tuple(free)))
 
     def attach_argv(self, name: str) -> list[str]:
         return [self.exe, "-S", str(self.socket), "attach-session", "-t", f"={name}"]

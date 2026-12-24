@@ -79,10 +79,17 @@ def test_a_failing_startup_file_lands_on_the_shell_and_closes_nothing(tmp_path: 
         assert alive  # and the session is still running
 
 
+@pytest.mark.parametrize("owner", list(h.OWNERS))
 @pytest.mark.parametrize("key", ["C-\\", "C-S-z"])
 @pytest.mark.parametrize("ccs_pane", [True, False])
-def test_a_key_the_owner_bound_is_left_alone(key: str, ccs_pane: bool) -> None:
-    theirs, window, status = h.the_owners_binding(key, ccs_pane)
-    assert theirs  # the binding is still the owner's
+def test_a_key_the_owner_bound_is_left_alone(key: str, ccs_pane: bool, owner: str) -> None:
+    left_alone, window, status = h.the_owners_binding(key, ccs_pane, owner)
+    assert left_alone  # whatever the owner's command looks like
     assert window == "1"  # and it ran (next-window), in a ccs pane and in any other
     assert status is None  # the client was not detached
+
+
+def test_a_reply_running_is_interrupted_by_the_first_ctrl_c_and_nothing_closes() -> None:
+    outcome = h.press(h.CTRL_C, h.CTRL_C, busy=True)
+    assert outcome.interrupted  # the stand-in saw the reply interrupted, so the case is real
+    assert (outcome.status, outcome.alive) == (None, True)

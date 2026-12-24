@@ -33,7 +33,7 @@ from agent_sessions import (
     title,
 )
 from agent_sessions._output import _started
-from agent_sessions.claude import tmux
+from agent_sessions.claude import process, tmux
 from agent_sessions.claude.screen import ansi
 from agent_sessions.config import PickerConfig, load_config
 from agent_sessions.crew import access, approvals, escalation, identity, mailbox, results, rooms
@@ -152,6 +152,26 @@ def _left_on_purpose(status: int) -> bool:
     return status in (0, foreground.SUSPENDED) or foreground.left_by_ctrl_c(status)
 
 
+def _client_env(
+    env: dict[str, str] | None, argv: list[str], *, view: bool
+) -> dict[str, str] | None:
+    """The environment of a client ccs starts: never an inherited `LEAVE_VIEW_ENV`.
+
+    The marker comes only from this ccs: it is removed from whatever the client would inherit (a
+    session's or a pane's environment, an outer ccs), and set again only on a tmux attach with the
+    view on. `None` (inherit) stays `None` only when there is nothing to remove.
+    """
+    if env is None:
+        ambient = process.ambient_env()
+        if tmux.LEAVE_VIEW_ENV not in ambient and not (view and _tmux_attach(argv)):
+            return None
+        env = ambient
+    env = {key: value for key, value in env.items() if key != tmux.LEAVE_VIEW_ENV}
+    if view and _tmux_attach(argv):
+        env[tmux.LEAVE_VIEW_ENV] = "1"
+    return env
+
+
 def _with_view(target: core.AttachTarget) -> dict[str, str] | None:
     """The client's environment; a tmux client run with the view on also carries LEAVE_VIEW_ENV.
 
@@ -159,9 +179,7 @@ def _with_view(target: core.AttachTarget) -> dict[str, str] | None:
     `tmux.LEAVE_VIEW_ENV`): only the clients ccs runs with the view on have it, so the keys are a
     plain detach for every other client of the same server, whatever ccs set last.
     """
-    if not _tmux_attach(target.argv):
-        return target.env
-    return {**(core.clean_env() if target.env is None else target.env), tmux.LEAVE_VIEW_ENV: "1"}
+    return _client_env(target.env, target.argv, view=True)
 
 
 def _tmux_attach(argv: list[str]) -> bool:
@@ -193,7 +211,7 @@ def _attach_here(target: core.AttachTarget) -> None:
     if "attach-session" in target.argv or "switch-client" in target.argv:
         core.agents_server(context).set_leave_bindings()  # the same whatever the config
     if target.switch or fzf is None or not context.config.attach.view:
-        _exec_in(target.argv, target.env)  # no view: the client has no LEAVE_VIEW_ENV
+        _exec_in(target.argv, _client_env(target.env, target.argv, view=False))  # no marker
         return
     while True:
         status = _run_attached(target.argv, _with_view(target))
@@ -209,7 +227,7 @@ def _attach_here(target: core.AttachTarget) -> None:
         if chosen is None:
             return
         if chosen.switch:
-            _exec_in(chosen.argv, chosen.env)
+            _exec_in(chosen.argv, _client_env(chosen.env, chosen.argv, view=False))
             return
         target = chosen
 
@@ -1269,7 +1287,7 @@ def claude_passthrough(ctx: typer.Context) -> None:
         context = core.Context.load()
         if not context.multi:
             argv = context.claude.passthrough_argv(tuple(ctx.args))
-            _exec_in(argv, context.exec_env(None))
+            _exec_in(argv, _client_env(context.exec_env(None), argv, view=False))
             return
         argv, env = core.passthrough_command(
             context, list(ctx.args), Path.cwd(), account=root_options.current().account or None

@@ -425,10 +425,10 @@ first press clears typed text or interrupts a reply). A background session has n
 `claude attach` as it always did and cannot see which key left, so Shift+Ctrl+Z and
 Ctrl+Backslash do nothing special there.
 
-Your own keys come first: before binding a key ccs reads what the server has for it, and sets it
-only if it is unbound or already ccs's own (in this form or an earlier one). A key you bound
-yourself (say Ctrl+Backslash to `next-window`) is never replaced; that key then does what you
-bound, and the other still works. Limits: the command runs in tmux's `default-shell` (sh, bash and
+Your own keys come first: ccs binds a key only if the server's root table has no binding for it at
+all, and sets nothing for a key it cannot read. A key that already has a binding, whoever made it
+(say Ctrl+Backslash to `next-window`), is never replaced; that key then does what that binding
+does, and the other still works. Limits: the command runs in tmux's `default-shell` (sh, bash and
 zsh are tested), so a shell startup file that stops `exit` from running (BASH_ENV or `.zshenv`
 that exits 1) breaks the status for every shell, and ccs then lands on the shell, never on the
 view and never closing anything. A read-only tmux client (`attach -r`) cannot use the keys, as
@@ -439,8 +439,10 @@ Shift needs the terminal to report it: tmux asks for that (`CSI > 4;2 m`) when t
 reported Shift+Ctrl+Z arrives as plain Ctrl+Z (shell); Ctrl+Backslash always works. Ctrl+Backslash
 is unbound in Claude Code, tmux and iTerm. Sessions already running, and clients started by an
 older ccs, get the bindings the next time a newer ccs attaches to the server; an older ccs only
-sets Ctrl+Z again, which leaves the two keys alone. An older ccs's client ends with status 211
-after Shift+Ctrl+Z, which it reports as an attach error before opening its view.
+sets Ctrl+Z again, which leaves the two keys alone. An older ccs's client and a plain `tmux attach`
+have no `CCS_LEAVE_VIEW`, so on either key they detach with status 0 (the shell, as Ctrl+Z does).
+Only the ccs that starts a client sets that variable, and it removes it from the environment of
+every client, session and pane it starts, so one inherited from an outer session never counts.
 
 ccs runs the client as a foreground job of its own, as a shell does, so Ctrl+C and Ctrl+Z reach
 only the client: ccs is never killed or suspended with it. However the client ends, ccs then

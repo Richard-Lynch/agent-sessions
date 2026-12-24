@@ -27,8 +27,12 @@ AUTH_TIMEOUT = 20.0
 # is nested inside the parent and can attach to the wrong Remote Control bridge or messaging socket
 # (ported from new_session.py). `CLAUDE_JOB_DIR` names the calling background job: an interactive
 # claude that inherits it takes that job's name (spike S, issue #13).
+# Set by ccs on the one tmux client it runs with the agents view on (the leave keys read it); never
+# inherited, and never passed to a session, a pane or another client.
+LEAVE_VIEW_ENV = "CCS_LEAVE_VIEW"
+
 _SESSION_ENV = re.compile(
-    r"^(CLAUDECODE|CCS_ACCOUNT|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_JOB_DIR"
+    r"^(CLAUDECODE|CCS_ACCOUNT|CCS_LEAVE_VIEW|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_JOB_DIR"
     r"|CLAUDE_CODE_(ENTRYPOINT|EXECPATH|SESSION_\w+|SESSION|BRIDGE_\w+|MESSAGING_\w+|CHILD_SESSION))$"
 )
 

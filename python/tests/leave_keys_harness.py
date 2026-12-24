@@ -41,6 +41,7 @@ while True:
         log.write(data.hex().encode() + b"\n")
         if b"\x03" in data:  # Claude: Ctrl+C interrupts the reply (and is not a quit)
             os.unlink(sys.argv[1] + ".busy")
+            open(sys.argv[1] + ".interrupted", "w").close()  # the reply was interrupted
             armed = 0.0
         continue
     data = os.read(0, 4096)
@@ -116,9 +117,13 @@ class Server:
 
     def set_leave_bindings(self) -> None:
         """What `tmux.Server.set_leave_bindings` does, through this server's own socket."""
-        wanted = tmux.leave_keys_to_bind(self.tmux("list-keys", "-T", "root").stdout)
-        if wanted:
-            self.tmux(*tmux.leave_bindings(wanted))
+        free = []
+        for key in tmux.LEAVE_KEYS:
+            read = self.tmux("list-keys", "-T", "root", key)
+            if read.returncode and tmux.is_unbound(read.stderr, key):
+                free.append(key)
+        if free:
+            self.tmux(*tmux.leave_bindings(tuple(free)))
 
     def tmux(self, *args: str, timeout: float = 10) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -233,6 +238,7 @@ class Outcome:
     status: int | None  # None: the client was still attached
     alive: bool  # the session still exists
     seen: list[str]  # the pane's reads
+    interrupted: bool = False  # a running reply was interrupted (the stand-in says so)
 
 
 def press(
@@ -245,7 +251,9 @@ def press(
         if busy:
             server.reply_running(True)
         client.type(*keys)
-        return Outcome(client.status(), server.alive(), server.seen())
+        status = client.status()
+        interrupted = Path(f"{server.log}.interrupted").exists()
+        return Outcome(status, server.alive(), server.seen(), interrupted)
     finally:
         client.close()
         server.close()
@@ -422,13 +430,26 @@ def the_variable_stays_in_the_client() -> dict[str, bool]:
         server.close()
 
 
-def the_owners_binding(key: str, ccs_pane: bool) -> tuple[bool, str, int | None]:
-    """The owner bound `key` to next-window first: (still theirs, window after the key, status)."""
+OWNERS = {
+    "mentions @agents_uuid": (
+        (),
+        ("if-shell", "-F", "#{@agents_uuid}", "next-window", "next-window"),
+    ),
+    "repeat flag -r": (("-r",), ("next-window",)),
+    "note -N with words of a listing": (("-N", "a note -T root x"), ("next-window",)),
+    "quoted conditional": ((), ("if-shell", "-F", "1", "next-window")),
+    "plain": ((), ("next-window",)),
+}
+
+
+def the_owners_binding(key: str, ccs_pane: bool, owner: str) -> tuple[bool, str, int | None]:
+    """The owner bound `key` first: (ccs left it alone, the window after the key, status)."""
+    flags, command = OWNERS[owner]
     server = Server(
         ccs_pane=ccs_pane,
         before=(
             ("new-window", "-d", "-t", "t:", "sleep 60"),
-            ("bind-key", "-n", key, "next-window"),
+            ("bind-key", "-n", *flags, key, *command),
         ),
     )
     client = Client(server)
@@ -436,7 +457,7 @@ def the_owners_binding(key: str, ccs_pane: bool) -> tuple[bool, str, int | None]
         client.type(CTRL_BACKSLASH if key == "C-\\" else SHIFT_CTRL_Z)
         listing = server.tmux("list-keys", "-T", "root", key).stdout
         window = server.tmux("display-message", "-p", "-t", "t", "#{window_index}").stdout.strip()
-        return "next-window" in listing and "agents_uuid" not in listing, window, client.status(0.5)
+        return tmux.LEAVE_VIEW_ENV not in listing, window, client.status(0.5)
     finally:
         client.close()
         server.close()
