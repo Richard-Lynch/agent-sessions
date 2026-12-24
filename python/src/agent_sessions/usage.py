@@ -16,6 +16,7 @@ import json
 import math
 import os
 import select
+import stat
 import sys
 import tempfile
 import time
@@ -38,8 +39,12 @@ READ_WAIT = 1.0  # ingest gives up on stdin, and on a lock, after this long
 LOCK_WAIT = 0.5
 MARK_WAIT = 5.0
 MAX_PERCENT = 1000.0  # above 100 is clamped (over the limit); beyond this is nonsense
-MAX_AHEAD = timedelta(days=30)  # a reset further away than any window is nonsense
+# A window cannot reset further ahead than it is long; the slack is for clocks that disagree.
+AHEAD = {"five_hour": timedelta(hours=5), "seven_day": timedelta(days=7)}
+CLOCK_SLACK = timedelta(minutes=10)
+EXIT_NOT_STORED = 3  # `ingest --exit-status` when nothing was kept
 FILE_LIMIT = 16 * 1024
+MAX_EPOCH = 253_402_300_799  # the last second datetime can hold (9999-12-31)
 VERSION = 1
 
 
@@ -50,7 +55,7 @@ class UnreadableError(Exception):
 @dataclass(frozen=True)
 class Window:
     percent: float  # 0..100
-    resets_at: int  # epoch seconds
+    resets_at: float  # epoch seconds, kept to the millisecond so close resets keep their order
 
 
 @dataclass(frozen=True)
@@ -113,6 +118,11 @@ def _number(value: object) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def _tidy(seconds: float) -> float:
+    """Whole seconds as an int, else to the millisecond: the same text for the same moment."""
+    return int(seconds) if seconds == int(seconds) else round(seconds, 3)
+
+
 def _window(raw: object, latest: float) -> Window | None:
     """A valid window out of `raw`; a percent above 100 counts as 100. `None` for anything odd."""
     if not isinstance(raw, dict):
@@ -125,14 +135,19 @@ def _window(raw: object, latest: float) -> Window | None:
         or not 0 < reset <= latest
     ):
         return None
-    return Window(min(percent, 100.0), int(reset))
+    return Window(min(percent, 100.0), _tidy(reset))
 
 
 def _mark(raw: object) -> Mark | None:
     if not isinstance(raw, dict) or set(raw) != {"marked_at", "until"}:
         return None
     marked_at, until = _number(raw["marked_at"]), _number(raw["until"])
-    if marked_at is None or until is None:
+    if (
+        marked_at is None
+        or until is None
+        or not 0 < marked_at <= MAX_EPOCH
+        or not 0 < until <= MAX_EPOCH
+    ):
         return None
     return Mark(int(marked_at), int(until))
 
@@ -145,7 +160,7 @@ def _decode(data: object) -> Evidence | None:
     windows: dict[str, Window] = {}
     for key in WINDOWS:
         if key in data:
-            found = _window(data[key], math.inf)
+            found = _window(data[key], MAX_EPOCH)
             if found is None:
                 return None
             windows[key] = found
@@ -166,6 +181,13 @@ def _encode(evidence: Evidence) -> str:
     return json.dumps(body, sort_keys=True) + "\n"
 
 
+def _link_problem(path: Path) -> str | None:
+    """Why `path`'s folder cannot be used, when it is a link (never followed, never removed)."""
+    if path.parent.is_symlink():
+        return f"{path.parent} is a link, which ccs does not follow; remove the link"
+    return None
+
+
 def read(path: Path) -> Evidence | None:
     """The stored evidence; `None` when there is none.
 
@@ -173,7 +195,8 @@ def read(path: Path) -> Evidence | None:
         UnreadableError: the file exists and cannot be read.
     """
     try:
-        path.stat()
+        if path.parent.is_symlink() or stat.S_ISLNK(path.lstat().st_mode):
+            raise UnreadableError  # never read through a link: it could be another account's file
     except FileNotFoundError:
         return None
     except OSError as error:
@@ -188,6 +211,8 @@ def read(path: Path) -> Evidence | None:
 @contextlib.contextmanager
 def _locked(path: Path, wait: float) -> Generator[bool]:
     """Yields whether the account's lock was had within `wait` seconds (and holds it if so)."""
+    if path.parent.is_symlink():
+        raise UnreadableError  # never write through a linked folder
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     path.parent.chmod(0o700)
     fd = os.open(
@@ -251,6 +276,9 @@ def status(
     and the owner's mark if it has not ended. No evidence, or none still in force, is unknown.
     """
     moment = (now or datetime.now(UTC)).timestamp()
+    linked = _link_problem(evidence_path(state_dir, name))
+    if linked:
+        return Status(Kind.CANNOT_TELL, why=linked)
     try:
         found = read(evidence_path(state_dir, name))
     except UnreadableError:
@@ -258,7 +286,7 @@ def status(
     if found is None:
         return Status(Kind.UNKNOWN)
     live: list[str] = []
-    ends: list[tuple[int, str]] = []
+    ends: list[tuple[float, str]] = []
     for key, label in WINDOWS.items():
         window = found.windows.get(key)
         if window is not None and window.resets_at > moment:
@@ -282,8 +310,10 @@ def sample(data: object, now: float) -> dict[str, Window]:
     limits = data.get("rate_limits") if isinstance(data, dict) else None
     if not isinstance(limits, dict):
         return {}
-    latest = now + MAX_AHEAD.total_seconds()
-    found = {key: _window(limits.get(key), latest) for key in WINDOWS}
+    found = {
+        key: _window(limits.get(key), now + (AHEAD[key] + CLOCK_SLACK).total_seconds())
+        for key in WINDOWS
+    }
     return {key: window for key, window in found.items() if window is not None}
 
 
@@ -334,32 +364,47 @@ def read_input(fd: int, wait: float = READ_WAIT) -> bytes | None:
         chunks.append(chunk)
 
 
-def ingest(fd: int, home: Path, folder: str | None, now: float | None = None) -> None:
-    """Store the windows in the JSON on `fd` for the account `folder` names. Prints nothing."""
+def ingest(fd: int, home: Path, folder: str | None, now: float | None = None) -> bool:
+    """Store the windows in the JSON on `fd` for the account `folder` names. Prints nothing.
+
+    True when the evidence now holds them (stored, or already there); False when nothing was
+    stored: no valid window, no account, a busy lock.
+    """
     raw = read_input(fd)
     if raw is None:
-        return
+        return False
     moment = time.time() if now is None else now
     found = sample(json.loads(raw), moment)
-    if not found:
-        return
-    config = load_config(home)
-    name = account_here(config, home, folder)
-    if name is not None:
-        path = evidence_path(Paths.build(home, config).state_dir, name)
-        update(path, lambda stored: merged(stored, found), LOCK_WAIT)
+    config = load_config(home) if found else None
+    name = account_here(config, home, folder) if config else None
+    if config is None or name is None:
+        return False
+    path = evidence_path(Paths.build(home, config).state_dir, name)
+    return update(path, lambda stored: merged(stored, found), LOCK_WAIT)
 
 
-def ingest_quietly(fd: int, home: Path, folder: str | None, now: float | None = None) -> None:
-    """`ingest`, never raising: a malformed input, lock or file changes nothing."""
-    with contextlib.suppress(Exception):
-        ingest(fd, home, folder, now)
+def ingest_quietly(fd: int, home: Path, folder: str | None, now: float | None = None) -> bool:
+    """`ingest`, never raising: a malformed input, lock or file changes nothing (False)."""
+    try:
+        return ingest(fd, home, folder, now)
+    except Exception:  # ruff: ignore[blind-except] whatever is wrong, the statusline carries on
+        return False
 
 
-def ingest_main() -> None:
-    """`ccs usage ingest`: prints nothing, never fails, waits little; whatever comes in, exit 0."""
-    with contextlib.suppress(Exception):
-        ingest_quietly(sys.stdin.fileno(), Path.home(), ambient_env().get("CLAUDE_CONFIG_DIR"))
+def ingest_main(*, exit_status: bool = False) -> None:
+    """`ccs usage ingest`: prints nothing, never fails, waits little; whatever comes in, exit 0.
+
+    With `exit_status` (a statusline that must know whether its sample was kept) the exit is 3
+    when nothing was stored, still silent; without it, always 0.
+    """
+    try:
+        stored = ingest_quietly(
+            sys.stdin.fileno(), Path.home(), ambient_env().get("CLAUDE_CONFIG_DIR")
+        )
+    except Exception:  # ruff: ignore[blind-except] no stdin at all is still not a failure
+        stored = False
+    if exit_status and not stored:
+        sys.exit(EXIT_NOT_STORED)
 
 
 # --- the owner's commands -------------------------------------------------------------------------
@@ -390,6 +435,8 @@ def mark(
 ) -> Mark:
     """Record that `name` is cooling until `until` (replacing an earlier mark; windows kept)."""
     path = evidence_path(state_dir, _known(config, name))
+    if linked := _link_problem(path):
+        raise CcError(linked)
     moment = now or datetime.now(UTC)
     if until <= moment:
         msg = "the mark's end is not in the future"
@@ -409,6 +456,8 @@ def mark(
 def clear(config: Config, state_dir: Path, name: str) -> bool:
     """Remove all of `name`'s evidence, windows and mark; False when there was none."""
     path = evidence_path(state_dir, _known(config, name))
+    if linked := _link_problem(path):
+        raise CcError(linked)
     if not path.parent.is_dir():
         return False
     with _locked(path, MARK_WAIT) as held:

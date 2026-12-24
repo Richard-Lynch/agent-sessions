@@ -17,7 +17,7 @@ An account is a launch context: a Claude Code config directory someone logged in
   credentials (an API key in the environment, an `apiKeyHelper` in settings) without listing them.
 - Selection for a NEW conversation: `--account`/`--pool` > the override (`ccs account use`) >
   the repo's `.cc.toml` > `[repos]` > `[accounts] default`. A pool is its first account that
-  passes the identity check (usage-based allocation is a later milestone).
+  passes the identity check and is not cooling (`allocate`; evidence is `agent_sessions.usage`).
 - The override file, `~/.config/cc/overrides.toml`, written only by cc, atomically.
 
 cc never reads or stores a credential: logging in is Claude's own `/login`, run by the owner.
@@ -37,6 +37,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from agent_sessions import usage
 from agent_sessions.claude.process import Claude, clean_env
 from agent_sessions.claude.trust import trust_key
 from agent_sessions.config import Account, Accounts, Config, Paths, expand
@@ -796,28 +797,82 @@ def members(config: Config, target: str) -> tuple[str, ...]:
 
 
 def allocate(
-    config: Config, target: str, check: Callable[[Account], AuthStatus]
+    config: Config,
+    target: str,
+    check: Callable[[Account], AuthStatus],
+    usage_of: Callable[[str], usage.Status],
 ) -> tuple[Account, list[str]]:
-    """The first account of `target` whose launch check passes, with notes on the ones skipped.
+    """The account a new conversation gets from `target`, with the notes that explain it.
 
-    An account target is checked alone. In this milestone a pool is its first account that passes
-    the identity check (usage-based cooling comes later).
+    An account named directly is always used (after the launch check), with a note if it is
+    cooling. A pool takes its accounts in order: the first that passes the launch check and is not
+    cooling; "available" and "unknown" are both usable, "cannot tell" is not. When every usable
+    account is cooling it takes the one whose cooling ends first, and says so. When none can be
+    used it refuses, giving each account's reason.
     """
-    skipped: list[str] = []
     names = members(config, target)
+    named = table(config).account(target)
+    if named is not None:
+        check(named)
+        status = usage_of(target)
+        return named, [f"{target} is {status}"] if status.kind is usage.Kind.COOLING else []
+    passed_over: list[str] = []
+    cooling: list[tuple[str, usage.Status]] = []
     for name in names:
-        account = get(config, name)
+        status = usage_of(name)
+        if status.kind is usage.Kind.CANNOT_TELL:
+            passed_over.append(f"{name}: usage {status}")
+        elif status.kind is usage.Kind.COOLING:
+            cooling.append((name, status))
+        else:
+            try:
+                check(get(config, name))
+            except CcError as error:
+                passed_over.append(str(error))
+            else:
+                skipped = [f"{n} ({st})" for n, st in cooling] + passed_over
+                return get(config, name), [f"pool {target}: skipped {s}" for s in skipped]
+    for name, status in sorted(cooling, key=lambda c: c[1].until.timestamp() if c[1].until else 0):
         try:
-            check(account)
+            check(get(config, name))
         except CcError as error:
-            if len(names) == 1:
-                raise
-            skipped.append(str(error))
+            passed_over.append(str(error))
             continue
-        notes = [f"pool {target}: skipped {s}" for s in skipped]
-        return account, notes
-    msg = f"no account of pool {target} can launch: " + " | ".join(skipped)
+        note = f"pool {target}: every usable account is cooling; using {name}, {status}"
+        return get(config, name), [*(f"pool {target}: skipped {s}" for s in passed_over), note]
+    reasons = passed_over or [f"no accounts in pool {target}"]
+    msg = f"no account of pool {target} can launch: " + " | ".join(reasons)
     raise CcError(msg)
+
+
+def usage_notices(config: Config, paths: Paths, now: datetime | None = None) -> list[str]:
+    """Lines for `ccs list` and `account ls`: who is cooling until when, and where else to go.
+
+    Local files only; whatever goes wrong gives no lines, never an error or a wait.
+    """
+    try:
+        accounts = table(config)
+        states = {
+            a.name: usage.status(paths.state_dir, a.name, limit=accounts.limit_percent, now=now)
+            for a in accounts.accounts
+        }
+    except Exception:  # ruff: ignore[blind-except] a listing never fails for a usage file
+        return []
+    free = [n for n, s in states.items() if s.kind in {usage.Kind.AVAILABLE, usage.Kind.UNKNOWN}]
+    lines: list[str] = []
+    for name, status in states.items():
+        if status.kind is usage.Kind.COOLING:
+            other = next((n for n in free if n != name), None)
+            hint = (
+                f"; {other} has usage left: `ccs new --account {other}` or "
+                f"`ccs account use {other} --for 5h`"
+                if other
+                else "; no other account is free"
+            )
+            lines.append(f"{name}: {status}{hint}")
+        elif status.kind is usage.Kind.CANNOT_TELL:
+            lines.append(f"{name}: usage evidence unreadable, pools skip it; {status.why}")
+    return lines
 
 
 # --- files cc owns --------------------------------------------------------------------------------

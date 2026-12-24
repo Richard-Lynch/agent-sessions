@@ -1331,9 +1331,11 @@ def claude_passthrough(ctx: typer.Context) -> None:
             argv = context.claude.passthrough_argv(tuple(ctx.args))
             _exec_in(argv, context.exec_env(None))
             return
-        argv, env = core.passthrough_command(
+        argv, env, notes = core.passthrough_command(
             context, list(ctx.args), Path.cwd(), account=root_options.current().account or None
         )
+        for note in notes:  # stderr, so what claude prints on stdout is unchanged
+            typer.echo(note, err=True)
     _execve(argv, env)
 
 
@@ -2086,7 +2088,7 @@ def usage_command(
     Evidence is the two usage windows (5-hour, 7-day: percent used and reset time) that a
     statusline passes to `ccs usage ingest`, and the cooldowns you mark. No evidence is
     "unknown", never "available". `[accounts] limit_percent` is the percent at which a window
-    counts as cooling. Nothing here chooses an account yet.
+    counts as cooling. Pools skip a cooling account; `ccs list` names it.
     """
     if ctx.invoked_subcommand is not None:
         return
@@ -2099,9 +2101,14 @@ def usage_command(
 
 
 @usage_app.command("ingest", hidden=True)
-def usage_ingest() -> None:
+def usage_ingest(
+    *,
+    exit_status: Annotated[
+        bool, typer.Option("--exit-status", help="Exit 3 when nothing was stored (still silent).")
+    ] = False,
+) -> None:
     """Read one statusline JSON on stdin and keep its usage windows. Prints nothing, exits 0."""
-    usage.ingest_main()
+    usage.ingest_main(exit_status=exit_status)
 
 
 @usage_app.command("mark")
@@ -2252,7 +2259,7 @@ def entry() -> None:
         return
     if sys.argv[1:3] == ["usage", "ingest"]:
         # Called from a statusline on every redraw: no housekeeping that could print or cost time.
-        usage.ingest_main()
+        usage.ingest_main(exit_status="--exit-status" in sys.argv[3:])
         return
     process.forget_leave_marker()  # before anything starts: only this ccs may set the marker
     argv = root_options.name_the_account(rewrite_argv(sys.argv[1:], COMMANDS))
