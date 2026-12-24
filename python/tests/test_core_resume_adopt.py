@@ -83,7 +83,7 @@ def managed(ctx: core.Context, *, starting_since: str = "") -> None:
 def test_stop_of_a_starting_session_that_got_its_process_stops_that(
     ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Two more full listings come first now: the job is found again, and its conversation read,
+    # More full listings come first now: the job is found again, and its conversation read,
     # under the root's lock, before the stop. The reads after them are as they were.
     starting(fake_claude, calls=5)
     managed(ctx)
@@ -106,7 +106,7 @@ def test_stop_of_a_starting_session_is_proven_by_claudes_own_record(
 ) -> None:
     raw = bg_record("t1", pid=None, status=None, startedAt=int(time.time() * 1000))
     fake_claude.agents([])
-    for n in (1, 2, 3, 4):  # the two reads under the root's lock come before the stop's own
+    for n in (1, 2, 3, 4):  # the reads under the root's lock come before the stop's own
         fake_claude.agents([raw], include_all=True, call=n)
     fake_claude.agents([{**raw, "state": "stopped"}], include_all=True)
     managed(ctx)

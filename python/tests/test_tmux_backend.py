@@ -227,6 +227,39 @@ def test_stopping_a_tmux_session_with_a_child_stops_the_child_then_the_pane(
     assert state(fake_claude)["panes"] == []
 
 
+def test_a_chosen_bg_root_that_is_a_tmux_pane_now_is_refused_before_its_children(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    """The chat was moved to tmux after the caller chose its bg job: nothing is stopped.
+
+    By name there is nothing to refuse: the name now resolves to the pane, an ordinary stop.
+    """
+    start(ctx, agents)
+    child = "11111111-1111-4000-8000-" + "0000000000c1"
+    crew = sessions.Crew(UUID, "session", 1, False, "now", "task")
+    sessions.update(ctx.paths, child, lambda _: sessions.Record("bg", "/", "kid", crew=crew))
+    jobs: list[dict[str, object]] = [
+        {
+            "kind": "background",
+            "id": "0c0c0c0c",
+            "sessionId": child,
+            "name": "kid",
+            "cwd": "/",
+            "pid": 7_777_777,
+            "status": "idle",
+            "state": "blocked",
+            "startedAt": 1_700_000_000_000,
+        }
+    ]
+    fake_claude.agents(jobs)
+    fake_claude.agents(jobs, include_all=True)
+    old_bg_job = core.Session("background", "0a0a0a0a", UUID, "t1", "/", 1001, "idle", None, 1, "")
+    with pytest.raises(CcError, match="also runs as"):
+        core.stop_session(ctx, UUID, pacing=PACE, found=core.Chosen(old_bg_job))
+    assert not [a for a in fake_claude.argvs() if a[0] == "stop"]  # the child was left alone
+    assert pane_pid(fake_claude)  # and the pane is still there
+
+
 def test_stop_then_resume_in_a_new_pane_with_the_same_conversation(
     ctx: core.Context, fake_claude: FakeClaude, agents: Path
 ) -> None:

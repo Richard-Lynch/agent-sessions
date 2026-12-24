@@ -8,7 +8,10 @@ import asyncio
 import contextlib
 import json
 import os
+import time
 from collections.abc import Callable, Generator
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -1134,9 +1137,7 @@ def test_a_conversation_two_accounts_run_is_refused_for_that_reason(
     multi: core.Context, fake_claude: FakeClaude
 ) -> None:
     twin_sessions(multi, fake_claude, shared_conversation=True)
-    assert "it is also seen on sub1; cc refuses to act on it" in refused(
-        "stop_session", session="t1"
-    )
+    assert "its conversation now also runs as sub1" in refused("stop_session", session="t1")
     assert "will not guess" in refused("stop_session", session=ID)
     assert not stops_on(fake_claude)
 
@@ -1492,7 +1493,7 @@ def test_ccs_stop_by_name_refuses_a_root_now_on_two_accounts_before_its_children
     )
     result = runner.invoke(cli.app, ["stop", "t1"])
     assert result.exit_code == 1, result.output
-    assert "also seen on sub1" in result.output
+    assert "also runs as sub1" in result.output
     assert stopped_jobs(fake_claude) == []
 
 
@@ -1523,16 +1524,6 @@ def test_a_stop_by_name_with_an_unreadable_listing_under_the_lock_stops_nothing(
     assert stopped_jobs(fake_claude) == []
 
 
-def test_a_job_that_gets_its_conversation_id_between_the_reads_is_still_the_job(
-    multi: core.Context, fake_claude: FakeClaude
-) -> None:
-    crew_pair(multi, fake_claude)
-    fresh = next(s for s in core.read_sessions(multi, include_all=False) if s.name == "t1")
-    chosen = core.replace(fresh, session_id="")  # the first read had no id for it yet
-    again = core._same_job(multi, core.Chosen(chosen, by_ref=True), [fresh])
-    assert again.session_id == SID
-
-
 def test_a_forced_stop_of_a_keepalive_session_still_stops_its_children_first(
     multi: core.Context, fake_claude: FakeClaude, home: Path
 ) -> None:
@@ -1544,4 +1535,143 @@ def test_a_forced_stop_of_a_keepalive_session_still_stops_its_children_first(
         core.stop_session(ctx, "t1", pacing=FAST)
     assert stopped_jobs(fake_claude) == []
     core.stop_session(ctx, "t1", force=True, pacing=FAST)
+    assert stopped_jobs(fake_claude) == [CHILD_ID, ID]
+
+
+# --- the root differs between being resolved and being checked: one table, both ways of asking ----
+#
+# Each row swaps what claude lists while the stop waits for the root's lock, then stops "t1" (which
+# has a child) by name and as a chosen job, through the real path, and asserts which `claude stop`
+# calls were made. The table with main's and the old behaviour is in the pull request.
+
+NEW_SID = SID.replace("a", "d")
+
+
+def full_listing_only(fake: FakeClaude) -> None:
+    """The root's replacement is live but only the full listing (`--all`) shows it."""
+    agents_on(fake, [child_job()], include_all=False)
+    agents_on(fake, [record("t1", id="0b0b0b0b", pid=1004), child_job()], include_all=True)
+
+
+def ended_everywhere(fake: FakeClaude) -> None:
+    agents_on(fake, [child_job()], include_all=False)
+    agents_on(fake, [child_job()], include_all=True)
+
+
+def other_account_unreadable(fake: FakeClaude) -> None:
+    for name in ("agents.json", "agents_all.json"):
+        (fake.root / name).write_text("not json")
+
+
+REFUSED_ROWS: dict[str, Callable[[FakeClaude], None]] = {
+    "same job, new conversation (/clear)": lambda f: agents_on(
+        f, [root_job(sessionId=NEW_SID), child_job()], include_all=False
+    ),
+    "same conversation, another job": lambda f: agents_on(
+        f, [root_job(id="0b0b0b0b", pid=1004), child_job()], include_all=False
+    ),
+    "same conversation, another account": lambda f: f.agents(
+        [record("t1", id="0f0f0f0f", pid=1005)]
+    ),
+    "same conversation, live outside ccs": lambda f: moved_to_tmux(f, f.root.parent),
+    "replacement only in the full listing": full_listing_only,
+    "another account unreadable": other_account_unreadable,
+}
+
+
+@pytest.mark.parametrize("how", ["by-name", "chosen"])
+@pytest.mark.parametrize("row", list(REFUSED_ROWS))
+def test_the_root_that_differs_is_refused_before_any_child_is_stopped(
+    multi: core.Context,
+    fake_claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    row: str,
+    how: str,
+) -> None:
+    chosen = crew_pair(multi, fake_claude)
+    swap_when_root_is_locked(monkeypatch, lambda: REFUSED_ROWS[row](fake_claude))
+    ask = (
+        (lambda: core.stop_session(multi, "t1", pacing=FAST))
+        if how == "by-name"
+        else (lambda: core.stop_session(multi, SID, found=core.Chosen(chosen), pacing=FAST))
+    )
+    with pytest.raises(CcError):
+        ask()
+    assert stopped_jobs(fake_claude) == []
+
+
+def test_a_root_that_really_ended_goes_on_by_name_and_is_refused_when_chosen(
+    multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chosen = crew_pair(multi, fake_claude)
+    swap_when_root_is_locked(monkeypatch, lambda: ended_everywhere(fake_claude))
+    with pytest.raises(CcError, match="has ended"):
+        core.stop_session(multi, SID, found=core.Chosen(chosen), pacing=FAST)
+    assert stopped_jobs(fake_claude) == []
+
+
+def test_a_root_that_really_ended_by_name_is_stopped_as_main_does(
+    multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crew_pair(multi, fake_claude)
+    swap_when_root_is_locked(monkeypatch, lambda: ended_everywhere(fake_claude))
+    stopped = core.stop_session(multi, "t1", pacing=FAST)
+    assert stopped.session_id == SID
+    assert stopped_jobs(fake_claude) == [CHILD_ID]  # its child goes; the root "was not running"
+
+
+@pytest.mark.parametrize("how", ["by-name", "chosen"])
+def test_a_root_that_gets_its_conversation_id_is_stopped_under_that_conversations_lock(
+    multi: core.Context,
+    fake_claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    how: str,
+) -> None:
+    mine = crew_pair(multi, fake_claude)
+    starting_root = root_job(sessionId="", pid=None, status=None, startedAt=int(time.time() * 1000))
+    agents_on(fake_claude, [starting_root, child_job()], include_all=True)
+    agents_on(fake_claude, [child_job()], include_all=False)
+    sessions.update(
+        multi.paths,
+        SID,
+        lambda r: replace(r, starting_since=datetime.now(tz=UTC).isoformat()) if r else r,
+    )
+    keys: list[str] = []
+    real_lock = keepalive.session_lock
+    real_cascade = core._cascade
+    during: list[bool] = []
+
+    @contextlib.contextmanager
+    def lock(paths: Paths, session_id: str, *, wait: float = 30.0) -> Generator[None]:
+        keys.append(session_id)
+        if session_id == ID and len(keys) == 1:  # it got its conversation id while stop waited
+            agents_on(fake_claude, [root_job(), child_job()], include_all=False)
+            agents_on(fake_claude, [root_job(), child_job()], include_all=True)
+        with real_lock(paths, session_id, wait=wait):
+            yield
+
+    def cascade(
+        ctx: core.Context,
+        target: core.Session,
+        found: list[core.Session],
+        outcome: core.StopResult,
+        pacing: core.Pacing | None,
+    ) -> None:
+        for key, free in ((SID, False), (ID, True)):  # held: the conversation's, not the job's
+            try:
+                with real_lock(ctx.paths, key, wait=0.0):
+                    during.append(free)
+            except CcError:
+                during.append(not free)
+        real_cascade(ctx, target, found, outcome, pacing)
+
+    monkeypatch.setattr(keepalive, "session_lock", lock)
+    monkeypatch.setattr(core, "_cascade", cascade)
+    if how == "by-name":
+        core.stop_session(multi, "t1", pacing=FAST)
+    else:
+        row = replace(mine, session_id="", pid=None)
+        core.stop_session(multi, ID, found=core.Chosen(row), pacing=FAST)
+    assert keys[:2] == [ID, SID]
+    assert during == [True, True]
     assert stopped_jobs(fake_claude) == [CHILD_ID, ID]
