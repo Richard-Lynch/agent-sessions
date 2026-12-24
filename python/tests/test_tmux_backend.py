@@ -614,3 +614,63 @@ def test_a_tmux_row_is_the_same_in_list_json_mcp_and_per_session_results(
     same_row(cli_row, row)
     assert rest["backend"] == "tmux"
     del fake_claude
+
+
+# --- a client running inside the agents server's own pane (issue #88) ---------------------------
+
+PANE_READS_PER_LISTING = 2  # what a listing reads today (measured before the fix)
+
+
+def attach_from_pane(fake: FakeClaude, pane: int) -> None:
+    """A live background session `0a0a0a0a` with a `claude attach` client (3010) under `pane`."""
+    fake.agents(fixture_json("agents_live.json"))
+    fake.tools.ps_table(
+        (FIXTURES / "ps_table.txt").read_text() + f" {pane} 1 claude\n 3010 {pane} claude\n"
+    )
+    fake.tools.ps_args(
+        (FIXTURES / "ps_args.txt").read_text() + " 3010 /opt/homebrew/bin/claude attach 0a0a0a0a\n"
+    )
+
+
+def test_a_client_in_a_pane_of_the_agents_server_is_placed_there(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    """Placed as that server, with the same tmux calls as before: the pane read is reused."""
+    start(ctx, agents)
+    attach_from_pane(fake_claude, pane_pid(fake_claude))
+    calls = fake_claude.tools.root / "tmux_calls.txt"
+    before = calls.read_text()
+    listed = {row.session.ref: row for row in core.list_sessions(ctx).rows}
+    assert listed["0a0a0a0a"].as_dict()["attached"] == [{"pid": 3010, "where": "tmux:agents"}]
+    assert calls.read_text()[len(before) :].count("list-panes") == PANE_READS_PER_LISTING
+
+
+def test_the_placement_uses_the_configured_server_name(
+    home: Path, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path(home).parent.mkdir(parents=True, exist_ok=True)
+    config_path(home).write_text('[tmux]\nsocket = "custom"\n')
+    ctx = core.Context.load(home, tmux_dir=fake_claude.tools.tmux_dir)
+    fake_claude.tools.tmux_server("custom")
+    pane = tmux.Pane("%1", 3999, False, None, 0, "", 80, 24, "somewhere")
+    monkeypatch.setattr(tmux.Server, "panes", lambda _server: (pane,))
+    attach_from_pane(fake_claude, 3999)
+    listed = {row.session.ref: row for row in core.list_sessions(ctx).rows}
+    assert listed["0a0a0a0a"].as_dict()["attached"] == [{"pid": 3010, "where": "tmux:custom"}]
+
+
+def test_an_unreadable_agents_server_still_lists_and_says_so(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start(ctx, agents)
+    attach_from_pane(fake_claude, pane_pid(fake_claude))
+
+    def fail(_server: tmux.Server) -> list[tmux.Pane]:
+        msg = "cannot read: tmux went away"
+        raise SourceUnreadableError(msg)
+
+    monkeypatch.setattr(tmux.Server, "panes", fail)
+    listing = core.list_sessions(ctx)
+    assert listing.sources["tmux:agents"] == "cannot read: tmux went away"
+    demo = next(r for r in listing.rows if r.session.ref == "0a0a0a0a")
+    assert demo.as_dict()["attached"] == [{"pid": 3010, "where": "Unknown"}]

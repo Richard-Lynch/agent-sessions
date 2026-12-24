@@ -110,7 +110,10 @@ def _load(root: Path) -> State:
 
 
 def _save(root: Path, state: State) -> None:
-    (root / "tmuxstate.json").write_text(json.dumps(state))
+    # Renamed over, never truncated: the next command, or a test, reads it at any moment.
+    temp = root / f".tmuxstate.json.{os.getpid()}.tmp"
+    temp.write_text(json.dumps(state))
+    temp.replace(root / "tmuxstate.json")
 
 
 def _pane(state: State, target: str) -> Pane:

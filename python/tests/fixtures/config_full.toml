@@ -15,6 +15,7 @@ keep_days = 3
 [supervise]
 tick = 20
 waiting_alert = 7
+waiting_repeat = [3, 10]
 
 [[keepalive]]
 key = "launcher"
