@@ -1,0 +1,5 @@
+[?1049h[2J[H❯ how did the rollout go?[1B[1B⏺ The rollout finished and every service answered its health check within a few seconds, so the[1B  next region can start once the usual ten minute wait is over. Nothing in the metrics moved, and[1B  the error budget for the month is still untouched.[1B[1B  The command was:[1B  deploy --region eu-west --wait 600 --config ./deploy.toml --tag $TAG --retries 3 --quiet --xxxxxx[1B  and then exit[1B[1B[1B                                                                [2mnew task? /clear to save 1k tokens[22m
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────[0m
+❯ [2mTry "fix lint errors"[22m
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────[0m
+  [2m-- INSERT --[22m[16;1H[13;3H

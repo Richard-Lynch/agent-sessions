@@ -193,6 +193,13 @@ HINT_COLUMN = 40
 HINT_INDENT = 20
 # It ends this close to the edge (Claude Code leaves 2 columns free; recorded 2026-12-15).
 HINT_MARGIN = 3
+# What Claude Code's hints say (the whole row, once its indent is cut): a hint that is right-aligned
+# and reads like one is a hint at any pane width, however little indent a narrow screen leaves it.
+_HINT_TEXT_RE = re.compile(
+    r"^(?:[◐◑◒◓◔◕○●◌◍]\s+\w+\s+·\s+/effort|new task\? /clear\b.*|/memory to free up context)\s*$"
+)
+# The least indent of a content-matched hint: prose continues under 2 to 6 spaces.
+HINT_TEXT_INDENT = 8
 _BOX_RULES = 2  # the input box is between the last two rules
 
 
@@ -255,7 +262,11 @@ def _row_kind(row: str, edge: int | None) -> str:
     kind = next((kind for kind, pattern in _ROW_KINDS if pattern.search(row)), OTHER)
     indent = len(row) - len(row.lstrip())
     right_aligned = edge is not None and indent >= HINT_INDENT and len(row) >= edge - HINT_MARGIN
-    if kind == OTHER and (right_aligned or indent >= HINT_COLUMN):
+    ends_at_edge = edge is not None and len(row) >= edge - HINT_MARGIN
+    worded = (
+        ends_at_edge and indent >= HINT_TEXT_INDENT and _HINT_TEXT_RE.match(row.strip()) is not None
+    )
+    if kind == OTHER and (right_aligned or worded or indent >= HINT_COLUMN):
         return HINT
     return kind
 

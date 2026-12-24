@@ -2,11 +2,13 @@
 
 from itertools import pairwise
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
 from agent_sessions.claude import display, screen, transcripts, view
 from agent_sessions.claude.transcripts import Turn
+from tests import reflow_corpus
 from tests.conftest import FIXTURES, screen_fixture
 
 CARD_END = "it runs in iterm, outside cc: attach there, or `ccs adopt` it"
@@ -246,3 +248,212 @@ def test_a_permission_prompt_taller_than_the_pane_keeps_its_question() -> None:
     assert rows[0] == display.WAITING
     assert rows[1].strip() == "Do you want to create hello.txt?"
     assert len(rows) == 6
+
+
+def shown_plain(rows: list[str], screen_columns: int, columns: int) -> list[str]:
+    return display.pane(screen_of(rows, screen_columns), columns=columns, lines=60, colour=False)
+
+
+def test_uncoloured_code_after_a_line_at_the_edge_is_not_joined() -> None:
+    rows = [
+        "⏺ Run it like this:",
+        "  print('a call whose line runs right up to the edge of the')",
+        "  return result",
+        "  import os, sys",
+        "─" * 60,
+    ]
+    shown = shown_plain(rows, 80, 70)
+    assert "  print('a call whose line runs right up to the edge of the')" in shown
+    assert "  return result" in shown
+    assert "  import os, sys" in shown
+
+
+@pytest.mark.parametrize("pane_columns", [20, 31, 44, 60, 90])
+def test_code_tables_lists_and_quotes_are_never_joined_at_any_pane_width(
+    pane_columns: int,
+) -> None:
+    rows = [
+        "⏺ Some text that is long enough to run right up to the edge of it",
+        "  x = compute(alpha, beta, gamma, delta, epsilon, zeta, eta, th)",
+        "  while_loop_body_continues_here",
+        "  - a list item that is long enough to run right up to the edge",
+        "  continues_like_code_not_text",
+        "  > a quote that is long enough to run right up to the edge of it",
+        "  > second quoted line",
+        "  | a | table row that is long enough to run right up to the edge |",
+        "  | b | second row |",
+        "─" * 66,
+    ]
+    shown = shown_plain(rows, 80, pane_columns)
+    for needle in ("x = compute(", "while_loop", "continues_like", "> second", "| b |"):
+        assert any(row.lstrip().startswith(needle) for row in shown), needle
+    assert all(display.width(row) <= pane_columns for row in shown)
+
+
+def test_a_link_that_did_not_fit_is_joined_to_the_prose_before_it() -> None:
+    link = "https://example.invalid/a/very/long/link/that/fills/the/whole/row/of/the/screen"
+    rows = [
+        "⏺ The files are listed below, in the order they changed in the last run, see",
+        f"  {link}",
+        "  next line of the reply",
+        "─" * 90,
+    ]
+    shown = shown_plain(rows, 90, 200)
+    assert shown[0].endswith(f"see {link}")  # Claude Code wrapped before the link
+
+
+def test_wide_characters_wrapped_at_the_edge_are_joined_without_a_space() -> None:
+    line = "漢" * 29
+    rows = [f"⏺ {line}", f"  {line}", "─" * 60]
+    shown = shown_plain(rows, 70, 200)
+    assert shown[0] == f"⏺ {line}{line}"
+
+
+@pytest.mark.parametrize("pane_columns", [24, 40, 62, 100])
+def test_a_soft_wrapped_reply_is_joined_at_any_pane_width(pane_columns: int) -> None:
+    rows = [
+        "⏺ The deploy finished and every service answered its health check within a",
+        "  few seconds, so the rollout can continue with the next region after the",
+        "  usual wait.",
+        "─" * 76,
+    ]
+    shown = shown_plain(rows, 80, pane_columns)
+    body = [row for row in shown if not row.startswith("─")]
+    joined = " ".join(row.strip() for row in body).replace("⏺ ", "")
+    assert joined == " ".join(r.strip() for r in rows[:3]).replace("⏺ ", "")
+    assert all(display.width(row) <= pane_columns for row in shown)
+
+
+def test_hints_are_found_by_their_words_on_a_narrow_screen() -> None:
+    # 40 columns: the hint's indent is under 20, so only its words tell it from a reply.
+    rows = [
+        "⏺ done",
+        "",
+        " " * 10 + "new task? /clear to save 1k",
+        " " * 19 + "◐ medium · /effort",
+        "─" * 40,
+        "❯ x",
+        "─" * 40,
+    ]
+    shown = shown_plain(rows, 40, 40)
+    assert not any("new task?" in row or "/effort" in row for row in shown)
+
+
+def test_a_reply_line_that_only_resembles_a_hint_is_kept() -> None:
+    rows = [
+        "⏺ Claude Code shows these hints:",
+        "  new task? /clear to save 1k tokens",  # in the reply, not right-aligned
+        "      ◐ medium · /effort",  # indented, but ends far from the edge
+        "─" * 40,
+        "❯ x",
+        "─" * 40,
+    ]
+    shown = shown_plain(rows, 40, 40)
+    assert any("new task?" in row for row in shown)
+    assert any("/effort" in row for row in shown)
+
+
+@pytest.mark.parametrize("pane_columns", [30, 50, 100])
+def test_a_synthetic_soft_wrapped_reply_is_rejoined_but_its_code_line_is_not(
+    pane_columns: int,
+) -> None:
+    # Not a recording: see the fixtures README.
+    shown = pane_of("soft_wrapped_synthetic", pane_columns, 40, colour=False)
+    text = " ".join(row.strip() for row in shown)
+    assert "within a few seconds, so the next region can start" in text
+    assert "metrics moved, and the error budget" in text
+    assert "and then exit" in [
+        row.strip() for row in shown
+    ]  # the code's next line, a row of its own
+    assert not any("new task?" in row for row in shown)
+    assert all(display.width(row) <= pane_columns for row in shown)
+
+
+def test_technical_prose_joins_like_before_and_code_stays_apart() -> None:
+    # Made-up text at screen widths 80 to 160 (tests/reflow_corpus.py): the rule is judged on
+    # the numbers, so one odd row cannot decide it.
+    (joined, points), (apart, pairs) = reflow_corpus.join_rates()
+    assert points > 60
+    assert pairs > 50
+    assert joined >= points * 0.95
+    assert apart >= pairs * 0.9
+
+
+@pytest.mark.parametrize("columns", reflow_corpus.WIDTHS)
+def test_no_prose_is_joined_to_a_different_paragraph_or_loses_a_word(columns: int) -> None:
+    for text in reflow_corpus.PARAGRAPHS:
+        rows = reflow_corpus.paragraph_rows(text, columns)
+        shown = reflow_corpus.shown_rows([*rows, "", "  Another paragraph follows."], columns)
+        assert " ".join(row.strip() for row in shown if row).replace("⏺ ", "") == (
+            text + " Another paragraph follows."
+        )
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "the first half is fine; the second half needs another look before merge",
+        "The file(s) below changed and the test(s) for them were run again today",
+        "see the notes (above) and the list [1] of open items for the details",
+        "which costs about $5 a month, and is still well within the budget we set",
+        "the retry loop calls fetch_all() twice and then gives up after a short wait",
+        "I set timeout = 30 in the config and the suite still took twelve minutes",
+        "return values are checked at the call site, and errors are reported once",
+        "print statements were removed from the hot path in all of the 14 places",
+        "class names follow the module they live in, as listed in the notes below:",
+        "https://example.invalid/search?x=1 was opened and nothing in it had moved",
+    ],
+)
+def test_a_technical_sentence_is_not_a_code_row(row: str) -> None:
+    assert not display._is_code_row(row)
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "x = compute(alpha, beta, gamma, delta, epsilon, zeta, eta, theta)",
+        "print('a call whose line runs right up to the edge of the screen')",
+        "if (total > limit) {",
+        "git push origin main --force-with-lease --follow-tags --atomic",
+        "return a + b + c",
+        "import os",
+        'fmt.Println("hello")',
+    ],
+)
+def test_a_statement_is_a_code_row(row: str) -> None:
+    assert display._is_code_row(row)
+
+
+@pytest.mark.parametrize("columns", reflow_corpus.WIDTHS)
+def test_code_among_prose_is_never_joined_wrongly(columns: int) -> None:
+    for name, items in reflow_corpus.MIXED_BLOCKS.items():
+        _points, _joined, wrong = reflow_corpus.mixed_result(items, columns)
+        assert not wrong, name
+
+
+def test_korean_words_keep_their_space_where_a_row_was_wrapped() -> None:
+    first = "서비스는 업데이트 후에 저절로 다시 시작되지만 설정은"
+    rows = [f"⏺ {first}", "  다시 읽지 않으므로 바뀐 시간 제한은 다음 전체 실행부터", "─" * 56]
+    shown = shown_plain(rows, 56, 200)
+    assert shown[0].startswith(f"⏺ {first} 다시 읽지")
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "To see what the tool would do, pass --dry-run and --verbose together; it then",
+        "usage > 80% the pool moves on, and if a < b the earlier reset wins. So x -> y",
+        "Then run make check --fix --all once more and keep the open items in mind",
+    ],
+)
+def test_a_sentence_naming_flags_or_operators_is_not_a_code_row(row: str) -> None:
+    assert not display._is_code_row(row)
+
+
+def test_a_code_row_does_not_make_the_sentences_next_to_it_code() -> None:
+    texts = [
+        "  Before the release, run the checks once more and keep the open items in mind",
+        "  make check --fix --all",
+        "  After that the release can go out, and keep the open items in mind as well",
+    ]
+    assert display._code_rows(texts) == [False, True, False]
