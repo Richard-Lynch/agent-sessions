@@ -192,6 +192,121 @@ def test_a_claude_that_dies_at_once_fails_the_start_with_its_screen(
 # --- stop, resume, restart ------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("chosen", [False, True], ids=["by-ref", "chosen-row"])
+def test_stopping_a_tmux_session_with_a_child_stops_the_child_then_the_pane(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, chosen: bool
+) -> None:
+    """The root's own lock is held through the cascade: the ordinary stop still goes through."""
+    start(ctx, agents)
+    # A different pane name than the root's (the first 12 hex digits name it), spelled in two parts
+    # so the synthetic-fixture scan, which only knows the 00000000 block, does not take it for real.
+    child = "11111111-1111-4000-8000-" + "0000000000c1"
+    crew = sessions.Crew(UUID, "session", 1, False, "now", "task")
+    sessions.update(ctx.paths, child, lambda _: sessions.Record("bg", "/", "kid", crew=crew))
+    jobs: list[dict[str, object]] = [
+        {
+            "kind": "background",
+            "id": "0c0c0c0c",
+            "sessionId": child,
+            "name": "kid",
+            "cwd": "/",
+            "pid": os.getpid(),  # a process that runs: only the fake `claude stop` ends it for `ps`
+            "status": "idle",
+            "state": "blocked",
+            "startedAt": 1_700_000_000_000,
+        }
+    ]
+    fake_claude.agents(jobs)
+    fake_claude.agents(jobs, include_all=True)
+    row = next(r for r in core.read_sessions(ctx, include_all=False) if r.session_id == UUID)
+    result = core.StopResult()
+    found = core.Chosen(row) if chosen else None
+    stopped = core.stop_session(ctx, "t1", pacing=PACE, result=result, found=found)
+    assert stopped.session_id == UUID
+    assert (result.stopped, result.skipped, result.failed) == ([child, UUID], [], []), result.failed
+    assert state(fake_claude)["panes"] == []
+    stops = [a for a in fake_claude.argvs() if a[0] == "stop"]
+    assert [a[1] for a in stops] == ["0c0c0c0c"]  # the child, through claude, before the pane went
+
+
+def test_a_chosen_tmux_row_whose_pane_is_gone_is_refused(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    row = next(r for r in core.read_sessions(ctx, include_all=False) if r.session_id == UUID)
+    core.stop_session(ctx, "t1", pacing=PACE)  # the pane is closed meanwhile
+    with pytest.raises(CcError, match="has ended since it was chosen"):
+        core.stop_session(ctx, UUID, pacing=PACE, found=core.Chosen(row))
+
+
+def test_a_chosen_tmux_row_restarted_since_is_refused_and_nothing_is_stopped(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    """The pane was stopped and resumed (a new process, same conversation) after it was chosen."""
+    start(ctx, agents)
+    child = "11111111-1111-4000-8000-" + "0000000000c1"
+    crew = sessions.Crew(UUID, "session", 1, False, "now", "task")
+    sessions.update(ctx.paths, child, lambda _: sessions.Record("bg", "/", "kid", crew=crew))
+    row = next(r for r in core.read_sessions(ctx, include_all=False) if r.session_id == UUID)
+    core.stop_session(ctx, "t1", pacing=PACE)
+    core.resume_session(ctx, "t1", detach=True, pacing=PACE)
+    new_pid = pane_pid(fake_claude)
+    assert new_pid != row.pid
+    jobs: list[dict[str, object]] = [
+        {
+            "kind": "background",
+            "id": "0c0c0c0c",
+            "sessionId": child,
+            "name": "kid",
+            "cwd": "/",
+            "pid": os.getpid(),
+            "status": "idle",
+            "state": "blocked",
+            "startedAt": 1_700_000_000_000,
+        }
+    ]
+    fake_claude.agents(jobs)
+    fake_claude.agents(jobs, include_all=True)
+    before = [a for a in fake_claude.argvs() if a[0] == "stop"]
+    with pytest.raises(CcError, match="replaced since it was chosen"):
+        core.stop_session(ctx, UUID, pacing=PACE, found=core.Chosen(row))
+    assert [a for a in fake_claude.argvs() if a[0] == "stop"] == before  # the child is left alone
+    assert pane_pid(fake_claude) == new_pid  # and so is the new process
+
+
+def test_a_chosen_bg_root_that_is_a_tmux_pane_now_is_refused_before_its_children(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    """The chat was moved to tmux after the caller chose its bg job: nothing is stopped.
+
+    By name there is nothing to refuse: the name now resolves to the pane, an ordinary stop.
+    """
+    start(ctx, agents)
+    child = "11111111-1111-4000-8000-" + "0000000000c1"
+    crew = sessions.Crew(UUID, "session", 1, False, "now", "task")
+    sessions.update(ctx.paths, child, lambda _: sessions.Record("bg", "/", "kid", crew=crew))
+    jobs: list[dict[str, object]] = [
+        {
+            "kind": "background",
+            "id": "0c0c0c0c",
+            "sessionId": child,
+            "name": "kid",
+            "cwd": "/",
+            "pid": os.getpid(),
+            "status": "idle",
+            "state": "blocked",
+            "startedAt": 1_700_000_000_000,
+        }
+    ]
+    fake_claude.agents(jobs)
+    fake_claude.agents(jobs, include_all=True)
+    old_bg_job = core.Session("background", "0a0a0a0a", UUID, "t1", "/", 1001, "idle", None, 1, "")
+    with pytest.raises(CcError, match="also runs as"):
+        core.stop_session(ctx, UUID, pacing=PACE, found=core.Chosen(old_bg_job))
+    assert not [a for a in fake_claude.argvs() if a[0] == "stop"]  # the child was left alone
+    assert pane_pid(fake_claude)  # and the pane is still there
+
+
 def test_stop_then_resume_in_a_new_pane_with_the_same_conversation(
     ctx: core.Context, fake_claude: FakeClaude, agents: Path
 ) -> None:
