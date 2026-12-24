@@ -264,6 +264,16 @@ def update(path: Path, change: Callable[[Evidence], Evidence], wait: float) -> b
     return True
 
 
+def evidence_of(state_dir: Path, name: str) -> Evidence | None:
+    """The stored windows of account `name`; None when there are none or they cannot be read."""
+    if _link_problem(evidence_path(state_dir, name)):
+        return None
+    try:
+        return read(evidence_path(state_dir, name))
+    except UnreadableError:
+        return None
+
+
 # --- what the evidence says -----------------------------------------------------------------------
 
 

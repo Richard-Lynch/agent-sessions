@@ -34,6 +34,7 @@ from agent_sessions import (
     claims,
     follow,
     keepalive,
+    quota,
     registry,
     sessions,
     shared_box,
@@ -2213,6 +2214,21 @@ def _gate(ctx: Context, account: Account) -> accounts.Gate:
     return accounts.Gate(ctx.config, ctx.paths, ctx.claude_for(account))
 
 
+def _quota_notes(pool: str, chosen: str, ranking: quota.Ranking) -> list[str]:
+    """What the start says about a pool that chooses by quota: the note, and the reason."""
+    lines = [f"pool {pool}: {ranking.note}"] if ranking.note else []
+    if ranking.decided and (why := ranking.reason_of(chosen)):
+        lines.append(f"pool {pool}: chose {chosen} by quota ({why})")
+    return lines
+
+
+def _quota_order(ranking: quota.Ranking | None) -> list[str]:
+    """The `--explain` line with every account's reason, in the order a start would try them."""
+    if ranking is None or not ranking.reasons:
+        return []
+    return ["quota order: " + "; ".join(f"{r.account} ({r.text})" for r in ranking.reasons)]
+
+
 def choose_account(
     ctx: Context, request: NewRequest, work_dir: Path, *, by_usage: bool = True
 ) -> AccountChoice:
@@ -2233,12 +2249,31 @@ def choose_account(
     choice = selection.choice
     limit = accounts.table(ctx.config).limit_percent
     unused = usage.Status(usage.Kind.UNKNOWN)  # `ccs claude` allocates as it always did
+
+    def usage_of(name: str) -> usage.Status:
+        return usage.status(ctx.paths.state_dir, name, limit=limit) if by_usage else unused
+
+    ranking = (
+        accounts.quota_ranking(
+            ctx.config,
+            choice.target,
+            usage_of,
+            lambda name: usage.evidence_of(ctx.paths.state_dir, name),
+            datetime.now(UTC),
+        )
+        if by_usage
+        else None
+    )
     account, notes = accounts.allocate(
         ctx.config,
         choice.target,
         lambda a: accounts.check_launch(_gate(ctx, a), a, work_dir),
-        lambda name: usage.status(ctx.paths.state_dir, name, limit=limit) if by_usage else unused,
+        usage_of,
+        ranking,
     )
+    why = ranking.reason_of(account.name) if ranking else ""
+    if ranking is not None:
+        notes = [*notes, *_quota_notes(choice.target, account.name, ranking)]
     pool = accounts.table(ctx.config).pool(choice.target) is not None
     chosen_by = f"pool:{choice.target}+{choice.chosen_by}" if pool else choice.chosen_by
     outranked = [c.describe() for c in selection.outranked if c.chosen_by != "default"]
@@ -2248,7 +2283,12 @@ def choose_account(
         account,
         chosen_by,
         (*notes, line),
-        (*selection.explain(), *notes, f"launches on: {account.name}"),
+        (
+            *selection.explain(),
+            *notes,
+            *_quota_order(ranking),
+            f"launches on: {account.name}" + (f" ({why})" if why else ""),
+        ),
     )
 
 

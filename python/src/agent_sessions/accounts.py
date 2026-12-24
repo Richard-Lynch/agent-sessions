@@ -37,7 +37,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from agent_sessions import usage
+from agent_sessions import quota, usage
 from agent_sessions.claude.process import Claude, clean_env
 from agent_sessions.claude.trust import trust_key
 from agent_sessions.config import Account, Accounts, Config, Paths, expand
@@ -796,11 +796,118 @@ def members(config: Config, target: str) -> tuple[str, ...]:
     return (target,) if accounts.account(target) else accounts.pool(target) or ()
 
 
+def quota_ranking(
+    config: Config,
+    target: str,
+    usage_of: Callable[[str], usage.Status],
+    numbers_of: Callable[[str], usage.Evidence | None],
+    now: datetime,
+) -> quota.Ranking | None:
+    """How pool `target` ranks its usable accounts by quota; None unless it chooses by quota.
+
+    Cooling and unreadable accounts are left out, as `allocate` leaves them out. Whatever goes
+    wrong ranking, the answer is the pool's order with a note: choosing never stops a start.
+    """
+    table_ = table(config)
+    if not table_.chooses_by_quota(target):
+        return None
+    usable = [
+        n
+        for n in members(config, target)
+        if usage_of(n).kind in (usage.Kind.AVAILABLE, usage.Kind.UNKNOWN)
+    ]
+    try:
+        candidates = []
+        for name in usable:
+            windows = (numbers_of(name) or usage.Evidence()).windows
+            candidates.append(
+                quota.Candidate(
+                    name,
+                    get(config, name).weight,
+                    windows.get("five_hour"),
+                    windows.get("seven_day"),
+                )
+            )
+        return quota.rank(candidates, now.timestamp())
+    except Exception as error:  # ruff: ignore[blind-except] ranking must never stop a start
+        note = f"could not rank by quota ({type(error).__name__}): using the pool's order"
+        return quota.Ranking(tuple(usable), (), decided=False, note=note)
+
+
+@dataclass(frozen=True)
+class PoolOrder:
+    """What `ccs usage` shows for a pool that chooses by quota."""
+
+    pool: str
+    ranking: quota.Ranking
+    left_out: tuple[tuple[str, str], ...]  # (account, why) of those a start skips
+
+
+def quota_orders(config: Config, state_dir: Path, now: datetime) -> list[PoolOrder]:
+    """The order a new session would use in each pool that chooses by quota (none otherwise)."""
+    if config.accounts is None:
+        return []
+    limit = config.accounts.limit_percent
+    found: list[PoolOrder] = []
+    for pool, pool_members in config.accounts.pools:
+
+        def usage_of(name: str) -> usage.Status:
+            return usage.status(state_dir, name, limit=limit, now=now)
+
+        ranking = quota_ranking(
+            config, pool, usage_of, lambda name: usage.evidence_of(state_dir, name), now
+        )
+        if ranking is None:
+            continue
+        left_out = tuple((n, str(usage_of(n))) for n in pool_members if n not in ranking.order)
+        found.append(PoolOrder(pool, ranking, left_out))
+    return found
+
+
+def format_orders(orders: list[PoolOrder]) -> str:
+    """The lines `ccs usage` adds under its table, one block per pool that chooses by quota."""
+    blocks: list[str] = []
+    for order in orders:
+        lines = [f"pool {order.pool} chooses by quota; a new session tries, in this order:"]
+        if order.ranking.note:
+            lines.append(f"  ({order.ranking.note})")
+        reasons = {r.account: r.text for r in order.ranking.reasons}
+        for rank, name in enumerate(order.ranking.order, 1):
+            why = reasons.get(name)
+            lines.append(f"  {rank}. {name}" + (f": {why}" if why else ""))
+        lines.extend(f"  -  {name}: left out, {why}" for name, why in order.left_out)
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def quota_fields(orders: list[PoolOrder], name: str) -> list[dict[str, object]]:
+    """For `ccs usage --json`: where account `name` stands in each pool that chooses by quota."""
+    fields: list[dict[str, object]] = []
+    for order in orders:
+        reason = next((r for r in order.ranking.reasons if r.account == name), None)
+        if name in order.ranking.order:
+            fields.append(
+                {
+                    "pool": order.pool,
+                    "rank": order.ranking.order.index(name) + 1,
+                    "reason": reason.text if reason else "",
+                    "per_day": reason.per_day if reason else None,
+                }
+            )
+        elif any(n == name for n, _ in order.left_out):
+            why = next(w for n, w in order.left_out if n == name)
+            fields.append(
+                {"pool": order.pool, "rank": None, "reason": f"left out, {why}", "per_day": None}
+            )
+    return fields
+
+
 def allocate(
     config: Config,
     target: str,
     check: Callable[[Account], AuthStatus],
     usage_of: Callable[[str], usage.Status],
+    ranking: quota.Ranking | None = None,
 ) -> tuple[Account, list[str]]:
     """The account a new conversation gets from `target`, with the notes that explain it.
 
@@ -809,8 +916,14 @@ def allocate(
     cooling; "available" and "unknown" are both usable, "cannot tell" is not. When every usable
     account is cooling it takes the one whose cooling ends first, and says so. When none can be
     used it refuses, giving each account's reason.
+
+    With a `ranking` (a pool that chooses by quota) the usable accounts are tried in its order,
+    after the ones left out, which are listed as skipped as before.
     """
     names = members(config, target)
+    if ranking is not None:
+        usable = set(ranking.order)
+        names = (*(n for n in names if n not in usable), *ranking.order)
     named = table(config).account(target)
     if named is not None:
         check(named)
