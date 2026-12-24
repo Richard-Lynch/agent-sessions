@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -567,6 +568,89 @@ def test_of_two_shims_for_one_name_the_later_stands(
     assert not aliases._remove(path, SEEN)
     assert path.read_text(encoding="utf-8") == later
     assert sorted(p.name for p in path.parent.iterdir()) == ["cc1", "ccs"]
+
+
+class Beside:
+    """A second ccs run that is halfway through `_remove` just as the first run reads the shim.
+
+    The first run's read of `path` starts it, and it is held between setting the file aside and
+    putting it back (the real `_remove` and `_put_back`; the shim it was after is an older one, so
+    the file goes back). The first run reads while nothing is at `path`, then the other puts the
+    same file back. That order made `test_concurrent_syncs_leave_every_shim_right` fail now and
+    then, with a collision.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+        self.path = path
+        self.looks = 0
+        self.aside = threading.Event()
+        self.go = threading.Event()
+        self.thread = threading.Thread(target=self._remove_it)
+        put_back, read = aliases._put_back, aliases.read_shim
+
+        def parked(aside: Path, to: Path) -> None:
+            if threading.current_thread() is self.thread:
+                self.aside.set()
+                assert self.go.wait(10)
+            put_back(aside, to)
+
+        def read_in_the_gap(asked: Path) -> aliases.Written | None:
+            if asked != self.path:
+                return read(asked)
+            self.looks += 1
+            if self.looks > 1:
+                return read(asked)
+            self.thread.start()
+            assert self.aside.wait(10)
+            found = read(asked)  # the file is at the other run's side, not at its name
+            self.go.set()
+            self.thread.join(10)
+            return found
+
+        monkeypatch.setattr(aliases, "_put_back", parked)
+        monkeypatch.setattr(aliases, "read_shim", read_in_the_gap)
+
+    def _remove_it(self) -> None:
+        elsewhere = aliases.Written(("older",), Path("/x/ccs"), "/x/config.toml")
+        assert not aliases._remove(self.path, elsewhere)
+
+
+def test_a_shim_another_run_has_set_aside_for_a_moment_is_not_a_collision(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """https://github.com/Richard-Lynch/agent-sessions/issues/249"""
+    aliases.sync(config(), home, ccs)
+    path = ccs.parent / "cc1"
+    before = path.stat().st_ino
+    Beside(monkeypatch, path)
+    shims = aliases.sync(config(), home, ccs, write=False)
+    assert [(s.alias, s.status) for s in shims] == [("cc1", "ok"), ("cc2", "ok")]
+    assert path.stat().st_ino == before
+    assert sorted(p.name for p in path.parent.iterdir()) == ["cc1", "cc2", "ccs"]
+
+
+def test_a_stale_shim_another_run_has_set_aside_is_not_a_collision(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    aliases.sync(config(), home, ccs)
+    path = ccs.parent / "cc1"
+    # This run saw an older shim there, so its removal puts the newer one back: and by then the
+    # other run has it set aside again.
+    monkeypatch.setattr(aliases, "_stale", lambda *_args: [(path, SEEN)])
+    Beside(monkeypatch, path)
+    shims = aliases.sync(parse_config(""), home, ccs)
+    assert [s.status for s in shims] == []
+    assert aliases.read_shim(path) is not None
+
+
+def test_a_file_that_is_not_a_shim_is_still_a_collision_when_read_twice(
+    home: Path, ccs: Path
+) -> None:
+    path = ccs.parent / "cc1"
+    put_text(path)
+    shims = aliases.sync(config(), home, ccs)
+    assert [(s.alias, s.status) for s in shims] == [("cc1", "collision"), ("cc2", "written")]
+    assert path.read_text(encoding="utf-8") == "mine\n"
 
 
 def test_a_temp_file_is_left_to_its_run_and_an_old_one_is_removed(

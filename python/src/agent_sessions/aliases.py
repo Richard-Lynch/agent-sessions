@@ -118,20 +118,32 @@ def read_shim(path: Path) -> Written | None:
     `shim_text` gives for what it says, so a script that mentions the marker, or an edited copy of
     a shim, is never taken for one. The text an older ccs wrote (`_read_old`) counts too.
     """
+    return _look(path)[0]
+
+
+def _look(path: Path) -> tuple[Written | None, bool]:
+    """`read_shim`, and whether the file was gone when it was opened.
+
+    A file that is gone says nothing about what it was: another ccs run may have it set aside for
+    a moment (`_remove`) and be about to put it back. Only a file that was read and is not a shim
+    is one that is not.
+    """
     text = _small_text(path)
+    if text is None:
+        return None, True
     lines = text.split("\n")
     if lines[:1] != ["#!/bin/sh"] or lines[3:] != [""]:  # three lines, each ending in \n
-        return None
+        return None, False
     comment, command = _COMMENT.match(lines[1]), _EXEC.match(lines[2])
     if comment is None or command is None:
-        return _read_old(lines[1], lines[2])
+        return _read_old(lines[1], lines[2]), False
     try:
         executable, *arguments = shlex.split(command.group(1))
     except ValueError:
-        return None
+        return None, False
     if _text(arguments, Path(executable), comment.group(1)) != text:
-        return None
-    return Written(tuple(arguments), Path(executable), comment.group(1))
+        return None, False
+    return Written(tuple(arguments), Path(executable), comment.group(1)), False
 
 
 def _read_old(comment_line: str, exec_line: str) -> Written | None:
@@ -146,8 +158,11 @@ def _read_old(comment_line: str, exec_line: str) -> Written | None:
     return Written(arguments, Path(executable), comment.group(2))
 
 
-def _small_text(path: Path) -> str:
-    """The text of a regular file (links not followed) that starts as a shim does, else ""."""
+def _small_text(path: Path) -> str | None:
+    """The text of a regular file (links not followed) that starts as a shim does, else "".
+
+    `None` when there is no file by then.
+    """
     try:
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_SIZE:
@@ -155,6 +170,8 @@ def _small_text(path: Path) -> str:
         with path.open("rb") as file:  # every file beside ccs is asked: most are told by the head
             head = file.read(len(_HEAD))
             return (head + file.read()).decode("utf-8") if head == _HEAD.encode() else ""
+    except FileNotFoundError:
+        return None
     except (OSError, UnicodeDecodeError):
         return ""
 
@@ -253,6 +270,19 @@ def _put_back(aside: Path, path: Path) -> None:
         aside.unlink()
 
 
+def _foreign(path: Path, seen: tuple[int, int] | None) -> bool:
+    """Whether the file `seen` at `path` is there, was read, and is not a shim ccs wrote.
+
+    One look is not enough to call a file foreign: a missing one may be a shim another ccs run has
+    set aside for a moment (`_remove`) and puts back as the same file. So the file is read again,
+    and a file that is gone, or changed, or is a shim after all, is not foreign.
+    """
+    if seen is None:
+        return False
+    shim, gone = _look(path)
+    return shim is None and not gone and _file_id(path) == seen
+
+
 _TRIES = 10  # looks at one path that other programs keep changing, before saying so
 
 
@@ -270,7 +300,9 @@ def _reconcile(path: Path, text: str, *, write: bool) -> str:
         if _file_id(path) != before:
             continue
         if before is not None and shim is None:
-            return "collision"
+            if _foreign(path, before):
+                return "collision"
+            continue  # it was set aside by another ccs run for a moment: look again
         if not write:
             return "outdated" if before else "missing"
         try:
@@ -328,9 +360,9 @@ def sync(config: Config, home: Path, executable: Path, *, write: bool = True) ->
             try:
                 if _remove(path, seen):
                     status = "removed"
-                elif read_shim(path) is None:
+                elif read_shim(path) is None and _foreign(path, _file_id(path)):
                     status = "collision"
-                else:  # another ccs run wrote this one just now
+                else:  # another ccs run wrote this one just now, or has it set aside
                     continue
             except OSError as error:
                 status = f"error: {error.strerror or error}"
