@@ -1675,7 +1675,10 @@ Ctrl+Z in Claude's own agents view there leaves a suspended <code>claude</code> 
 and <code>--json</code> are always plain). A background session's screen is rendered at the size its terminal
 really has (read from Claude Code's own cursor moves), so its status and rule rows come out whole.
 <code>attach</code> takes <code>--nest</code>
-for a tmux session from inside another tmux server.</p>
+for a tmux session from inside another tmux server. Given a stopped session, <code>attach</code> asks whether
+to resume it (enter means yes) and then attaches; answering no starts nothing and prints its
+<code>ccs resume</code> command. <code>new</code>, <code>resume</code> and <code>adopt</code> print that command too, under <code>attach:</code>, by id:
+it is the one to use from a terminal's restored scrollback after a restart.</p>
 <p><code>send</code> attaches privately, waits for a prompt it recognises, requires the input box to be
 <strong>empty</strong> (it never clears what someone else typed), types the text as a bracketed paste, presses
 Enter, confirms that the box emptied and the session went busy (or the text shows as queued), and
