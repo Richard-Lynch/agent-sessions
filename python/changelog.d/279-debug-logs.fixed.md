@@ -1,1 +1,0 @@
-`ccs list`, start, resume, heal and the supervisor read only the Remote Control lines of a session's debug log instead of decoding and matching every line (about four times less processor time on logs near the 10 MB rotation size), with the same answer. A torn-down line with a state line run onto it no longer stops the listing with an error.

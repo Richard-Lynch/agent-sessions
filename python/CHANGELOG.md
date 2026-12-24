@@ -7,6 +7,14 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.44.1] - 2026-12-24
+
+### Fixed
+
+- `ccs ls` (and the sessions view) reads each account's `claude agents` list once for the whole command, not once for the listing and again for the caller's identity and the crew approvals, so it is faster and the listing and the caller see the same reading. Commands that change a session still read the real state. (#290)
+- `ccs list`, start, resume, heal and the supervisor read only the Remote Control lines of a session's debug log instead of decoding and matching every line (about four times less processor time on logs near the 10 MB rotation size), with the same answer. A torn-down line with a state line run onto it no longer stops the listing with an error. (#294)
+- A supervisor pass reads the crew audit log once instead of once per managed conversation and skips conversations with no mail. A message the send gate keeps refusing no longer adds two lines on every pass: one that clears by itself waits at most a minute, one that needs someone to act at most five, and one refused because a terminal is attached is tried on the first pass after the terminal leaves. (#295)
+
 ## [0.44.0] - 2026-12-24
 
 ### Added
