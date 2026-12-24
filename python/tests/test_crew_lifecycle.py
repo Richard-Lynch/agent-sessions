@@ -34,7 +34,9 @@ def test_cascade_continues_after_stop_recording_fails(ctx, monkeypatch, operatio
         ),
     )
     stopped = []
-    monkeypatch.setattr(core, "_stop_job", lambda ctx, account, s, pacing: stopped.append(s.id))
+    monkeypatch.setattr(
+        core, "_stop_job", lambda ctx, account, s, pacing, *_seen: stopped.append(s.id)
+    )
     method = "write_text" if operation == "write" else "replace"
     original = getattr(Path, method)
     failed = False

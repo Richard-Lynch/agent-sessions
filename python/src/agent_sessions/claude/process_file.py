@@ -97,3 +97,36 @@ def recorded(folder: Path, pid: int, session_id: str) -> Recorded | None:
     if bridge is None or (isinstance(bridge, str) and _BRIDGE_ID.fullmatch(bridge)):
         return Recorded("off" if bridge is None else "link", started)
     return None
+
+
+@dataclass(frozen=True)
+class Wake:
+    """Cheap signs that claude's session list may have changed, for a wait to ask it only then.
+
+    Two stats, no process spawned: the account's `sessions/` folder (a process file appears or goes
+    as a claude starts or exits) and the job's own `state.json` (claude rewrites it as the job
+    changes). They say only that a listing is worth making now, never what it will show: a start is
+    still decided from the listing alone. A path that is not there yet is a state of its own (it
+    appearing is a change); a stat that fails for any other reason counts as a change every time,
+    so a folder that cannot be read never makes a wait slower.
+    """
+
+    folder: Path  # the account's claude directory
+    job_id: str = ""  # the short id `--bg` printed ("": the job file is not looked at)
+
+    def signature(self) -> tuple[int, ...]:
+        """What the two paths looked like just now; equal to an earlier one if nothing moved."""
+        paths = [self.folder / "sessions"]
+        if self.job_id and "/" not in self.job_id and not self.job_id.startswith("."):
+            paths.append(self.folder / "jobs" / self.job_id / "state.json")
+        marks: list[int] = []
+        for path in paths:
+            try:
+                found = path.stat()
+            except FileNotFoundError:
+                marks.extend((-1, -1))  # not there yet: it appearing is itself a change
+            except OSError:
+                marks.extend((-2, time.monotonic_ns()))  # cannot tell: never equal to the last
+            else:
+                marks.extend((found.st_mtime_ns, found.st_size))
+        return tuple(marks)
