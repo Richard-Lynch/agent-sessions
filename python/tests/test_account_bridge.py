@@ -9,6 +9,7 @@ import contextlib
 import json
 import os
 import signal
+import time
 from collections.abc import Generator
 from pathlib import Path
 
@@ -185,6 +186,17 @@ def test_two_jobs_on_one_conversation_are_both_judged(
     assert warned(multi) == {"doctor": True, "status": True, "ls": True, "list": True}
 
 
+def test_an_odd_job_id_does_not_stop_the_check_of_the_others(
+    multi: core.Context, fake_claude: FakeClaude, home: Path
+) -> None:
+    bridge(home, {ID: "uuid-other"})
+    for include_all in (False, True):
+        odd = [record("odd", id="0a\x00", sessionId=SID), record("t1")]
+        agents_on(fake_claude, odd, include_all=include_all)
+    # Not the list: its own rows read the odd id's debug log (a separate fault, reported on the PR).
+    assert warned(multi, skip=("list",)) == {"doctor": True, "status": True, "ls": True}
+
+
 def test_only_running_jobs_files_are_read(
     multi: core.Context,
     fake_claude: FakeClaude,
@@ -231,9 +243,15 @@ class TooSlowError(Exception):
 
 @contextlib.contextmanager
 def within(seconds: int) -> Generator[None]:
-    """Fail, rather than hang the run, when the body takes longer."""
+    """Fail, rather than hang the run, when the body takes longer.
+
+    The alarm only notes that it went off: the code under test may swallow the exception it raises
+    (a catch-all), so the failure is raised here, outside the body, once the body has returned.
+    """
+    expired: list[bool] = []
 
     def alarm(*_: object) -> None:
+        expired.append(True)
         raise TooSlowError
 
     old = signal.signal(signal.SIGALRM, alarm)
@@ -243,6 +261,16 @@ def within(seconds: int) -> Generator[None]:
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, old)
+    assert not expired, f"the body outran its {seconds} s limit"
+
+
+def test_the_time_limit_fails_even_when_the_body_swallows_the_alarm() -> None:
+    with (
+        pytest.raises(AssertionError, match="outran its 1 s limit"),
+        within(1),
+        contextlib.suppress(Exception),
+    ):
+        time.sleep(3)
 
 
 def hostile(path: Path, how: str, limit: int) -> None:

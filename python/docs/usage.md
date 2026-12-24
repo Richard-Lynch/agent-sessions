@@ -1113,7 +1113,42 @@ ccs account ls --json
 ccs account status sub2       # check login and pin it on the first check
 ccs account status sub2 --repin  # after a deliberate re-login
 ccs account relink sub2       # recreate missing links; never replace a diverged entry
+ccs account rm sub2           # remove the links ccs made; says which config entries to take out
 ```
+
+`ccs account rm NAME` mirrors `add`: `add` makes the folder and its links and prints the table to
+add; `rm` removes the links and prints the entries to take out. **ccs never writes `config.toml`**,
+so the account stays configured, and keeps showing in `ccs account ls`, until you take
+`[accounts.NAME]` (and what the output lists: its `[picker.account_colors]` key, a pool member, a
+`[repos]` rule, a `[[keepalive]]` entry, an alias, `accounts.default`) out of the file, or out of
+the tool that renders it (an edit to a rendered file is overwritten at its next render).
+
+- It refuses, changing nothing, and lists why, while a running or starting session or the active
+  default override (the account, or a pool holding it) uses the account, and when it cannot tell: an
+  unreadable session list, records, tmux server or override file, or a recorded tmux session whose
+  pane runs but that Claude has not listed yet. It refuses the home account. The check does not
+  follow, label or rename sessions (it reads cc's records, as any command does). It never prints Claude's own error text, which may name a
+  login, and shows names and paths with control characters removed.
+- It removes only a name in `accounts.share` whose link points at exactly `~/.claude/NAME`, the
+  link `add` made. A plain file or folder, or a link elsewhere, is left and named. A link is moved
+  to a random dotted name beside it, read there, and deleted only if it is that link; anything else
+  is put back by a call that fails if the name is taken, and if that fails it is kept where it
+  is, named, and the run is not finished. Nothing is overwritten.
+- A dotted `.NAME.xxxx` file left by a run that was killed is named and never deleted: look at it,
+  then delete it or `mv` it back.
+- It never touches the account's folder (login, history, transcripts), the Keychain item, the
+  pinned login in `accounts.json` or a transcript.
+- Each name is handled on its own. After an error on one, the others are still done, the summary
+  says "NOT FINISHED" and the exit status is 1; running it again handles what is left.
+- The entries it lists to take out are the account table and its colour key, a pool member (for a
+  pool of only this account: replace the member or remove the pool, and what names the pool), a
+  `[repos]` rule, a `[[keepalive]]` entry, `accounts.default`, and any alias with a word that is the
+  account's name (or ends in `=NAME`), or the name of a pool of only this account, listed as
+  "mentions NAME: check it" (a folder with that name gets listed too). A repo's own `.cc.toml` may name the account too; ccs
+  does not search for those.
+- Not locked against a launch or `ccs account use` at the same moment; the worst result is a
+  session that starts without some shared settings (`ccs account relink`; `ccs doctor` says they
+  are missing).
 
 Before every launch in multi-account mode cc runs `claude auth status --json` in the session's
 exact environment and folder. It refuses unless Claude is logged in with `authMethod` `claude.ai`,
@@ -1215,7 +1250,7 @@ command does exactly one of three things with it:
 | ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Runs on it**                      | `ccs` alone, `ccs DIR`, `new`, `claude`, `mcp install`, `crew spawn`, `account login`, `account status`, `account relink`                                                                           |
 | **Is limited to its sessions**      | `list`, `attach`, `resume`, `stop`, `peek`, `send`, `rename`, `move`, `tmux`, `bg`, `heal`, `restart`, `adopt`, `keep`, `crew tree`, `crew send`, `crew inbox`, `crew replies`                       |
-| **Refuses**, naming what to run     | `mcp`, `shell-init`, `supervise`, `doctor`, `account ls`, `account add`, `account use`, `account aliases`, and the `crew` commands about requests, rooms and the log                                |
+| **Refuses**, naming what to run     | `mcp`, `shell-init`, `supervise`, `doctor`, `account ls`, `account add`, `account rm`, `account use`, `account aliases`, and the `crew` commands about requests, rooms and the log                                |
 
 - The command's own `--account`, `--pool`, `mcp install --all` or account NAME wins over it.
 - A limited command lists, offers in its picker and matches only that account's sessions. A name
