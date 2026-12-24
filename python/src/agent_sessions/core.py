@@ -37,9 +37,11 @@ from agent_sessions import (
     registry,
     sessions,
     shared_box,
+    tab,
     usage,
     worktrees,
 )
+from agent_sessions.ages import age, age_seconds, format_age
 from agent_sessions.claude import (
     attach_pty,
     jobs,
@@ -368,10 +370,6 @@ def session_result(row: Row, sources: dict[str, str]) -> dict[str, object]:
     return {**copies, "session": data, "sources": unread}
 
 
-def age_seconds(started_at_ms: int, now: float) -> int:
-    return max(0, int(now - started_at_ms / 1000))
-
-
 NOBODY = "-"  # the ATTACHED cell of a session no terminal is attached to
 
 # Phrases of the send gate's refusals that the crew mail retry sorts them by (how long to wait
@@ -420,16 +418,6 @@ def seconds_since(iso: str, now: float) -> int | None:
 def ago(seconds: int | None) -> str:
     """A time column's cell: `format_age`, or `-` when the time is not known."""
     return "-" if seconds is None else format_age(seconds)
-
-
-def format_age(seconds: int | None) -> str:
-    """`42s`, `5m`, `3h`, `9d`, or `?`."""
-    if seconds is None:
-        return "?"
-    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
-        if seconds >= size:
-            return f"{seconds // size}{unit}"
-    return f"{seconds}s"
 
 
 @dataclass(frozen=True)
@@ -946,11 +934,6 @@ def list_sessions(  # ruff: ignore[too-many-arguments] one keyword per input of 
 def row_sort_key(row: Row) -> tuple[int, int]:
     """`sort_key` on the STATE a row shows: busy with subagents sorts among the busy."""
     return (SORT_ORDER[row.state], -(row.session.started_at_ms or 0))
-
-
-def age(started_at_ms: int | None, now: float) -> str:
-    """`42s`, `5m`, `3h`, `9d`, or `?`."""
-    return format_age(None if started_at_ms is None else age_seconds(started_at_ms, now))
 
 
 def aged(listing: Listing, now: float | None) -> Listing:
@@ -1670,32 +1653,8 @@ class CompletionKind(StrEnum):
 
 
 # (value, description): zsh shows `value -- description`.
-Candidate = tuple[str, str]
-RESUMABLE_STATES = frozenset({State.STOPPED, State.FAILED, State.DEAD})
-
-
-def _completes(
-    kind: CompletionKind, session: Session, managed: frozenset[str] = frozenset()
-) -> bool:
-    """Whether an argument of `kind` can name `session`; `managed`: the uuids cc manages."""
-    ours = session.session_id in managed
-    if kind is CompletionKind.LIVE:
-        return session.live and (session.background or (session.kind == "interactive" and ours))
-    if kind is CompletionKind.RESUMABLE:
-        stopped = session.state in RESUMABLE_STATES
-        return stopped and (session.background or session.kind == RECORD_KIND)
-    return session.kind == "interactive" and session.live and not ours
-
-
-def _session_detail(session: Session, *, multi: bool, now: float) -> str:
-    """`idle · sub2 · hv-scratch-1 · 5m`: the account only in multi-account mode."""
-    parts = [
-        session.state.value,
-        *((session.account,) if multi else ()),
-        worktrees.repo_label(session.cwd),
-        age(session.started_at_ms, now),
-    ]
-    return " · ".join(parts)
+Candidate = tab.Candidate
+RESUMABLE_STATES = tab.RESUMABLE_STATES
 
 
 def completion_candidates(
@@ -1712,35 +1671,48 @@ def completion_candidates(
     or when `incomplete` already starts it. Live listings only (spec §4.5: never transcripts);
     completion cannot report an error, so an unreadable account just contributes nothing.
     `account` offers that account's sessions only (`ccs --account NAME`).
+
+    A list saved by an earlier Tab a few seconds ago answers without listing (`tab`); only
+    completion ever reads it. A listing that read every account is saved for the next Tab.
     """
     now = time.time() if now is None else now
     try:
         ctx = load()
-        found, _ = read_sessions_tolerant(ctx, include_all=kind is CompletionKind.RESUMABLE)
+        every = kind is CompletionKind.RESUMABLE
+        saved = tab.load(ctx.paths.home, scope="all" if every else tab.LIVE, now=now)
+        if saved is not None:
+            return tab.candidates(
+                kind, incomplete, saved.entries, multi=saved.multi, now=now, account=account
+            )
+        found, unreadable = read_sessions_tolerant(ctx, include_all=every)
     except CcError:
         return []
     records = _records_or_none(ctx.paths)
-    if kind is CompletionKind.RESUMABLE:
+    if every:
         found = [*found, *registry.record_sessions(records, found, _home_name(ctx))]
-    if account:
-        found = [s for s in found if s.account == account]
-    managed = frozenset(records)
-    sessions = sorted((s for s in found if _completes(kind, s, managed)), key=sort_key)
-    names = Counter(s.name for s in sessions if s.name)
-    use_id = "use the pid" if kind is CompletionKind.ADOPTABLE else "use the id"
-    candidates: dict[str, str] = {}
-    for s in sessions:
-        detail = _session_detail(s, multi=ctx.multi, now=now)
-        shared = names[s.name] > 1
-        if s.name:
-            candidates.setdefault(
-                s.name, f"{names[s.name]} sessions, {use_id}" if shared else detail
-            )
-        alias = str(s.pid) if kind is CompletionKind.ADOPTABLE else s.id
-        typed = bool(incomplete) and alias.startswith(incomplete)
-        if alias and (not s.name or shared or typed):
-            candidates.setdefault(alias, f"{s.name or '(unnamed)'} · {detail}")
-    return [(value, help_) for value, help_ in candidates.items() if value.startswith(incomplete)]
+    entries = _tab_entries(found, frozenset(records))
+    if not unreadable:  # an account that could not be read is never saved as having no sessions
+        tab.save(ctx.paths.home, entries, multi=ctx.multi, scope="all" if every else tab.LIVE)
+    return tab.candidates(kind, incomplete, entries, multi=ctx.multi, now=now, account=account)
+
+
+def _tab_entries(found: list[Session], managed: frozenset[str]) -> list[tab.Entry]:
+    """What completion keeps of each session (`tab.Entry`)."""
+    return [
+        tab.Entry(
+            s.kind,
+            s.live,
+            s.state.value,
+            s.name,
+            s.id,
+            s.pid,
+            s.account,
+            worktrees.repo_label(s.cwd),
+            s.started_at_ms,
+            s.session_id in managed,
+        )
+        for s in found
+    ]
 
 
 def _home_config() -> Config:
