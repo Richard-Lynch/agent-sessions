@@ -16,13 +16,17 @@ import os
 import secrets
 import stat
 import subprocess
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Literal
 
 from agent_sessions.claude import legacy_tmux
 from agent_sessions.errors import CcError, NotTypedError, SourceUnreadableError
 
 TIMEOUT = 3.0
+LABEL_TIMEOUT = 1.0  # seconds one label may take: it is never worth a slow listing
+LABEL_BUDGET = 1.0  # seconds all the labels of one listing may take, in all
 PREFIX = "agents-"
 UUID_OPTION = "@agents_uuid"
 ACCOUNT_OPTION = "@agents_account"
@@ -38,6 +42,7 @@ PANE_FIELDS = (
     "#{pane_width}",
     "#{pane_height}",
     "#{session_name}",
+    "#{@agents_labelled}",
 )
 PANE_FORMAT = "\t".join(PANE_FIELDS)
 # In a cc pane, Ctrl+Z detaches the client (a ccs-run `tmux attach` then lands on the agents view)
@@ -53,6 +58,32 @@ CTRL_Z_BINDING = (
     "detach-client",
     "send-keys C-z",
 )
+# The label (issue #236): a cc window shows its session's name, and so does the terminal tab while
+# attached. Claude sets the pane title to `<status glyph> <session name>` itself (and again at
+# every `/rename`, from any route), so the window's automatic name is the title less that leading
+# glyph; before Claude has set one the title is still the host name, and the folder stands in.
+#
+# GLYPHS are the status glyphs removed, and only those: a name that starts with an emoji or CJK
+# word of its own keeps it. Seen live: only `✳`, in 1,800 samples of the titles of running
+# sessions, busy ones included. The rest are precautionary, not seen: `✢ ✶ ✻ ✽` (with `✳`, the
+# activity glyphs in the recorded screens under tests/fixtures/screens) and the braille frames
+# `⠂ ⠐` (what a busy title spinner would show). An unknown glyph is left showing rather than risk
+# cutting part of a name. The match is by bytes, so it behaves the same in a C and a UTF-8 locale.
+#
+# Formats are expanded once and `pane_title` is only ever a value in them, never re-read as a
+# format. The name is stored with every `#` doubled, because the status bar's `#W` would otherwise
+# take `#[fg=red]` in a name as styling (checked with a client attached to a status bar like the
+# owner's): `#W` renders it literally. The terminal title undoes the doubling. tmux itself turns
+# `#(` in a title into `_(` before cc sees it (a safety measure; the command never runs). Needs
+# tmux 3.0 (regex `s`).
+LABEL_OPTION = "@agents_labelled"
+GLYPHS = ("✳", "✢", "✶", "✻", "✽", "⠂", "⠐")
+LABEL_NAME = (  # the name as it is, before its `#` are doubled
+    "#{?#{==:#{pane_title},#{host}},#{b:pane_current_path},"
+    f"#{{s/^({'|'.join(GLYPHS)}) //:pane_title}}}}"
+)
+LABEL_FORMAT = "#{s/([#])/\\1\\1/:" + LABEL_NAME + "}"
+LABEL_TITLES = "#{s/([#])[#]/\\1/:window_name}"  # the terminal tab: the name, undoubled
 NO_SERVER = ("no server running", "No such file or directory", "error connecting")
 # What each client line holds (`list-clients -F`): a session name may hold spaces, the rest not.
 CLIENT_FORMAT = "#{session_name} #{client_pid} #{client_tty}"
@@ -93,6 +124,7 @@ class Pane:
     width: int
     height: int
     session: str
+    labelled: bool = False  # cc has set this pane's window to show the session's name
 
 
 def _int(text: str) -> int | None:
@@ -103,6 +135,8 @@ def parse_panes(text: str) -> tuple[Pane, ...]:
     panes: list[Pane] = []
     for line in text.splitlines():
         parts = line.split("\t")
+        if len(parts) == len(PANE_FIELDS) - 1:  # a recording from before the label field
+            parts.append("")
         if len(parts) != len(PANE_FIELDS):
             continue
         dead = parts[2] == "1"
@@ -119,6 +153,7 @@ def parse_panes(text: str) -> tuple[Pane, ...]:
                 width=_int(parts[6]) or 80,
                 height=_int(parts[7]) or 24,
                 session=parts[8],
+                labelled=parts[9] == "1",
             )
         )
     return tuple(panes)
@@ -339,7 +374,62 @@ class Server:
             if account:
                 self.run("set-option", "-t", window_of(name), ACCOUNT_OPTION, account)
             self.run(*CTRL_Z_BINDING)
+        self.label(pane)
         return pane
+
+    def _label(self, pane: str, timeout: float) -> Literal["ok", "failed", "timeout"]:
+        """Set the label options on `pane`'s window and session, waiting `timeout` at most."""
+        window = ("set-option", "-w", "-t", pane)
+        session = ("set-option", "-t", pane)
+        steps = (
+            (*window, "automatic-rename", "on"),
+            (*window, "automatic-rename-format", LABEL_FORMAT),
+            (*session, "set-titles", "on"),
+            (*session, "set-titles-string", LABEL_TITLES),
+            (*window, LABEL_OPTION, "1"),  # last: a half-done label is done again
+        )
+        args = [word for step in steps for word in (*step, ";")][:-1]
+        try:
+            replace(self, timeout=timeout).run(*args)
+        except TmuxFailedError:  # tmux answered, with an error: this pane, not the server
+            return "failed"
+        except SourceUnreadableError:  # no answer in time, or tmux could not be run
+            return "timeout"
+        return "ok"
+
+    def label(self, pane: str) -> bool:
+        """Make `pane`'s window and terminal tab show its session's name; True when it took.
+
+        Best effort, never raises. Only that window's options and its session's two title options
+        are set: never `-g`, and never the status bar's styling. It waits `LABEL_TIMEOUT` at most.
+        """
+        return self._label(pane, min(self.timeout, LABEL_TIMEOUT)) == "ok"
+
+    def label_all(self, panes: tuple[Pane, ...], start: int | None = None) -> None:
+        """Label the live cc panes that are not yet: sessions started before a ccs upgrade.
+
+        The wait is bounded: all the labels of one call take `LABEL_BUDGET` seconds at most (each
+        waits no longer than what is left of it, so a slow server costs about a second per
+        listing, however many panes there are). A pane tmux refuses is skipped and the next one
+        tried; a pane tmux does not answer for ends the pass. Each pass begins at a random pane
+        (`start`, by default `secrets.randbelow`, so it does not depend on when listings run: a
+        fixed interval cannot keep choosing the same one). A pane that always times out therefore
+        ends only the passes that begin at it, about one in `len(panes)`: the others are labelled
+        by the other passes, with probability one over enough listings. There is no fixed number
+        of listings after which every pane is certain to be labelled.
+        """
+        todo = [p for p in panes if p.uuid and not p.dead and not p.labelled]
+        if not todo:
+            return
+        first = secrets.randbelow(len(todo)) if start is None else start
+        deadline = time.monotonic() + LABEL_BUDGET
+        for step in range(len(todo)):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            pane = todo[(first + step) % len(todo)]
+            if self._label(pane.id, min(self.timeout, LABEL_TIMEOUT, left)) == "timeout":
+                return
 
     def rename(self, pane: str, old: str, uuid: str) -> None:
         """Name `pane`'s session, now `old`, for the conversation its claude runs now.

@@ -38,6 +38,7 @@ def follow(
     live = [s for s in found if s.live and s.session_id]
     running = Counter(s.session_id for s in live)
     panes = _panes(server, live, records)
+    server.label_all(panes)
     moved = False
     for session in live:
         new = session.session_id
