@@ -19,6 +19,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from agent_sessions import core, keepalive, registry, sessions
+from agent_sessions.claude import attach_pty, process_tree, tmux
 from agent_sessions.claude.state import State
 from agent_sessions.crew import access, auditlog, identity, lineage, rooms
 from agent_sessions.errors import (
@@ -34,7 +35,8 @@ RETRY_LIMIT = 5
 # After the same gate refusal again, wait twice as long before the next try, up to this many
 # seconds: each try writes two lines to the mailbox and the audit log.
 REFUSAL_BACKOFF_BASE = 15
-REFUSAL_BACKOFF_MAX = 300
+REFUSAL_BACKOFF_MAX = 300  # a refusal that needs someone to act
+REFUSAL_CLEARS_MAX = 60  # any other: it ends by itself, so it is asked again sooner
 REFUSAL_FREE_TRIES = 2  # the first refusal is tried again at the next pass
 
 
@@ -1477,6 +1479,7 @@ def _retry(ctx: core.Context, now: float) -> None:
         errors.append(f"room recovery: {error}")
     rows, _, _ = registry.by_conversation(core.read_sessions(ctx, include_all=True))
     current = {s.session_id: s for s in rows if s.session_id}
+    attachments = Attachments(ctx)
     for uuid in records:
         if not _has_mail(ctx, uuid):
             continue
@@ -1491,14 +1494,21 @@ def _retry(ctx: core.Context, now: float) -> None:
                         if not m.get("read")
                         and m.get("delivery_status") in (None, "stored", "pending")
                     ]
-                _retry_recipient(ctx, uuid, pending, current, now, _refusals(mail))
+                _retry_recipient(
+                    ctx,
+                    uuid,
+                    pending,
+                    current,
+                    now,
+                    Waits(_refusals(mail), attachments),
+                )
         except CcError as error:
             errors.append(f"{uuid}: {error}")
     if errors:
         raise SourceUnreadableError("; ".join(errors))
 
 
-def _refusals(records: list[dict[str, object]]) -> dict[str, tuple[int, str]]:
+def _refusals(records: list[dict[str, object]]) -> dict[str, tuple[str, int, str]]:
     """Per message still being refused: how many times in a row the gate gave the same refusal.
 
     The count and the time of the last one; any other status for the message ends the run (the
@@ -1516,21 +1526,111 @@ def _refusals(records: list[dict[str, object]]) -> dict[str, tuple[int, str]]:
             runs[key] = (detail, count, str(record["at"]))
         elif detail != "delivery attempt started":
             runs.pop(key, None)
-    return {key: (count, at) for key, (_, count, at) in runs.items()}
+    return runs
 
 
-def _backing_off(refusal: tuple[int, str] | None, now: float) -> bool:
-    """Whether the gate refused a message the same way recently enough to wait before asking."""
+# What the gate says when it needs someone to act: a longer wait does no harm.
+NEEDS_ACTION = (
+    "is the keepalive session",
+    "input box holds text",
+    "copied by hand",
+    "conflicting accounts",
+    "multiple transcripts",
+)
+ATTACHED = ("terminal is attached to", "another terminal is attached")
+
+
+class Attachments:
+    """Whether a terminal is attached to a recipient, from one reading per pass.
+
+    The gate's own test (`ps` for a background session, tmux's client list for a pane), read the
+    first time it is asked and not at all when nothing is backing off for it. A reading that
+    fails says "cannot tell" for the rest of the pass. The gate still decides at the moment of
+    sending, so a reading that has gone stale costs a try at most.
+    """
+
+    def __init__(self, ctx: core.Context) -> None:
+        self.ctx = ctx
+        self.ps: dict[str, list[int]] | None = None
+        self.tmux: dict[str, tuple[object, ...]] | None = None
+        self.failed: set[str] = set()
+        self.reads = 0
+
+    def _ps(self) -> dict[str, list[int]] | None:
+        if self.ps is None and "ps" not in self.failed:
+            self.reads += 1
+            try:
+                lines = process_tree.command_lines()
+                try:
+                    table: process_tree.ProcessTable | None = process_tree.read_process_table()
+                except SourceUnreadableError:
+                    table = None
+                self.ps = process_tree.attach_clients(lines, attach_pty.helper_pids(table))
+            except (CcError, OSError):
+                self.failed.add("ps")
+        return self.ps
+
+    def _tmux(self) -> dict[str, tuple[object, ...]] | None:
+        if self.tmux is None and "tmux" not in self.failed:
+            self.reads += 1
+            try:
+                self.tmux = dict(core.agents_server(self.ctx).clients())
+            except (CcError, OSError):
+                self.failed.add("tmux")
+        return self.tmux
+
+    def attached(self, session: core.Session) -> bool | None:
+        """True or False; None when it cannot be told."""
+        if session.background:
+            found = self._ps()
+            return None if found is None else bool(registry.clients_of(session, found))
+        clients = self._tmux()
+        if clients is None:
+            return None
+        return bool(clients.get(tmux.session_name(session.session_id), ()))
+
+
+@dataclass(frozen=True)
+class Waits:
+    """What `_retry_recipient` needs to space out a refused message's tries."""
+
+    refusals: dict[str, tuple[str, int, str]]
+    attachments: Attachments
+
+
+def _refusal_wait(detail: str, count: int) -> float:
+    """Seconds to leave a message that was refused `count` times the same way."""
+    cap = REFUSAL_BACKOFF_MAX if any(w in detail for w in NEEDS_ACTION) else REFUSAL_CLEARS_MAX
+    if any(w in detail for w in ATTACHED):
+        cap = REFUSAL_BACKOFF_MAX  # only reached when the reading cannot say
+    return min(REFUSAL_BACKOFF_BASE * 2 ** (count - 1), cap)
+
+
+def _backing_off(
+    refusal: tuple[str, int, str] | None,
+    now: float,
+    session: core.Session | None = None,
+    attachments: Attachments | None = None,
+) -> bool:
+    """Whether the gate refused a message the same way recently enough to wait before asking.
+
+    A refusal because a terminal is attached waits only while one still is (a cheap reading, no
+    write); one that clears by itself waits at most a minute; one that needs someone to act, five.
+    """
     if refusal is None:
         return False
-    count, at = refusal
+    detail, count, at = refusal
+    if count < REFUSAL_FREE_TRIES:
+        return False
+    if attachments is not None and session is not None and any(w in detail for w in ATTACHED):
+        attached = attachments.attached(session)
+        if attached is not None:
+            return attached
     try:
         refused = datetime.fromisoformat(at).timestamp()
     except ValueError:
         return False
-    if count < REFUSAL_FREE_TRIES:
-        return False
-    return now < refused + min(REFUSAL_BACKOFF_BASE * 2 ** (count - 1), REFUSAL_BACKOFF_MAX)
+    return now < refused + _refusal_wait(detail, count)
 
 
 def _retry_needed(ctx: core.Context, uuid: str, message: dict[str, object]) -> bool:
@@ -1557,9 +1657,9 @@ def _retry_recipient(
     pending: list[dict[str, object]],
     current: dict[str, core.Session],
     now: float,
-    refusals: dict[str, tuple[int, str]] | None = None,
+    waits: Waits | None = None,
 ) -> None:
-    refusals = refusals or {}
+    waits = waits or Waits({}, Attachments(ctx))
     count = 0
     for message in pending:
         try:
@@ -1587,7 +1687,9 @@ def _retry_recipient(
             target
             and target.state in (State.IDLE, State.BUSY)
             and count < RETRY_LIMIT
-            and not _backing_off(refusals.get(str(message["id"])), now)
+            and not _backing_off(
+                waits.refusals.get(str(message["id"])), now, target, waits.attachments
+            )
         ):
             # No wait: the next pass looks again, and one slow recipient must not hold up the rest.
             status, detail = _deliver(ctx, uuid, message, wait=0)

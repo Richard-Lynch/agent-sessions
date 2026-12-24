@@ -301,41 +301,169 @@ def test_one_unreadable_mailbox_does_not_stop_the_others(
     assert counts[f"{ids[1]}/m0/message"] == counts[f"{ids[2]}/m0/message"] == 1
 
 
-def refused_text(sent: list[int]) -> Callable[..., object]:
+ATTACHED_TEXT = "a terminal is attached to node1 in tmux (iTerm, pid 7); the text would land"
+
+
+def refusing(text: str, tries: list[int]) -> Callable[..., object]:
     def send(_ctx: core.Context, _uuid: str, _request: core.SendRequest) -> core.SendResult:
-        sent.append(1)
-        msg = "a terminal is attached to this session"
-        raise CcError(msg)
+        tries.append(1)
+        raise CcError(text)
 
     return send
 
 
-def test_a_message_the_gate_keeps_refusing_does_not_add_lines_on_every_try(
+class Hour:
+    """An hour of passes 15 seconds apart over one stuck message, on a clock the test sets."""
+
+    def __init__(
+        self, ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        live, self.ids = setup_mail(ctx, fake_claude, monkeypatch)
+        live[1] = replace(live[1], status="idle")
+        self.ctx = ctx
+        self.tries: list[int] = []
+        self.start = time.time()
+        self.clock = self.start
+        monkeypatch.setattr(
+            mailbox, "_now", lambda: datetime.fromtimestamp(self.clock, tz=UTC).isoformat()
+        )
+        self.monkeypatch = monkeypatch
+
+    def refuse(self, text: str) -> None:
+        self.monkeypatch.setattr(core, "send_message", refusing(text, self.tries))
+
+    def send(self) -> None:
+        mailbox.send(self.ctx, identity.Caller(None, "cli", "env"), self.ids[1], "hi", "queue")
+
+    def passes(self, count: int) -> None:
+        for _ in range(count):
+            mailbox.retry(self.ctx, self.clock)
+            self.clock += 15
+
+    def lines(self) -> int:
+        return len((self.ctx.paths.state_dir / "crew" / "events.jsonl").read_text().splitlines())
+
+
+def attached_reading(monkeypatch: pytest.MonkeyPatch, answer: bool | None) -> list[int]:
+    """What the shared reading says about every recipient; the calls it was asked."""
+    asked: list[int] = []
+
+    def attached(_self: mailbox.Attachments, _session: core.Session) -> bool | None:
+        asked.append(1)
+        return answer
+
+    monkeypatch.setattr(mailbox.Attachments, "attached", attached)
+    return asked
+
+
+@pytest.mark.parametrize(
+    ("text", "most_tries"),
+    [
+        ("not sending: the session shows a prompt", 65),  # clears by itself: at most a minute
+        ("not sending: the input box holds text ('x'); never cleared", 20),  # needs someone: five
+    ],
+)
+def test_a_message_the_gate_keeps_refusing_waits_as_long_as_its_refusal_needs(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    most_tries: int,
+) -> None:
+    hour = Hour(ctx, fake_claude, monkeypatch)
+    hour.refuse(text)
+    hour.send()
+    hour.passes(240)
+    assert len(hour.tries) <= most_tries  # it was 240
+    assert hour.lines() <= 2 * most_tries + 5
+
+
+def test_attached_for_an_hour_adds_no_line_after_the_first_few(
     ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Each try wrote an intent line and a refusal line, to the mailbox and the audit log."""
-    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
-    live[1] = replace(live[1], status="idle")
-    tries: list[int] = []
-    monkeypatch.setattr(core, "send_message", refused_text(tries))
-    mailbox.send(ctx, identity.Caller(None, "cli", "env"), ids[1], "hello", "queue")
-    start = time.time()
-    clock = [start]
-    monkeypatch.setattr(
-        mailbox, "_now", lambda: datetime.fromtimestamp(clock[0], tz=UTC).isoformat()
-    )
-    audit = ctx.paths.state_dir / "crew" / "events.jsonl"
-    for tick in range(240):  # an hour of passes, 15 seconds apart
-        clock[0] = start + 15 * tick
-        mailbox.retry(ctx, clock[0])
-    assert len(tries) < 25  # it was 240
-    assert len(audit.read_text().splitlines()) < 60
-    # The terminal goes away: the next try after the wait pastes it.
+    hour = Hour(ctx, fake_claude, monkeypatch)
+    asked = attached_reading(monkeypatch, True)
+    hour.refuse(ATTACHED_TEXT)
+    hour.send()
+    hour.passes(4)
+    lines = hour.lines()
+    hour.passes(236)
+    assert hour.lines() == lines  # nothing written while it stays attached
+    assert len(hour.tries) == 2  # the first refusal at send, the second at the next pass
+    assert len(asked) == 239  # one question each pass once it was refused twice
+
+
+def test_a_detached_terminal_is_tried_on_the_next_pass(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hour = Hour(ctx, fake_claude, monkeypatch)
+    attached_reading(monkeypatch, True)
+    hour.refuse(ATTACHED_TEXT)
+    hour.send()
+    hour.passes(100)
+    before = len(hour.tries)
+    attached_reading(monkeypatch, False)
     sent: list[str] = []
     monkeypatch.setattr(core, "send_message", landing(sent))
-    clock[0] = start + 15 * 240 + 300
-    mailbox.retry(ctx, clock[0])
-    assert len(sent) == 1
+    hour.passes(1)  # the very next pass: no wait
+    assert (before, len(sent)) == (2, 1)
+
+
+def test_a_reading_that_fails_falls_back_to_the_wait(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hour = Hour(ctx, fake_claude, monkeypatch)
+    attached_reading(monkeypatch, None)
+    hour.refuse(ATTACHED_TEXT)
+    hour.send()
+    hour.passes(240)
+    assert len(hour.tries) < 25
+    assert hour.lines() < 60
+
+
+def test_attached_again_between_the_check_and_the_gate_pastes_nothing(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hour = Hour(ctx, fake_claude, monkeypatch)
+    attached_reading(monkeypatch, False)  # the reading is out of date: the gate still refuses
+    hour.refuse(ATTACHED_TEXT)
+    hour.send()
+    hour.passes(1)
+    lines = hour.lines()
+    hour.passes(1)
+    assert hour.lines() - lines == 2  # one try: its intent line and its refusal line, as ever
+    assert len(hour.tries) == 3
+    assert fake_claude.typed() == b""
+
+
+def test_the_reading_is_made_once_a_pass_and_only_when_a_message_waits_for_it(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hour = Hour(ctx, fake_claude, monkeypatch)
+    reads: list[int] = []
+    monkeypatch.setattr(mailbox.Attachments, "_tmux", lambda self: reads.append(1) or {})
+    monkeypatch.setattr(mailbox.Attachments, "_ps", lambda self: reads.append(1) or {})
+    hour.refuse(ATTACHED_TEXT)
+    hour.send()
+    hour.passes(1)  # the second refusal: nothing waits yet
+    assert reads == []
+    hour.passes(3)  # waits: one reading a pass, however many recipients ask
+    assert len(reads) == 3
+
+
+def test_what_each_refusal_waits() -> None:
+    wait = mailbox._refusal_wait
+    assert [
+        wait("gate refused: not sending: the session shows a prompt", n) for n in (2, 3, 9)
+    ] == [
+        30,
+        60,
+        60,
+    ]
+    assert wait("gate refused: x is the keepalive session 'k'; --force sends anyway", 9) == 300
+    assert wait("gate refused: not sending: the input box holds text ('x')", 9) == 300
+    assert wait("gate refused: cannot tell whether a terminal is attached (ps)", 9) == 60
+    assert wait("gate refused: a terminal is attached to x in tmux", 9) == 300  # no reading
 
 
 def test_a_different_refusal_is_tried_at_once(
