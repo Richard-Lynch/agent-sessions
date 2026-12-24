@@ -1,1 +1,0 @@
-A start that ccs could not confirm no longer blocks a restart after the session is stopped, no longer says "still starting" for a pane seen dead, and keeps blocking a second start when the session was stopped earlier on another backend.

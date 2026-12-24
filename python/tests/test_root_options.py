@@ -198,10 +198,15 @@ LIMITED_ARGS = {
     "crew replies": ["two"],
 }
 LISTS = {"list", "ls"}
+ELSEWHERE = {"restore"}  # reaches lost sessions, not running ones: tests/test_recovery.py
 
 
 def test_every_limited_command_is_tried_below() -> None:
-    assert {c for c, use in USES.items() if use is Use.LIMITED} == {*LIMITED_ARGS, *LISTS}
+    assert {c for c, use in USES.items() if use is Use.LIMITED} == {
+        *LIMITED_ARGS,
+        *LISTS,
+        *ELSEWHERE,
+    }
 
 
 def wrote(fake: FakeClaude) -> list[list[str]]:

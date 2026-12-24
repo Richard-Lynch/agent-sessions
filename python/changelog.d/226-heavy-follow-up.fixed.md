@@ -1,1 +1,0 @@
-`ccs heavy`: a killed job its parent has not reaped no longer keeps its slot, a pipe or link named like a state file cannot hang `ccs heavy` or `ccs list`, a warning is never longer than one atomic write, and a config edit made while it was being read is seen on the next look.

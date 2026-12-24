@@ -569,6 +569,36 @@ One process per conversation, always:
 - Each conversation has one lifecycle lock (`~/.local/state/cc/locks/<uuid>.lock`), held by
   `new`, `resume`, `stop`, `restart`, `adopt`, `send`, `rename`, `heal` and the supervisor.
 
+### After a restart or a crash: `ccs restore`
+
+```bash
+ccs restore                         # list what was lost, then ask which to resume
+ccs restore --all                   # every one except crew workers (--crew: those too)
+ccs restore SESSION...              # just these, by name or id
+ccs restore --json                  # list them as JSON
+ccs restore --forget                # stop offering them (or just the ones named)
+```
+
+The supervisor writes down what is running every 15 s. When the Mac restarts, or cc's tmux server
+or an account's background daemon goes down, the sessions that ran in it are **lost**: a Mac
+notification says how many, once (after 30 s), and `ccs restore` lists them with their folder, account, backend,
+last activity and whether each was busy or waiting. At the prompt, enter takes all but the crew
+workers (their parent decides about those); `1,3-5`, `all` and `none` work too.
+
+Each comes back as `ccs resume` would bring it: the same id, account, backend and folder, with the
+same checks. It sits idle: nothing is sent to it. They start one after another, so they don't
+overload the Mac. One that fails doesn't stop the rest: it is reported with the reason and the
+command to run next, stays on the list, and the exit status is 1. A session where Claude asks
+whether to resume from a summary is named at the end; ccs never answers for you.
+
+Not listed: a session you quit or stopped, one retired for being idle, a keepalive session (the
+supervisor brings those back), and a claude you run in a terminal of your own. A lost session is
+offered for 7 days, or until it runs again. Known limits: the supervisor must have been running
+before the crash; when you quit sessions within seconds of a crash, or quit the last few in the
+tmux server within seconds of each other, ccs can tell only if Claude has a `SessionEnd` hook to
+log, and otherwise lists them as lost (`tmux kill-server` always does); and the last session left in the tmux server is not counted as lost
+when only that server goes, because the server also ends when you close its last session.
+
 `adopt` moves an interactive session (VS Code, a plain terminal tab, a legacy tmux pane) into a
 background session. It takes only sessions cc does not manage; a conversation cc started is
 refused, even when someone opened it in a terminal by hand. It stops exactly that process (SIGTERM, then SIGKILL after 10 s, checking the
@@ -1265,7 +1295,28 @@ For a new session, the first applicable rule wins:
 4. `[repos]` globs matched segment by segment against the repo root; the first match wins.
 5. `[accounts] default`.
 
-A pool selects its first account that passes the identity check; usage-based cooling comes later.
+A pool takes its accounts in order and picks the first that passes the identity check and is not
+cooling (see [`ccs usage`](#how-much-usage-each-account-has-left-ccs-usage)). `available` and
+`unknown` can both be used; `cannot tell` (an unreadable evidence file) cannot. The `new` output and
+`--explain` list the accounts skipped and why. When every usable account is cooling, the one whose
+cooling ends first is used, and the line says so with the time; when none can be used, `new`
+refuses and gives each account's reason. An account named directly (`--account`, an override or a
+rule naming an account) is always used, with one note if it is cooling; an override or rule that
+names a pool goes through the pool rule. Only new conversations that ccs makes (`ccs new`, `--explain`) are
+allocated by usage: resume, move, restart, heal and the supervisor keep a session's account, and
+`ccs claude` forwards arbitrary arguments (`--continue`, `--resume`) that belong to one account, so
+it keeps choosing a pool's first account that passes the identity check, with no usage. If that
+account is cooling it says so on stderr and names `--account`; its notes also go to stderr, so
+what claude prints is unchanged. `chosen_by` keeps its form
+(`pool:<name>+<rule>`); the skipped accounts are in the `new` notes and `--explain`.
+
+`ccs list` and `ccs account ls` add a line for each account that is cooling, only while it is, with
+the time, the reason and another account to try (`ccs new --account OTHER`, or
+`ccs account use OTHER --for 5h`): one with usage left comes first ("OTHER has usage left"); an
+account with no evidence is named as "usage is not known, it can be tried". The listing does not
+check logins, so it never says an account can launch), and one for an evidence file that cannot be read. They read
+local files only and never fail the listing. The lines are in `notices` of `--json` and of MCP
+`list_sessions`.
 `ccs new --explain` prints the winning rule and what it outranked, and starts nothing. `ccs new`
 prints an `account: ...` line and `... on <account> in <dir>`.
 
@@ -1361,21 +1412,22 @@ own cooldown. With no `[accounts]` there is one account, `default`.
 - **Unknown is not available.** No evidence, or only evidence that has expired, shows `unknown`.
   `available` needs a live window below the limit. A file that cannot be read shows `cannot tell`
   (`ccs usage clear NAME` removes it). What to do with each of the four is the caller's choice;
-  nothing chooses an account by this yet.
+  pools skip a cooling account and a `cannot tell` one (see "Choose an account").
 - **`ccs usage clear NAME`** removes the windows and the mark. Windows come from the statusline,
   so the next sample from a session on NAME brings one back.
 
 `ccs usage ingest` is hidden because only a statusline calls it. It prints nothing and always
-exits 0, whatever arrives (nothing, half a JSON, an input over 1 MiB, odd types, a reset more than
-30 days away, a percent outside 0 to 1000). It waits at most a second for input and half a second
+exits 0, whatever arrives (nothing, half a JSON, an input over 1 MiB, odd types, a reset further ahead than the window is long (5 hours, 7 days, and 10 minutes for clocks), a percent outside 0 to 1000). It waits at most a second for input and half a second
 for the account's lock, then gives up; a window that is not valid is skipped and the other one
 still counts. Claude runs a statusline on every update, so the call must be cheap: it skips ccs's
 housekeeping, but ccs still has to start, which costs about what `ccs --version` costs. Call it only
-when the numbers changed, and never wait for it. This one keeps a marker per session (`$TMPDIR/ccs-usage-<session id>`), so open sessions with different numbers never trigger each other, and it does nothing without `jq` or `ccs`:
+when the numbers changed, and never wait for it. This one keeps a marker per session (`$TMPDIR/ccs-usage-<session id>`), so open sessions with different numbers never trigger each other, and it does nothing without `jq` or `ccs`. The marker holds only numbers that `jq` checked are numbers, and is written only when `ccs usage ingest --exit-status` says the sample was kept (that flag makes the exit status 3, still silent, when nothing was stored; without it the exit is always 0):
 
 ```sh
-input=$(cat); out=$(printf '%s' "$input" | jq -r '[(.session_id // "" | gsub("[^A-Za-z0-9]"; "_")), ([.rate_limits[]? | [.used_percentage, .resets_at]] | tojson)] | join(" ")' 2>/dev/null); sid=${out% *}; sig=${out#* }; f="${TMPDIR:-/tmp}/ccs-usage-$sid"; if [ -n "$sid" ] && [ "$sig" != '[]' ] && [ "$sig" != "$(cat "$f" 2>/dev/null)" ]; then ( printf '%s' "$input" | ccs usage ingest && printf '%s' "$sig" > "$f" ) >/dev/null 2>&1 & fi; printf '%s' "$input" | your-existing-statusline-command
+input=$(cat); out=$(printf '%s' "$input" | jq -r 'def n: if type == "number" then . else null end; [(.session_id // "" | gsub("[^A-Za-z0-9]"; "_")), ([(.rate_limits.five_hour?, .rate_limits.seven_day?) | objects | [(.used_percentage | n), (.resets_at | n)]] | tojson)] | join(" ")' 2>/dev/null); sid=${out% *}; sig=${out#* }; f="${TMPDIR:-/tmp}/ccs-usage-$sid"; if [ -n "$sid" ] && [ "$sig" != '[]' ] && [ "$sig" != "$(cat "$f" 2>/dev/null)" ]; then ( printf '%s' "$input" | ccs usage ingest --exit-status && printf '%s' "$sig" > "$f" ) >/dev/null 2>&1 & fi; printf '%s' "$input" | your-existing-statusline-command
 ```
+
+The evidence files and their folder are never read or written through a link: a linked file or folder shows `cannot tell`.
 
 A detached background session draws no statusline, so it reports nothing until someone attaches.
 
@@ -1410,6 +1462,7 @@ command does exactly one of three things with it:
 | `[logs] dir`, default `~/.local/state/cc/logs` | `<uuid>.debug.log` per conversation (Remote Control evidence; sessions started before 0.10 keep `<id>.debug.log`), `supervise.log`, `supervise-state.json`.                                                             |
 | `~/.local/state/cc/keepalive.json`             | Keepalive bindings (key to session id).                                                                                                                                                                                 |
 | `~/.local/state/cc/sessions.json`              | One record per conversation cc manages: where `resume` starts it, its folder, name, launch options and account. Never anything about a process. 0.8's `started.json` is folded into it on first use and then only read. |
+| `~/.local/state/cc/running.json`               | What was running at the last look, and the sessions lost since and not yet back (`ccs restore`). |
 | `~/.local/state/cc/paused/<key>`               | A keepalive entry's pause flag.                                                                                                                                                                                         |
 | `~/.local/state/cc/heavy/`                     | `ccs heavy`: one record per slot, one ticket per waiting job, and `queue.lock`. Deleting them frees the slots at once: running jobs no longer count (see "Heavy jobs"). |
 | `~/.local/state/cc/locks/`                     | One lifecycle lock per conversation (`<uuid>.lock`), so a stop, restart or resume never races another.                                                                                                                  |

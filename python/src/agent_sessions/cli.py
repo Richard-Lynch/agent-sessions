@@ -31,6 +31,7 @@ from agent_sessions import (
     heavy,
     picker,
     picker_keys,
+    recovery,
     registry,
     root_options,
     sessions,
@@ -775,6 +776,98 @@ app.command("r", hidden=True)(_resume)
 
 
 @app.command()
+def restore(
+    refs: Annotated[
+        list[str] | None,
+        typer.Argument(
+            metavar="[SESSION]...", help="Lost sessions, by name or id.", show_default=False
+        ),
+    ] = None,
+    *,
+    everything: Annotated[
+        bool, typer.Option("--all", help="Every lost session except crew workers.")
+    ] = False,
+    crew: Annotated[bool, typer.Option("--crew", help="With --all: crew workers too.")] = False,
+    forget: Annotated[
+        bool, typer.Option("--forget", help="Stop offering them; nothing is started or deleted.")
+    ] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="List them as JSON and exit.")] = False,
+) -> None:
+    """Bring back the sessions a restart or a crash took.
+
+    Lists what was running when the Mac, cc's tmux server or Claude's background daemon went down,
+    and asks which to resume. Each comes back under the same id, account, backend and folder, and
+    sits idle: nothing is sent to it. Sessions you closed or stopped are not listed. Exit 1 when
+    any could not be resumed.
+    """
+    refusals = {
+        "name sessions or pass --all, not both": refs and everything,
+        "--crew goes with --all": crew and not everything,
+        "--json only lists; it takes no session and no other option": as_json
+        and (refs or everything or forget),
+    }
+    for msg, refused in refusals.items():
+        if refused:
+            raise typer.BadParameter(msg)
+    with _reporting():
+        context = _load()
+        found, unreadable = core.read_sessions_tolerant(context, include_all=True)
+        book = recovery.look(context, found, unreadable=unreadable)
+        shown = recovery.items(context, book)
+    if as_json:
+        typer.echo(json.dumps([item.as_dict() for item in shown], indent=2))
+        return
+    with _reporting():
+        recovery.told(context, [item.seen.uuid for item in shown])  # no notification after this
+    for name, why in unreadable.items():
+        typer.echo(f"({name or 'claude'}) {why}", err=True)
+    if not shown and not refs:
+        typer.echo("no lost sessions")
+        return
+    with _reporting():
+        if refs:
+            chosen = recovery.find(context, book, refs, shown)
+        elif everything:
+            chosen = [item for item in shown if crew or not item.child]
+            if not chosen:
+                typer.echo(f"only crew workers were lost ({len(shown)}); add --crew for those")
+        else:
+            chosen = shown if forget else _ask_which(shown)
+        if forget:
+            recovery.forget(context, [item.seen.uuid for item in chosen])
+            typer.echo(f"forgot {len(chosen)}; `ccs resume` still reaches them")
+            return
+    _restore(context, chosen)
+
+
+def _ask_which(shown: list[recovery.Item]) -> list[recovery.Item]:
+    """The lost sessions picked at the prompt; without a terminal they are only listed."""
+    typer.echo(recovery.format_items(shown, time.time()))
+    if not _has_tty():
+        typer.echo("`ccs restore SESSION...` or `ccs restore --all` resumes them", err=True)
+        return []
+    question = "Restore which? (enter: all but crew workers; 1,3-5; all; none)"
+    return recovery.choose(typer.prompt(question, default="", show_default=False), shown)
+
+
+def _restore(ctx: core.Context, chosen: list[recovery.Item]) -> None:
+    def report(result: recovery.Result) -> None:
+        line = f"{result.item.seen.name or result.item.seen.uuid}: {result.text}"
+        typer.echo(line if result.ok else f"{line}; next: `{result.next_step}`", err=not result.ok)
+
+    with _reporting():
+        results = recovery.restore(ctx, chosen, report)
+        for item in recovery.asking(ctx, results):
+            who = item.seen.name or item.seen.uuid
+            typer.echo(f"{who}: Claude is asking how to resume; `ccs attach {item.seen.uuid}`")
+    failed = sum(1 for result in results if not result.ok)
+    if results:
+        typer.echo(f"{len(results) - failed} of {len(results)} running")
+    if failed:
+        raise typer.Exit(EXIT_ERROR)
+
+
+@app.command()
 def adopt(
     ctx: typer.Context,
     target: Annotated[
@@ -1333,9 +1426,11 @@ def claude_passthrough(ctx: typer.Context) -> None:
             argv = context.claude.passthrough_argv(tuple(ctx.args))
             _exec_in(argv, context.exec_env(None))
             return
-        argv, env = core.passthrough_command(
+        argv, env, notes = core.passthrough_command(
             context, list(ctx.args), Path.cwd(), account=root_options.current().account or None
         )
+        for note in notes:  # stderr, so what claude prints on stdout is unchanged
+            typer.echo(note, err=True)
     _execve(argv, env)
 
 
@@ -2088,7 +2183,7 @@ def usage_command(
     Evidence is the two usage windows (5-hour, 7-day: percent used and reset time) that a
     statusline passes to `ccs usage ingest`, and the cooldowns you mark. No evidence is
     "unknown", never "available". `[accounts] limit_percent` is the percent at which a window
-    counts as cooling. Nothing here chooses an account yet.
+    counts as cooling. Pools skip a cooling account; `ccs list` names it.
     """
     if ctx.invoked_subcommand is not None:
         return
@@ -2101,9 +2196,14 @@ def usage_command(
 
 
 @usage_app.command("ingest", hidden=True)
-def usage_ingest() -> None:
+def usage_ingest(
+    *,
+    exit_status: Annotated[
+        bool, typer.Option("--exit-status", help="Exit 3 when nothing was stored (still silent).")
+    ] = False,
+) -> None:
     """Read one statusline JSON on stdin and keep its usage windows. Prints nothing, exits 0."""
-    usage.ingest_main()
+    usage.ingest_main(exit_status=exit_status)
 
 
 @usage_app.command("mark")
@@ -2192,6 +2292,7 @@ COMMANDS = frozenset(
         "crew",
         "resume",
         "r",
+        "restore",
         "move",
         "tmux",
         "bg",
@@ -2254,7 +2355,7 @@ def entry() -> None:
         return
     if sys.argv[1:3] == ["usage", "ingest"]:
         # Called from a statusline on every redraw: no housekeeping that could print or cost time.
-        usage.ingest_main()
+        usage.ingest_main(exit_status="--exit-status" in sys.argv[3:])
         return
     process.forget_leave_marker()  # before anything starts: only this ccs may set the marker
     argv = root_options.name_the_account(rewrite_argv(sys.argv[1:], COMMANDS))

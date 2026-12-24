@@ -11,7 +11,7 @@ import os
 import time
 from collections.abc import Callable, Generator
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -19,7 +19,17 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from typer.testing import CliRunner
 
-from agent_sessions import account_ops, accounts, cli, core, keepalive, picker, sessions, supervise
+from agent_sessions import (
+    account_ops,
+    accounts,
+    cli,
+    core,
+    keepalive,
+    picker,
+    sessions,
+    supervise,
+    usage,
+)
 from agent_sessions.claude.state import State
 from agent_sessions.config import Paths, PickerConfig, config_path
 from agent_sessions.crew import identity
@@ -1735,3 +1745,198 @@ def test_a_chosen_bg_job_with_a_new_pid_under_the_same_job_id_is_still_the_job(
     agents_on(fake_claude, [root_job(pid=1099), child_job()], include_all=True)
     core.stop_session(multi, SID, found=core.Chosen(chosen), pacing=FAST)
     assert stopped_jobs(fake_claude) == [CHILD_ID, ID]
+
+
+# --- pools by usage, through the commands (issue 240) ----------------------------------------
+
+
+NOW = datetime(2027, 1, 15, 12, 0, tzinfo=UTC)
+
+
+def evidence(
+    ctx: core.Context, name: str, percent: float, ends: datetime, mark: bool = False
+) -> None:
+    path = usage.evidence_path(ctx.paths.state_dir, name)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    body: dict[str, object] = {"v": 1}
+    if mark:
+        body["mark"] = {"marked_at": int(NOW.timestamp()), "until": int(ends.timestamp())}
+    else:
+        body["five_hour"] = {"used_percentage": percent, "resets_at": int(ends.timestamp())}
+    path.write_text(json.dumps(body), encoding="utf-8")
+
+
+FUTURE = datetime.now(UTC) + timedelta(hours=2)
+
+
+def test_i1_a_pool_skips_a_cooling_account_and_explain_says_so(
+    multi: core.Context, work: Path
+) -> None:
+    evidence(multi, "sub1", 100.0, FUTURE)
+    lines = explain(multi, work, pool="subs")
+    assert "launches on: sub2" in lines
+    assert any("pool subs: skipped sub1 (cooling until" in line for line in lines)
+    chosen = core.choose_account(multi, core.NewRequest(pool="subs"), work)
+    assert chosen.account is not None
+    assert (chosen.account.name, chosen.chosen_by) == ("sub2", "pool:subs+cli")  # unchanged form
+
+
+def test_i2_an_override_or_repo_rule_naming_a_pool_goes_through_the_pool_rule(
+    multi: core.Context, work: Path
+) -> None:
+    evidence(multi, "sub1", 100.0, FUTURE)
+    account_ops.account_use(multi, "subs", for_="5h")
+    assert "launches on: sub2" in explain(multi, work)
+    account_ops.account_use(multi, None, clear=True)
+    (work / ".cc.toml").write_text('pool = "subs"\n')
+    assert "launches on: sub2" in explain(multi, work)
+
+
+def test_i3_an_account_named_directly_is_used_while_cooling_with_one_note(
+    multi: core.Context, work: Path
+) -> None:
+    evidence(multi, "sub1", 100.0, FUTURE, mark=True)
+    chosen = core.choose_account(multi, core.NewRequest(account="sub1"), work)
+    assert chosen.account is not None
+    assert chosen.account.name == "sub1"
+    assert [n for n in chosen.notes if "cooling" in n] == [chosen.notes[0]]
+    assert chosen.notes[0].startswith("sub1 is cooling until")
+
+
+def test_i4_unreadable_evidence_makes_a_pool_skip_the_account(
+    multi: core.Context, work: Path
+) -> None:
+    path = usage.evidence_path(multi.paths.state_dir, "sub1")
+    path.parent.mkdir(parents=True)
+    path.write_text("{broken", encoding="utf-8")
+    lines = explain(multi, work, pool="subs")
+    assert "launches on: sub2" in lines
+    assert any("sub1: usage cannot tell" in line and "usage clear sub1" in line for line in lines)
+
+
+def test_i5_ls_names_the_cooling_account_the_time_and_where_else_to_go(
+    multi: core.Context,
+) -> None:
+    assert not any("cooling" in n for n in core.list_sessions(multi).notices)  # only while cooling
+    evidence(multi, "sub1", 100.0, FUTURE)
+    notices = core.list_sessions(multi).notices
+    line = next(n for n in notices if n.startswith("sub1: cooling until"))
+    assert "(5-hour 100%)" in line
+    assert "sub2's usage is not known, it can be tried: `ccs new --account sub2`" in line
+    assert "has usage left" not in line  # unknown is not available; no login check either
+    assert "ccs account use sub2 --for 5h" in line
+    assert line in core.format_plain(core.list_sessions(multi))
+    assert line in list(core.list_sessions(multi).notices)
+    assert line in json.loads(json.dumps(core.list_sessions(multi).as_dict()))["notices"]
+    evidence(multi, "sub2", 10.0, FUTURE + timedelta(hours=1))
+    line = next(n for n in core.list_sessions(multi).notices if n.startswith("sub1: cooling"))
+    assert "sub2 has usage left: `ccs new --account sub2`" in line
+    evidence(multi, "sub2", 100.0, FUTURE + timedelta(hours=1))
+    assert "no other account is free" in next(
+        n for n in core.list_sessions(multi).notices if n.startswith("sub1: cooling")
+    )
+
+
+def test_i6_ls_says_when_an_evidence_file_cannot_be_read(multi: core.Context) -> None:
+    path = usage.evidence_path(multi.paths.state_dir, "sub2")
+    path.parent.mkdir(parents=True)
+    path.write_text("[]", encoding="utf-8")
+    assert any(
+        n.startswith("sub2: usage evidence unreadable") and "usage clear sub2" in n
+        for n in core.list_sessions(multi).notices
+    )
+
+
+def test_i7_a_failing_usage_read_never_fails_or_changes_the_listing(
+    multi: core.Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = core.list_sessions(multi).notices
+
+    def boom(*_args: object, **_kwargs: object) -> usage.Status:
+        msg = "disk"
+        raise OSError(msg)
+
+    monkeypatch.setattr(usage, "status", boom)
+    assert core.list_sessions(multi).notices == before
+    assert accounts.usage_notices(multi.config, multi.paths) == []
+
+
+def test_i8_account_ls_says_it_too(multi: core.Context) -> None:
+    evidence(multi, "sub1", 100.0, FUTURE)
+    report = account_ops.account_list(multi)
+    assert any(n.startswith("sub1: cooling until") for n in report.notices)
+    assert any(n.startswith("sub1: cooling until") for n in report.as_dict()["notices"])  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+
+
+def test_i9_rv1_ccs_claude_never_allocates_by_usage(
+    multi: core.Context,
+    execve: list[tuple[list[str], dict[str, str]]],
+    work: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`--continue` and `--resume` belong to one account: the pool's first, cooling or not."""
+    evidence(multi, "sub1", 100.0, FUTURE)
+    monkeypatch.chdir(work)
+    for args in (["--continue"], ["--resume", "00000000-0000-4000-8000-000000000001"]):
+        result = runner.invoke(cli.app, ["claude", "--pool=subs", *args])
+        assert result.exit_code == 0, result.output
+        argv, env = execve[-1]
+        assert "CLAUDE_CONFIG_DIR" not in env  # sub1, the pool's first, though it is cooling
+        assert argv[1:] == args
+        assert "sub1 is cooling until" in result.stderr  # RV1: one line, naming --account
+        assert "--account" in result.stderr
+        assert result.stdout == ""  # RV2: stdout is exactly what it was
+
+
+def test_rv2_ccs_claude_says_what_the_pool_skipped_on_stderr(
+    multi: core.Context,
+    execve: list[tuple[list[str], dict[str, str]]],
+    fake_claude: FakeClaude,
+    home: Path,
+    work: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    auth(fake_claude, home, "home", loggedIn=False)
+    monkeypatch.chdir(work)
+    result = runner.invoke(cli.app, ["claude", "--pool=subs", "-p", "hi"])
+    assert result.exit_code == 0, result.output
+    assert execve[-1][1]["CLAUDE_CONFIG_DIR"] == str(home / SUB2_DIR)
+    assert "pool subs: skipped" in result.stderr
+    assert result.stdout == ""
+
+
+def test_rv3_a_time_beyond_datetime_is_cannot_tell_and_allocation_goes_on(
+    multi: core.Context, work: Path
+) -> None:
+    path = usage.evidence_path(multi.paths.state_dir, "sub1")
+    path.parent.mkdir(parents=True)
+    for body in (
+        '{"v": 1, "five_hour": {"used_percentage": 100, "resets_at": 1e20}}',
+        '{"v": 1, "mark": {"marked_at": 1, "until": 1e20}}',
+    ):
+        path.write_text(body, encoding="utf-8")
+        assert usage.status(multi.paths.state_dir, "sub1").kind is usage.Kind.CANNOT_TELL
+        assert "launches on: sub2" in explain(multi, work, pool="subs")
+        assert any("sub1" in n for n in core.list_sessions(multi).notices)
+
+
+def test_rv5_a_linked_usage_folder_is_named_not_followed_and_not_removed(
+    multi: core.Context, tmp_path: Path
+) -> None:
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    (target / "sub1.json").write_text("{}", encoding="utf-8")
+    folder = multi.paths.state_dir / "usage"
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    folder.symlink_to(target)
+    status = usage.status(multi.paths.state_dir, "sub1")
+    assert status.kind is usage.Kind.CANNOT_TELL
+    assert "link" in status.why
+    assert "usage clear" not in status.why  # the command it names must work
+    for command in (["usage", "clear", "sub1"], ["usage", "mark", "sub1"]):
+        result = runner.invoke(cli.app, command)
+        assert result.exit_code == 1
+        assert str(folder) in result.output
+        assert "remove the link" in result.output
+    assert folder.is_symlink()
+    assert [p.name for p in target.iterdir()] == ["sub1.json"]
