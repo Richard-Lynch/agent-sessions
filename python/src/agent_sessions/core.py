@@ -1115,26 +1115,43 @@ def stop_session(
     force: bool = False,
     pacing: Pacing | None = None,
     result: StopResult | None = None,
+    found: Session | None = None,
 ) -> Session:
-    """Stop descendants first, then the target; preserve the target's historical return value."""
+    """Stop descendants first, then the target; preserve the target's historical return value.
+
+    `found` is a session the caller already resolved: it is stopped as it is, never looked up
+    again by `ref` (a conversation id two accounts share would be refused as ambiguous, or worse
+    resolve to the other one).
+    """
     outcome = result if result is not None else StopResult()
     with contextlib.ExitStack() as stack:
         with audit_lifecycle_failure(ctx, "stop-failed", ref, outcome.by):
             stack.enter_context(keepalive.crew_lifecycle_lock(ctx.paths))
-        return _stop_session_locked(ctx, ref, force=force, pacing=pacing, outcome=outcome)
+        return _stop_session_locked(
+            ctx, ref, force=force, pacing=pacing, outcome=outcome, resolved=found
+        )
 
 
 def _stop_session_locked(
-    ctx: Context, ref: str, *, force: bool, pacing: Pacing | None, outcome: StopResult
+    ctx: Context,
+    ref: str,
+    *,
+    force: bool,
+    pacing: Pacing | None,
+    outcome: StopResult,
+    resolved: Session | None = None,
 ) -> Session:
     with audit_lifecycle_failure(ctx, "stop-failed", ref, outcome.by):
         found = read_sessions(ctx, include_all=False)
-        try:
-            target = resolve_stoppable(ctx, ref, found)
-        except CcError:
-            target = _stopped_tmux(ctx, ref)
-            if target is None:
-                raise
+        if resolved is not None:
+            target = resolved
+        else:
+            try:
+                target = resolve_stoppable(ctx, ref, found)
+            except CcError:
+                target = _stopped_tmux(ctx, ref)
+                if target is None:
+                    raise
         root = target.session_id or target.id
         entry = keepalive_entry(ctx, target)
     if entry is not None and not force:
@@ -2184,11 +2201,36 @@ def new_session_held(
     return _finish(ctx, started, pacing)
 
 
+def _launch_target(ctx: Context, request: NewRequest) -> str:
+    cfg = ctx.config.new
+    return request.dir or (cfg.detached_default_dir if request.detach else ".")
+
+
+def launch_dir(ctx: Context, request: NewRequest) -> Path:
+    """The folder a launch of `request` runs in: `_plan_new`'s own lookup, nothing created.
+
+    Raises:
+        CcError: the folder does not exist, so the launch would be refused as well.
+    """
+    code_dir = expand(ctx.config.new.code_dir, ctx.paths.home)
+    return resolve_dir(_launch_target(ctx, request), code_dir, create=False, clone=False)[0]
+
+
+def check_replacement_account(ctx: Context, session: Session, request: NewRequest) -> None:
+    """`check_session_account` for the replacement `request` starts, in the folder it will use.
+
+    The folder is looked up only with accounts: without them there is no gate to feed.
+    """
+    if ctx.account(session.account) is not None:
+        check_session_account(ctx, session, launch_dir(ctx, request))
+
+
 def _plan_new(ctx: Context, request: NewRequest, *, unique: bool) -> tuple[Launch, list[str]]:
     cfg = ctx.config.new
-    target = request.dir or (cfg.detached_default_dir if request.detach else ".")
     work_dir, notes = resolve_dir(
-        target, expand(cfg.code_dir, ctx.paths.home), create=request.create_dir
+        _launch_target(ctx, request),
+        expand(cfg.code_dir, ctx.paths.home),
+        create=request.create_dir,
     )
     chosen = choose_account(ctx, request, work_dir)
     notes.extend(chosen.notes)
@@ -4327,6 +4369,11 @@ def peek(ctx: Context, ref: str, *, lines: int = 40) -> Peek:
         if stopped is None:
             raise
         return _peek_pane(ctx, stopped, lines)
+    return peek_session(ctx, session, lines=lines)
+
+
+def peek_session(ctx: Context, session: Session, *, lines: int = 40) -> Peek:
+    """`peek` for a session the caller already resolved: no second lookup by id."""
     if not session.background:
         return _peek_pane(ctx, session, lines)
     raw = ctx.claude_for(session.account).logs(session.id)
@@ -4480,8 +4527,10 @@ def _wait_idle(ctx: Context, session: Session, seconds: float, pacing: Pacing) -
     current = session
     while current.state is not State.IDLE and time.monotonic() < deadline:
         pacing.sleep(pacing.poll)
-        # By its ref (short id, else conversation id), never `id` alone: a tmux row has none.
-        current = resolve_session(ctx, session.ref, read_sessions(ctx, include_all=False))
+        # By its ref (short id, else conversation id), never `id` alone: a tmux row has none. Only
+        # among its own account's sessions: another account can hold the same id.
+        own = [s for s in read_sessions(ctx, include_all=False) if s.account == session.account]
+        current = resolve_session(ctx, session.ref, own)
     return current
 
 
@@ -4536,7 +4585,11 @@ def _is_busy(ctx: Context, session: Session) -> bool:
     except CcError:
         return False
     return any(
-        s.session_id == session.session_id and s.live and s.state is State.BUSY for s in listed
+        s.session_id == session.session_id
+        and s.account == session.account
+        and s.live
+        and s.state is State.BUSY
+        for s in listed
     )
 
 
@@ -4945,7 +4998,10 @@ def rename_session(ctx: Context, ref: str, new_name: str, pacing: Pacing = Pacin
             listed = read_sessions(ctx, include_all=False)
         except CcError:
             return False
-        return any(s.session_id == session.session_id and s.name == wanted for s in listed)
+        return any(
+            s.session_id == session.session_id and s.account == session.account and s.name == wanted
+            for s in listed
+        )
 
     with keepalive.session_lock(ctx.paths, session.session_id or session.id):
         result = send_message_held(
@@ -5117,8 +5173,7 @@ def restart_session(
         # BEFORE the stop, so a refusal leaves the session running.
         _refuse_from_inside(session)
         request = _replacement(ctx, session, entry)
-        replacement_dir = expand(entry.dir, ctx.paths.home) if entry else Path(session.cwd)
-        check_session_account(ctx, session, replacement_dir)
+        check_replacement_account(ctx, session, request)
         stop_held(ctx, session.session_id, account, pacing)
         result = new_session_held(ctx, request, pacing)
         if entry is not None:

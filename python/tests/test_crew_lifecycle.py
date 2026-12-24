@@ -378,7 +378,8 @@ def test_mcp_stop_reports_cascade_results(ctx, monkeypatch):
     monkeypatch.setattr(core, "started_by_cc", lambda *args: True)
     monkeypatch.setattr(mcp_server, "_about", lambda *args: {})
 
-    def stop(ctx, ref, *, result):
+    def stop(ctx, ref, *, result, found):
+        assert found is target  # the session MCP resolved, never looked up again
         result.stopped.append("root")
         result.failed.append({"session": "child", "reason": "failed"})
         result.skipped_independent.append("ind")

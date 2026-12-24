@@ -44,7 +44,7 @@ from agent_sessions.claude.debug_log import (
     read_bridge,
 )
 from agent_sessions.claude.state import Session, State
-from agent_sessions.config import Keepalive, expand
+from agent_sessions.config import Keepalive
 from agent_sessions.crew import escalation, mailbox
 from agent_sessions.errors import AttachUnknownError, CcError
 
@@ -424,7 +424,7 @@ class Supervisor:
                 and s.cwd == bound.cwd
             ):
                 try:
-                    core.stop_session(self.ctx, s.id)
+                    core.stop_session(self.ctx, s.id, found=s)
                     self.log(f"{entry.key}: stopped {s.id}, an unbound copy of {bound.id}")
                 except CcError as error:
                     self.log(f"{entry.key}: could not stop {s.id}, a copy of {bound.id}: {error}")
@@ -509,8 +509,10 @@ class Supervisor:
         mem.respawns = 0
         mem.healed_at = 0.0
         # The replacement's account is checked BEFORE the stop: a refusal leaves it running.
-        where = expand(entry.dir, self.ctx.paths.home) if entry.restart == "fresh" else None
-        core.check_session_account(self.ctx, session, where)
+        if entry.restart == "fresh":
+            core.check_replacement_account(self.ctx, session, self._fresh_request(entry, session))
+        else:
+            core.check_session_account(self.ctx, session)
         account = self.ctx.account(session.account)
         core.stop_held(self.ctx, session.session_id, account, self.pacing)
         if entry.restart == "fresh":
@@ -559,8 +561,8 @@ class Supervisor:
         keepalive.bind(self.ctx.paths, entry.key, result.session)
         return f"resumed {result.session.id} ({result.outcome})"
 
-    def _fresh(self, entry: Keepalive, session: Session | None) -> str:
-        request = core.NewRequest(
+    def _fresh_request(self, entry: Keepalive, session: Session | None) -> core.NewRequest:
+        return core.NewRequest(
             dir=entry.dir,
             name=entry.name or (session.name if session else entry.key),
             detach=True,
@@ -569,6 +571,9 @@ class Supervisor:
             account=self.account_of(entry) or None,  # never the override, never a .cc.toml
             backend="bg",  # keepalive always runs on bg, whatever `[new] backend` says (#13 §6)
         )
+
+    def _fresh(self, entry: Keepalive, session: Session | None) -> str:
+        request = self._fresh_request(entry, session)
         try:
             result = core.new_session_held(self.ctx, request, self.pacing)
         except CcError as error:
@@ -800,7 +805,7 @@ class Supervisor:
         """
         label = session.name or session.ref
         try:
-            peeked = core.peek(self.ctx, session.session_id or session.id)
+            peeked = core.peek_session(self.ctx, session)
             prompt = prompt_summary(peeked.rows, peeked.view.kind)
         except CcError as error:
             prompt = ""

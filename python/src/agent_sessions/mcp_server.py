@@ -284,7 +284,7 @@ def stop_session(session: str) -> dict[str, object]:
         )
         raise ToolError(msg)
     result = core.StopResult(by=by)
-    stopped = core.stop_session(ctx, target.session_id or target.id, result=result)
+    stopped = core.stop_session(ctx, target.session_id or target.id, result=result, found=target)
     return {
         **_about(ctx, stopped),
         "stopped": True,

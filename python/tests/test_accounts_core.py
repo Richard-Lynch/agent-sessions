@@ -6,6 +6,7 @@ Two accounts: `sub1` (the home account, `~/.claude`, CLAUDE_CONFIG_DIR unset) an
 
 import asyncio
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -1072,3 +1073,169 @@ def test_mcp_crew_spawn_inherits_real_account_and_lineage(
     assert isinstance(tree, list)
     assert tree[0]["session_id"] == parent_id
     assert tree[0]["children"][0]["session_id"] == SID
+
+
+# --- the same session id on two accounts (issue #18) ----------------------------------------------
+
+
+OTHER_SID = SID.replace("a", "b")
+
+
+def twin_sessions(
+    ctx: core.Context, fake: FakeClaude, *, shared_conversation: bool = False
+) -> core.Session:
+    """The same short id on both accounts: `t1` on sub2 (managed by cc) and `t2` on sub1.
+
+    The two are different conversations unless `shared_conversation`. Returns sub2's.
+    """
+    twin = record("t2") if shared_conversation else record("t2", sessionId=OTHER_SID)
+    fake.agents([twin])
+    agents_on(fake, [record("t1")], include_all=False)
+    mine = next(s for s in core.read_sessions(ctx, include_all=False) if s.account == "sub2")
+    core._record_started(ctx.paths, mine, "sub2")
+    return mine
+
+
+def stops_on(fake: FakeClaude) -> list[object]:
+    return [c["config_dir"] for c in calls_of(fake, ["stop"])]
+
+
+def test_stopping_a_session_already_found_never_looks_it_up_again(
+    multi: core.Context, fake_claude: FakeClaude, home: Path
+) -> None:
+    mine = twin_sessions(multi, fake_claude)
+    with pytest.raises(CcError, match=r"sub1, sub2.*will not guess"):
+        core.stop_session(multi, ID)  # as typed, the id is ambiguous: still refused
+    assert not stops_on(fake_claude)
+    stopped = core.stop_session(multi, ID, found=mine, pacing=FAST)
+    assert (stopped.account, stopped.session_id) == ("sub2", SID)
+    assert stops_on(fake_claude) == [str(home / SUB2_DIR)]  # the other account is left alone
+
+
+def test_mcp_stop_by_name_with_the_same_short_id_on_two_accounts(
+    multi: core.Context, fake_claude: FakeClaude, home: Path
+) -> None:
+    twin_sessions(multi, fake_claude)
+    stopped = call("stop_session", session="t1")
+    assert isinstance(stopped, dict)
+    assert stopped["stopped"] is True
+    assert stops_on(fake_claude) == [str(home / SUB2_DIR)]
+    assert "sub1, sub2" in refused("stop_session", session=ID)  # typed: still ambiguous
+
+
+def test_a_conversation_two_accounts_run_is_refused_for_that_reason(
+    multi: core.Context, fake_claude: FakeClaude
+) -> None:
+    twin_sessions(multi, fake_claude, shared_conversation=True)
+    assert "it is also seen on sub1; cc refuses to act on it" in refused(
+        "stop_session", session="t1"
+    )
+    assert "will not guess" in refused("stop_session", session=ID)
+    assert not stops_on(fake_claude)
+
+
+def test_wait_idle_follows_the_session_on_its_own_account(
+    multi: core.Context, fake_claude: FakeClaude
+) -> None:
+    mine = twin_sessions(multi, fake_claude)
+    again = core._wait_idle(multi, mine, 1.0, FAST)  # the ref is the short id both accounts hold
+    assert (again.account, again.name) == ("sub2", "t1")
+
+
+def test_rename_does_not_take_the_other_accounts_name_as_proof(
+    multi: core.Context, fake_claude: FakeClaude, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    twin_sessions(multi, fake_claude, shared_conversation=True)
+    seen: list[bool] = []
+
+    def held(
+        ctx: core.Context,
+        session: core.Session,
+        request: core.SendRequest,
+        pacing: core.Pacing = FAST,
+        expect: Callable[[], bool] | None = None,
+    ) -> core.SendResult:
+        assert expect is not None
+        fake_claude.agents([record("wanted")])  # only the OTHER account's twin carries the name
+        seen.append(expect())
+        view = core.view.parse_view([], None)
+        return core.SendResult(session, request.text, view, view, "effect observed")
+
+    monkeypatch.setattr(core, "send_message_held", held)
+    core.rename_session(multi, "t1", "wanted", FAST)
+    assert seen == [False]
+
+
+# --- restart --fresh checks the folder the launch uses (issue #18) --------------------------------
+
+
+def fresh_entry(home: Path, directory: str) -> core.Context:
+    write_config(
+        home,
+        CONFIG
+        + "[new]\ncode_dir = '~/code'\n"
+        + "[[keepalive]]\nkey = 'k'\nname = 't1'\npermission = 'plan'\naccount = 'sub2'\n"
+        f"dir = '{directory}'\nrestart = 'fresh'\n",
+    )
+    return core.Context.load(home, tmux_dir=None)
+
+
+def auth_cwds(fake: FakeClaude) -> list[str]:
+    return [str(c["cwd"]) for c in calls_of(fake, ["auth", "status"])]
+
+
+@pytest.mark.parametrize("spelling", ["~/proj", "proj-in-code"])
+def test_restart_fresh_checks_the_folder_the_launch_uses(
+    multi: core.Context,
+    fake_claude: FakeClaude,
+    home: Path,
+    spelling: str,
+) -> None:
+    """`~/x` is under the config's home, a bare name under `[new] code_dir`: as `new` reads them."""
+    target = home / "proj" if spelling.startswith("~") else home / "code" / spelling
+    target.mkdir(parents=True)
+    ctx = fresh_entry(home, spelling)
+    agents_on(fake_claude, [record("t1", cwd=str(target))], include_all=False)
+    session = core.read_sessions(ctx, include_all=False)[0]
+    core.check_replacement_account(ctx, session, core.NewRequest(dir=spelling, detach=True))
+    assert auth_cwds(fake_claude)[-1] == str(target.resolve())
+
+
+def test_restart_fresh_refuses_a_missing_folder_before_stopping(
+    multi: core.Context, fake_claude: FakeClaude, home: Path
+) -> None:
+    ctx = fresh_entry(home, "gone")
+    agents_on(fake_claude, [record("t1")], include_all=False)
+    session = core.read_sessions(ctx, include_all=False)[0]
+    core._record_started(ctx.paths, session, "sub2")
+    keepalive.bind(ctx.paths, "k", session)
+    with pytest.raises(CcError, match="directory does not exist"):
+        core.restart_session(ctx, "t1", fresh=True, force=True, pacing=FAST)
+    assert not calls_of(fake_claude, ["stop"])  # the session is left running
+
+
+def test_the_supervisor_checks_the_launch_folder_too(
+    multi: core.Context, fake_claude: FakeClaude, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = home / "code" / "proj"
+    target.mkdir(parents=True)
+    ctx = fresh_entry(home, "proj")
+    agents_on(fake_claude, [record("t1")], include_all=False)
+    session = core.read_sessions(ctx, include_all=False)[0]
+    sup = supervise.Supervisor(ctx, online=lambda: True, pacing=FAST)
+
+    def halt(*_args: object, **_kwargs: object) -> str:
+        msg = "past the check"
+        raise CcError(msg)
+
+    monkeypatch.setattr(core, "stop_held", halt)  # nothing is stopped: only the check is wanted
+    with pytest.raises(CcError, match="past the check"):
+        sup._restart(ctx.config.keepalive[0], session, sup.memory("k"), 0.0)
+    assert auth_cwds(fake_claude)[-1] == str(target.resolve())
+
+
+def test_without_accounts_a_missing_folder_is_not_looked_up_early(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    session = core.parse_agents(json.dumps([record("t1")]))[0]
+    core.check_replacement_account(ctx, session, core.NewRequest(dir="/nowhere/at/all"))

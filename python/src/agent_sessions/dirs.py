@@ -46,8 +46,12 @@ def _clone(target: str, dest: Path, *, is_url: bool) -> list[str]:
     return [f"cloned {target} -> {dest}"]
 
 
-def resolve_dir(target: str, code_dir: Path, *, create: bool) -> tuple[Path, list[str]]:
+def resolve_dir(
+    target: str, code_dir: Path, *, create: bool, clone: bool = True
+) -> tuple[Path, list[str]]:
     """The directory a session will run in, and notes about anything done to get it.
+
+    `clone=False` only says where a URL or `owner/repo` would be cloned: nothing is fetched.
 
     Raises:
         CcError: the target is unsafe, missing (without `create`) or cannot be cloned.
@@ -71,7 +75,7 @@ def resolve_dir(target: str, code_dir: Path, *, create: bool) -> tuple[Path, lis
         dest = code_dir / repo
         if dest.exists():
             return dest, [f"using existing clone: {dest}"]
-        return dest, _clone(target, dest, is_url=is_url)
+        return dest, _clone(target, dest, is_url=is_url) if clone else []
 
     path = candidate
     if not path.is_absolute() and not path.exists() and (code_dir / target).exists():
