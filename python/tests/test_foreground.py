@@ -153,7 +153,7 @@ def _start(code: str) -> int:
 
 def test_a_job_of_its_own_returns_its_status(monkeypatch: pytest.MonkeyPatch) -> None:
     read, write = os.pipe()  # a descriptor that is no terminal
-    monkeypatch.setattr(foreground, "_foreground_tty", lambda: read)
+    monkeypatch.setattr(foreground, "foreground_tty", lambda: read)
     before = signal.getsignal(signal.SIGINT)
     try:
         assert foreground.run([sys.executable, "-c", "raise SystemExit(5)"], {}) == 5
@@ -202,19 +202,19 @@ def test_a_suspended_client_that_ignores_sigterm_is_killed(monkeypatch: pytest.M
     pid = _start(code)
     _, status = os.waitpid(pid, os.WUNTRACED)
     assert os.WIFSTOPPED(status)
-    assert foreground._end(pid) == -signal.SIGKILL
+    assert foreground.end(pid) == -signal.SIGKILL
 
 
 def test_a_suspended_client_that_honours_sigterm_ends_by_it() -> None:
     pid = _start(STOPS + "; import time; time.sleep(30)")
     _, status = os.waitpid(pid, os.WUNTRACED)
     assert os.WIFSTOPPED(status)
-    assert foreground._end(pid) in (-signal.SIGTERM, -signal.SIGKILL)  # SIGKILL: a slow exit
+    assert foreground.end(pid) in (-signal.SIGTERM, -signal.SIGKILL)  # SIGKILL: a slow exit
 
 
 def test_sigterm_or_sighup_to_ccs_exits_through_the_restore() -> None:
     before = signal.getsignal(signal.SIGTERM)
-    with pytest.raises(SystemExit) as raised, foreground._exiting(foreground._FATAL):
+    with pytest.raises(SystemExit) as raised, foreground.exiting(foreground.FATAL):
         os.kill(os.getpid(), signal.SIGTERM)
     assert raised.value.code == 128 + signal.SIGTERM
     assert signal.getsignal(signal.SIGTERM) == before
@@ -228,7 +228,7 @@ def test_ccs_leaving_mid_run_ends_the_client(monkeypatch: pytest.MonkeyPatch) ->
         pids.append(pid)
         raise SystemExit(128 + signal.SIGHUP)
 
-    monkeypatch.setattr(foreground, "_foreground_tty", lambda: read)
+    monkeypatch.setattr(foreground, "foreground_tty", lambda: read)
     monkeypatch.setattr(foreground, "_wait_foreground", leaves)
     try:
         with pytest.raises(SystemExit):
@@ -244,11 +244,11 @@ def test_ccs_leaving_mid_run_ends_the_client(monkeypatch: pytest.MonkeyPatch) ->
 def test_queued_keys_are_dropped_from_a_terminal(with_modes: bool) -> None:
     master, slave = os.openpty()
     try:
-        assert foreground._foreground_tty() is None  # pytest's stdin is no terminal of ours
+        assert foreground.foreground_tty() is None  # pytest's stdin is no terminal of ours
         os.write(master, b"abc\n")
         assert select.select([slave], [], [], 5)[0]  # a whole line: readable before the drain
         modes = termios.tcgetattr(slave)
-        foreground._drain(slave, modes if with_modes else None)
+        foreground.drain(slave, modes if with_modes else None)
         termios.tcsetattr(slave, termios.TCSANOW, modes)  # as `run` does after
         os.set_blocking(slave, False)
         with pytest.raises(BlockingIOError):
@@ -263,12 +263,12 @@ def test_the_drain_ends_on_a_hang_up_and_at_its_cap(monkeypatch: pytest.MonkeyPa
     try:
         modes = termios.tcgetattr(slave)
         monkeypatch.setattr(foreground, "DRAIN_MAX", 0.0)
-        foreground._drain(slave, modes)  # no time at all: straight to the flush
+        foreground.drain(slave, modes)  # no time at all: straight to the flush
         monkeypatch.setattr(foreground, "DRAIN_MAX", 5.0)
         os.write(master, b"abc\n")
         os.close(master)
         master = -1
-        foreground._drain(slave, modes)  # a hung-up terminal: its errors are not ccs's
+        foreground.drain(slave, modes)  # a hung-up terminal: its errors are not ccs's
     finally:
         if master >= 0:
             os.close(master)
@@ -279,7 +279,7 @@ def test_the_terminal_modes_are_restored_after_the_client(monkeypatch: pytest.Mo
     master, slave = os.openpty()
     try:
         before = termios.tcgetattr(slave)
-        monkeypatch.setattr(foreground, "_foreground_tty", lambda: slave)
+        monkeypatch.setattr(foreground, "foreground_tty", lambda: slave)
         assert foreground.run([sys.executable, "-c", "raise SystemExit(5)"], {}) == 5
         assert termios.tcgetattr(slave) == before
     finally:
@@ -301,7 +301,7 @@ def test_the_drain_stops_at_an_end_of_input(
         os.write(master, b"abc\n")
         monkeypatch.setattr(foreground.os, "read", read)
         monkeypatch.setattr(foreground, "DRAIN_QUIET", 30.0)  # only the end of input stops it
-        foreground._drain(slave, modes)
+        foreground.drain(slave, modes)
     finally:
         monkeypatch.undo()
         os.close(master)

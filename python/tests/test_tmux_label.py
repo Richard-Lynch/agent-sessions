@@ -249,14 +249,14 @@ def test_leaving_a_tmux_attach_gives_the_title_back_whatever_its_status() -> Non
         with pty_stream() as (master, stream), pytest.MonkeyPatch.context() as patch:
             patch.setattr(cli.sys, "stdout", stream)
             argv = [sys.executable, "-c", f"raise SystemExit({status})", "attach-session"]
-            assert cli._run_attached(argv, None) == status  # the exit status is the client's
+            assert cli._run_attached(argv, None).status == status  # the exit status is the client's
             assert read_all(master) == title.PUSH + title.POP
 
 
 def test_a_bg_attach_leaves_the_title_alone() -> None:
     with pty_stream() as (master, stream), pytest.MonkeyPatch.context() as patch:
         patch.setattr(cli.sys, "stdout", stream)
-        assert cli._run_attached([sys.executable, "-c", "pass", "x"], None) == 0
+        assert cli._run_attached([sys.executable, "-c", "pass", "x"], None).status == 0
         assert read_all(master) == ""
 
 

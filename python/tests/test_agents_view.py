@@ -26,7 +26,11 @@ def tty(monkeypatch: pytest.MonkeyPatch) -> None:
 def attached(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     """Each `claude attach` the CLI runs as a child (status 0, as Claude's detach exits)."""
     calls: list[list[str]] = []
-    monkeypatch.setattr(cli, "_run_attached", lambda argv, _env: calls.append(argv) or 0)
+    monkeypatch.setattr(
+        cli,
+        "_run_attached",
+        lambda argv, _env: calls.append(argv) or cli.attach_proxy.Outcome(0, cli.Leave.VIEW),
+    )
     return calls
 
 
@@ -142,7 +146,9 @@ def test_a_failing_attach_is_said_and_still_shows_the_view(
     fake_claude: FakeClaude, tty: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     del tty
-    monkeypatch.setattr(cli, "_run_attached", lambda _argv, _env: 1)
+    monkeypatch.setattr(
+        cli, "_run_attached", lambda _argv, _env: cli.attach_proxy.Outcome(1, cli.Leave.VIEW)
+    )
     fake_claude.agents(fixture_json("agents_live.json"))
     result = runner.invoke(cli.app, ["attach", "demo"])
     assert result.exit_code == 0, result.output
@@ -166,7 +172,9 @@ def test_every_way_out_lands_on_the_view_quietly(
     status: int,
 ) -> None:
     del tty
-    monkeypatch.setattr(cli, "_run_attached", lambda _argv, _env: status)
+    monkeypatch.setattr(
+        cli, "_run_attached", lambda _argv, _env: cli.attach_proxy.Outcome(status, cli.Leave.VIEW)
+    )
     fake_claude.agents(fixture_json("agents_live.json"))
     result = runner.invoke(cli.app, ["attach", "demo"])
     assert result.exit_code == 0, result.output
@@ -192,7 +200,7 @@ def test_view_off_or_no_fzf_means_exec_as_before(
 def test_run_attached_returns_the_status_and_restores_signals() -> None:
     before = signal.getsignal(signal.SIGINT)
     status = cli._run_attached([sys.executable, "-c", "raise SystemExit(3)"], None)
-    assert status == 3
+    assert status == cli.attach_proxy.Outcome(3, cli.Leave.SHELL)
     assert signal.getsignal(signal.SIGINT) == before
 
 
@@ -201,3 +209,15 @@ def test_attach_section_is_checked() -> None:
     assert parse_config("[attach]\nview = false\n").attach == AttachConfig(view=False)
     with pytest.raises(ConfigError, match="unknown key attach"):
         parse_config("[attach]\nshell = true\n")
+
+
+def test_shell_landing_does_not_open_the_view(
+    fake_claude: FakeClaude, tty: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del tty
+    monkeypatch.setattr(
+        cli, "_run_attached", lambda _argv, _env: cli.attach_proxy.Outcome(0, cli.Leave.SHELL)
+    )
+    fake_claude.agents(fixture_json("agents_live.json"))
+    assert runner.invoke(cli.app, ["attach", "demo"]).exit_code == 0
+    assert not (fake_claude.tools.root / "fzf_argv.txt").exists()

@@ -46,7 +46,7 @@ What differs on tmux:
 
 - **Attach** runs `tmux attach` to the session (`tmux switch-client` when you are already inside
   cc's tmux server). Inside another tmux server it refuses rather than nest; `ccs attach --nest`
-  nests anyway. **prefix+d detaches** and lands on the agents view, as Ctrl+Z does for bg. In a
+  nests anyway. **prefix+d detaches** to the shell, as Ctrl+Z does for bg. In a
   cc pane **Ctrl+Z detaches too** (cc binds it on its own server, for cc's panes only), because
   in a pane Ctrl+Z would otherwise freeze claude until it got SIGCONT.
 - **The pane is claude.** cc runs `ccs _exec`, which rebuilds the environment (the account's,
@@ -358,42 +358,39 @@ the table and exits 2, rather than showing a silently short list.
 ## Attach, peek and message
 
 ```bash
-ccs attach SESSION                  # claude attach; Ctrl+Z detaches to the agents view
+ccs attach SESSION                  # Ctrl+Z detaches to the shell
 ccs peek SESSION                    # the screen, rendered, without attaching
 ccs peek SESSION -n 80 --json       # more rows, plus what the parser recognised
 ccs send SESSION "message"          # or pipe the text on stdin
 ccs rename SESSION NEW
 ```
 
-**The agents view.** When ccs attached you (`ccs attach`, `ccs`, `ccs new`, `ccs resume`, or
-enter in the picker), Claude's **Ctrl+Z** detach doesn't drop you at the shell: it lands on ccs's
-own view of every session, with the cursor on the one you just left. There, **enter** attaches
-the selected session (resuming a stopped one), and every picker key above works. The view opens
-in normal mode (prompt `[N] >`), so single keys act at once and one **q** or **esc** goes back to
-the shell (q only, with an fzf older than 0.46); **i** or **/** searches. The session you left
-keeps running, Remote Control included. ccs runs `claude attach` as a child to make this work. With `[attach] view = false`, or without fzf, ccs hands the terminal to
-`claude attach` and Ctrl+Z returns to the shell, as before. Claude's own agents view (`←` in a
-session) is unchanged.
+**The agents view.** Shift+Ctrl+Z or Ctrl+Backslash detaches to ccs's view of sessions,
+with the session just left selected. Enter attaches the selection; q or esc returns to the shell.
+The view opens in normal mode. Shift+Ctrl+C twice also requests the view if the client exits.
+The last key and client exit must be within three seconds; typing anything else cancels the request.
 
-**Ways out of an attached bg session.** None of them stops the session; each lands on ccs's agents
-view (measured on Claude Code 2.1.332, issue #62):
+**Ways out of an attached session** (when the agents view is enabled):
 
-| Keys                                         | What happens                                                                            |
-| -------------------------------------------- | --------------------------------------------------------------------------------------- |
-| Ctrl+Z on the session screen                 | Claude detaches; the agents view.                                                       |
-| Ctrl+C twice, or `/exit`                     | Claude's **own** agents view opens (the client stays attached). Then use one of the two below. |
-| Ctrl+C twice in Claude's own agents view     | Claude detaches; the agents view.                                                       |
-| Ctrl+Z in Claude's own agents view           | Claude suspends itself there; ccs ends that client (only the client) and shows the view. |
-| Ctrl+C held, or tapped fast                  | The client dies of the SIGINT; ccs swallows the rest of the burst and shows the view.  |
-| Ctrl+C just after any of the above           | Swallowed: it never reaches ccs or the view.                                            |
+| Key | tmux | bg |
+| --- | --- | --- |
+| Ctrl+C twice, empty prompt | Claude quits; session closes; shell | Claude detaches; session keeps running; shell (Claude's own agents view first) |
+| Ctrl+Z | Detach; session keeps running; shell | Same |
+| Shift+Ctrl+Z | Detach; session keeps running; agents view | Same |
+| Shift+Ctrl+C twice | Claude quits; session closes; agents view | Session keeps running; agents view |
+| Ctrl+Backslash | Detach; session keeps running; agents view | Same |
 
-ccs runs the client as a foreground job of its own, as a shell does, so Ctrl+C and Ctrl+Z reach
-only the client: ccs is never killed or suspended with it. However the client ends, ccs then
-reads and drops what is typed (Ctrl+C included, as a plain key) until the keyboard has been quiet
-for 0.3 s, 3 s at most, so a held Ctrl+C or a late tap never kills ccs or closes the view; a key
-held longer than that reaches the view. When ccs hands the terminal over
-(`[attach] view = false`, no fzf), the shell gets these instead: a Ctrl+Z in Claude's agents view
-there leaves a suspended `claude` job (`fg` resumes it), as with plain claude.
+Claude decides when Ctrl+C exits or detaches; ccs does not inspect the prompt or close a session.
+Shift must be reported by the terminal using extended key reporting. In tmux this requires the
+server's `extended-keys` option to be `on` or `always`; ccs does not change it. Background Claude
+must request key reporting itself; if Shift is not reported, use Ctrl+Backslash. Without reporting,
+Shift+Ctrl+Z and Shift+Ctrl+C behave as their unshifted counterparts. Shift+Ctrl+C is passed as
+Ctrl+C, so it no longer copies in Claude's fullscreen mode through ccs; Cmd+C still copies.
+
+With `[attach] view = false` or without fzf, ccs hands over the terminal directly and does not
+recognise the view keys. A tmux switch also uses the direct path. When the relay is active, it
+passes input through a private pty and swallows late keys after the client exits. Claude's own
+agents view and its background-session detach behavior remain its own.
 
 `peek` options: `-n`, `--lines` (rows from the bottom, default 40), `--raw` (the bytes
 `claude logs` printed, or the pane's captured screen on tmux), `--json`, `--color`/`--no-color`
@@ -567,7 +564,7 @@ sub2 = "#ff8700"              # A name (black red green yellow blue magenta cyan
                               # [accounts]. An unknown colour or account is a config error
 
 [attach]
-view = true                   # Ctrl+Z from a session ccs attached lands on the agents view
+view = true                   # enable the agents view when requested by a leave key
                               # (needs fzf); false: back to the shell, as before 0.4
 
 [trust]

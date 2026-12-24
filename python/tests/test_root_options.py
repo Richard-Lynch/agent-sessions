@@ -458,7 +458,9 @@ def test_the_agents_view_after_an_attach_stays_on_the_sessions_account(
 ) -> None:
     on_both(fake_claude)
     seen: list[str] = []
-    monkeypatch.setattr(cli, "_run_attached", lambda *_args: 0)
+    monkeypatch.setattr(
+        cli, "_run_attached", lambda *_args: cli.attach_proxy.Outcome(0, cli.Leave.VIEW)
+    )
     monkeypatch.setattr(
         picker, "pick", lambda *_args, scope, **_kw: seen.append(scope.account) or None
     )
@@ -609,7 +611,11 @@ def test_a_bare_run_starts_there_and_attaches(
     original = core.new_session
     monkeypatch.setattr(core, "new_session", lambda c, r: original(c, r, FAST))
     attached: list[dict[str, str] | None] = []
-    monkeypatch.setattr(cli, "_run_attached", lambda _argv, env: attached.append(env) or 0)
+    monkeypatch.setattr(
+        cli,
+        "_run_attached",
+        lambda _argv, env: attached.append(env) or cli.attach_proxy.Outcome(0, cli.Leave.VIEW),
+    )
     arm_sub2(fake_claude, home)
     argv = ["--account", "sub2", "--no-worktree", "new", "-n", "t1", "--bg"]
     result = runner.invoke(cli.app, argv)

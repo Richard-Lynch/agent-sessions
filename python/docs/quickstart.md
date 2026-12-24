@@ -47,7 +47,7 @@ fresh branch, so two sessions in one repo never edit the same files. `ccs list` 
 repo's name. `--no-worktree` runs in the folder itself; `[new] worktree = "never"` in the config
 makes that the default. Worktrees stay when their session ends: `ccs doctor` lists them.
 
-Press **Ctrl+Z** to detach. The session keeps working, and you land on ccs's agents view:
+Press **Shift+Ctrl+Z** (or **Ctrl+Backslash**) to detach to ccs's agents view. Ctrl+Z detaches to the shell. The session keeps working:
 pick another session with **enter**, or press **q** or **esc** to get back to the shell.
 
 ```bash

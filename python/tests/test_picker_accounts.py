@@ -76,9 +76,9 @@ def multi(fake_claude: FakeClaude, home: Path, monkeypatch: pytest.MonkeyPatch) 
 def attached(monkeypatch: pytest.MonkeyPatch) -> Attached:
     calls: Attached = []
 
-    def attach(argv: list[str], env: dict[str, str] | None) -> int:
+    def attach(argv: list[str], env: dict[str, str] | None) -> cli.attach_proxy.Outcome:
         calls.append((argv[1:], Path((env or {}).get("CLAUDE_CONFIG_DIR", "")).name))
-        return 0
+        return cli.attach_proxy.Outcome(0, cli.Leave.VIEW)
 
     monkeypatch.setattr(cli, "_run_attached", attach)
     return calls

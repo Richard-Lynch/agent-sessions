@@ -689,7 +689,11 @@ def execve(monkeypatch: pytest.MonkeyPatch) -> list[tuple[list[str], dict[str, s
     monkeypatch.setattr(cli, "_execve", lambda argv, env: calls.append((argv, env)))
     # An attach runs as a child (the agents view follows a detach): record it, with its env.
     monkeypatch.setattr(
-        cli, "_run_attached", lambda argv, env: calls.append((argv, env or {})) or 0
+        cli,
+        "_run_attached",
+        lambda argv, env: (
+            calls.append((argv, env or {})) or cli.attach_proxy.Outcome(0, cli.Leave.VIEW)
+        ),
     )
     return calls
 

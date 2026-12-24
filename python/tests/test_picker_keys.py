@@ -36,7 +36,11 @@ def tty(monkeypatch: pytest.MonkeyPatch) -> None:
 def execs(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     calls: list[list[str]] = []
     monkeypatch.setattr(cli, "_exec", calls.append)
-    monkeypatch.setattr(cli, "_run_attached", lambda argv, _env: calls.append(argv) or 0)
+    monkeypatch.setattr(
+        cli,
+        "_run_attached",
+        lambda argv, _env: calls.append(argv) or cli.attach_proxy.Outcome(0, cli.Leave.VIEW),
+    )
     return calls
 
 

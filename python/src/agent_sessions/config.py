@@ -168,9 +168,9 @@ class PickerConfig:
 
 @dataclass(frozen=True)
 class AttachConfig:
-    """`[attach]`: what happens when you detach (Ctrl+Z) from a session cc attached."""
+    """`[attach]`: enable the agents view via Shift+Ctrl+Z or Ctrl+Backslash."""
 
-    view: bool = True  # back to the agents view (needs fzf); false: back to the shell
+    view: bool = True  # enable the agents view (needs fzf); false: hand over the terminal
 
 
 @dataclass(frozen=True)

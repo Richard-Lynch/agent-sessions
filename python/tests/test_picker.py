@@ -37,7 +37,11 @@ def execs(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     calls: list[list[str]] = []
     monkeypatch.setattr(cli, "_exec", calls.append)
     # An attach runs as a child now (the agents view follows a detach): record it the same way.
-    monkeypatch.setattr(cli, "_run_attached", lambda argv, _env: calls.append(argv) or 0)
+    monkeypatch.setattr(
+        cli,
+        "_run_attached",
+        lambda argv, _env: calls.append(argv) or cli.attach_proxy.Outcome(0, cli.Leave.VIEW),
+    )
     return calls
 
 
@@ -367,7 +371,9 @@ def test_long_names_are_cut(ctx: core.Context, fake_claude: FakeClaude) -> None:
 def test_card_says_what_enter_does(ctx: core.Context, fake_claude: FakeClaude) -> None:
     fake_claude.agents(fixture_json("agents_live.json"))
     rows = {(r.session.name, r.session.kind): r for r in core.list_sessions(ctx).rows}
-    assert picker.card(rows["demo", "background"])[-1] == "enter: attach (Ctrl+Z returns)"
+    assert picker.card(rows["demo", "background"])[-1] == (
+        "enter: attach (Shift+Ctrl+Z or Ctrl+\\ opens view)"
+    )
     assert "outside cc: attach there" in picker.card(rows["editor-one", "interactive"])[-1]
 
 

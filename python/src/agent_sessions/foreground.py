@@ -27,8 +27,8 @@ DRAIN_QUIET = 0.3  # after the client: keys are swallowed until none came for th
 DRAIN_MAX = 3.0  # ...or for this long at most
 HANDOVERS = 3  # times a client stopped on SIGTTIN/SIGTTOU is given the terminal before it is ended
 _POLL = 0.05
-_IGNORED = (signal.SIGINT, signal.SIGQUIT)
-_FATAL = (signal.SIGTERM, signal.SIGHUP)
+IGNORED = (signal.SIGINT, signal.SIGQUIT)
+FATAL = (signal.SIGTERM, signal.SIGHUP)
 
 
 def left_by_ctrl_c(status: int) -> bool:
@@ -36,7 +36,7 @@ def left_by_ctrl_c(status: int) -> bool:
     return status in (-signal.SIGINT, 128 + signal.SIGINT)
 
 
-def _foreground_tty() -> int | None:
+def foreground_tty() -> int | None:
     """Stdin's fd when it is a terminal whose foreground group is this process's; else None."""
     try:  # no stdin, a replaced one without a descriptor, or not our terminal
         fd = sys.stdin.fileno()
@@ -48,7 +48,8 @@ def _foreground_tty() -> int | None:
 
 
 @contextlib.contextmanager
-def _ignoring(signals: tuple[signal.Signals, ...]) -> Generator[None]:
+def ignoring(signals: tuple[signal.Signals, ...]) -> Generator[None]:
+    """Temporarily ignore the given signals."""
     previous = {sig: signal.signal(sig, signal.SIG_IGN) for sig in signals}
     try:
         yield
@@ -62,7 +63,8 @@ def _exit_on(signum: int, _frame: FrameType | None) -> None:
 
 
 @contextlib.contextmanager
-def _exiting(signals: tuple[signal.Signals, ...]) -> Generator[None]:
+def exiting(signals: tuple[signal.Signals, ...]) -> Generator[None]:
+    """Exit on the given signals until the context ends."""
     previous = {sig: signal.signal(sig, _exit_on) for sig in signals}
     try:
         yield
@@ -80,22 +82,23 @@ def _give_terminal(fd: int, pgrp: int) -> bool:
     return True
 
 
-def _signal_group(pgrp: int, *signals: signal.Signals) -> None:
+def signal_group(pgrp: int, *signals: signal.Signals) -> None:
+    """Send signals to a process group if it still exists."""
     with contextlib.suppress(ProcessLookupError, PermissionError):  # the group is gone
         for sig in signals:
             os.killpg(pgrp, sig)
 
 
-def _end(pid: int) -> int:
+def end(pid: int) -> int:
     """End a stopped client and its group: SIGTERM and SIGCONT, SIGKILL after `END_WAIT`."""
-    _signal_group(pid, signal.SIGTERM, signal.SIGCONT)
+    signal_group(pid, signal.SIGTERM, signal.SIGCONT)
     deadline = time.monotonic() + END_WAIT
     while True:
         done, status = os.waitpid(pid, os.WNOHANG | os.WUNTRACED)
         if done and not os.WIFSTOPPED(status):
             return os.waitstatus_to_exitcode(status)
         if done or time.monotonic() >= deadline:  # stopped again, or ignoring SIGTERM
-            _signal_group(pid, signal.SIGKILL, signal.SIGCONT)
+            signal_group(pid, signal.SIGKILL, signal.SIGCONT)
             os.waitpid(pid, 0)
             return -signal.SIGKILL
         time.sleep(_POLL)
@@ -116,10 +119,10 @@ def _wait_foreground(pid: int, fd: int) -> int:
         if os.WSTOPSIG(status) in (signal.SIGTTIN, signal.SIGTTOU) and handovers < HANDOVERS:
             handovers += 1
             if _give_terminal(fd, pid):
-                _signal_group(pid, signal.SIGCONT)
+                signal_group(pid, signal.SIGCONT)
                 continue
         _give_terminal(fd, os.getpgrp())
-        _end(pid)
+        end(pid)
         return SUSPENDED
 
 
@@ -130,15 +133,15 @@ def run(argv: list[str], env: dict[str, str] | None) -> int:
     suspended itself and was ended); without one, as a plain child in ccs's group. Either way ccs
     ignores Ctrl+C and Ctrl+Backslash while it runs (set after the start, so the client keeps the
     default handlers). With a terminal, ccs then takes it back, swallows the keys still being typed
-    (`_drain`) while SIGINT is still ignored, and restores the terminal's modes; a SIGTERM or SIGHUP
+    (`drain`) while SIGINT is still ignored, and restores the terminal's modes; a SIGTERM or SIGHUP
     to ccs meanwhile exits ccs (128 + N) with the terminal restored and the client's group ended.
     """
     sys.stdout.flush()
     sys.stderr.flush()
-    fd = _foreground_tty()
+    fd = foreground_tty()
     if fd is None:
         child = subprocess.Popen(argv, env=env)
-        with _ignoring(_IGNORED):
+        with ignoring(IGNORED):
             return child.wait()
     modes = None
     with contextlib.suppress(termios.error):
@@ -146,15 +149,15 @@ def run(argv: list[str], env: dict[str, str] | None) -> int:
     child = subprocess.Popen(argv, env=env, process_group=0)
     _give_terminal(fd, child.pid)
     # SIGTTOU: taking the terminal back, and setting its modes from the background.
-    with _ignoring((*_IGNORED, signal.SIGTTOU)), _exiting(_FATAL):
+    with ignoring((*IGNORED, signal.SIGTTOU)), exiting(FATAL):
         try:
             status = _wait_foreground(child.pid, fd)
             child.returncode = status
             _give_terminal(fd, os.getpgrp())
-            _drain(fd, modes)
+            drain(fd, modes)
         except BaseException:
             if child.returncode is None:  # ccs is leaving under it: end the client's group
-                _signal_group(child.pid, signal.SIGTERM, signal.SIGCONT)
+                signal_group(child.pid, signal.SIGTERM, signal.SIGCONT)
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     child.wait(timeout=END_WAIT)
             raise
@@ -166,7 +169,7 @@ def run(argv: list[str], env: dict[str, str] | None) -> int:
     return child.returncode
 
 
-def _drain(fd: int, modes: list[int | list[bytes | int]] | None) -> None:
+def drain(fd: int, modes: list[int | list[bytes | int]] | None) -> None:
     """Swallow the keys still being typed after the client ended (a held or late Ctrl+C).
 
     The terminal is put in `-ISIG -ICANON`, so a Ctrl+C is a byte to read rather than a signal
