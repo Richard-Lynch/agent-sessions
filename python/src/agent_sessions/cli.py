@@ -36,7 +36,7 @@ from agent_sessions._output import _started
 from agent_sessions.claude.screen import ansi
 from agent_sessions.config import PickerConfig, load_config
 from agent_sessions.crew import access, approvals, escalation, identity, mailbox, results, rooms
-from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
+from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError, as_unknown
 
 EXIT_ERROR = 1
 EXIT_UNREADABLE = 2
@@ -83,13 +83,14 @@ def _reporting() -> Generator[None]:
     """Turn a core error into `error: …` on stderr and an exit status."""
     try:
         yield
-    except SourceUnreadableError as error:
-        typer.echo(f"error: {error}", err=True)
-        raise typer.Exit(EXIT_UNREADABLE) from error
-    except NotConfirmedError as error:
-        typer.echo(f"not confirmed: {error}", err=True)
-        raise typer.Exit(EXIT_PROBLEMS) from error
     except CcError as error:
+        unknown = as_unknown(error)  # an unknown start stays exit 2, whatever wrapped it
+        if unknown is not None or isinstance(error, SourceUnreadableError):
+            typer.echo(f"error: {unknown or error}", err=True)
+            raise typer.Exit(EXIT_UNREADABLE) from error
+        if isinstance(error, NotConfirmedError):
+            typer.echo(f"not confirmed: {error}", err=True)
+            raise typer.Exit(EXIT_PROBLEMS) from error
         typer.echo(f"error: {error}", err=True)
         raise typer.Exit(EXIT_ERROR) from error
 

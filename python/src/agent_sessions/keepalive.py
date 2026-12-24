@@ -131,9 +131,19 @@ def rebind(paths: Paths, old: str, new: str) -> None:
 
 
 def check_writable(paths: Paths) -> None:
-    """Raise `CcError` unless the bindings can be read and written back; nothing changes."""
-    with bindings_lock(paths):
-        write_bindings(paths, read_bindings(paths))
+    """Raise `CcError` unless the bindings can be read and look writable. It changes nothing.
+
+    A write replaces the file through a temporary one beside it, so the file (when it exists) and
+    the nearest existing folder above it must both accept a write.
+    """
+    read_bindings(paths)
+    path = bindings_file(paths)
+    folder = path.parent
+    while not folder.exists() and folder != folder.parent:
+        folder = folder.parent
+    if not os.access(folder, os.W_OK) or (path.exists() and not os.access(path, os.W_OK)):
+        msg = f"cannot write: {path} (not writable); repair it and retry"
+        raise CcError(msg)
 
 
 def unbind(paths: Paths, key: str) -> bool:

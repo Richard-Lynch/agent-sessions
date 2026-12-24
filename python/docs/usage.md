@@ -164,7 +164,12 @@ is never undone by a later listing that cannot be read. Three outcomes, then:
 | did not start | exit 1 (or 3 or 4 as before) | a tool error |
 | unknown: claude printed the session's id, but ccs cannot confirm it (`claude agents` fails or never lists it) | exit 2 | a tool error that begins `START UNKNOWN:` |
 
-For an unknown outcome, look for the id in `ccs ls` before starting it again. One exception to
+For an unknown outcome, look for the id in `ccs ls` before starting it again. It stays unknown
+(exit 2, `START UNKNOWN:`) through `resume`, `move`, `restart` (including applying a keepalive
+entry's flags) and `crew spawn`, even when recording it or writing the audit fails: that failure is
+added to the message, never in its place. A retry within two minutes of an unconfirmed start (the
+startup grace) is unknown again and starts nothing, so it cannot become a second session; after the
+grace, `ccs resume` starts it again if nothing runs, and finds it if it does. One exception to
 "a later step is a note": a keepalive restart that could not apply the entry's flags (claude would
 not drop the saved job) stays an error, because the change asked for did not happen; its message
 says the session is running and not to start it again.

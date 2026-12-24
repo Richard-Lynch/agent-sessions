@@ -21,6 +21,26 @@ class StartUnknownError(SourceUnreadableError):
     """
 
 
+def as_unknown(error: BaseException) -> StartUnknownError | None:
+    """`error` as the unknown outcome it carries, or None: whatever wrapped or replaced it.
+
+    The start was unknown if it is anywhere in the chain of what was raised from it or while it was
+    handled, so no caller can lose that by catching it and raising its own error. The result is
+    the unknown message first (it starts with `START UNKNOWN:`), then what the outer error added.
+    """
+    seen: set[int] = set()
+    found: BaseException | None = error
+    while found is not None and id(found) not in seen and not isinstance(found, StartUnknownError):
+        seen.add(id(found))
+        found = found.__cause__ or found.__context__
+    if not isinstance(found, StartUnknownError):
+        return None
+    if found is error:
+        return found
+    outer = str(error).replace(str(found), "(the above)")
+    return StartUnknownError(f"{found}\nThen: {outer}")
+
+
 class AttachUnknownError(SourceUnreadableError):
     """`ps` could not be read, so whether a terminal is attached is unknown: never "nobody"."""
 

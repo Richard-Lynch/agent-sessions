@@ -44,7 +44,7 @@ from agent_sessions.crew import (
     results,
     rooms,
 )
-from agent_sessions.errors import CcError
+from agent_sessions.errors import CcError, as_unknown
 
 server: FastMCP = FastMCP("agent-sessions")
 _caller: ContextVar[identity.Caller | None] = ContextVar("crew_caller", default=None)
@@ -67,7 +67,8 @@ def _guarded[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
             finally:
                 _caller.reset(token)
         except CcError as error:
-            raise ToolError(str(error)) from error
+            # An unknown start keeps its `START UNKNOWN:` marker, whatever wrapped it.
+            raise ToolError(str(as_unknown(error) or error)) from error
 
     return run
 

@@ -2972,8 +2972,10 @@ def _settled(
         try:
             _settle_debug_log(pending, debug_log)
         except OSError as error:
-            # Only the path that exists is claude's: the rename may have happened before it failed.
-            debug_log = debug_log if debug_log.exists() else pending
+            # The file claude writes: the pending one, unless the rename happened before it failed
+            # (an older final log may exist too, when a resume builds a new pending file).
+            if pending.exists() and not pending.is_symlink():
+                debug_log = pending  # the rename did not happen: claude writes the pending file
             notes.append(
                 f"{session.id} started, but its debug file could not be settled ({error}); it is "
                 f"at {debug_log}"
@@ -2990,11 +2992,24 @@ def _settled(
                 session.session_id,
                 session,
                 keep_argv=pending is None,
-                starting_since=None if session.live else since,
+                starting=None if session.live else (since, False),
             )
         except (CcError, OSError) as error:
             notes.append(_not_recorded(ctx, session, error))
     return debug_log
+
+
+def _again_unknown(who: str, record: sessions.Record) -> StartUnknownError:
+    """A retry while an earlier start of `who` is unconfirmed: unknown again, never started."""
+    began = datetime.fromisoformat(record.starting_since).timestamp()
+    left = max(0, round(began + START_GRACE - time.time()))
+    msg = (
+        f"START UNKNOWN: an earlier start of {who} printed a job id that ccs could not confirm, "
+        f"and it still does not list a session for it. Not starting a second one for another "
+        f"{left} s: check `ccs ls` for {who}. After that, `ccs resume {who}` starts it again if "
+        f"nothing runs"
+    )
+    return StartUnknownError(msg)
 
 
 def _not_recorded(ctx: Context, session: Session, error: CcError | OSError) -> str:
@@ -3003,8 +3018,9 @@ def _not_recorded(ctx: Context, session: Session, error: CcError | OSError) -> s
     stop = f"`claude stop {session.id}` stops it"
     if _records_or_none(ctx.paths).get(session.session_id) is None:
         return (
-            f"{head}It runs, but cc does not manage it yet, so `ccs stop`, `ccs move` and the "
-            f"supervisor leave it alone; do not start it again. {stop}"
+            f"{head}It runs, but cc has no record of it, so `ccs stop` and `ccs move` refuse it "
+            f"until it is recorded (a keepalive binding that names it still lets `ccs supervise` "
+            f"act on it); do not start it again. {stop}"
         )
     return (
         f"{head}It runs, and the record and keepalive binding it already had stand, so cc still "
@@ -3042,7 +3058,7 @@ def _await_start(ctx: Context, running: _Running, notes: list[str], pacing: Paci
                 uuid,
                 None,
                 keep_argv=running.keep_argv,
-                starting_since=running.since if isinstance(error, _NotListedError) else None,
+                starting=(running.since, True) if isinstance(error, _NotListedError) else None,
             )
         late = _started_slowly(ctx, launch) if uuid else None
         if late is None:
@@ -3061,15 +3077,17 @@ def _record_launch(
     session: Session | None,
     *,
     keep_argv: bool,
-    starting_since: float | None,
+    starting: tuple[float, bool] | None,
 ) -> None:
     """Record what `launch` started; `session` is None when claude does not list it yet.
 
-    `starting_since` is when it was launched, if it has no process yet.
+    `starting` is when it was launched and whether it is unconfirmed, if it has no process yet:
+    claude printed an id and cc never saw it listed, so a retry must not call it started.
     """
-    noted = ""
-    if starting_since is not None:
-        noted = datetime.fromtimestamp(starting_since, tz=UTC).isoformat(timespec="seconds")
+    noted, unconfirmed = "", False
+    if starting is not None:
+        began, unconfirmed = starting
+        noted = datetime.fromtimestamp(began, tz=UTC).isoformat(timespec="seconds")
     record = sessions.Record(
         backend=launch.backend,
         dir=(session.cwd if session else "") or str(launch.work_dir),
@@ -3079,6 +3097,7 @@ def _record_launch(
         chosen_by=launch.chosen_by,
         crew=launch.crew,
         starting_since=noted,
+        unconfirmed=noted if unconfirmed else "",
     )
     sessions.commit(ctx.paths, uuid, record, keep_argv=keep_argv)
 
@@ -3801,6 +3820,10 @@ def _resume_held(
         return _already_running(ctx, target, seen, owner, detach=detach)
     # cc's note counts whatever claude lists: it can still show the job as it was before.
     failed = seen.job is not None and seen.job.state is State.FAILED
+    if _launch_noted(record) and not failed and seen.job is None and record.unconfirmed:
+        # claude printed an id an earlier start, and cc never saw it listed: still unknown, and a
+        # second `--bg` inside the grace could be a second session. After the grace it starts.
+        raise _again_unknown(who, record)
     if _is_starting(seen.job, record) or (_launch_noted(record) and not failed):
         starting = seen.job or target
         return NewResult(
@@ -5538,9 +5561,12 @@ def restart_session(
         request = _replacement(ctx, session, entry)
         check_replacement_account(ctx, session, request)
         if entry is not None:
-            return _replace_bound(ctx, session, entry, request, pacing)
+            keepalive.check_writable(ctx.paths)  # before the stop: a refusal leaves it running
         stop_held(ctx, session.session_id, account, pacing)
-        return new_session_held(ctx, request, pacing)
+        result = new_session_held(ctx, request, pacing)
+        if entry is not None:
+            result = _bound_fresh(ctx, entry, result)
+    return result
 
 
 def _shown_session(session: Session) -> str:
@@ -5665,76 +5691,24 @@ def _bound(ctx: Context, entry: Keepalive, result: NewResult) -> NewResult:
     return result
 
 
-def _replace_bound(
-    ctx: Context, session: Session, entry: Keepalive, request: NewRequest, pacing: Pacing
-) -> NewResult:
-    """`restart --fresh` of a keepalive session: a NEW conversation, so the binding must move.
-
-    The state is checked BEFORE the old session stops: a binding file that cannot be written
-    refuses the restart with the session still running. The old binding is then dropped, so no
-    supervisor pass resumes the stopped conversation (the lock an unbound entry's pass takes is
-    held too). If the new binding still cannot be saved the entry is paused: the supervisor then
-    does nothing, and `ccs keep KEY on` lets it bind the live session of the entry's name.
-    """
-    uuid, account = session.session_id, ctx.account(session.account)
-    with keepalive.session_lock(ctx.paths, entry.key):
-        keepalive.check_writable(ctx.paths)
-        previous = keepalive.read_bindings(ctx.paths).get(entry.key)
-        keepalive.unbind(ctx.paths, entry.key)
-        try:
-            stop_held(ctx, uuid, account, pacing)
-            result = new_session_held(ctx, request, pacing)
-        except StartUnknownError:  # a replacement may be running: nothing may start another
-            _pause_entry(ctx, entry)
-            raise
-        except CcError:
-            if previous is not None:  # nothing new started: the old conversation resumes as before
-                _restore_binding(ctx, entry.key, previous)
-            raise
-        try:
-            keepalive.bind(ctx.paths, entry.key, result.session)
-        except (CcError, OSError) as error:
-            return replace(
-                result, notes=(*result.notes, _unbound_note(ctx, entry, result.session, error))
-            )
-    return result
-
-
-def _restore_binding(ctx: Context, key: str, previous: keepalive.Binding) -> None:
-    # Best effort: the restart's own error stands.
-    with contextlib.suppress(CcError, OSError), keepalive.bindings_lock(ctx.paths):
-        bindings = keepalive.read_bindings(ctx.paths)
-        keepalive.write_bindings(ctx.paths, {**bindings, key: previous})
-
-
-def _pause_entry(ctx: Context, entry: Keepalive) -> str:
-    """Pause the entry so the supervisor does nothing; what failed, or ""."""
+def _bound_fresh(ctx: Context, entry: Keepalive, result: NewResult) -> NewResult:
+    """After a fresh restart: a binding that cannot be saved is a note, with its risk."""
     try:
-        keepalive.set_paused(ctx.paths, entry.key, paused=True)
+        keepalive.bind(ctx.paths, entry.key, result.session)
     except (CcError, OSError) as error:
-        return str(error)
-    return ""
-
-
-def _unbound_note(ctx: Context, entry: Keepalive, new: Session, error: CcError | OSError) -> str:
-    """What to tell a caller whose replacement runs but could not be bound to its entry."""
-    who = new.name or new.ref
-    head = f"{who} runs as {_shown_session(new)}, but cc could not bind it to keepalive entry "
-    head += f"{entry.key!r} ({error}). "
-    key = shlex.quote(entry.key)
-    failed = _pause_entry(ctx, entry)
-    if failed:
-        return (
-            f"{head}It could not pause the entry either ({failed}), so with nothing bound the "
-            f"supervisor may start a second {entry.name or entry.key} while this one is not "
-            f"listed yet. Do not restart it again; stop `ccs supervise` until `ccs keep {key} on` "
-            f"works"
+        who = result.session.name or result.session.ref
+        key = shlex.quote(entry.key)
+        note = (
+            f"{who} runs as {_shown_session(result.session)}, a NEW conversation, but cc could not "
+            f"bind it to keepalive entry {entry.key!r} ({error}). The entry still points at the "
+            f"old, stopped conversation, so `ccs supervise` may start a second session or stop "
+            f"this one. Stop `ccs supervise` (or pause the entry: `ccs keep {key} off`), repair "
+            f"the file and remove the {entry.key!r} entry from it so the supervisor binds the "
+            f"live session named {entry.name or entry.key!r} by itself, then `ccs keep {key} on`. "
+            f"Do not restart it again"
         )
-    return (
-        f"{head}The entry is paused, so the supervisor does nothing. Do not restart it again. "
-        f"Repair the file, then `ccs keep {key} on`: the supervisor binds the live session "
-        f"named {entry.name or entry.key!r} by itself"
-    )
+        return replace(result, notes=(*result.notes, note))
+    return result
 
 
 def _drop_job(
