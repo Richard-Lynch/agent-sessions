@@ -81,7 +81,6 @@ USES: dict[str, Use] = {
     "account ls": Use.REFUSED,
     "account list": Use.REFUSED,
     "account add": Use.REFUSED,
-    "account rm": Use.REFUSED,
     "account use": Use.REFUSED,
     "account aliases": Use.REFUSED,
     # About a request, a room or the whole log, none of which belongs to an account.

@@ -132,7 +132,6 @@ def test_a_command_nobody_classified_is_refused() -> None:
 # The words after each refused command that let it parse (a missing argument is refused first).
 REFUSED_ARGS = {
     "account add": ["x", "--config-dir", "~/.x"],
-    "account rm": ["x"],
     "account use": ["sub2"],
     "crew room": ["r"],
     "crew approve": ["x"],

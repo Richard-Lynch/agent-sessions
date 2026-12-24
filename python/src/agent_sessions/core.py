@@ -537,9 +537,7 @@ def _account_notices(ctx: Context) -> list[str]:
             status = accounts.auth_status(ctx.claude_for(account), ctx.paths.home)
         except CcError as error:
             return [f"{account.name}: cannot read its login ({error})"]
-        found = accounts.identity_problems(account, ctx.paths.home, status, pins.get(account.name))
-        bridge = bridge_problem(ctx, account)
-        return [*found, bridge] if bridge else found
+        return accounts.identity_problems(account, ctx.paths.home, status, pins.get(account.name))
 
     with ThreadPoolExecutor(max_workers=len(table.accounts)) as pool:
         results = list(pool.map(health, table.accounts))
@@ -663,36 +661,6 @@ def _running_or_starting(ctx: Context) -> list[Session]:
         for s in read_sessions(ctx, include_all=True)
         if s.live or settled_state(ctx, s, records) is State.STARTING
     ]
-
-
-def account_in_use(ctx: Context, name: str) -> tuple[list[str], str]:
-    """Labels of the sessions running or starting on account `name`, and why that cannot be told.
-
-    A session still to get its process counts (cc's own note of a launch moments ago). Stopped
-    sessions do not: they only wait to be resumed. An account whose list, or cc's records, cannot be
-    read gives a reason: whether it is in use is then unknown, and the caller refuses.
-    """
-    found, unreadable = read_sessions_tolerant(ctx, include_all=True)
-    if name in unreadable:
-        return [], f"its session list cannot be read ({unreadable[name]})"
-    try:
-        records = sessions.read(ctx.paths)
-    except SourceUnreadableError as error:
-        return [], f"cc's session records cannot be read ({error})"
-    home = _home_name(ctx)
-    using = [
-        s
-        for s in found
-        if s.account == name and (s.live or settled_state(ctx, s, records) is State.STARTING)
-    ]
-    listed = {s.session_id for s in found if s.account == name}
-    labels = [s.name or s.ref for s in using]
-    labels += [
-        record.name or uuid[:8]
-        for uuid, record in records.items()
-        if record.owner(home) == name and uuid not in listed and _launch_noted(record)
-    ]
-    return labels, ""
 
 
 def resolve_stoppable(ctx: Context, ref: str, found: list[Session]) -> Session:
@@ -868,7 +836,7 @@ def list_sessions(
         with ThreadPoolExecutor(max_workers=1) as pool:
             pending = pool.submit(_account_notices, ctx)
             reg = ctx.read(include_all=include_all)
-            notices = pending.result()
+            notices = [*pending.result(), *bridge_problems(ctx, reg.sessions)]
     else:
         reg = ctx.read(include_all=include_all)
     follow_rotation(ctx.paths.log_dir)
@@ -3431,8 +3399,8 @@ def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
     claude = ctx.claude_for(launch.account)
     outcome, link, rc_notes = _wait_for_rc(ctx, started, pacing)
     if launch.account is not None and ctx.multi:
-        bridge = bridge_problem(ctx, launch.account)  # a note only: it has started
-        rc_notes.extend([bridge] if bridge else [])
+        note = started_bridge_note(ctx, launch.account, session.id)  # a note only: it has started
+        rc_notes.extend([note] if note else [])
     if launch.backend == sessions.TMUX:
         result = NewResult(
             session=session,
@@ -4429,7 +4397,7 @@ def doctor(ctx: Context) -> Report:
         add(line, problem=bad)
     add(f"config: {ctx.config.path or 'defaults (no file)'}")
     if ctx.multi:
-        for line, bad in _account_doctor_lines(ctx):
+        for line, bad in _account_doctor_lines(ctx, running_jobs(reg.sessions)):
             add(line, problem=bad)
     else:
         line, bad = _mcp_finding("", ctx.paths.claude_json)
@@ -4636,30 +4604,88 @@ def _account_uuid(global_config: Path) -> str:
     return value if isinstance(value, str) else ""
 
 
-def _bridge_line(ctx: Context, account: Account, global_config: Path) -> tuple[str, bool]:
-    jobs_read = _jobs_of(ctx, account).jobs.values()
-    owners = {job.bridge_owner for job in jobs_read if job.bridge_owner}
+BRIDGE_DIFFERS = "differs (a job's Remote Control runs as another login)"
+
+
+def _bridge_line(
+    ctx: Context, account: Account, global_config: Path, running: frozenset[str]
+) -> tuple[str, bool]:
+    """Whether the jobs running now (`running`: their ids) have Remote Control on this login.
+
+    A job that has stopped keeps the owner it had, so only a running one counts; a job that is
+    not known to run is not counted either.
+    """
+    jobs_read = _jobs_of(ctx, account).jobs
+    owners = {j.bridge_owner for i, j in jobs_read.items() if j.bridge_owner and i in running}
     mine = _account_uuid(global_config)
     prefix = f"account {account.name}: bridge owner"
     if not owners or not mine:
         return f"{prefix}: unknown", False
     if owners == {mine}:
         return f"{prefix}: matches", False
-    return f"{prefix}: differs (a job's Remote Control runs as another login)", True
+    return f"{prefix}: {BRIDGE_DIFFERS}", True
 
 
-def bridge_problem(ctx: Context, account: Account) -> str:
-    """`ccs doctor`'s bridge-owner check for one account: its line when it differs, else "".
+def running_jobs(found: Iterable[Session]) -> dict[str, frozenset[str]]:
+    """The ids of the background jobs running now, by account, from a session list already read."""
+    out: dict[str, set[str]] = {}
+    for session in found:
+        if session.live and session.id:
+            out.setdefault(session.account, set()).add(session.id)
+    return {name: frozenset(ids) for name, ids in out.items()}
 
-    Two local file reads (the account's jobs and its global config), no `claude` call. Whatever
-    cannot be read or compared says nothing: this only ever adds a warning.
+
+def bridge_problem(ctx: Context, account: Account, found: Iterable[Session]) -> str:
+    """`ccs doctor`'s bridge-owner line for `account` when it differs, else "".
+
+    `found` is a session list the caller already read, so this makes no `claude` call: only local
+    files are read. Whatever cannot be read or compared says nothing; this only adds a warning.
     """
+    running = running_jobs(found).get(account.name, frozenset())
     try:
         paths = accounts.claude_paths(ctx.config, account, ctx.paths.home)
-        line, problem = _bridge_line(ctx, account, paths.global_config)
+        line, problem = _bridge_line(ctx, account, paths.global_config, running)
     except (CcError, OSError, ValueError):
         return ""
     return line if problem else ""
+
+
+def bridge_problems(ctx: Context, found: list[Session]) -> list[str]:
+    """`bridge_problem` for every account, the lines there are."""
+    lines = (bridge_problem(ctx, a, found) for a in accounts.table(ctx.config).accounts)
+    return [line for line in lines if line]
+
+
+JOB_FILE_LIMIT = 1 << 20  # a job's state.json is a few hundred bytes; never read more than this
+
+
+def _read_job_file(path: Path) -> object:
+    """One job's `state.json` parsed; a regular file only, and at most `JOB_FILE_LIMIT` bytes."""
+    if not path.is_file():
+        return None
+    with path.open("rb") as handle:
+        return json.loads(handle.read(JOB_FILE_LIMIT))
+
+
+def started_bridge_note(ctx: Context, account: Account, job_id: str) -> str:
+    """After a launch: the warning when the new session's Remote Control is on another login.
+
+    It reads that one job's file once, and the account's login file; it never scans the other
+    jobs, waits, or makes a `claude` call. The session has started, so nothing here may fail it:
+    any error at all, a missing, torn or hostile file included, gives no note.
+    """
+    if not job_id or "/" in job_id or job_id.startswith("."):
+        return ""
+    try:
+        paths = accounts.claude_paths(ctx.config, account, ctx.paths.home)
+        record = _read_job_file(paths.jobs / job_id / "state.json")
+        owner = record.get("bridgeOwnerAccountUuid") if isinstance(record, dict) else None
+        mine = _account_uuid(paths.global_config)
+    except Exception:  # ruff: ignore[blind-except] a note after a start never fails it, whatever the file holds
+        return ""
+    if not isinstance(owner, str) or not owner or not mine or owner == mine:
+        return ""
+    return f"account {account.name}: bridge owner: {BRIDGE_DIFFERS}"
 
 
 Finding = tuple[str, bool]  # a doctor line, and whether it is a problem
@@ -4685,7 +4711,11 @@ def _login_lines(
 
 
 def _one_account_lines(
-    ctx: Context, account: Account, status: accounts.AuthStatus | str, pinned: dict[str, str] | None
+    ctx: Context,
+    account: Account,
+    status: accounts.AuthStatus | str,
+    pinned: dict[str, str] | None,
+    running: frozenset[str],
 ) -> list[Finding]:
     home = ctx.paths.home
     table = accounts.table(ctx.config)
@@ -4703,7 +4733,7 @@ def _one_account_lines(
     )
     out.append((f"account {account.name}: global config: {paths.global_config}", False))
     out.append(_mcp_finding(f"account {account.name}: ", paths.global_config))
-    out.append(_bridge_line(ctx, account, paths.global_config))
+    out.append(_bridge_line(ctx, account, paths.global_config, running))
     return out
 
 
@@ -4741,7 +4771,7 @@ def _environment_findings(ctx: Context) -> list[Finding]:
     return out
 
 
-def _account_doctor_lines(ctx: Context) -> list[Finding]:
+def _account_doctor_lines(ctx: Context, running: dict[str, frozenset[str]]) -> list[Finding]:
     """Issue #14 §9: each account's login, directory, fingerprint, links, MCP, then the rest."""
     table = accounts.table(ctx.config)
     home = ctx.paths.home
@@ -4761,7 +4791,10 @@ def _account_doctor_lines(ctx: Context) -> list[Finding]:
     with ThreadPoolExecutor(max_workers=len(table.accounts)) as pool:
         statuses = list(pool.map(status_of, table.accounts))
     for account, status in zip(table.accounts, statuses, strict=True):
-        out.extend(_one_account_lines(ctx, account, status, pins.get(account.name)))
+        shown = _one_account_lines(
+            ctx, account, status, pins.get(account.name), running.get(account.name, frozenset())
+        )
+        out.extend(shown)
     seen = [p["fingerprint"] for p in pins.values() if p.get("fingerprint")]
     if len(seen) != len(set(seen)):
         out.append(("accounts: two accounts are pinned to the same login", True))
