@@ -797,10 +797,9 @@ async def crew_wait(
     """Wait for a session or team, reporting progress until satisfied or timed out."""
     try:
         context = core.Context.load()
-        who = identity.caller(context)
-        return await results.wait(
+        # The caller's own session listing can be slow: it is read inside the wait's deadline.
+        return await results.wait_as_caller(
             context,
-            who,
             results.WaitRequest(kind, session_ref, until, mode, timeout_s, since),
             ctx.report_progress,
         )

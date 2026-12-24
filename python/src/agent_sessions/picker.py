@@ -40,6 +40,7 @@ from agent_sessions.claude.state import RECORD_KIND, TRANSCRIPT_KIND, UUID, Stat
 from agent_sessions.claude.terminal_text import printable
 from agent_sessions.config import PickerConfig
 from agent_sessions.crew import identity
+from agent_sessions.errors import SourceUnreadableError
 from agent_sessions.registry import NO_PLACEMENT, Client
 
 # What the shell may set for fzf; the picker never inherits it.
@@ -1277,7 +1278,10 @@ def conversation_preview(
         return fallback
     projects = _projects_dir(ctx, account)
     cwd = next((line.split(maxsplit=1)[1] for line in card_lines if _is_folder(line)), "")
-    path = transcripts.transcript_path(projects, session_id, cwd)
+    try:
+        path = transcripts.transcript_path(projects, session_id, cwd)
+    except SourceUnreadableError:
+        return fallback  # the card still shows; the folder's error is `ccs ls`'s to report
     turns = transcripts.conversation(path) if path is not None else []
     if not turns:
         return fallback

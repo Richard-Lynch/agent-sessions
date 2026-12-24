@@ -68,6 +68,27 @@ def write_audit(ctx: core.Context, event: dict[str, object]) -> None:
 
 
 def caller(ctx: core.Context | None = None) -> Caller:
+    found, mismatch, used = _observe(ctx)
+    if mismatch is not None and used is not None:
+        write_audit(used, mismatch)
+    return found
+
+
+def observe(
+    ctx: core.Context | None = None, seen: list[Session] | None = None
+) -> tuple[Caller, dict[str, object] | None]:
+    """The caller, and the audit record a mismatch between its process and its environment needs.
+
+    Writes nothing, so it can run where it may be abandoned; `caller` writes the record. The
+    listing it read is added to `seen`, for whoever follows moved sessions with it.
+    """
+    found, mismatch, _ = _observe(ctx, seen)
+    return found, mismatch
+
+
+def _observe(
+    ctx: core.Context | None, seen: list[Session] | None = None
+) -> tuple[Caller, dict[str, object] | None, core.Context | None]:
     env = ambient_env().get("CLAUDE_CODE_SESSION_ID")
     if env is not None:
         try:
@@ -77,11 +98,10 @@ def caller(ctx: core.Context | None = None) -> Caller:
             raise CcError(msg) from error
     try:
         ctx = ctx or core.Context.load()
-        matches = [
-            s
-            for s in core.read_sessions(ctx, include_all=False)
-            if s.pid == os.getppid() and s.live
-        ]
+        listing = core.read_sessions(ctx, include_all=False)
+        if seen is not None:
+            seen.extend(listing)
+        matches = [s for s in listing if s.pid == os.getppid() and s.live]
     except Exception as error:
         msg = f"cannot establish caller identity: {error}; repair the account listings and retry"
         raise CcError(msg) from error
@@ -95,19 +115,17 @@ def caller(ctx: core.Context | None = None) -> Caller:
         )
         raise CcError(msg)
     found = observed.session_id if observed else None
+    mismatch: dict[str, object] | None = None
     if found and env and found != env and ctx is not None:
-        write_audit(
-            ctx,
-            {
-                "event": "identity-mismatch",
-                "ppid": found,
-                "env": env,
-                "at": datetime.now(tz=UTC).isoformat(),
-            },
-        )
+        mismatch = {
+            "event": "identity-mismatch",
+            "ppid": found,
+            "env": env,
+            "at": datetime.now(tz=UTC).isoformat(),
+        }
     if found:
-        return Caller(found, "session", "ppid", observed)
-    return Caller(env, "session" if env else "unknown", "env")
+        return Caller(found, "session", "ppid", observed), mismatch, ctx
+    return Caller(env, "session" if env else "unknown", "env"), mismatch, ctx
 
 
 def _transcripts(projects: Path, uuid: str) -> list[Path]:

@@ -84,7 +84,14 @@ def _parse(data: bytes) -> list[dict[str, object]]:
     return rows
 
 
-def _read(ctx: core.Context) -> list[dict[str, object]]:
+def _read(
+    ctx: core.Context, pending: list[dict[str, object]] | None = None
+) -> list[dict[str, object]]:
+    """The access records, their audit mirrors completed.
+
+    With `pending`, nothing is written: the mirrors still missing are added to it for the caller
+    to write (`mirror`), so a read that may be abandoned never leaves a half-written audit line.
+    """
     path = ctx.paths.state_dir / "crew" / "access.jsonl"
     try:
         data = path.read_bytes()
@@ -98,12 +105,27 @@ def _read(ctx: core.Context) -> list[dict[str, object]]:
     except (ValueError, TypeError) as error:
         msg = f"access log is unreadable at {path}; repair it"
         raise CcError(msg) from error
-    _reconcile_audit(ctx, rows)
+    if pending is None:
+        _reconcile_audit(ctx, rows)
+    else:
+        pending.extend(_audit_gaps(ctx, rows))
     return rows
+
+
+def mirror(ctx: core.Context) -> None:
+    """Complete the audit mirrors of the access records (idempotent: none missing, none written)."""
+    with keepalive.crew_events_lock(ctx.paths):
+        _read(ctx)
 
 
 def _reconcile_audit(ctx: core.Context, rows: list[dict[str, object]]) -> None:
     """Mirror durable access records in the audit log while holding the events lock."""
+    for event in _audit_gaps(ctx, rows):
+        identity.append_audit_locked(ctx, event)
+
+
+def _audit_gaps(ctx: core.Context, rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    """The audit records `rows` should have and the audit log does not (validates the log)."""
     path = ctx.paths.state_dir / "crew" / "events.jsonl"
     try:
         data = path.read_bytes()
@@ -114,11 +136,13 @@ def _reconcile_audit(ctx: core.Context, rows: list[dict[str, object]]) -> None:
         raise CcError(msg) from error
     identity.validate_audit(data, str(path))
     events = [json.loads(line) for line in data.splitlines()]
+    missing: list[dict[str, object]] = []
     for row in rows:
-        mirror = {**row, "event": "access", "session": row["caller"]}
-        if mirror not in events:
-            identity.append_audit_locked(ctx, mirror)
-            events.append(mirror)
+        wanted = {**row, "event": "access", "session": row["caller"]}
+        if wanted not in events:
+            missing.append(wanted)
+            events.append(wanted)
+    return missing
 
 
 def _append(ctx: core.Context, row: dict[str, object]) -> None:
@@ -182,11 +206,16 @@ def allowed(
     who: identity.Caller,
     target: str,
     scope: Scope,
+    pending: list[dict[str, object]] | None = None,
 ) -> bool:
+    """Whether a grant covers `target` for `scope`.
+
+    With `pending`, nothing is written: audit mirrors still missing are added to it (`mirror`).
+    """
     if not who.uuid or who.uuid not in records or target not in records or records[target].conflict:
         return False
     with keepalive.crew_events_lock(ctx.paths):
-        return allowed_locked(ctx, records, who, target, scope)
+        return allowed_locked(ctx, records, who, target, scope, pending)
 
 
 def allowed_locked(
@@ -195,10 +224,11 @@ def allowed_locked(
     who: identity.Caller,
     target: str,
     scope: Scope,
+    pending: list[dict[str, object]] | None = None,
 ) -> bool:
     if not who.uuid or who.uuid not in records or target not in records or records[target].conflict:
         return False
-    return allowed_from_rows(_current(_read(ctx)), records, who, target, scope)
+    return allowed_from_rows(_current(_read(ctx, pending)), records, who, target, scope)
 
 
 def allowed_from_rows(

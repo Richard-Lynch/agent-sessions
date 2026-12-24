@@ -393,6 +393,40 @@ def test_the_replacement_is_exclusive_and_removed_on_failure(ctx, fake_claude, m
     assert path.read_bytes() == DAMAGED
 
 
+def test_a_failed_replacement_closes_the_temporary_file_exactly_once(ctx, fake_claude, monkeypatch):
+    # A number closed twice may by then be another thread's file (a crew_wait reader's, say).
+    ctx, ids, _ = _room_setup(ctx, fake_claude, monkeypatch)
+    path = _damage(ctx, ids[0])
+    opened: list[int] = []
+    closed: list[int] = []
+    real_open, real_close = os.open, os.close
+
+    def spy_open(name, *args, **kwargs):
+        fd = real_open(name, *args, **kwargs)
+        if str(name).endswith(".tmp"):
+            opened.append(fd)
+            closed.clear()  # only what happens to the number from now on counts
+        return fd
+
+    def spy_close(fd):
+        closed.append(fd)
+        real_close(fd)
+
+    def fail(self, target):
+        msg = "disk gone"
+        raise OSError(msg)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(type(path), "replace", fail)
+        patched.setattr(mailbox.os, "open", spy_open)
+        patched.setattr(mailbox.os, "close", spy_close)
+        with pytest.raises(CcError, match="cannot write send throttle"):
+            mailbox.repair_throttle(ctx, ids[0])
+    assert len(opened) == 1
+    assert closed.count(opened[0]) == 1
+    assert [p.name for p in path.parent.iterdir() if p.name.endswith(".tmp")] == []
+
+
 def _repaired_row_at(ctx, ids, shift):
     path = mailbox._throttle_path(ctx, ids[0])
     rows = mailbox._throttle_parse(path.read_bytes())

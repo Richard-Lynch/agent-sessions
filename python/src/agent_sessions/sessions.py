@@ -269,6 +269,11 @@ def _migrated(paths: Paths) -> dict[str, Record]:
     return records
 
 
+def migration_pending(paths: Paths) -> bool:
+    """Would `read` migrate the legacy record file (a write)? Never writes itself."""
+    return _read_unlocked(paths) is None and paths.started_file.exists()
+
+
 def read(paths: Paths) -> dict[str, Record]:
     """Every record by uuid. Raises SourceUnreadableError for a file cc cannot use."""
     found = _read_unlocked(paths)

@@ -22,6 +22,7 @@ from typing import BinaryIO
 
 from agent_sessions.claude.state import UUID
 from agent_sessions.claude.terminal_text import printable
+from agent_sessions.errors import SourceUnreadableError
 
 HEAD_BYTES = 64 * 1024
 TAIL_BYTES = 64 * 1024
@@ -341,17 +342,87 @@ def _cached_or_read(path: Path, cached: Cache) -> tuple[Transcript | None, bool]
         return None, True
 
 
-def scan(projects_dir: Path, cache: Path) -> tuple[list[Transcript], int]:
-    """Every transcript under `projects_dir`, mostly from the cache. Returns (transcripts, re-read).
+def _unreadable(error: OSError) -> SourceUnreadableError:
+    msg = f"cannot read transcripts: {error}; repair permissions"
+    return SourceUnreadableError(msg)
 
-    A transcript that cannot be read is skipped, and counted among the re-reads.
+
+def _project_dirs(projects_dir: Path) -> list[Path]:
+    """Every folder under `projects_dir`, sorted; only a missing `projects_dir` counts as empty.
+
+    Any other failure to read it raises `SourceUnreadableError`, so a folder ccs may not read is
+    never mistaken for one with no transcripts.
+    """
+    try:
+        with os.scandir(projects_dir) as entries:
+            return sorted(Path(entry.path) for entry in entries if entry.is_dir())
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as error:
+        raise _unreadable(error) from error
+
+
+def _jsonl_files(folder: Path) -> list[Path]:
+    """The `*.jsonl` files in one project folder (one that vanished since it was listed: none)."""
+    try:
+        with os.scandir(folder) as entries:
+            return sorted(Path(entry.path) for entry in entries if entry.name.endswith(".jsonl"))
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as error:
+        raise _unreadable(error) from error
+
+
+def find(projects_dir: Path, session_id: str) -> Path | None:
+    """The transcript of `session_id` in any project folder, or None when there is none.
+
+    A folder that cannot be read does not hide one in a readable folder.
+
+    Raises:
+        SourceUnreadableError: nothing was found and a folder could not be read, so "none" would
+            be a guess.
+    """
+    unreadable: SourceUnreadableError | None = None
+    for folder in _project_dirs(projects_dir):
+        path = folder / f"{session_id}.jsonl"
+        try:
+            path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as error:
+            unreadable = unreadable or _unreadable(error)
+            continue
+        return path
+    if unreadable is not None:
+        raise unreadable
+    return None
+
+
+def scan(projects_dir: Path, cache: Path) -> tuple[list[Transcript], int, list[str]]:
+    """Every transcript under `projects_dir`, mostly from the cache.
+
+    Returns (transcripts, re-read, what could not be read). A transcript that cannot be read is
+    skipped, and counted among the re-reads. A missing `projects_dir` holds none. A folder that
+    cannot be listed is reported in the third item and the others are still scanned: one
+    unreadable folder never hides the history in the rest.
     """
     cached = _load_cache(cache)
     found: list[Transcript] = []
     reread = 0
-    if not projects_dir.is_dir():
-        return found, reread
-    for path in sorted(projects_dir.glob("*/*.jsonl")):
+    problems: list[str] = []
+    try:
+        folders = _project_dirs(projects_dir)
+    except SourceUnreadableError as error:
+        return found, reread, [str(error)]
+    paths: list[Path] = []
+    for folder in folders:
+        try:
+            paths.extend(_jsonl_files(folder))
+        except SourceUnreadableError as error:
+            problems.append(str(error))
+    if not paths and not problems and not projects_dir.is_dir():
+        return found, reread, problems
+    for path in sorted(paths):
         if not UUID.match(path.stem):
             continue
         transcript, was_read = _cached_or_read(path, cached)
@@ -359,7 +430,7 @@ def scan(projects_dir: Path, cache: Path) -> tuple[list[Transcript], int]:
         if transcript is not None:
             found.append(transcript)
     _save_cache(cache, Cache({t.path: _entry(t) for t in found}, _recent(cached.missing)))
-    return found, reread
+    return found, reread, problems
 
 
 def transcript_path(
@@ -370,16 +441,49 @@ def transcript_path(
     Claude names the project folder after the cwd with every character but a letter or a digit
     turned into `-`; a cwd too long for that gets another name, so any folder is searched next
     (unless `search` is False).
+
+    Raises:
+        SourceUnreadableError: a folder could not be read, so "no transcript" would be a guess.
     """
     if not UUID.match(session_id):
         return None
     if cwd:
         guess = projects_dir / _NOT_ALNUM.sub("-", cwd) / f"{session_id}.jsonl"
-        if guess.is_file():
+        try:
+            guess.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError as error:
+            raise _unreadable(error) from error
+        else:
             return guess
-    if not search:
-        return None
-    return next(iter(projects_dir.glob(f"*/{session_id}.jsonl")), None)
+    return find(projects_dir, session_id) if search else None
+
+
+def _locate(
+    projects_dir: Path,
+    session_id: str,
+    cwd: str,
+    known: Path | None,
+    missing: dict[str, float],
+    now: float,
+) -> tuple[Path | None, bool, bool]:
+    """(where the transcript is, whether every folder was searched, whether one could not be read).
+
+    The place the cache knows is tried first; a conversation found nowhere is not searched for
+    again for `MISSING_TTL` (its encoded-cwd folder is still checked).
+    """
+    try:
+        if known is not None and known.is_file():
+            return known, False, False
+    except OSError:  # Python 3.13: a folder that cannot be entered raises here, not False
+        return None, False, True
+    missed_at = missing.get(session_id)
+    searched = missed_at is None or now - missed_at >= MISSING_TTL
+    try:
+        return transcript_path(projects_dir, session_id, cwd, search=searched), searched, False
+    except SourceUnreadableError:
+        return None, searched, True
 
 
 def lookup(
@@ -387,9 +491,10 @@ def lookup(
 ) -> dict[str, Transcript]:
     """The transcripts of the conversations in `wanted` (session id → cwd), mostly from the cache.
 
-    A conversation with no transcript, or one that cannot be read, is left out. A transcript the
-    cache already knows is looked for where it was; one found nowhere is not searched for again
-    for `MISSING_TTL` (its encoded-cwd folder is still checked). The cache keeps its other entries.
+    A conversation with no transcript, or one that cannot be read (its folder or its file), is left
+    out, and only that one. A transcript the cache already knows is looked for where it was; one
+    found nowhere is not searched for again for `MISSING_TTL` (its encoded-cwd folder is still
+    checked). The cache keeps its other entries.
     """
     if not wanted or not projects_dir.is_dir():
         return {}
@@ -403,12 +508,11 @@ def lookup(
     found: dict[str, Transcript] = {}
     changed = False
     for session_id, cwd in wanted.items():
-        path = known.get(session_id)
-        searched = False
-        if path is None or not path.is_file():
-            missed_at = cached.missing.get(session_id)
-            searched = missed_at is None or now - missed_at >= MISSING_TTL
-            path = transcript_path(projects_dir, session_id, cwd, search=searched)
+        path, searched, unreadable = _locate(
+            projects_dir, session_id, cwd, known.get(session_id), cached.missing, now
+        )
+        if unreadable:
+            continue  # this one is left out (not marked missing); the others keep theirs
         if path is None:
             if searched and UUID.match(session_id):
                 cached.missing[session_id] = now  # searched everywhere: not again for a while

@@ -751,14 +751,14 @@ def _throttle_replace(path: Path, rows: list[dict[str, object]]) -> None:
         temp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
         fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
         try:
-            os.fchmod(fd, 0o600)
-            _write_all(fd, "".join(json.dumps(row) + "\n" for row in rows).encode())
-            os.close(fd)
+            try:
+                os.fchmod(fd, 0o600)
+                _write_all(fd, "".join(json.dumps(row) + "\n" for row in rows).encode())
+            finally:
+                os.close(fd)  # exactly once: a number closed twice may be another thread's file
             temp.replace(path)
         except BaseException:
             # Keep the previous throttle file: never publish a partial replacement.
-            with suppress(OSError):
-                os.close(fd)
             with suppress(OSError):
                 temp.unlink()
             raise

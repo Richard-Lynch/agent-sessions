@@ -791,3 +791,125 @@ def test_team_root_stops_at_an_independent_member():
     assert [lineage.team_root_of(records, k) for k in "abcd"] == ["a", "a", "c", "c"]
     assert lineage.team_root_of(records, "x") in {"x", "y"}
     assert lineage.team_root_of(records, "missing") == "missing"
+
+
+def _granted_with_missing_mirror(ctx, ids, scopes, monkeypatch):
+    """A grant on the first session's team whose audit mirror was never written."""
+    sessions.update(ctx.paths, ids[1], lambda _: replace(record(), name="team", crew=None))
+    who = identity.Caller(ids[0], "session", "env")
+    key = str(access.request(ctx, who, ids[1], scopes, "review", 5)["id"])
+    original = identity.append_audit_locked
+
+    def fail_once(ctx, event):
+        if event.get("event") == "access" and event.get("kind") == "grant":
+            monkeypatch.setattr(identity, "append_audit_locked", original)
+            msg = "audit unavailable"
+            raise CcError(msg)
+        original(ctx, event)
+
+    monkeypatch.setattr(identity, "append_audit_locked", fail_once)
+    with pytest.raises(CcError, match="audit unavailable"):
+        access.decide(ctx, key, "grant")
+    return who
+
+
+def _mirrors(ctx, kind):
+    path = ctx.paths.state_dir / "crew" / "events.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    return [r for r in rows if r.get("event") == "access" and r.get("kind") == kind]
+
+
+def test_a_read_that_can_be_abandoned_never_writes_the_audit_log(ctx, fake_claude, monkeypatch):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = _granted_with_missing_mirror(ctx, ids, ["wait"], monkeypatch)
+    assert not _mirrors(ctx, "grant")
+    audit = ctx.paths.state_dir / "crew" / "events.jsonl"
+    before = audit.read_bytes()
+    poller = results._Poller(ctx, who, results.WaitRequest("session", ids[1], "idle", "any", 1))
+    poller.validate()  # what a worker the wait may abandon runs: the grant is honoured ...
+    poller.setup()
+    poller.poll()
+    assert audit.read_bytes() == before  # ... and nothing is written
+    assert [row["kind"] for row in poller.audit_gaps] == ["grant"] * len(poller.audit_gaps)
+    assert poller.audit_gaps  # the mirror it found missing is handed back instead
+
+
+@pytest.mark.parametrize("scope", ["wait", "send"])
+def test_the_wait_still_completes_the_audit_it_read_and_keeps_its_checks(
+    ctx, fake_claude, monkeypatch, scope
+):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = _granted_with_missing_mirror(ctx, ids, [scope], monkeypatch)
+
+    async def progress(current, total):
+        pass
+
+    request = results.WaitRequest("session", ids[1], "idle", "any", 1)
+    if scope == "wait":
+        assert asyncio.run(results.wait(ctx, who, request, progress))["outcome"] in (
+            "satisfied",
+            "timeout",
+        )
+    else:  # a grant for another scope is still refused, and the record it read is still mirrored
+        with pytest.raises(CcError, match="lineage"):
+            asyncio.run(results.wait(ctx, who, request, progress))
+    assert len(_mirrors(ctx, "grant")) == 1  # written once, by the wait, outside the read
+    if scope == "wait":
+        asyncio.run(results.wait(ctx, who, request, progress))
+        assert len(_mirrors(ctx, "grant")) == 1  # never twice
+
+
+def test_a_listing_made_for_an_abandonable_read_does_not_follow(ctx, fake_claude, monkeypatch):
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    followed = []
+    monkeypatch.setattr(core.follow, "follow", lambda *args: followed.append(args))
+    monkeypatch.setattr(
+        core, "read_sessions", lambda c, **_: (c.follow(live), live)[1]
+    )  # as the real one does
+    who = identity.Caller(ids[0], "session", "env")
+    poller = results._Poller(ctx, who, results.WaitRequest("session", ids[1], "idle", "any", 1))
+    poller.validate()
+    poller.setup()
+    poller.poll()
+    assert followed == []
+    core.read_sessions(ctx, include_all=True)  # every other command still does
+    assert len(followed) == 1
+
+
+def test_a_mirror_that_cannot_be_written_refuses_the_wait_as_before(ctx, fake_claude, monkeypatch):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = _granted_with_missing_mirror(ctx, ids, ["wait"], monkeypatch)
+    reserve = results._reserve
+    asked = []
+
+    def room(key):
+        asked.append(key)
+        return key != results.WRITES_KEY and reserve(key)  # nothing can be written
+
+    monkeypatch.setattr(results, "_reserve", room)
+
+    async def progress(current, total):
+        pass
+
+    request = results.WaitRequest("session", ids[1], "idle", "any", 1)
+    with pytest.raises(CcError, match="crew audit could not be written"):
+        asyncio.run(results.wait(ctx, who, request, progress))  # no data without the record
+    assert asked.count(results.WRITES_KEY) == 1  # the mirror's own write, and no other
+
+
+def test_a_mirror_whose_write_fails_refuses_the_wait(ctx, fake_claude, monkeypatch):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = _granted_with_missing_mirror(ctx, ids, ["wait"], monkeypatch)
+
+    def refuse(ctx, event):
+        msg = "audit unavailable"
+        raise CcError(msg)
+
+    monkeypatch.setattr(identity, "append_audit_locked", refuse)
+
+    async def progress(current, total):
+        pass
+
+    request = results.WaitRequest("session", ids[1], "idle", "any", 1)
+    with pytest.raises(CcError, match="audit unavailable"):
+        asyncio.run(results.wait(ctx, who, request, progress))

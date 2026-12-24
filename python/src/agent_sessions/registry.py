@@ -263,11 +263,13 @@ def _transcripts(
         sources[source] = "not present"
         return []
     try:
-        found, reread = transcripts.scan(lister.projects_dir, lister.transcript_cache)
+        found, reread, problems = transcripts.scan(lister.projects_dir, lister.transcript_cache)
     except OSError as error:
         sources[source] = f"cannot read: {error}"
         return []
-    sources[source] = "ok"
+    # What was readable is listed either way: a folder that cannot be read is a source error,
+    # never "no transcripts", and never hides the history in the others.
+    sources[source] = f"cannot read: {'; '.join(problems)}" if problems else "ok"
     # `reread` is a cost, not a health: it never joins the source statuses, which `list` exits 2 on.
     del reread
     return [t for t in found if t.session_id not in known]
@@ -287,7 +289,7 @@ def message_times(
         wanted = {s.session_id: s.cwd for s in mine}
         try:
             found = transcripts.lookup(lister.projects_dir, lister.transcript_cache, wanted)
-        except OSError:
+        except (OSError, SourceUnreadableError):
             continue
         for session in mine:
             transcript = found.get(session.session_id)
