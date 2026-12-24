@@ -4369,6 +4369,7 @@ def doctor(ctx: Context) -> Report:
     findings = (
         *_keepalive_lines(ctx, reg, read),
         *_sessions_lines(ctx, reg),
+        *_phone_link_lines(ctx, reg),
         *_tmux_lines(ctx, reg),
         *_version_lines(ctx, reg),
     )
@@ -4394,6 +4395,45 @@ def doctor(ctx: Context) -> Report:
         line, bad = _mcp_finding("", ctx.paths.claude_json)
         add(line, problem=bad)
     return Report(lines=tuple(lines), problems=tuple(problems))
+
+
+PHONE_LINK_GRACE = 120.0  # seconds a session may take to get its link; younger ones are not judged
+
+
+def _phone_link_lines(ctx: Context, reg: registry.Registry) -> list[tuple[str, bool]]:
+    """One line when Remote Control is on for running sessions and Claude records no link for any.
+
+    Silent when it cannot tell: a session list or a jobs folder that cannot be read, a session with
+    no start time, or one too new to have its link yet. A single link anywhere shows Claude still
+    records them, so then it says nothing.
+    """
+    if any(
+        status != "ok" for name, status in reg.sources.items() if name.startswith(AGENTS_SOURCE)
+    ):
+        return []
+    reads: dict[str, jobs.JobsRead] = {}
+    now = time.time()
+    expected: list[Session] = []
+    for s in reg.sessions:
+        if not (s.background and s.live and s.started_at_ms):
+            continue
+        read = reads.setdefault(s.account, _jobs_of(ctx, ctx.account(s.account)))
+        job = read.jobs.get(s.id)
+        if job is None or not job.respawn_flags_valid:
+            continue
+        if not any(flag.split("=", 1)[0] == "--remote-control" for flag in job.respawn_flags):
+            continue
+        if age_seconds(s.started_at_ms, now) < PHONE_LINK_GRACE:
+            return []  # one that may still be getting its link: nothing is known yet
+        expected.append(s)
+    if not expected or any(phone_link(ctx, s) for s in expected):
+        return []
+    message = (
+        f"phone links: Remote Control is on for {len(expected)} running session(s) but Claude "
+        "records no phone link for any of them, so the phone app cannot reach them (Claude may "
+        "have changed `bridgeSessionId` in its process files); `ccs new` ends as RC pending"
+    )
+    return [(message, True)]
 
 
 def _room_doctor_lines(ctx: Context) -> list[tuple[str, bool]]:

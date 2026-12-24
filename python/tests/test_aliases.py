@@ -1,5 +1,6 @@
 """`[aliases]` and `cli_alias`: the config, the shims and their sync, and `ccs account aliases`."""
 
+import errno
 import json
 import os
 import re
@@ -7,10 +8,9 @@ import shlex
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -472,13 +472,13 @@ class Swap:
 
 def swap_before_the_write(monkeypatch: pytest.MonkeyPatch, swap: Swap) -> None:
     """The temp file is made after the check and before the change."""
-    original = tempfile.mkstemp
+    original = aliases._temp_beside
 
-    def mkstemp(**kwargs: object) -> tuple[int, str]:
+    def temp_beside(path: Path) -> tuple[int, Path]:
         swap()
-        return original(**kwargs)  # pyrefly: ignore[no-matching-overload] passed through
+        return original(path)
 
-    monkeypatch.setattr(tempfile, "mkstemp", mkstemp)
+    monkeypatch.setattr(aliases, "_temp_beside", temp_beside)
 
 
 @by_kind
@@ -1168,3 +1168,465 @@ def test_account_rows_carry_the_alias() -> None:
     )
     assert row.as_dict()["cli_alias"] == "cc2"
     assert replace(row, cli_alias="").as_dict()["cli_alias"] is None
+
+
+# --- no hard links, and what killed runs leave (https://github.com/Richard-Lynch/agent-sessions/issues/204)
+#
+# Every step of a write, a rewrite and a removal, with ccs killed there (a process of its own, ended
+# with `os._exit`: no clean-up runs) or another program acting there; what is on disk after; what
+# the next run does. The PR description has the same table.
+
+ONE = '[aliases]\ncc1 = ["--account", "sub1"]\n'
+NONE = ""
+KILLED = 77
+NO_LINK_ERRNOS = sorted({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS})
+
+DIES = """
+import os, sys
+from pathlib import Path
+from agent_sessions import aliases
+from agent_sessions.config import load_config
+
+home, ccs = Path(sys.argv[1]), Path(sys.argv[2])
+owner = {"os": os, "aliases": aliases}[sys.argv[3]]
+name, when, only, nth, nolinks, swap = sys.argv[4:10]
+alias = ccs.parent / "cc1"
+
+
+def refuse(*args, **kwargs):
+    raise PermissionError(1, "Operation not permitted")
+
+
+if nolinks == "1":
+    os.link = refuse
+real, calls = getattr(owner, name), 0
+
+
+def wrapper(*args, **kwargs):
+    global calls
+    if only and Path(str(args[0])).name != only:
+        return real(*args, **kwargs)
+    calls += 1
+    if calls < int(nth):
+        return real(*args, **kwargs)
+    if when == "after":
+        real(*args, **kwargs)
+    os._exit(77)
+
+
+if swap == "1":  # another program's file takes the name just before ccs moves what it read aside
+    take = aliases._take
+
+    def swapped(*args, **kwargs):
+        theirs = alias.with_name("theirs")
+        theirs.write_text("mine\\n")
+        theirs.replace(alias)
+        return take(*args, **kwargs)
+
+    aliases._take = swapped
+setattr(owner, name, wrapper)
+aliases.sync(load_config(home), home, ccs)
+os._exit(5)  # the step was never reached
+"""
+
+
+def die_at(
+    home: Path,
+    ccs: Path,
+    where: str,
+    *,
+    nolinks: bool = False,
+    swap: bool = False,
+) -> None:
+    """Run one sync in a process that is killed at `where`: `owner.name`, `before` or `after`.
+
+    `owner.name:only:nth` narrows it to the nth call (with a first argument named `only`).
+    """
+    call, when = where.split(" ")
+    owner, rest = call.split(".", 1)
+    name, _, tail = rest.partition(":")
+    only, _, nth = tail.partition(":")
+    args = [owner, name, when, only, nth or "1", "1" if nolinks else "0", "1" if swap else "0"]
+    done = subprocess.run(
+        [sys.executable, "-c", DIES, str(home), str(ccs), *args], check=False, timeout=60
+    )
+    assert done.returncode == KILLED, where
+
+
+def no_links(monkeypatch: pytest.MonkeyPatch, code: int = errno.EPERM) -> None:
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(os, "link", refuse)
+
+
+def listing(path: Path) -> list[str]:
+    """The names beside ccs, without the stand-in ccs itself, with ccs's own files by kind."""
+    names = []
+    for entry in sorted(path.iterdir()):
+        owned = aliases._OWNED.match(entry.name)
+        if entry.name != "ccs":
+            names.append(f"{owned['alias']}:{owned['kind']}" if owned else entry.name)
+    return sorted(names)
+
+
+def prepare(home: Path, ccs: Path, text: str, *, old: bool) -> None:
+    write_config(home, text)
+    if old:  # a shim whose text differs: it was written for other arguments
+        shim = ccs.parent / "cc1"
+        shim.write_text(aliases.shim_text(["--account", "old"], ccs, home), encoding="utf-8")
+        shim.chmod(aliases.SHIM_MODE)
+
+
+@pytest.mark.parametrize("code", NO_LINK_ERRNOS, ids=errno.errorcode.get)
+def test_without_hard_links_shims_are_created_updated_and_removed(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    no_links(monkeypatch, code)
+    path = ccs.parent / "cc1"
+    assert [s.status for s in aliases.sync(config(ONE), home, ccs)] == ["written"]
+    assert path.read_text(encoding="utf-8") == aliases.shim_text(ON["sub1"], ccs, home)
+    assert path.stat().st_mode & 0o777 == 0o755
+    changed = parse_config('[aliases]\ncc1 = ["--account", "sub2"]\n')
+    assert [s.status for s in aliases.sync(changed, home, ccs)] == ["written"]
+    assert path.read_text(encoding="utf-8") == aliases.shim_text(ON["sub2"], ccs, home)
+    assert [s.status for s in aliases.sync(changed, home, ccs)] == ["ok"]
+    assert [s.status for s in aliases.sync(parse_config(""), home, ccs)] == ["removed"]
+    assert listing(ccs.parent) == []
+
+
+@pytest.mark.parametrize(
+    "code", [errno.EIO, errno.ENOSPC, errno.EACCES, errno.EMLINK], ids=errno.errorcode.get
+)
+@pytest.mark.parametrize("old", [False, True], ids=["new", "rewrite"])
+def test_an_error_that_is_not_about_links_is_not_fallen_back_on(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, code: int, old: bool
+) -> None:
+    prepare(home, ccs, ONE, old=old)
+    before = (ccs.parent / "cc1").read_text() if old else None
+    no_links(monkeypatch, code)
+    [shim] = aliases.sync(config(ONE), home, ccs)
+    assert shim.status.startswith("error:")
+    path = ccs.parent / "cc1"
+    assert (path.read_text() if old else path.exists()) == (before if old else False)  # kept
+    assert listing(ccs.parent) == (["cc1"] if old else [])
+
+
+@pytest.mark.parametrize("old", [False, True], ids=["new", "rewrite"])
+@by_kind
+def test_without_hard_links_a_file_that_appears_at_the_worst_moment_is_left_alone(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, put: Put, old: bool
+) -> None:
+    prepare(home, ccs, ONE, old=old)
+    path = ccs.parent / "cc1"
+    swap = Swap(path, put)
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        swap()  # after the old shim is moved away, and the exclusive create is next
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", refuse)
+    assert [s.status for s in aliases.sync(config(ONE), home, ccs)] == ["collision"]
+    swap.assert_untouched()
+
+
+@pytest.mark.parametrize("old", [False, True], ids=["new", "rewrite"])
+def test_without_hard_links_a_failed_write_leaves_neither_half_a_file_nor_a_loss(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, old: bool
+) -> None:
+    prepare(home, ccs, ONE, old=old)
+    path = ccs.parent / "cc1"
+    before = path.read_text() if old else ""
+    no_links(monkeypatch)
+    chmods = 0
+    real = os.fchmod
+
+    def full_disk(fd: int, mode: int) -> None:
+        nonlocal chmods
+        chmods += 1
+        if chmods == 2:  # the first is the temp file's; the second is the shim being created
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real(fd, mode)
+
+    monkeypatch.setattr(os, "fchmod", full_disk)
+    [shim] = aliases.sync(config(ONE), home, ccs)
+    assert shim.status.startswith("error:")
+    assert chmods == 2
+    assert (path.read_text() if path.exists() else "") == before  # the old shim is back, or none
+    assert listing(ccs.parent) == (["cc1"] if old else [])
+
+
+def test_a_shim_that_cannot_be_put_back_without_links_does_not_replace_a_new_file(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = ccs.parent / "cc1"
+    put_text(path)
+    swap = Swap(path, put_text)
+    swap.inode = 0
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        path.write_text(
+            "theirs\n", encoding="utf-8"
+        )  # taken after the failed link, before the move
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", refuse)
+    with pytest.raises(OSError, match="another file took its place"):
+        aliases._remove(path, SEEN)
+    assert path.read_text(encoding="utf-8") == "theirs\n"
+    [kept] = [p for p in path.parent.iterdir() if p.name.startswith(".cc1.ccs-aside-")]
+    assert kept.read_text(encoding="utf-8") == "mine\n"  # what was moved is not lost
+
+
+def test_a_folder_moved_aside_goes_back(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = ccs.parent / "cc1"
+    path.mkdir()
+    (path / "x").write_text("x")
+    claim = ccs.parent / f".cc1.ccs-tmp-{'0' * 32}"
+    assert aliases._take(path, SEEN, claim) == (False, None)
+    assert (path / "x").read_text() == "x"
+    assert listing(ccs.parent) == ["cc1"]
+
+
+@dataclass(frozen=True)
+class Kill:
+    """One row: ccs killed at `where`; the files then beside the shims; what the next run says."""
+
+    name: str
+    links: bool  # whether the file system has hard links
+    old: bool  # a shim with other arguments was there before
+    where: str
+    left: tuple[str, ...]
+    next_run: str
+
+
+KILL_ROWS = [
+    Kill(
+        "A1 temp created, empty", True, False, "aliases._temp_beside after", ("cc1:tmp",), "written"
+    ),
+    Kill("A2 text written, not linked", True, False, "os.fchmod before", ("cc1:tmp",), "written"),
+    Kill("A3 linked", True, False, "os.link after", ("cc1", "cc1:tmp"), "ok"),
+    Kill(
+        "B1 rewrite, old not moved",
+        True,
+        True,
+        "aliases._take before",
+        ("cc1", "cc1:tmp"),
+        "written",
+    ),
+    Kill(
+        "B2 rewrite, old moved aside",
+        True,
+        True,
+        "aliases._take after",
+        ("cc1:aside", "cc1:tmp"),
+        "written",
+    ),
+    Kill("B3 rewrite, linked", True, True, "os.link after", ("cc1", "cc1:aside", "cc1:tmp"), "ok"),
+    Kill("N1 no links, refused", False, False, "aliases._create before", ("cc1:tmp",), "written"),
+    Kill(
+        "N2 no links, created empty (named)",
+        False,
+        False,
+        "os.open:cc1 after",
+        ("cc1", "cc1:tmp"),
+        "collision",
+    ),
+    Kill(
+        "N3 no links, written", False, False, "os.fchmod::2 before", ("cc1", "cc1:tmp"), "written"
+    ),
+    Kill(
+        "N4 no links, old moved aside",
+        False,
+        True,
+        "aliases._create before",
+        ("cc1:aside", "cc1:tmp"),
+        "written",
+    ),
+    Kill(
+        "N5 no links, rewrite created empty (named)",
+        False,
+        True,
+        "os.open:cc1 after",
+        ("cc1", "cc1:aside", "cc1:tmp"),
+        "collision",
+    ),
+]
+
+
+@pytest.mark.parametrize("row", KILL_ROWS, ids=[row.name.split(" ", 1)[0] for row in KILL_ROWS])
+def test_a_killed_run_leaves_files_that_the_next_run_cleans_up(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, row: Kill
+) -> None:
+    prepare(home, ccs, ONE, old=row.old)
+    path = ccs.parent / "cc1"
+    die_at(home, ccs, row.where, nolinks=not row.links)
+    assert listing(ccs.parent) == list(row.left), row.name
+    if not row.links:
+        no_links(monkeypatch)
+    monkeypatch.setattr(aliases, "_TEMP_AGE", 0.0)  # the dead run's files are old enough
+    [shim] = aliases.sync(config(ONE), home, ccs)
+    assert shim.status == row.next_run, row.name
+    if row.next_run == "collision":  # an empty file at the name: not shown to be ccs's, untouched
+        assert path.read_text() == ""
+        assert listing(ccs.parent) == ["cc1"]
+        return
+    assert path.read_text() == aliases.shim_text(ON["sub1"], ccs, home), row.name
+    assert path.stat().st_mode & 0o777 == 0o755
+    assert listing(ccs.parent) == ["cc1"], row.name
+
+
+def test_a_stale_shim_moved_aside_by_a_killed_run_is_gone_for_good(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Removal: killed after the shim is moved aside, before it is deleted (row C1)."""
+    prepare(home, ccs, NONE, old=True)
+    die_at(home, ccs, "aliases._take after")
+    assert listing(ccs.parent) == ["cc1:aside", "cc1:tmp"]
+    monkeypatch.setattr(aliases, "_TEMP_AGE", 0.0)
+    assert aliases.sync(parse_config(""), home, ccs) == []
+    assert listing(ccs.parent) == []
+
+
+@pytest.mark.parametrize("links", [True, False], ids=["links", "no-links"])
+def test_a_file_a_killed_run_moved_aside_goes_back_before_the_alias_is_judged(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, links: bool
+) -> None:
+    """Rows C2 and N6: another program's file swapped in, moved aside, killed before putting back.
+
+    The next run puts it back first, so it is a collision at its own name, never replaced by a
+    new shim with the other program's file left under a temp name.
+    """
+    prepare(home, ccs, ONE, old=True)
+    path = ccs.parent / "cc1"
+    where = "os.link before" if links else "aliases._move_back before"
+    die_at(home, ccs, where, nolinks=not links, swap=True)
+    assert listing(ccs.parent) == ["cc1:aside", "cc1:tmp"]
+    if not links:
+        no_links(monkeypatch)
+    monkeypatch.setattr(aliases, "_TEMP_AGE", 0.0)
+    [shim] = aliases.sync(config(ONE), home, ccs)
+    assert shim.status == "collision"
+    assert path.read_text() == "mine\n"
+    assert listing(ccs.parent) == ["cc1"]
+
+
+def test_without_links_a_killed_put_back_keeps_the_moved_file_beside_an_empty_one(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row N7 (named): killed after the placeholder, before the rename over it. Nothing is lost."""
+    prepare(home, ccs, ONE, old=True)
+    path = ccs.parent / "cc1"
+    die_at(home, ccs, "os.open:cc1 after", nolinks=True, swap=True)
+    assert listing(ccs.parent) == ["cc1", "cc1:aside", "cc1:tmp"]
+    no_links(monkeypatch)
+    monkeypatch.setattr(aliases, "_TEMP_AGE", 0.0)
+    assert [s.status for s in aliases.sync(config(ONE), home, ccs)] == ["collision"]
+    assert path.read_text() == ""
+    [kept] = [p for p in path.parent.iterdir() if ".ccs-aside-" in p.name]
+    assert kept.read_text() == "mine\n"
+
+
+# --- sweeping: only what ccs made, and only what no run is using ---------------------------------
+
+
+def orphan(directory: Path, kind: str, text: str = "", alias: str = "cc1") -> Path:
+    path = directory / f".{alias}.ccs-{kind}-{'ab' * 16}"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(
+    "text", ["", "#!/bin/sh\n", "anything at all\n"], ids=["empty", "part", "x"]
+)
+def test_a_leftover_temp_file_is_swept_whatever_it_holds(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    prepare(home, ccs, NONE, old=False)
+    temp = orphan(ccs.parent, "tmp", text)
+    aliases.sync(parse_config(""), home, ccs)
+    assert temp.exists()  # a run may be about to use it: it is new
+    monkeypatch.setattr(aliases, "_TEMP_AGE", 0.0)
+    aliases.sync(parse_config(""), home, ccs)
+    assert not temp.exists()
+
+
+def test_a_temp_file_another_run_holds_is_never_swept(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepare(home, ccs, NONE, old=False)
+    monkeypatch.setattr(aliases, "_TEMP_AGE", 0.0)  # however old
+    fd, temp = aliases._temp_beside(ccs.parent / "cc1")  # another run, alive: it holds the lock
+    aside = aliases._aside_of(temp)
+    aside.write_text("mine\n", encoding="utf-8")  # a file that run has moved aside
+    try:
+        aliases.sync(parse_config(""), home, ccs)
+        assert temp.exists()
+        assert aside.read_text() == "mine\n"
+    finally:
+        os.close(fd)  # it ends, or is killed: the lock goes with it
+    aliases.sync(parse_config(""), home, ccs)
+    assert not temp.exists()
+    assert (ccs.parent / "cc1").read_text() == "mine\n"  # put back; never deleted
+
+
+def test_where_locks_cannot_be_tried_only_a_day_old_file_is_swept(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepare(home, ccs, NONE, old=False)
+    temp = orphan(ccs.parent, "tmp")
+    monkeypatch.setattr(aliases, "_TEMP_AGE", 0.0)
+
+    def no_locks(*_args: object) -> None:
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(aliases.fcntl, "flock", no_locks)
+    aliases.sync(parse_config(""), home, ccs)
+    assert temp.exists()
+    monkeypatch.setattr(aliases, "_STALLED", 0.0)
+    aliases.sync(parse_config(""), home, ccs)
+    assert not temp.exists()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        ".cc1.abcd1234",  # what an older ccs, or any other program, names a temp file
+        ".cc1.ccs-tmp-" + "ab" * 15,  # the nonce is short
+        ".cc1.ccs-tmp-" + "AB" * 16,  # and is hex in lower case
+        ".cc1.ccs-temp-" + "ab" * 16,
+        "cc1.ccs-tmp-" + "ab" * 16,  # no dot first: that is an alias's name
+        ".ccs-tmp-" + "ab" * 16,
+    ],
+)
+def test_a_name_that_only_looks_right_is_never_swept(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    prepare(home, ccs, NONE, old=False)
+    path = ccs.parent / name
+    path.write_text("", encoding="utf-8")
+    monkeypatch.setattr(aliases, "_TEMP_AGE", 0.0)
+    aliases.sync(parse_config(""), home, ccs)
+    assert path.exists()
+
+
+def test_a_check_sweeps_nothing(home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    prepare(home, ccs, NONE, old=False)
+    temp = orphan(ccs.parent, "tmp")
+    monkeypatch.setattr(aliases, "_TEMP_AGE", 0.0)
+    aliases.sync(parse_config(""), home, ccs, write=False)
+    assert temp.exists()
+
+
+def test_an_aside_that_cannot_go_back_stays(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepare(home, ccs, ONE, old=False)
+    (ccs.parent / "cc1").write_text("theirs\n", encoding="utf-8")
+    aside = orphan(ccs.parent, "aside", "mine\n")
+    monkeypatch.setattr(aliases, "_TEMP_AGE", 0.0)
+    aliases.sync(config(ONE), home, ccs)
+    assert aside.read_text() == "mine\n"
+    assert (ccs.parent / "cc1").read_text() == "theirs\n"

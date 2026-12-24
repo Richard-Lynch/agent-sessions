@@ -1,0 +1,1 @@
+Alias shims are still created and updated where the file system has no hard links (exFAT); a leftover temp file ccs made, even an empty one, is swept by a later run unless a running ccs holds it. `ccs doctor` now says when running sessions have Remote Control on but Claude records no phone link for any of them.

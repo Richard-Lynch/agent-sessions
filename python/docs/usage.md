@@ -151,6 +151,12 @@ that. On a slow machine a background session can also be **starting**: Claude ha
 process for it after 30 seconds. ccs manages it already, so do not start it again; `ccs ls` shows
 when it runs. `resume` and `adopt` report the same, and `stop` works on it too.
 
+If Claude stops recording a phone link (`bridgeSessionId` in a session's process file), every start
+would end as RC pending. `ccs doctor` says so, as a problem, when Remote Control is on for running
+sessions (their saved flags have `--remote-control`) and Claude records a link for none of them. It
+says nothing when no running session should have a link, when one does, while a session is under
+two minutes old, or when the session list or a session's saved flags cannot be read.
+
 Once a session has started, a step that fails after it (reading claude's session list, the debug
 file or the phone link, recording the session, writing the audit event, binding a keepalive entry)
 never turns starting it into a failure: the start succeeds (exit 0, apart from attaching to it
@@ -926,6 +932,23 @@ This holds too when a file changes while ccs looks at it: ccs moves the old shim
 what it moved, and puts back anything that is not its own. A command of that name is missing for that
 instant, and only when its shim changes. What ccs cannot see is a program that already has
 the shim open and writes into it at that very moment.
+
+A shim is written to a temp file and hard-linked into place, which never replaces a file. A file
+system with no hard links (exFAT, some network shares) answers the link with "not permitted" or
+"not supported"; only then does ccs create the shim at its name with an exclusive create instead,
+which never replaces a file either, and keeps the old shim aside until the new one is in place. Any
+other error is reported as an error and the old shim stays. Without hard links there is one gap: a
+ccs killed in the instant between creating the shim's file and writing it leaves an empty file at
+the alias's name, which ccs cannot tell from another program's and so reports as a collision and
+leaves alone (delete it and the next run writes the shim).
+
+ccs's temp files and moved-aside files are named `.ALIAS.ccs-tmp-NONCE` and
+`.ALIAS.ccs-aside-NONCE`, with a random NONCE. One that a killed ccs left is swept by the next run
+that writes shims, whatever it holds, since its name shows ccs made it; one that a running ccs
+still holds locked (or, where locks cannot be tried, one under a day old) is left to that run. A
+file that was moved aside and is not a shim of this ccs is put back where it was, never over
+another file. Leftovers named by an older ccs (`.ALIAS.xxxxxxxx`) are removed only when they hold
+a shim of this ccs, as before; an empty one is never removed.
 
 Two things follow from this. Changing `shim_dir` leaves the shims in the old folder: ccs writes
 the new ones but never sweeps the old folder, so delete the old shims by hand. And an exact,

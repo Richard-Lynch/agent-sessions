@@ -702,6 +702,7 @@ def test_doctor_clean(
         json.dumps({"respawnFlags": ["--remote-control", "demo", "--permission-mode", "plan"]})
     )
     (home / ".claude" / "jobs" / "pins.json").write_text(json.dumps([ID]))
+    fake_claude.process(SID, "session_demo")  # Claude records the session's phone link
     config_path(home).parent.mkdir(parents=True)
     config_path(home).write_text('[[keepalive]]\nkey = "k"\nname = "demo"\npermission = "plan"\n')
     bound = core.Context.load(home, tmux_dir=fake_claude.tools.tmux_dir)
@@ -732,3 +733,82 @@ def test_doctor_without_claude_or_ps(fake_claude: FakeClaude, home: Path) -> Non
     assert "daemon: cannot read: no `ps` on PATH" in text
     assert "source process table: cannot read" in text
     assert len(report.problems) >= 2
+
+
+# --- doctor: phone links (https://github.com/Richard-Lynch/agent-sessions/issues/204) -------------
+
+
+def _link_world(
+    fake: FakeClaude,
+    home: Path,
+    *,
+    records: list[dict[str, object]],
+    flags: tuple[str, ...] = ("--remote-control", "demo"),
+) -> core.Context:
+    """Running sessions `records`, each with saved flags `flags`; Claude's own files not written."""
+    fake.agents(records)
+    fake.agents(records, include_all=True)
+    for item in records:
+        folder = home / ".claude" / "jobs" / str(item["id"])
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "state.json").write_text(json.dumps({"respawnFlags": list(flags)}))
+    return core.Context.load(home, tmux_dir=fake.tools.tmux_dir)
+
+
+def _link_lines(ctx: core.Context) -> list[str]:
+    return [line for line in core.doctor(ctx).lines if line.startswith("phone links")]
+
+
+def _old() -> dict[str, object]:
+    return bg_record("demo", startedAt=int((time.time() - 3600) * 1000))
+
+
+def test_doctor_says_when_no_session_has_a_phone_link(fake_claude: FakeClaude, home: Path) -> None:
+    ctx = _link_world(fake_claude, home, records=[_old()])
+    report = core.doctor(ctx)
+    [line] = _link_lines(ctx)
+    assert line.startswith("phone links: Remote Control is on for 1 running session(s) but")
+    assert line in report.problems  # reported and counted like every other finding
+
+
+def test_doctor_is_silent_when_one_session_has_a_link(fake_claude: FakeClaude, home: Path) -> None:
+    other = {**_old(), "id": "0b0b0b0b", "sessionId": "other-session", "pid": 1002}
+    ctx = _link_world(fake_claude, home, records=[_old(), other])
+    fake_claude.process("other-session", "session_abc", pid=1002)
+    assert _link_lines(ctx) == []
+
+
+def test_doctor_is_silent_without_remote_control_sessions(
+    fake_claude: FakeClaude, home: Path
+) -> None:
+    ctx = _link_world(fake_claude, home, records=[_old()], flags=("--permission-mode", "plan"))
+    assert _link_lines(ctx) == []
+    empty = _link_world(fake_claude, home, records=[])
+    assert _link_lines(empty) == []
+
+
+def test_doctor_is_silent_for_a_session_too_new_for_its_link(
+    fake_claude: FakeClaude, home: Path
+) -> None:
+    new = bg_record("demo", startedAt=int((time.time() - 5) * 1000))
+    ctx = _link_world(fake_claude, home, records=[new])
+    assert _link_lines(ctx) == []
+
+
+def test_doctor_is_silent_when_it_cannot_read_the_session_list(
+    fake_claude: FakeClaude, home: Path
+) -> None:
+    ctx = _link_world(fake_claude, home, records=[_old()])
+    fake_claude.agents("not json")
+    fake_claude.agents("not json", include_all=True)
+    report = core.doctor(ctx)
+    assert any(line.startswith("source ") and "cannot read" in line for line in report.lines)
+    assert not any(line.startswith("phone links") for line in report.lines)
+
+
+def test_doctor_is_silent_when_it_cannot_tell_what_a_session_was_started_with(
+    fake_claude: FakeClaude, home: Path
+) -> None:
+    ctx = _link_world(fake_claude, home, records=[_old()])
+    (home / ".claude" / "jobs" / ID / "state.json").write_text("{not json")
+    assert _link_lines(ctx) == []
