@@ -1888,7 +1888,7 @@ class _Expected:
             and bool(self.session_id)
             and s.session_id != self.session_id
             and s.background
-            and s.live
+            and _running(s)
             and bool(self.name)
             and s.name == self.name
             and s.cwd == self.cwd
@@ -1896,11 +1896,25 @@ class _Expected:
         )
 
 
+class _EndedError(CcError):
+    """A listing showed the session ended as it started: a definite failure, never forgotten."""
+
+
+def _ended_listing(session: Session) -> bool:
+    """Claude's own `state` says it ended: `claude/state.py` decides that before any pid does."""
+    return session.state in {State.FAILED, State.STOPPED}
+
+
+def _running(session: Session) -> bool:
+    """A process is listed for it and its state does not say it ended."""
+    return session.live and not _ended_listing(session)
+
+
 def _ended_at_once(claude: Claude, ended: Session, name: str) -> CcError:
     """The error for a session that ended as it started, with its last output."""
     tail = claude.run("logs", ended.id, timeout=10.0).stdout.strip()[-1500:]
     what = f"{ended.state.value} right after starting"
-    return CcError(f"session {ended.id} ({name}) is {what}\n{tail}")
+    return _EndedError(f"session {ended.id} ({name}) is {what}\n{tail}")
 
 
 class _NotListedError(CcError):
@@ -1939,7 +1953,9 @@ def _find_started(
     while True:
         found, unread = _listing(ctx, account, started=started)
         matched = [s for s in found if expected.matches(s, short_id)]
-        live = [s for s in matched if s.live]
+        # A job listed as failed or exited that still lists a pid is looked at again until the wait
+        # ends (a resume may list the old final state first): only then it is a failure.
+        live = [s for s in matched if _running(s)]
         if live:
             return live[0]
         # A session whose record went away is not listed, not starting. A list that cannot be read
@@ -3050,7 +3066,12 @@ def _await_start(ctx: Context, running: _Running, notes: list[str], pacing: Paci
                 keep_argv=running.keep_argv,
                 starting_since=running.since if isinstance(error, _NotListedError) else None,
             )
-        late = _started_slowly(ctx, launch, running.before) if uuid else None
+        try:
+            late = _started_slowly(ctx, launch, running.before) if uuid else None
+        except SourceUnreadableError:
+            if isinstance(error, _EndedError):
+                raise error from None  # a failure already seen is not undone by a last look
+            raise
         if late is None:
             raise
         notes.append("started slowly: its record appeared after the wait")
@@ -3359,6 +3380,11 @@ def _registered(
     raise CcError(msg)
 
 
+def _gone(job: Session) -> bool:
+    """No process, and not merely a job claude has not started a process for yet."""
+    return not job.live and job.state is not State.DEAD
+
+
 def _started_slowly(ctx: Context, launch: Launch, before: Session | None) -> Session | None:
     """Issue #13 §4 step 6: after the wait, observe once more. Live on bg: that is the session.
 
@@ -3370,10 +3396,10 @@ def _started_slowly(ctx: Context, launch: Launch, before: Session | None) -> Ses
     if seen.where is Where.UNKNOWN:
         msg = f"cannot tell whether {launch.name or launch.uuid} started ({seen.why}); `ccs ls`"
         raise SourceUnreadableError(msg)
-    if seen.where is Where.BG:
+    if seen.where is Where.BG and seen.live is not None and not _ended_listing(seen.live):
         return seen.live
-    job = seen.job
-    if job is not None and job != before and not job.live and job.state is not State.DEAD:
+    job = seen.live or seen.job
+    if job is not None and job != before and (_ended_listing(job) or _gone(job)):
         raise _ended_at_once(ctx.claude_for(launch.account), job, launch.name or launch.uuid)
     return None
 
@@ -3396,6 +3422,11 @@ def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
         )
         return result if launch.detach else _with_pane_attach(ctx, result)
     unlisted = ""
+    # Only a session cc holds a record of is one cc manages: a failed save says the opposite.
+    recorded = bool(session.session_id) and bool(
+        _records_or_none(ctx.paths).get(session.session_id)
+    )
+    again = "cc manages it; do not start it again" if recorded else "Do not start it again"
     if not session.live:  # it was still starting: look once more
         try:
             session = _listed_again(ctx, session, launch.account)
@@ -3408,14 +3439,14 @@ def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
         outcome = STARTING
         rc_notes.append(
             f"claude started {session.id} but cc could not read its session list again "
-            f"({unlisted}), so cannot tell yet whether it runs. cc manages it; do not start it "
-            f"again, `ccs ls` shows when it runs"
+            f"({unlisted}), so cannot tell yet whether it runs. {again}, "
+            f"`ccs ls` shows when it runs"
         )
     elif session.state is State.DEAD:
         outcome = STARTING
         rc_notes.append(
-            f"claude lists {session.id} with no process yet: it may still be starting. cc manages "
-            f"it; do not start it again, `ccs ls` shows when it runs"
+            f"claude lists {session.id} with no process yet: it may still be starting. "
+            f"{again}, `ccs ls` shows when it runs"
         )
     return NewResult(
         session=session,

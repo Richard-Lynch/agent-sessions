@@ -153,8 +153,9 @@ when it runs. `resume` and `adopt` report the same, and `stop` works on it too.
 
 Once a session has started, a step that fails after it (reading claude's session list, the debug
 file or the phone link, recording the session, writing the audit event, binding a keepalive entry)
-never turns the result into a failure: the command exits 0 and prints a note saying what failed and
-what to do next, and the MCP result says `started: true` with the same note under `notes`. A
+never turns starting it into a failure: the start succeeds (exit 0, apart from attaching to it
+afterwards, which has its own result as before) and prints a note saying what failed and what to
+do next, and the MCP result says `started: true` with the same note under `notes`. A
 failure ccs saw (claude refused, or the session ended as it started) stays an error, exit 1, and
 is never undone by a later listing that cannot be read. So:
 

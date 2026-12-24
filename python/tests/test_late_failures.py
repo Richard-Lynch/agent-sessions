@@ -609,6 +609,100 @@ def test_a_job_first_seen_failed_at_the_last_look_is_a_failure_that_says_so(
     assert "may still be starting" not in out.output
 
 
+@pytest.mark.parametrize("surface", ["cli", "mcp"])
+def test_a_resume_failure_already_seen_survives_an_unreadable_last_look(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fast: None,
+    surface: str,
+) -> None:
+    """The wait saw it failed; the last look cannot be read: still a failure, not "cannot tell"."""
+    del fast
+    transcript_only(ctx, fake_claude, tmp_path)
+    failed = record("t1", sessionId=SID, cwd=str(tmp_path), state="failed", pid=None, status=None)
+    fake_claude.agents([], include_all=True, before_start=True)
+    fake_claude.agents([failed], include_all=True)
+    find: Callable[..., core.Session] = core._find_started
+
+    def find_then_down(*args: object, **kwargs: object) -> core.Session:
+        try:
+            return find(*args, **kwargs)
+        finally:
+            daemon_down(fake_claude)  # everything after the wait cannot be read
+
+    monkeypatch.setattr(core, "_find_started", find_then_down)
+    if surface == "cli":
+        out = CliRunner().invoke(cli.app, ["resume", "-d", SID])
+        assert out.exit_code == 1, out.output
+        shown = out.output
+    else:
+        with pytest.raises(ToolError) as seen:
+            call("resume_session", session=SID, trust=True)
+        shown = str(seen.value)
+    assert "failed right after starting" in shown
+    assert "cannot tell" not in shown
+
+
+def test_a_job_listed_failed_with_a_pid_is_not_a_start(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    arm(fake_claude)
+    fake_claude.agents([record("t1", state="failed")], include_all=True)  # its pid is still listed
+    with pytest.raises(CcError, match="failed right after starting"):
+        core.new_session(ctx, request(work), FAST)
+    fake_claude.agents([record("t1", state="exited")], include_all=True)
+    out = CliRunner().invoke(cli.app, [*NEW, str(work)])
+    assert out.exit_code == 1, out.output
+
+
+def test_a_resume_that_lists_the_old_final_state_with_a_pid_first_still_starts(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    """Claude may list the old final state with a new pid for a moment: it is looked at again."""
+    arm(fake_claude)
+    fake_claude.agents([record("t1", state="failed")], include_all=True, call=1)
+    fake_claude.agents([record("t1", state="failed")], include_all=True, call=2)
+    result = core.new_session(ctx, request(work), FAST)  # from the 3rd listing it runs
+    assert result.session.id == ID
+    assert result.session.state is not core.State.FAILED
+
+
+def test_the_last_look_calls_a_failed_job_with_a_pid_a_failure(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transcript_only(ctx, fake_claude, tmp_path)
+
+    def never_listed(*_args: object, **_kwargs: object) -> core.Session:
+        fake_claude.agents(
+            [record("t1", sessionId=SID, cwd=str(tmp_path), state="failed")], include_all=True
+        )
+        msg = "claude printed an id but nothing is listed"
+        raise core._NotListedError(msg)
+
+    monkeypatch.setattr(core, "_find_started", never_listed)
+    out = CliRunner().invoke(cli.app, ["resume", "-d", SID])
+    assert out.exit_code == 1, out.output
+    assert "failed right after starting" in out.output
+
+
+def test_a_record_that_cannot_be_saved_for_a_session_without_a_process_does_not_say_cc_manages_it(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    slow_start(fake_claude, None)  # listed, with no process yet
+    ctx.paths.sessions_file.with_suffix(".tmp").mkdir(parents=True)  # the save really fails
+    result = core.new_session(ctx, request(work), FAST)
+    assert result.outcome == core.STARTING
+    text = "\n".join(result.notes)
+    assert "cc has no record of it" in text
+    assert "cc manages it" not in text
+    assert "Do not start it again" in text
+
+
 def test_a_supervisor_logs_the_notes_of_the_start_it_made(
     keepalive_session: Setup, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:
