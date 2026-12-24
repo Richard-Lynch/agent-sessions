@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -567,6 +568,272 @@ def test_of_two_shims_for_one_name_the_later_stands(
     assert not aliases._remove(path, SEEN)
     assert path.read_text(encoding="utf-8") == later
     assert sorted(p.name for p in path.parent.iterdir()) == ["cc1", "ccs"]
+
+
+class Beside:
+    """A second ccs run that is halfway through `_remove` just as the first run reads the shim.
+
+    The first run's read of `path` starts it, and it is held between setting the file aside and
+    putting it back (the real `_remove` and `_put_back`; the shim it was after is an older one, so
+    the file goes back). The first run reads while nothing is at `path`, then the other puts the
+    same file back. That order made `test_concurrent_syncs_leave_every_shim_right` fail now and
+    then, with a collision.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+        self.path = path
+        self.looks = 0
+        self.aside = threading.Event()
+        self.go = threading.Event()
+        self.thread = threading.Thread(target=self._remove_it)
+        put_back, look = aliases._put_back, aliases._look
+
+        def parked(aside: Path, to: Path) -> None:
+            if threading.current_thread() is self.thread:
+                self.aside.set()
+                assert self.go.wait(10)
+            put_back(aside, to)
+
+        def read_in_the_gap(asked: Path) -> tuple[aliases.Written | None, bool]:
+            if asked != self.path:
+                return look(asked)
+            self.looks += 1
+            if self.looks > 1:
+                return look(asked)
+            self.thread.start()
+            assert self.aside.wait(10)
+            found = look(asked)  # the file is at the other run's side, not at its name
+            self.go.set()
+            self.thread.join(10)
+            return found
+
+        monkeypatch.setattr(aliases, "_put_back", parked)
+        monkeypatch.setattr(aliases, "_look", read_in_the_gap)
+
+    def _remove_it(self) -> None:
+        elsewhere = aliases.Written(("older",), Path("/x/ccs"), "/x/config.toml")
+        assert not aliases._remove(self.path, elsewhere)
+
+
+def test_a_shim_another_run_has_set_aside_for_a_moment_is_not_a_collision(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """https://github.com/Richard-Lynch/agent-sessions/issues/249"""
+    aliases.sync(config(), home, ccs)
+    path = ccs.parent / "cc1"
+    before = path.stat().st_ino
+    Beside(monkeypatch, path)
+    shims = aliases.sync(config(), home, ccs, write=False)
+    assert [(s.alias, s.status) for s in shims] == [("cc1", "ok"), ("cc2", "ok")]
+    assert path.stat().st_ino == before
+    assert sorted(p.name for p in path.parent.iterdir()) == ["cc1", "cc2", "ccs"]
+
+
+def test_a_stale_shim_another_run_has_set_aside_is_not_a_collision(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    aliases.sync(config(), home, ccs)
+    path = ccs.parent / "cc1"
+    # This run saw an older shim there, so its removal puts the newer one back: and by then the
+    # other run has it set aside again.
+    monkeypatch.setattr(aliases, "_stale", lambda *_args: [(path, SEEN)])
+    Beside(monkeypatch, path)
+    shims = aliases.sync(parse_config(""), home, ccs)
+    assert [s.status for s in shims] == []
+    assert aliases.read_shim(path) is not None
+
+
+def stale_foreign(
+    home: Path,
+    ccs: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    before_read: Callable[[int, Path], None],
+    *,
+    put: bool = True,
+) -> tuple[Path, list[aliases.Shim], list[Path]]:
+    """Stale clean-up of `cc1`, where a file that is not a shim is (unless `put` is false).
+
+    `before_read(n, path)` runs before the n-th read of that file (from 1), after the look took
+    its file id, so what happens inside one look is forced. The reads are returned.
+    """
+    path = ccs.parent / "cc1"
+    if put:
+        put_text(path)
+    monkeypatch.setattr(aliases, "_stale", lambda *_args: [(path, SEEN)])
+    if not put:  # a removal that finds nothing to take, as when another run has it set aside
+        monkeypatch.setattr(aliases, "_remove", lambda *_args: False)
+    read = aliases._small_text
+    reads: list[Path] = []
+
+    def change_then_read(asked: Path) -> str | None:
+        if asked == path:
+            reads.append(asked)
+            before_read(len(reads), asked)
+        return read(asked)
+
+    monkeypatch.setattr(aliases, "_small_text", change_then_read)
+    return path, aliases.sync(parse_config(""), home, ccs), reads
+
+
+def swap_for_another_foreign_file(home: Path, path: Path) -> None:
+    """Another file that is not a shim takes the name. The old one is kept (linked) so that the
+    new one cannot be given its file id again, as a file system does with a freed one."""
+    kept = len(list(home.glob("kept*")))
+    os.link(path, home / f"kept{kept}")
+    (home / "other").write_text("theirs\n", encoding="utf-8")
+    (home / "other").replace(path)
+
+
+def test_a_foreign_file_replaced_by_another_foreign_file_is_a_collision(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def replace_during_the_first_look(n: int, path: Path) -> None:
+        if n == 1:
+            swap_for_another_foreign_file(home, path)
+
+    path, shims, _ = stale_foreign(home, ccs, monkeypatch, replace_during_the_first_look)
+    assert [(s.alias, s.status) for s in shims] == [("cc1", "collision")]
+    assert path.read_text(encoding="utf-8") in {"mine\n", "theirs\n"}  # left as it was found
+
+
+def test_a_foreign_file_put_back_between_the_id_and_the_read_is_a_collision(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first look takes the id while another run has the file set aside, then reads it back."""
+    path = ccs.parent / "cc1"
+    held = home / "held"
+    put_text(path)
+    monkeypatch.setattr(aliases, "_stale", lambda *_args: [(path, SEEN)])
+    file_id, small_text = aliases._file_id, aliases._small_text
+    asides: list[Path] = []
+
+    def id_while_set_aside(asked: Path) -> tuple[int, int] | None:
+        if asked == path and not asides:
+            asides.append(held)
+            path.rename(held)
+        return file_id(asked)
+
+    def read_after_put_back(asked: Path) -> str | None:
+        if asked == path and held.exists():
+            held.rename(path)
+        return small_text(asked)
+
+    monkeypatch.setattr(aliases, "_file_id", id_while_set_aside)
+    monkeypatch.setattr(aliases, "_small_text", read_after_put_back)
+    shims = aliases.sync(parse_config(""), home, ccs)
+    assert [(s.alias, s.status) for s in shims] == [("cc1", "collision")]
+    assert path.read_text(encoding="utf-8") == "mine\n"
+
+
+def swap_after_the_first_read(monkeypatch: pytest.MonkeyPatch, home: Path, path: Path) -> None:
+    """A file that is not a shim takes the name once `path` has first been read, before the look
+    takes the file id again."""
+    read = aliases._small_text
+    reads: list[Path] = []
+
+    def read_then_swap(asked: Path) -> str | None:
+        text = read(asked)
+        if asked == path:
+            reads.append(asked)
+            if len(reads) == 1:
+                swap_for_another_foreign_file(home, path)
+        return text
+
+    monkeypatch.setattr(aliases, "_small_text", read_then_swap)
+
+
+def test_a_stale_shim_replaced_by_a_foreign_file_after_the_read_is_a_collision(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = ccs.parent / "cc1"
+    path.write_text(aliases.shim_text(["newer"], ccs, home), encoding="utf-8")
+    monkeypatch.setattr(aliases, "_stale", lambda *_args: [(path, SEEN)])  # an older one was seen
+    swap_after_the_first_read(monkeypatch, home, path)
+    shims = aliases.sync(parse_config(""), home, ccs)
+    assert [(s.alias, s.status) for s in shims] == [("cc1", "collision")]
+    assert path.read_text(encoding="utf-8") == "theirs\n"
+
+
+def test_a_wanted_shim_replaced_by_a_foreign_file_after_the_read_is_a_collision(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = ccs.parent / "cc1"
+    path.write_text(aliases.shim_text(["older"], ccs, home), encoding="utf-8")
+    path.chmod(aliases.SHIM_MODE)
+    swap_after_the_first_read(monkeypatch, home, path)
+    shims = aliases.sync(config(), home, ccs, write=False)
+    assert next((s.alias, s.status) for s in shims) == ("cc1", "collision")
+    assert path.read_text(encoding="utf-8") == "theirs\n"
+
+
+def test_a_file_that_keeps_changing_is_reported_after_the_same_number_of_looks(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def replace_every_time(_n: int, path: Path) -> None:
+        swap_for_another_foreign_file(home, path)
+
+    _, shims, reads = stale_foreign(home, ccs, monkeypatch, replace_every_time)
+    assert [(s.alias, s.status) for s in shims] == [("cc1", "error: it keeps changing")]
+    assert len(reads) == aliases._TRIES
+
+
+def test_a_stale_file_that_is_gone_for_good_ends_the_clean_up_quietly(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, shims, reads = stale_foreign(home, ccs, monkeypatch, lambda _n, _path: None, put=False)
+    assert shims == []
+    assert not path.exists()
+    assert len(reads) == aliases._TRIES  # ten looks at nothing, no waiting between them
+
+
+# What one look can see: the file id before, the read, the file id after. Each has one meaning.
+A, B = (1, 10), (1, 11)
+LOOKS = [
+    # each row: the id before, the read, the id after, the answer, whether it found nothing
+    (None, "gone", None, "unknown", True),
+    (None, "gone", A, "unknown", False),
+    (None, "shim", None, "unknown", False),
+    (None, "shim", A, "unknown", False),
+    (None, "other", None, "unknown", False),
+    (None, "other", A, "unknown", False),
+    (A, "gone", None, "unknown", False),
+    (A, "gone", A, "unknown", False),  # set aside by another run, put back as the same file
+    (A, "gone", B, "unknown", False),
+    (A, "shim", None, "unknown", False),
+    (A, "shim", A, "shim", False),
+    (A, "shim", B, "unknown", False),
+    (A, "other", None, "unknown", False),
+    (A, "other", A, "foreign", False),
+    (A, "other", B, "unknown", False),
+]
+
+
+@pytest.mark.parametrize(("before", "read", "after", "answer", "empty"), LOOKS)
+def test_one_look_gives_one_answer_for_what_it_saw(
+    monkeypatch: pytest.MonkeyPatch,
+    before: tuple[int, int] | None,
+    read: str,
+    after: tuple[int, int] | None,
+    answer: str,
+    empty: bool,
+) -> None:
+    ids = iter([before, after])
+    written = aliases.Written(("x",), Path("/x/ccs"), "/x/config.toml")
+    result = {"gone": (None, True), "shim": (written, False), "other": (None, False)}[read]
+    monkeypatch.setattr(aliases, "_file_id", lambda _path: next(ids))
+    monkeypatch.setattr(aliases, "_look", lambda _path: result)
+    shim = result[0] if answer == "shim" else None
+    assert aliases._judge(Path("/x/cc1")) == aliases.Look(answer, shim, empty)
+
+
+def test_a_file_that_is_not_a_shim_is_still_a_collision_when_read_twice(
+    home: Path, ccs: Path
+) -> None:
+    path = ccs.parent / "cc1"
+    put_text(path)
+    shims = aliases.sync(config(), home, ccs)
+    assert [(s.alias, s.status) for s in shims] == [("cc1", "collision"), ("cc2", "written")]
+    assert path.read_text(encoding="utf-8") == "mine\n"
 
 
 def test_a_temp_file_is_left_to_its_run_and_an_old_one_is_removed(
