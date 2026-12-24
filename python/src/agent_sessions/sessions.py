@@ -62,9 +62,6 @@ class Record:
     stopped_job: str = ""  # verified explicit stop of this particular background job
     # When cc launched it, if it still had no process when cc stopped waiting for it.
     starting_since: str = ""
-    # Set (to the same time) when claude printed the job's id but cc never saw it listed: cc cannot
-    # say it started. Older versions ignore this key, and read `starting_since` as before.
-    unconfirmed: str = ""
     # The conversation its process went on to (`/clear`, `/resume`): that one is the session now,
     # this one is history. Cleared when this one is started again. Only `move` writes it, and only
     # between conversations of one session.
@@ -89,8 +86,6 @@ class Record:
             data["stopped_job"] = self.stopped_job
         if self.starting_since:
             data["starting_since"] = self.starting_since
-        if self.unconfirmed:
-            data["unconfirmed"] = self.unconfirmed
         if self.continued:
             data["continued"] = self.continued
         return data
@@ -123,7 +118,6 @@ def _problem(raw: object) -> str:
         "chosen_by",
         "stopped_job",
         "starting_since",
-        "unconfirmed",
         "continued",
     ):
         if not isinstance(raw.get(key, ""), str):
@@ -177,7 +171,6 @@ def _record(uuid: str, raw: object, path: Path) -> Record:
         crew=crew,
         stopped_job=str(raw.get("stopped_job", "")),
         starting_since=str(raw.get("starting_since", "")),
-        unconfirmed=str(raw.get("unconfirmed", "")),
         continued=str(raw.get("continued", "")),
     )
 
@@ -329,7 +322,6 @@ def commit(
             crew=current.crew if current.crew is not None else seen.crew,
             stopped_job=current.stopped_job if preserve_stop else "",
             starting_since=seen.starting_since,
-            unconfirmed=seen.unconfirmed,
             continued="",
         )
 
@@ -376,7 +368,7 @@ def move(paths: Paths, old: str, new: str, name: str) -> None:
         known = records.get(new)
         if known is not None and was.continued == new:
             return  # done by an earlier read; only its tmux session still had to be renamed
-        ended = replace(was, stopped_job="", starting_since="", unconfirmed="", continued="")
+        ended = replace(was, stopped_job="", starting_since="", continued="")
         since = known.since if known is not None else now_iso()
         records[new] = replace(ended, name=name or was.name, since=since)
         records[old] = replace(ended, crew=None, continued=new)

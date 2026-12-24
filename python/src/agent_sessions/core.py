@@ -95,7 +95,6 @@ from agent_sessions.errors import (
     NotConfirmedError,
     NotTypedError,
     SourceUnreadableError,
-    StartUnknownError,
     UntrustedError,
 )
 
@@ -1904,8 +1903,8 @@ def _ended_at_once(claude: Claude, ended: Session, name: str) -> CcError:
     return CcError(f"session {ended.id} ({name}) is {what}\n{tail}")
 
 
-class _NotListedError(StartUnknownError):
-    """claude printed an id, but nothing confirms the session: it may still come up (or not)."""
+class _NotListedError(CcError):
+    """claude said it started the session, but nothing shows it yet: it may still come up."""
 
 
 def _find_started(
@@ -1987,28 +1986,26 @@ def _never_listed(
 ) -> CcError:
     """The error for a `--bg` that exited 0 but whose session was never confirmed.
 
-    With an id printed it is `START UNKNOWN` (exit 2): not a failure, and not claimed to run.
+    With an id printed it says what is not known, and to look before starting again: no more.
     """
     printed = output.stdout.strip() or "(nothing)"
     who = short_id or repr(expected.name)
-    recorded = "" if expected.session_id else " cc has not recorded it."
-    if unread is not None:
-        msg = (
-            f"START UNKNOWN: `claude --bg` printed {who}, but ccs cannot confirm the session "
-            f"started: it cannot read claude's session list ({unread}).{recorded}\n"
-            f"Check: look for {who} in `ccs ls` before starting it again"
-        )
-        return _NotListedError(msg)
     if short_id is None:
         return CcError(
             f"`claude --bg` exited 0 but no session {who} appeared; it printed: {printed}"
         )
-    msg = (
-        f"START UNKNOWN: `claude --bg` printed {who}, but ccs cannot confirm the session started: "
-        f"no session {who} appeared; it printed: {printed}.\nIt may still be starting, but ccs "
-        f"cannot confirm it.{recorded}\nCheck: look for {who} in `ccs ls` before starting it again"
+    recorded = "" if expected.session_id else ", and cc has not recorded it"
+    if unread is not None:
+        msg = (
+            f"`claude --bg` printed {who}, but cc cannot read claude's session list ({unread}), "
+            f"so it cannot tell whether {who} started{recorded}"
+        )
+    else:
+        msg = f"`claude --bg` exited 0 but no session {who} appeared; it printed: {printed}"
+    return _NotListedError(
+        f"{msg}\nIt may still be starting{recorded}: look for {who} in `ccs ls` before starting "
+        f"it again"
     )
-    return _NotListedError(msg)
 
 
 def phone_link(ctx: Context, session: Session) -> str | None:
@@ -2998,24 +2995,11 @@ def _settled(
                 session.session_id,
                 session,
                 keep_argv=pending is None,
-                starting=None if session.live else (since, False),
+                starting_since=None if session.live else since,
             )
         except (CcError, OSError) as error:
             notes.append(_not_recorded(ctx, session, error))
     return debug_log
-
-
-def _again_unknown(who: str, record: sessions.Record) -> StartUnknownError:
-    """A retry while an earlier start of `who` is unconfirmed: unknown again, never started."""
-    began = datetime.fromisoformat(record.starting_since).timestamp()
-    left = max(0, round(began + START_GRACE - time.time()))
-    msg = (
-        f"START UNKNOWN: an earlier start of {who} printed a job id that ccs could not confirm, "
-        f"and it still does not list a session for it. Not starting a second one for another "
-        f"{left} s: check `ccs ls` for {who}. After that, `ccs resume {who}` starts it again if "
-        f"nothing runs"
-    )
-    return StartUnknownError(msg)
 
 
 def _not_recorded(ctx: Context, session: Session, error: CcError | OSError) -> str:
@@ -3064,9 +3048,9 @@ def _await_start(ctx: Context, running: _Running, notes: list[str], pacing: Paci
                 uuid,
                 None,
                 keep_argv=running.keep_argv,
-                starting=(running.since, True) if isinstance(error, _NotListedError) else None,
+                starting_since=running.since if isinstance(error, _NotListedError) else None,
             )
-        late = _started_slowly(ctx, launch) if uuid else None
+        late = _started_slowly(ctx, launch, running.before) if uuid else None
         if late is None:
             raise
         notes.append("started slowly: its record appeared after the wait")
@@ -3083,17 +3067,15 @@ def _record_launch(
     session: Session | None,
     *,
     keep_argv: bool,
-    starting: tuple[float, bool] | None,
+    starting_since: float | None,
 ) -> None:
     """Record what `launch` started; `session` is None when claude does not list it yet.
 
-    `starting` is when it was launched and whether it is unconfirmed, if it has no process yet:
-    claude printed an id and cc never saw it listed, so a retry must not call it started.
+    `starting_since` is when it was launched, if it has no process yet.
     """
-    noted, unconfirmed = "", False
-    if starting is not None:
-        began, unconfirmed = starting
-        noted = datetime.fromtimestamp(began, tz=UTC).isoformat(timespec="seconds")
+    noted = ""
+    if starting_since is not None:
+        noted = datetime.fromtimestamp(starting_since, tz=UTC).isoformat(timespec="seconds")
     record = sessions.Record(
         backend=launch.backend,
         dir=(session.cwd if session else "") or str(launch.work_dir),
@@ -3103,7 +3085,6 @@ def _record_launch(
         chosen_by=launch.chosen_by,
         crew=launch.crew,
         starting_since=noted,
-        unconfirmed=noted if unconfirmed else "",
     )
     sessions.commit(ctx.paths, uuid, record, keep_argv=keep_argv)
 
@@ -3378,17 +3359,23 @@ def _registered(
     raise CcError(msg)
 
 
-def _started_slowly(ctx: Context, launch: Launch) -> Session | None:
+def _started_slowly(ctx: Context, launch: Launch, before: Session | None) -> Session | None:
     """Issue #13 §4 step 6: after the wait, observe once more. Live on bg: that is the session.
 
-    Stopped: the start failed (None, the caller's error stands). Cannot tell: say so; nothing here
-    ever suggests starting it again by hand.
+    A job that ended or failed since the launch, first seen now, is a failure that says so (never
+    "may still be starting"). Otherwise None, and the caller's error stands. Cannot tell: say so;
+    nothing here ever suggests starting it again by hand.
     """
     seen = observe(ctx, launch.uuid, launch.account)
     if seen.where is Where.UNKNOWN:
         msg = f"cannot tell whether {launch.name or launch.uuid} started ({seen.why}); `ccs ls`"
         raise SourceUnreadableError(msg)
-    return seen.live if seen.where is Where.BG else None
+    if seen.where is Where.BG:
+        return seen.live
+    job = seen.job
+    if job is not None and job != before and not job.live and job.state is not State.DEAD:
+        raise _ended_at_once(ctx.claude_for(launch.account), job, launch.name or launch.uuid)
+    return None
 
 
 def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
@@ -3842,10 +3829,6 @@ def _resume_held(
         return _already_running(ctx, target, seen, owner, detach=detach)
     # cc's note counts whatever claude lists: it can still show the job as it was before.
     failed = seen.job is not None and seen.job.state is State.FAILED
-    if record and _launch_noted(record) and not failed and seen.job is None and record.unconfirmed:
-        # claude printed an id an earlier start, and cc never saw it listed: still unknown, and a
-        # second `--bg` inside the grace could be a second session. After the grace it starts.
-        raise _again_unknown(who, record)
     if _is_starting(seen.job, record) or (_launch_noted(record) and not failed):
         starting = seen.job or target
         return NewResult(
@@ -5733,10 +5716,9 @@ def _bound_fresh(ctx: Context, entry: Keepalive, result: NewResult) -> NewResult
             f"{who} runs as {_shown_session(result.session)}, a NEW conversation, but cc could not "
             f"bind it to keepalive entry {entry.key!r} ({error}). The entry still points at the "
             f"old, stopped conversation, so `ccs supervise` may start a second session or stop "
-            f"this one. Stop `ccs supervise` (or pause the entry: `ccs keep {key} off`), repair "
-            f"the file and remove the {entry.key!r} entry from it so the supervisor binds the "
-            f"live session named {entry.name or entry.key!r} by itself, then `ccs keep {key} on`. "
-            f"Do not restart it again"
+            f"this one. Leave the entry off: `ccs keep {key} off`. The new session keeps running "
+            f"unsupervised until the binding is fixed (tracked in "
+            f"https://github.com/Richard-Lynch/agent-sessions/issues/264). Do not restart it again"
         )
         return replace(result, notes=(*result.notes, note))
     return result

@@ -44,7 +44,7 @@ from agent_sessions.crew import (
     results,
     rooms,
 )
-from agent_sessions.errors import CcError, as_unknown
+from agent_sessions.errors import CcError
 
 server: FastMCP = FastMCP("agent-sessions")
 _caller: ContextVar[identity.Caller | None] = ContextVar("crew_caller", default=None)
@@ -67,8 +67,7 @@ def _guarded[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
             finally:
                 _caller.reset(token)
         except CcError as error:
-            # An unknown start keeps its `START UNKNOWN:` marker, whatever wrapped it.
-            raise ToolError(str(as_unknown(error) or error)) from error
+            raise ToolError(str(error)) from error
 
     return run
 
@@ -183,7 +182,8 @@ def new_session(
     `RC pending`, with notes. A result (`started: true`) means the session was started: a `notes`
     entry about a step after the start (Remote Control could not be checked, the record could not
     be written) is a warning to act on, never a reason to start it again. Only a tool error means
-    it did not start, unless its message says the session may still be starting. The outcome
+    it did not start, unless its message says the session may still be starting: then look
+    for it with `list_sessions` before starting it again. The outcome
     `starting` means Claude has the session but no process for it yet (a slow machine): it exists
     and cc manages it, so never start it again; check it with `list_sessions`. Pass
     `trust=true` only when the user asked for a session in that directory: it pre-accepts

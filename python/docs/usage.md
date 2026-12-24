@@ -156,23 +156,20 @@ file or the phone link, recording the session, writing the audit event, binding 
 never turns the result into a failure: the command exits 0 and prints a note saying what failed and
 what to do next, and the MCP result says `started: true` with the same note under `notes`. A
 failure ccs saw (claude refused, or the session ended as it started) stays an error, exit 1, and
-is never undone by a later listing that cannot be read. Three outcomes, then:
+is never undone by a later listing that cannot be read. So:
 
 | Outcome | CLI | MCP |
 | --- | --- | --- |
 | started (a note says what went wrong after) | exit 0 | `started: true`, `notes` |
-| did not start | exit 1 (or 3 or 4 as before) | a tool error |
-| unknown: claude printed the session's id, but ccs cannot confirm it (`claude agents` fails or never lists it) | exit 2 | a tool error that begins `START UNKNOWN:` |
+| did not start, or ccs cannot tell | exit 1 (or 3 or 4 as before) | a tool error |
 
-For an unknown outcome, look for the id in `ccs ls` before starting it again. It stays unknown
-(exit 2, `START UNKNOWN:`) through `resume`, `move`, `restart` (including applying a keepalive
-entry's flags) and `crew spawn`, even when recording it or writing the audit fails: that failure is
-added to the message, never in its place. A retry within two minutes of an unconfirmed start (the
-startup grace) is unknown again and starts nothing, so it cannot become a second session; after the
-grace, `ccs resume` starts it again if nothing runs, and finds it if it does. One exception to
-"a later step is a note": a keepalive restart that could not apply the entry's flags (claude would
-not drop the saved job) stays an error, because the change asked for did not happen; its message
-says the session is running and not to start it again.
+When claude printed the session's id but ccs cannot confirm it (`claude agents` fails or never
+lists it), that is an error whose message says so and to look for the id in `ccs ls` before
+starting it again; it promises nothing more. A job first seen as failed or ended at the very last
+look is a failure that says what was seen. One exception to "a later step is a note": a keepalive
+restart that could not apply the entry's flags (claude would not drop the saved job) stays an
+error, because the change asked for did not happen; its message says the session is running and
+not to start it again.
 
 The wait for Remote Control takes `[new] rc_wait` seconds plus, at most, one `claude agents`
 listing's own timeout (no listing starts after the deadline); a listing that fails is retried
@@ -1186,6 +1183,5 @@ with `!!` and the exit status is 3 when there is one.
 | `source tmux:<server>: cannot read`                        | A legacy tmux server that does not answer; cc lists everything else and exits 2.                                                            |
 | `config: unknown key …`                                    | A typo or a key from a newer version in `config.toml`.                                                                                      |
 
-Exit statuses: 0 success; 1 an error with its reason on stderr; 2 a source could not be read, or
-`new`/`resume` cannot tell whether the session started (`START UNKNOWN`);
+Exit statuses: 0 success; 1 an error with its reason on stderr; 2 a source could not be read;
 3 something was done but could not be confirmed (`send`, `heal`), or `doctor` found problems.

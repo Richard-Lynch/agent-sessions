@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastmcp.exceptions import ToolError
-from typer.testing import CliRunner, Result
+from typer.testing import CliRunner
 
 from agent_sessions import cli, core, keepalive, sessions
 from agent_sessions.claude.debug_log import Bridge
@@ -25,7 +25,6 @@ from agent_sessions.errors import (
     CcError,
     ClaudeFailedError,
     SourceUnreadableError,
-    StartUnknownError,
 )
 from tests.conftest import FakeClaude
 from tests.test_core_new import CONNECTED, FAST, ID, SID, arm, record, slow_start
@@ -145,23 +144,24 @@ def after_find(fake: FakeClaude, monkeypatch: pytest.MonkeyPatch, then: Callable
     around_find(monkeypatch, before=lambda: None, after=then)
 
 
-def test_new_that_cannot_list_after_claude_printed_its_id_is_start_unknown(
+def test_new_that_cannot_list_after_claude_printed_its_id_says_it_cannot_tell(
     ctx: core.Context, fake_claude: FakeClaude, work: Path
 ) -> None:
     arm(fake_claude)
     daemon_down(fake_claude)  # a real non-zero `claude agents`, from the first look on
-    with pytest.raises(StartUnknownError, match=r"^START UNKNOWN: ") as seen:
+    with pytest.raises(CcError) as seen:
         core.new_session(ctx, request(work), FAST)
     message = str(seen.value)
-    assert f"printed {ID}, but ccs cannot confirm the session started" in message
+    assert f"printed {ID}, but cc cannot read claude's session list" in message
+    assert f"so it cannot tell whether {ID} started" in message
     assert f"look for {ID} in `ccs ls` before starting it again" in message
-    assert "running" not in message  # neither started nor failed is claimed
+    assert "is running" not in message  # nothing is promised either way
 
 
-def test_the_three_outcomes_have_three_exit_codes_and_an_mcp_marker(
+def test_started_and_not_started_have_their_own_exit_codes_and_mcp_shapes(
     fake_claude: FakeClaude, work: Path, fast: None
 ) -> None:
-    """Started: 0. Definitely not started: 1. Unknown: 2, `START UNKNOWN:` for an agent."""
+    """Started: 0 and `started: true`. Not started, or cannot tell: exit 1 and a tool error."""
     del fast
     arm(fake_claude)
     started = CliRunner().invoke(cli.app, [*NEW, str(work)])
@@ -173,24 +173,16 @@ def test_the_three_outcomes_have_three_exit_codes_and_an_mcp_marker(
     fake_claude.set("bg", rc=1, stderr="Workspace not trusted.")
     refused = CliRunner().invoke(cli.app, [*NEW, str(work)])
     assert refused.exit_code == 1
-    with pytest.raises(ToolError) as failed:
+    with pytest.raises(ToolError):
         call("new_session", directory=str(work), name="t1", trust=True)
-    assert "START UNKNOWN" not in str(failed.value)
 
     arm(fake_claude)
     daemon_down(fake_claude)
-    unknown = CliRunner().invoke(cli.app, [*NEW, str(work)])
-    assert unknown.exit_code == 2
-    assert "START UNKNOWN: " in unknown.output
-    with pytest.raises(ToolError, match=r"START UNKNOWN: ") as marked:
+    cannot_tell = CliRunner().invoke(cli.app, [*NEW, str(work)])
+    assert cannot_tell.exit_code == 1
+    assert f"look for {ID} in `ccs ls`" in cannot_tell.output
+    with pytest.raises(ToolError, match=f"look for {ID} in `ccs ls`"):
         call("new_session", directory=str(work), name="t1", trust=True)
-    assert f"look for {ID} in `ccs ls`" in str(marked.value)
-
-    arm(fake_claude)
-    fake_claude.agents([], include_all=True)  # readable, but the session never appears
-    never = CliRunner().invoke(cli.app, [*NEW, str(work)])
-    assert never.exit_code == 2
-    assert "START UNKNOWN: " in never.output
 
 
 def test_a_failed_session_followed_by_an_unreadable_list_is_still_a_failure(
@@ -203,7 +195,7 @@ def test_a_failed_session_followed_by_an_unreadable_list_is_still_a_failure(
     )
     with pytest.raises(CcError, match="failed right after starting") as seen:
         core.new_session(ctx, request(work), FAST)
-    assert not isinstance(seen.value, StartUnknownError)
+    assert "may still be starting" not in str(seen.value)
 
 
 def stage_failed_then_unreadable(fake: FakeClaude) -> None:
@@ -537,14 +529,24 @@ def test_a_fresh_restart_is_refused_before_the_stop_when_the_bindings_look_unwri
     assert keepalive.bindings_file(ctx.paths).read_bytes() == before  # the check changes nothing
 
 
+@pytest.mark.parametrize(
+    "entry_name", ["demo", "", "renamed"], ids=["same-name", "no-name", "other-name"]
+)
 def test_a_fresh_restart_that_cannot_save_its_binding_says_what_to_do(
     keepalive_session: Setup,
     fake_claude: FakeClaude,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    entry_name: str,
 ) -> None:
+    """The note's one safe step, leaving the entry off, holds for every valid entry."""
     ctx = keepalive_session(MISSING)
+    (entry,) = ctx.config.keepalive
+    ctx = replace(ctx, config=replace(ctx.config, keepalive=(replace(entry, name=entry_name),)))
     stage_fresh_restart(fake_claude, tmp_path)
+    for _ in range(2):  # before: the supervisor passes over the bound, running session
+        supervisor(ctx).tick()
+    assert (bg_starts(fake_claude), stops(fake_claude)) == ([], [])
     with monkeypatch.context() as broken:
         broken.setattr(core.keepalive, "bind", unreadable)
         broken.setattr(core.keepalive, "write_bindings", unreadable)
@@ -554,14 +556,57 @@ def test_a_fresh_restart_that_cannot_save_its_binding_says_what_to_do(
         (note,) = [n for n in result.notes if "could not bind it" in n]
         assert "still points at the old, stopped conversation" in note
         assert "may start a second session or stop this one" in note
-        assert "`ccs keep k off`" in note
+        assert "Leave the entry off: `ccs keep k off`" in note
+        assert "keeps running unsupervised" in note
+        assert "https://github.com/Richard-Lynch/agent-sessions/issues/264" in note
+        assert "remove" not in note  # no repair step that could adopt a duplicate
         # The command it names works in that state: the pause is a flag, not a binding.
         assert not core.keep(ctx, "k", on=False).supervised
     assert keepalive.is_paused(ctx.paths, "k")
     assert keepalive.read_bindings(ctx.paths)["k"].id == ID  # as on main: not touched
-    for _ in range(2):  # paused: the supervisor does nothing
+    started = len(bg_starts(fake_claude))
+    stopped = len(stops(fake_claude))
+    for _ in range(2):  # after, with the entry off: nothing is started or stopped
         assert supervisor(ctx).tick()["k"][0] == "wait"
-    assert len(bg_starts(fake_claude)) == 1
+    assert (len(bg_starts(fake_claude)), len(stops(fake_claude))) == (started, stopped)
+
+
+def test_new_whose_record_cannot_be_written_for_real_is_a_note(
+    ctx: core.Context, fake_claude: FakeClaude, work: Path
+) -> None:
+    """A real OSError from the writer (its temp file cannot be created), not a faked CcError."""
+    arm(fake_claude)
+    tmp = ctx.paths.sessions_file.with_suffix(".tmp")
+    tmp.mkdir(parents=True)  # `write_text` on a directory raises IsADirectoryError
+    result = core.new_session(ctx, request(work), FAST)
+    assert result.session.id == ID
+    (note,) = [n for n in result.notes if "could not record it" in n]
+    assert f"`claude stop {ID}` stops it" in note
+    assert "do not start it again" in note
+
+
+def test_a_job_first_seen_failed_at_the_last_look_is_a_failure_that_says_so(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transcript_only(ctx, fake_claude, tmp_path)
+
+    def never_listed(*_args: object, **_kwargs: object) -> core.Session:
+        # The wait found nothing; the final look then sees the job, failed.
+        fake_claude.agents(
+            [record("t1", sessionId=SID, cwd=str(tmp_path), state="failed", pid=None, status=None)],
+            include_all=True,
+        )
+        msg = "claude printed an id but nothing is listed"
+        raise core._NotListedError(msg)
+
+    monkeypatch.setattr(core, "_find_started", never_listed)
+    out = CliRunner().invoke(cli.app, ["resume", "-d", SID])
+    assert out.exit_code == 1, out.output
+    assert "failed right after starting" in out.output
+    assert "may still be starting" not in out.output
 
 
 def test_a_supervisor_logs_the_notes_of_the_start_it_made(
@@ -680,9 +725,6 @@ def test_a_crew_spawn_whose_phone_link_cannot_be_read_is_a_started_child(
     assert "partial_success" not in result.crew
 
 
-# --- an unknown start keeps its type, exit 2 and marker through every caller ---------------------
-
-
 def transcript_only(ctx: core.Context, fake: FakeClaude, tmp_path: Path) -> None:
     """A conversation with a transcript and no job: `resume` starts it with `--bg`."""
     path = ctx.paths.projects_dir / "p" / f"{SID}.jsonl"
@@ -693,188 +735,6 @@ def transcript_only(ctx: core.Context, fake: FakeClaude, tmp_path: Path) -> None
     fake.agents([], include_all=True)
     fake.set("bg", stdout=f"backgrounded · {ID} · t1 (idle)\n", debug_lines=CONNECTED)
     fake.logs(ID, "")
-
-
-def assert_unknown_cli(result: Result) -> None:
-    assert result.exit_code == 2, result.output
-    assert "error: START UNKNOWN: " in result.output
-
-
-def assert_unknown_mcp(tool: str, **arguments: object) -> str:
-    with pytest.raises(ToolError, match=r"START UNKNOWN: ") as seen:
-        call(tool, **arguments)
-    return str(seen.value)
-
-
-@pytest.mark.parametrize("how", ["list gone", "record fails"])
-def test_resume_keeps_an_unknown_start_through_a_failed_record_or_last_look(
-    ctx: core.Context,
-    fake_claude: FakeClaude,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    fast: None,
-    how: str,
-) -> None:
-    del fast
-    transcript_only(ctx, fake_claude, tmp_path)
-    if how == "list gone":  # claude agents fails: the last look cannot tell either
-        around_find(monkeypatch, before=lambda: daemon_down(fake_claude), after=lambda: None)
-    else:  # the listing is readable and empty, and the record cannot be written
-
-        def fail(*_a: object, **_k: object) -> None:
-            msg = "sessions.json is locked"
-            raise CcError(msg)
-
-        monkeypatch.setattr(core, "_record_launch", fail)
-    out = CliRunner().invoke(cli.app, ["resume", "-d", SID])
-    assert_unknown_cli(out)
-    fake_claude.set("agents_all_cmd")  # the CLI's staging is not the tool's
-    message = assert_unknown_mcp("resume_session", session=SID, trust=True)
-    if how == "record fails":
-        assert f"printed {ID}" in message
-        assert "sessions.json is locked" in message  # added, never replacing it
-
-
-def test_applying_keepalive_flags_keeps_an_unknown_start(
-    keepalive_session: Setup, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch, fast: None
-) -> None:
-    del fast
-    keepalive_session(MISSING)
-    around_find(monkeypatch, before=lambda: daemon_down(fake_claude), after=lambda: None)
-    original = core.restart_session
-    monkeypatch.setattr(core, "restart_session", lambda c, r, **k: original(c, r, pacing=PACE, **k))
-    out = CliRunner().invoke(cli.app, ["restart", "demo"])
-    assert_unknown_cli(out)
-    assert "restarting demo with its entry's flags failed" in out.output  # the second message too
-
-
-def test_a_fresh_restart_keeps_an_unknown_start(
-    keepalive_session: Setup,
-    fake_claude: FakeClaude,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    fast: None,
-) -> None:
-    del fast
-    keepalive_session(MISSING)
-    stage_fresh_restart(fake_claude, tmp_path)
-    original = core.new_session_held
-    monkeypatch.setattr(
-        core, "new_session_held", lambda c, r, p=FAST, **k: original(c, r, FAST, **k)
-    )
-    around_find(monkeypatch, before=lambda: daemon_down(fake_claude), after=lambda: None)
-    assert_unknown_cli(CliRunner().invoke(cli.app, ["restart", "demo", "--fresh"]))
-
-
-@pytest.mark.parametrize("via", ["cli", "mcp"])
-def test_a_move_keeps_an_unknown_start(
-    ctx: core.Context,
-    fake_claude: FakeClaude,
-    agents: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    via: str,
-) -> None:
-    start(ctx, agents)
-    fake_claude.agents([], include_all=True, before_start=True)
-    fake_claude.agents([record("t1", sessionId=UUID, cwd=str(agents))], include_all=True)
-    fake_claude.tools.lstart(1001)
-    fake_claude.set("bg", stdout=f"backgrounded · {ID} · t1 (idle)\n", debug_lines=CONNECTED)
-    fake_claude.logs(ID, "")
-    original = core.move_session
-    quick = replace(TMUX_PACE, find_wait=0.3, poll=0.01, sleep=lambda _: None)
-    monkeypatch.setattr(
-        core, "move_session", lambda c, r, to, **k: original(c, r, to, pacing=quick)
-    )
-    around_find(monkeypatch, before=lambda: daemon_down(fake_claude), after=lambda: None)
-    if via == "cli":
-        assert_unknown_cli(CliRunner().invoke(cli.app, ["bg", "t1"]))
-    else:
-        assert_unknown_mcp("move_session", session="t1", to="bg")
-
-
-def test_a_crew_spawn_keeps_an_unknown_start_when_its_audit_cannot_be_written(
-    ctx: core.Context,
-    fake_claude: FakeClaude,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    arm(fake_claude)
-    daemon_down(fake_claude)
-    monkeypatch.setattr(core, "ensure_trusted", lambda *args, **kwargs: None)
-    original = core.new_session_held
-    monkeypatch.setattr(core, "new_session_held", lambda c, r, **k: original(c, r, FAST, **k))
-
-    def no_audit(*_a: object, **_k: object) -> None:
-        msg = "events.jsonl is locked"
-        raise CcError(msg)
-
-    monkeypatch.setattr(core.events, "append", no_audit)
-    out = CliRunner().invoke(
-        cli.app,
-        ["crew", "spawn", "do work", "--name", "t1", "--workspace", "dir", "--dir", str(tmp_path)],
-    )
-    assert_unknown_cli(out)
-    assert "events.jsonl is locked" in out.output
-    del ctx
-
-
-# --- a retry never turns unknown into started ----------------------------------------------------
-
-
-def test_a_retry_of_an_unconfirmed_resume_is_unknown_again_and_starts_nothing(
-    ctx: core.Context,
-    fake_claude: FakeClaude,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    fast: None,
-) -> None:
-    del fast
-    transcript_only(ctx, fake_claude, tmp_path)
-    first = CliRunner().invoke(cli.app, ["resume", "-d", SID])
-    assert_unknown_cli(first)
-    record_ = sessions.read(ctx.paths)[SID]
-    assert record_.unconfirmed == record_.starting_since != ""
-    assert len(bg_starts(fake_claude)) == 1
-
-    retry = CliRunner().invoke(cli.app, ["resume", "-d", SID])
-    assert_unknown_cli(retry)
-    assert "Not starting a second one" in retry.output
-    assert "started" not in retry.output.replace("START UNKNOWN", "").replace("start", "")
-    message = assert_unknown_mcp("resume_session", session=SID, trust=True)
-    assert "check `ccs ls`" in message
-    assert len(bg_starts(fake_claude)) == 1  # no second session inside the grace
-
-    monkeypatch.setattr(core, "START_GRACE", 0.0)  # the grace is over: it starts again
-    after = CliRunner().invoke(cli.app, ["resume", "-d", SID])
-    assert len(bg_starts(fake_claude)) == 2, after.output
-
-
-def test_a_listed_job_is_not_unconfirmed(
-    ctx: core.Context, fake_claude: FakeClaude, work: Path
-) -> None:
-    slow_start(fake_claude, None)  # claude lists it, with no process yet
-    result = core.new_session(ctx, request(work), FAST)
-    assert result.outcome == core.STARTING
-    assert sessions.read(ctx.paths)[SID].unconfirmed == ""
-
-
-def test_the_unconfirmed_key_is_additive_for_older_readers(
-    ctx: core.Context, tmp_path: Path
-) -> None:
-    sessions.commit(
-        ctx.paths,
-        SID,
-        sessions.Record(
-            "bg",
-            str(tmp_path),
-            "t1",
-            starting_since="2026-01-01T00:00:00+00:00",
-            unconfirmed="2026-01-01T00:00:00+00:00",
-        ),
-    )
-    stored = json.loads(ctx.paths.sessions_file.read_text())[SID]
-    assert stored["starting_since"] == stored["unconfirmed"]  # an older ccs reads the former only
-    assert {"backend", "dir", "name", "argv", "since"} <= set(stored)
 
 
 # --- a failed rename with an older log in place --------------------------------------------------
