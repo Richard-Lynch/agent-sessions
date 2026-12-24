@@ -432,6 +432,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Stop, resume and adopt">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#after-a-restart-or-a-crash-ccs-restore" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        After a restart or a crash: <code>ccs restore</code>
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -772,6 +789,23 @@
       </span>
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="Stop, resume and adopt">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#after-a-restart-or-a-crash-ccs-restore" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        After a restart or a crash: <code>ccs restore</code>
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -1773,6 +1807,30 @@ A resumed session keeps the folder it ran in (a worktree too); <code>resume</cod
 <li>Each conversation has one lifecycle lock (<code>~/.local/state/cc/locks/&lt;uuid&gt;.lock</code>), held by
   <code>new</code>, <code>resume</code>, <code>stop</code>, <code>restart</code>, <code>adopt</code>, <code>send</code>, <code>rename</code>, <code>heal</code> and the supervisor.</li>
 </ul>
+<h3 id="after-a-restart-or-a-crash-ccs-restore">After a restart or a crash: <code>ccs restore</code></h3>
+<div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>restore<span class="w">                         </span><span class="c1"># list what was lost, then ask which to resume</span>
+ccs<span class="w"> </span>restore<span class="w"> </span>--all<span class="w">                   </span><span class="c1"># every one except crew workers (--crew: those too)</span>
+ccs<span class="w"> </span>restore<span class="w"> </span>SESSION...<span class="w">              </span><span class="c1"># just these, by name or id</span>
+ccs<span class="w"> </span>restore<span class="w"> </span>--json<span class="w">                  </span><span class="c1"># list them as JSON</span>
+ccs<span class="w"> </span>restore<span class="w"> </span>--forget<span class="w">                </span><span class="c1"># stop offering them (or just the ones named)</span>
+</code></pre></div>
+<p>The supervisor writes down what is running every 15 s. When the Mac restarts, or cc's tmux server
+or an account's background daemon goes down, the sessions that ran in it are <strong>lost</strong>: a Mac
+notification says how many, once (after 30 s), and <code>ccs restore</code> lists them with their folder, account, backend,
+last activity and whether each was busy or waiting. At the prompt, enter takes all but the crew
+workers (their parent decides about those); <code>1,3-5</code>, <code>all</code> and <code>none</code> work too.</p>
+<p>Each comes back as <code>ccs resume</code> would bring it: the same id, account, backend and folder, with the
+same checks. It sits idle: nothing is sent to it. They start one after another, so they don't
+overload the Mac. One that fails doesn't stop the rest: it is reported with the reason and the
+command to run next, stays on the list, and the exit status is 1. A session where Claude asks
+whether to resume from a summary is named at the end; ccs never answers for you.</p>
+<p>Not listed: a session you quit or stopped, one retired for being idle, a keepalive session (the
+supervisor brings those back), and a claude you run in a terminal of your own. A lost session is
+offered for 7 days, or until it runs again. Known limits: the supervisor must have been running
+before the crash; when you quit sessions within seconds of a crash, or quit the last few in the
+tmux server within seconds of each other, ccs can tell only if Claude has a <code>SessionEnd</code> hook to
+log, and otherwise lists them as lost (<code>tmux kill-server</code> always does); and the last session left in the tmux server is not counted as lost
+when only that server goes, because the server also ends when you close its last session.</p>
 <p><code>adopt</code> moves an interactive session (VS Code, a plain terminal tab, a legacy tmux pane) into a
 background session. It takes only sessions cc does not manage; a conversation cc started is
 refused, even when someone opened it in a terminal by hand. It stops exactly that process (SIGTERM, then SIGKILL after 10 s, checking the
@@ -2705,6 +2763,10 @@ command does exactly one of three things with it:</p>
 <tr>
 <td><code>~/.local/state/cc/sessions.json</code></td>
 <td>One record per conversation cc manages: where <code>resume</code> starts it, its folder, name, launch options and account. Never anything about a process. 0.8's <code>started.json</code> is folded into it on first use and then only read.</td>
+</tr>
+<tr>
+<td><code>~/.local/state/cc/running.json</code></td>
+<td>What was running at the last look, and the sessions lost since and not yet back (<code>ccs restore</code>).</td>
 </tr>
 <tr>
 <td><code>~/.local/state/cc/paused/&lt;key&gt;</code></td>
