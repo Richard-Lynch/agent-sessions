@@ -15,8 +15,14 @@ from pathlib import Path
 
 from agent_sessions import accounts
 from agent_sessions.config import SHAREABLE, Account, Accounts, expand
-from agent_sessions.core import Context, read_sessions_tolerant
-from agent_sessions.errors import CcError
+from agent_sessions.core import (
+    Context,
+    bridge_problem,
+    read_account_sessions,
+    read_sessions_tolerant,
+)
+from agent_sessions.errors import CcError, ClaudeFailedError, SourceUnreadableError
+from agent_sessions.registry import running_jobs
 
 LOGIN_TIMEOUT = 1800.0  # an interactive browser login
 HOME_SNIPPET = (
@@ -71,7 +77,11 @@ class AccountsReport:
 
 
 def _row(
-    ctx: Context, account: Account, live: int | None, override_members: tuple[str, ...]
+    ctx: Context,
+    account: Account,
+    live: int | None,
+    override_members: tuple[str, ...],
+    found: dict[str, frozenset[str]],
 ) -> AccountRow:
     home = ctx.paths.home
     pins = accounts.read_pins(ctx.paths)
@@ -97,6 +107,8 @@ def _row(
         else "not logged in"
     )
     problems += accounts.identity_problems(account, home, status, pins.get(account.name))
+    bridge = bridge_problem(ctx, account, found)
+    problems += [bridge] if bridge else []
     return AccountRow(
         **base,
         login=login,
@@ -124,7 +136,10 @@ def account_list(ctx: Context) -> AccountsReport:
     }
     with ThreadPoolExecutor(max_workers=len(table.accounts)) as pool:
         rows = tuple(
-            pool.map(lambda a: _row(ctx, a, counts[a.name], override_members), table.accounts)
+            pool.map(
+                lambda a: _row(ctx, a, counts[a.name], override_members, running_jobs(sessions)),
+                table.accounts,
+            )
         )
     return AccountsReport(rows=rows, override=override, notices=tuple(notices))
 
@@ -224,6 +239,15 @@ class StatusReport:
     problems: tuple[str, ...]
 
 
+def _why_unlisted(error: CcError) -> str:
+    """What kind of failure a listing was, never claude's own text (it may name a login)."""
+    if isinstance(error, ClaudeFailedError):
+        return "claude exited with an error"
+    if isinstance(error, SourceUnreadableError):
+        return "claude did not answer, or its answer could not be read"
+    return "it could not be read"
+
+
 def account_status(ctx: Context, name: str, *, repin: bool = False) -> StatusReport:
     """Check one account; pin its login the first time (or again with `repin`)."""
     account = accounts.get(ctx.config, name)
@@ -256,6 +280,15 @@ def account_status(ctx: Context, name: str, *, repin: bool = False) -> StatusRep
     problems = accounts.identity_problems(account, home, status, pinned)
     problems += accounts.physical_problems(accounts.table(ctx.config), home)
     problems += accounts.entry_problems(account, home)
+    try:
+        listed = read_account_sessions(ctx, account, include_all=False)
+    except CcError as error:
+        lines.append(
+            f"bridge owner: not checked (the account's session list: {_why_unlisted(error)})"
+        )
+    else:
+        bridge = bridge_problem(ctx, account, running_jobs(listed))
+        problems += [bridge] if bridge else []
     if others:
         problems.append(f"{name}: the same login as {', '.join(others)}")
     return StatusReport(name, tuple(lines), tuple(problems))

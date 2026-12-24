@@ -9,6 +9,8 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from agent_sessions.claude.small_json import JOB_LIMIT, read_small_json
+
 
 @dataclass(frozen=True)
 class JobState:
@@ -47,10 +49,9 @@ def _str(record: dict[str, object], key: str) -> str:
 
 
 def _job(path: Path) -> JobState | None:
-    try:
-        record = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+    record = read_small_json(
+        path, JOB_LIMIT
+    )  # a pipe or hostile file is "unreadable", never a hang
     if not isinstance(record, dict):
         return None
     flags = record.get("respawnFlags")

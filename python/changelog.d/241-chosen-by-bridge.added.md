@@ -1,0 +1,1 @@
+`ccs list --json` and `list_sessions` give each session's stored `chosen_by`; `account status`, `account ls`, the list notices and a started result warn when a running job's Remote Control runs as another login, and `ccs doctor` no longer counts stopped jobs.

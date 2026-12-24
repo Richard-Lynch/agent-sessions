@@ -75,6 +75,9 @@ class Registry:
     agents: dict[str, int] = field(default_factory=dict)
     # Session.ref → (the agent's last reply, the user's last message), ISO or "" (issue #57).
     messages: dict[str, tuple[str, str]] = field(default_factory=dict)
+    # Account → the ids of its background jobs running now, every one of them: two jobs on one
+    # conversation leave one row (`by_conversation`), but both run.
+    running_jobs: dict[str, frozenset[str]] = field(default_factory=dict)
 
     @property
     def unreadable(self) -> dict[str, str]:
@@ -302,6 +305,15 @@ def _rank(session: Session) -> tuple[bool, bool, int]:
     return (not session.live, not session.background, -(session.started_at_ms or 0))
 
 
+def running_jobs(found: list[Session]) -> dict[str, frozenset[str]]:
+    """The ids of the jobs running now, by account, among every record read (none left out)."""
+    out: dict[str, set[str]] = {}
+    for session in found:
+        if session.live and session.id:
+            out.setdefault(session.account, set()).add(session.id)
+    return {name: frozenset(ids) for name, ids in out.items()}
+
+
 def by_conversation(
     sessions: list[Session],
 ) -> tuple[list[Session], dict[tuple[str, str], str], dict[str, str]]:
@@ -492,9 +504,9 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
     sources: dict[str, str] = {}
     if listers is None:
         listers = (Lister("", claude, paths.projects_dir, paths.transcript_cache),)
-    sessions, aliases, bg_ids = by_conversation(
-        _agents(listers, include_all=include_all, sources=sources)
-    )
+    every = _agents(listers, include_all=include_all, sources=sources)
+    running = running_jobs(every)
+    sessions, aliases, bg_ids = by_conversation(every)
     if follow is not None:
         records = follow(sessions)
     table = _table(sources)
@@ -549,4 +561,5 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
         ),
         agents=agents_running,
         messages=messages,
+        running_jobs=running,
     )
