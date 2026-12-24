@@ -2256,6 +2256,66 @@ def heavy_command(ctx: typer.Context) -> None:
     heavy.main(ctx.args)
 
 
+webhook_app = typer.Typer(
+    name="webhook",
+    help="The webhook targets `ccs supervise` posts the session listing to.",
+)
+app.add_typer(webhook_app, name="webhook")
+
+
+@webhook_app.command("test")
+def webhook_test(
+    name: Annotated[str, typer.Argument(metavar="NAME", help="A webhook entry's name.")],
+    *,
+    show: Annotated[
+        bool, typer.Option("--print", help="Print the document and send nothing.")
+    ] = False,
+) -> None:
+    """Send one `test` document to a target now, once, and say how it went.
+
+    The document is the current listing, cut the way the target's entry says: exactly what a
+    delivery would carry. Exits 1 when it was not delivered. Nothing is retried or recorded.
+    """
+    from agent_sessions import webhooks
+
+    with _reporting():
+        context = core.Context.load()
+        target = webhooks.find(context, name)
+        if show:
+            typer.echo(
+                json.dumps(webhooks.render(target, webhooks.listing_item(context)), indent=2)
+            )
+            return
+        started = time.monotonic()
+        outcome = webhooks.deliver_test(context, name)
+    took = f"{time.monotonic() - started:.2f}s"
+    if outcome.ok:
+        typer.echo(f"{target.name} ({target.origin}): delivered (HTTP {outcome.status}) in {took}")
+        return
+    typer.echo(f"{target.name} ({target.origin}): not delivered: {outcome.reason}", err=True)
+    raise typer.Exit(EXIT_ERROR)
+
+
+@webhook_app.command("status")
+def webhook_status(
+    *, as_json: Annotated[bool, typer.Option("--json", help="JSON.")] = False
+) -> None:
+    """Each target's last success and last failure, as the running supervisor recorded them."""
+    from agent_sessions import webhooks
+
+    with _reporting():
+        rows = webhooks.status(core.Context.load())
+    typer.echo(json.dumps(rows, indent=2) if as_json else webhooks.format_status(rows))
+
+
+@webhook_app.command("schema")
+def webhook_schema() -> None:
+    """Print the JSON Schema of the document a target receives."""
+    from agent_sessions import webhooks
+
+    typer.echo(json.dumps(webhooks.PAYLOAD_SCHEMA, indent=2))
+
+
 @app.command("shell-init")
 def shell_init_command() -> None:
     """Print the zsh init file: completion for ccs, cc and each alias, no Python per TAB.
@@ -2312,6 +2372,7 @@ COMMANDS = frozenset(
         "shell-init",
         "heavy",
         "usage",
+        "webhook",
     }
 )
 

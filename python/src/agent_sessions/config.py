@@ -12,12 +12,14 @@ refused. Only their structure is checked here; `agent_sessions.accounts` does ev
 `[aliases]` (commands that are ccs with arguments put in front) needs no accounts.
 """
 
+import ipaddress
 import re
 import shlex
 import tomllib
 from dataclasses import MISSING, dataclass, field, fields, replace
 from pathlib import Path
 from typing import get_origin, get_type_hints
+from urllib.parse import SplitResult, urlsplit
 
 from agent_sessions.errors import ConfigError
 
@@ -43,6 +45,13 @@ SHAREABLE = (
     "plugins",
 )
 MAX_PERCENT = 100
+# `[[webhook]]`: what a target may ask for, and the bounds that keep a delivery small and short.
+WEBHOOK_EVENTS = ("listing", "changes")
+WEBHOOK_NAME = re.compile(r"\A[a-z0-9][a-z0-9_-]*\Z")
+WEBHOOK_INTERVAL = (5, 86400)  # seconds between listings
+WEBHOOK_TIMEOUT = (1, 30)  # seconds one attempt may take to connect, and again to be answered
+WEBHOOK_SCHEMES = frozenset({"http", "https"})
+ENV_NAME = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
 ACCOUNT_NAME = re.compile(r"\A[a-z0-9][a-z0-9_-]*\Z")
 RESERVED_NAMES = frozenset(
     {"default", "share", "shim_dir", "limit_percent"}
@@ -262,6 +271,56 @@ class Keepalive:
 
 
 @dataclass(frozen=True)
+class Webhook:
+    """One `[[webhook]]` entry: an HTTP target `ccs supervise` posts the session listing to.
+
+    The secret a target is sent is never here: `auth_env` names an environment variable and
+    `auth_command` a command that prints it, both read when a delivery is made.
+    """
+
+    name: str
+    url: str
+    events: tuple[str, ...] = ("listing",)
+    interval: int = 60
+    timeout: int = 5
+    include_names: bool = True  # false: no session names, folders, repos, accounts or places
+    auth_env: str = ""
+    auth_command: tuple[str, ...] = ()
+    allow_remote: bool = False  # true: the target may be another machine (https and auth needed)
+
+    @property
+    def loopback(self) -> bool:
+        """Whether the URL's host is this machine by its spelling (no name is looked up)."""
+        return is_loopback(urlsplit(self.url).hostname or "")
+
+    @property
+    def authenticated(self) -> bool:
+        return bool(self.auth_env or self.auth_command)
+
+    @property
+    def origin(self) -> str:
+        """`scheme://host:port`: all a log line may say of the URL (never its path or query)."""
+        parts = urlsplit(self.url)
+        host = parts.hostname or ""
+        shown = f"[{host}]" if ":" in host else host
+        return f"{parts.scheme}://{shown}:{parts.port or default_port(parts.scheme)}"
+
+
+def default_port(scheme: str) -> int:
+    return 443 if scheme == "https" else 80
+
+
+def is_loopback(host: str) -> bool:
+    """`localhost`, or an address in 127.0.0.0/8 or ::1; no other name, whatever it means."""
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+@dataclass(frozen=True)
 class Account:
     """One `[accounts.NAME]` table: a Claude Code config directory someone logged in to."""
 
@@ -322,6 +381,7 @@ class Config:
     # `[aliases]` as written, in file order; `aliases.configured` adds each account's `cli_alias`.
     aliases: tuple[tuple[str, tuple[str, ...]], ...] = ()
     heavy: HeavyConfig = field(default_factory=HeavyConfig)
+    webhooks: tuple[Webhook, ...] = ()  # `[[webhook]]`; none: nothing is ever sent anywhere
 
 
 def config_path(home: Path) -> Path:
@@ -743,6 +803,150 @@ def _check_supervise(supervise: SuperviseConfig) -> None:
         raise ConfigError(msg)
 
 
+def _str_list(raw: object, where: str) -> tuple[str, ...]:
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        msg = f"config: {where} must be a list of strings"
+        raise ConfigError(msg)
+    return tuple(raw)
+
+
+def _bounded(raw: object, where: str, bounds: tuple[int, int]) -> int:
+    low, high = bounds
+    if isinstance(raw, bool) or not isinstance(raw, int) or not low <= raw <= high:
+        msg = f"config: {where} must be a whole number of seconds from {low} to {high}"
+        raise ConfigError(msg)
+    return raw
+
+
+def _flag(raw: object, where: str) -> bool:
+    if not isinstance(raw, bool):
+        msg = f"config: {where} must be bool, got {type(raw).__name__}"
+        raise ConfigError(msg)
+    return raw
+
+
+def _webhook_url(raw: object, where: str) -> SplitResult:
+    """The target's URL, split: http or https, a host, and nothing that could hold a secret.
+
+    The messages never repeat the URL: one written with a password in it must not reach a log.
+    """
+    url = _str_value(raw, where)
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError as error:
+        msg = f"config: {where} is not a URL ccs can read"
+        raise ConfigError(msg) from error
+    if parts.scheme not in WEBHOOK_SCHEMES or not parts.hostname or port == 0:
+        msg = f"config: {where} must be an http:// or https:// URL with a host"
+        raise ConfigError(msg)
+    if parts.username is not None or parts.password is not None:
+        msg = (
+            f"config: {where} must not carry a user name or a password; "
+            "use auth_env or auth_command"
+        )
+        raise ConfigError(msg)
+    if parts.fragment or ALIAS_CONTROL.search(url) or " " in url:
+        msg = f"config: {where} must not have a #fragment, a space or a control character"
+        raise ConfigError(msg)
+    return parts
+
+
+def _webhook_events(raw: object, where: str) -> tuple[str, ...]:
+    events = _str_list(raw, where)
+    known = ", ".join(WEBHOOK_EVENTS)
+    if not events or len(set(events)) != len(events) or set(events) - set(WEBHOOK_EVENTS):
+        msg = f"config: {where} must list one or more of {known}, each once"
+        raise ConfigError(msg)
+    return events
+
+
+def _webhook_auth(table: dict[str, object], where: str) -> tuple[str, tuple[str, ...]]:
+    """`auth_env` and `auth_command`: where the secret comes from, never the secret."""
+    env = _str_value(table.get("auth_env", ""), f"{where}.auth_env")
+    command = _str_list(table.get("auth_command", []), f"{where}.auth_command")
+    if env and command:
+        msg = f"config: {where} takes auth_env or auth_command, not both"
+        raise ConfigError(msg)
+    if env and not ENV_NAME.match(env):
+        msg = (
+            f"config: {where}.auth_env must be the NAME of an environment variable "
+            "(letters, digits and _), never the secret itself"
+        )
+        raise ConfigError(msg)
+    if "auth_command" in table and (not command or not command[0]):
+        msg = f'config: {where}.auth_command must be a command and its arguments, ["cmd", "arg"]'
+        raise ConfigError(msg)
+    return env, command
+
+
+def _check_webhook_reach(hook: Webhook, parts: SplitResult, where: str) -> None:
+    """Safe by default: this machine only, unless the entry says otherwise and protects itself."""
+    if hook.loopback:
+        return
+    if not hook.allow_remote:
+        msg = (
+            f"config: {where}.url is not a loopback address (localhost, 127.0.0.1, ::1); "
+            "a target on another machine needs allow_remote = true, https and authentication"
+        )
+        raise ConfigError(msg)
+    if parts.scheme != "https":
+        msg = f"config: {where}.url must be https:// for a target that is not loopback"
+        raise ConfigError(msg)
+    if not hook.authenticated:
+        msg = f"config: {where} is not loopback, so it needs auth_env or auth_command"
+        raise ConfigError(msg)
+
+
+def _webhook(raw: object, where: str) -> Webhook:
+    table = _table(raw, where)
+    known = {f.name for f in fields(Webhook)}
+    unknown = sorted(set(table) - known)
+    if unknown:
+        msg = f"config: unknown key {where}.{unknown[0]} (known: {', '.join(sorted(known))})"
+        raise ConfigError(msg)
+    missing = [key for key in ("name", "url") if key not in table]
+    if missing:
+        msg = f"config: {where} needs {', '.join(missing)}"
+        raise ConfigError(msg)
+    name = _str_value(table["name"], f"{where}.name")
+    if not WEBHOOK_NAME.match(name):
+        msg = (
+            f"config: {where}.name = {name!r} is not a usable name (lowercase letters, digits, "
+            "'-' and '_', starting with a letter or digit)"
+        )
+        raise ConfigError(msg)
+    parts = _webhook_url(table["url"], f"{where}.url")
+    env, command = _webhook_auth(table, where)
+    hook = Webhook(
+        name=name,
+        url=parts.geturl(),
+        events=_webhook_events(table.get("events", ["listing"]), f"{where}.events"),
+        interval=_bounded(table.get("interval", 60), f"{where}.interval", WEBHOOK_INTERVAL),
+        timeout=_bounded(table.get("timeout", 5), f"{where}.timeout", WEBHOOK_TIMEOUT),
+        include_names=_flag(table.get("include_names", True), f"{where}.include_names"),
+        auth_env=env,
+        auth_command=command,
+        allow_remote=_flag(table.get("allow_remote", False), f"{where}.allow_remote"),
+    )
+    _check_webhook_reach(hook, parts, where)
+    return hook
+
+
+def _webhooks(raw: object) -> tuple[Webhook, ...]:
+    if not isinstance(raw, list):
+        msg = "config: webhook must be an array of tables ([[webhook]])"
+        raise ConfigError(msg)
+    hooks: list[Webhook] = []
+    for index, item in enumerate(raw):
+        hook = _webhook(item, f"webhook[{index}]")
+        if hook.name in {h.name for h in hooks}:
+            msg = f"config: webhook name {hook.name!r} appears twice; names are identities"
+            raise ConfigError(msg)
+        hooks.append(hook)
+    return tuple(hooks)
+
+
 def parse_config(text: str, path: Path | None = None) -> Config:
     """Parse the file's text; `path` is only for messages."""
     try:
@@ -767,6 +971,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         "repos",
         "aliases",
         "heavy",
+        "webhook",
     }
     unknown = sorted(set(data) - sections)
     if unknown:
@@ -826,6 +1031,7 @@ def parse_config(text: str, path: Path | None = None) -> Config:
         crew=crew,
         aliases=_aliases(data.get("aliases", {}), accounts),
         heavy=heavy,
+        webhooks=_webhooks(data.get("webhook", [])),
         path=path,
     )
 

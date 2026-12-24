@@ -136,6 +136,7 @@ REFUSED_ARGS = {
     "account use": ["sub2"],
     "usage mark": ["x"],
     "usage clear": ["x"],
+    "webhook test": ["x"],
     "crew room": ["r"],
     "crew approve": ["x"],
     "crew deny": ["x"],
