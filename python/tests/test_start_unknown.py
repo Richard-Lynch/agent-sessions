@@ -16,6 +16,7 @@ from fastmcp.exceptions import ToolError
 from typer.testing import CliRunner
 
 from agent_sessions import cli, core, keepalive, sessions
+from agent_sessions.claude import tmux
 from agent_sessions.crew import identity
 from agent_sessions.errors import CcError, StartUnknownError
 from agent_sessions.start_outcome import Look, Outcome, decide
@@ -25,8 +26,10 @@ from tests.test_keepalive_flags import MISSING, PACE, Setup, keepalive_session
 from tests.test_late_failures import bg_starts, daemon_down, transcript_only, work
 from tests.test_mcp import call, fast
 from tests.test_supervise import supervisor
+from tests.test_tmux_backend import PACE as TMUX_PACE
+from tests.test_tmux_backend import UUID, agents, start
 
-__all__ = ["fast", "keepalive_session", "work"]
+__all__ = ["agents", "fast", "keepalive_session", "work"]
 pytestmark = pytest.mark.usefixtures("trusted_tmp")
 
 L = Look
@@ -57,6 +60,8 @@ CASES = [
     Case(3, [L.ENDED, L.UNREADABLE], Outcome.FAILED),  # the last look
     Case(3, [L.ABSENT, L.ENDED], Outcome.FAILED),
     Case(3, [L.ENDED, L.ABSENT], Outcome.FAILED),  # at any look
+    Case(3, [L.ENDED, L.LIVE], Outcome.STARTED),  # seen running beats an earlier failure
+    Case(7, [L.LIVE], Outcome.STARTED, printed_id=False),  # found running by name or uuid
     Case(4, [L.ABSENT, L.ABSENT], Outcome.UNKNOWN),
     Case(4, [L.NO_PROCESS, L.ABSENT], Outcome.UNKNOWN),
     Case(5, [L.UNREADABLE, L.UNREADABLE], Outcome.UNKNOWN),
@@ -256,7 +261,7 @@ def test_a_fresh_start_the_supervisor_cannot_confirm_is_not_retried_inside_the_g
     assert sup.memory("k").next_restart_at >= time.time() + core.START_GRACE - 5
 
 
-def test_restart_and_move_keep_cannot_tell_as_cannot_tell(
+def test_restart_keeps_cannot_tell_as_cannot_tell(
     keepalive_session: Setup, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ctx = keepalive_session(MISSING)
@@ -283,3 +288,208 @@ def test_crew_spawn_keeps_cannot_tell_when_the_audit_cannot_be_written(
     monkeypatch.setattr(core.events, "append", failing)
     who = identity.Caller(None, "cli", "env")
     raises_unknown(lambda: core.crew_spawn(ctx, who, core.CrewSpawnRequest("task", name="n")))
+
+
+def test_move_keeps_cannot_tell_as_cannot_tell(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transcript_only(ctx, fake_claude, tmp_path)
+    sessions.update(
+        ctx.paths, SID, lambda _: sessions.Record(backend="tmux", dir=str(tmp_path), name="t1")
+    )
+    monkeypatch.setattr(core, "_resume_held", unknown)
+    with pytest.raises(StartUnknownError, match="START UNKNOWN"):
+        core.move_session(ctx, SID, "bg", pacing=FAST)
+
+
+# --- F1: every state of the old job, inside the grace -------------------------------------------
+
+
+@pytest.mark.parametrize("old", ["absent", "stopped", "failed", "dead", "no-process"])
+@pytest.mark.parametrize("surface", ["cli", "mcp"])
+def test_inside_the_grace_a_job_that_is_not_running_never_lets_a_second_start_through(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    tmp_path: Path,
+    fast: None,
+    old: str,
+    surface: str,
+) -> None:
+    del fast
+    transcript_only(ctx, fake_claude, tmp_path)
+    assert CliRunner().invoke(cli.app, ["resume", "-d", SID]).exit_code == 4
+    assert len(bg_starts(fake_claude)) == 1
+    states = {"stopped": "stopped", "failed": "failed", "dead": "dead", "no-process": "starting"}
+    rows = (
+        []
+        if old == "absent"
+        else [
+            record("t1", sessionId=SID, cwd=str(tmp_path), state=states[old], pid=None, status=None)
+        ]
+    )
+    fake_claude.agents(rows, include_all=True)
+    if surface == "cli":
+        out = CliRunner().invoke(cli.app, ["resume", "-d", SID])
+        assert out.exit_code == 4, out.output
+        assert out.output.startswith("START UNKNOWN:")
+    else:
+        data = call("resume_session", session=SID, trust=True)
+        assert isinstance(data, dict)
+        assert data["start_unknown"] is True
+    assert len(bg_starts(fake_claude)) == 1
+
+
+def test_a_running_session_inside_the_grace_is_already_running_not_unknown(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path, fast: None
+) -> None:
+    del fast
+    transcript_only(ctx, fake_claude, tmp_path)
+    assert CliRunner().invoke(cli.app, ["resume", "-d", SID]).exit_code == 4
+    fake_claude.agents([record("t1", sessionId=SID, cwd=str(tmp_path))])
+    fake_claude.agents([record("t1", sessionId=SID, cwd=str(tmp_path))], include_all=True)
+    assert core.resume_session(ctx, SID, detach=True, pacing=FAST).outcome == "already running"
+    assert len(bg_starts(fake_claude)) == 1
+
+
+# --- F3: a failed audit write never changes the type --------------------------------------------
+
+
+def audit_down(*_args: object, **_kwargs: object) -> object:
+    msg = "events.jsonl is locked"
+    raise CcError(msg)
+
+
+def test_a_failed_audit_write_keeps_the_type_for_resume_crew_resume_and_crew_send(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transcript_only(ctx, fake_claude, tmp_path)
+    monkeypatch.setattr(core, "lifecycle_event", audit_down)
+    monkeypatch.setattr(core, "_resume_held", unknown)
+    cli_caller = identity.Caller(None, "cli", "env")
+    monkeypatch.setattr(core, "crew_target", lambda *_a: SID)
+    for call_it in (
+        lambda: core.resume_session(ctx, SID, detach=True, audit_by="x", pacing=FAST),
+        lambda: core.crew_resume(ctx, cli_caller, SID),
+        lambda: core.crew_send_resume(ctx, SID, "x", lambda: None),
+    ):
+        with pytest.raises(StartUnknownError, match="additionally, audit persistence failed"):
+            call_it()
+
+
+def test_a_failed_audit_write_keeps_the_type_in_the_finish_step_too(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transcript_only(ctx, fake_claude, tmp_path)
+    monkeypatch.setattr(core, "lifecycle_event", audit_down)
+    monkeypatch.setattr(core, "_resume_finish", unknown)
+    with pytest.raises(StartUnknownError, match="additionally, audit persistence failed"):
+        core.crew_send_resume(ctx, SID, "x", lambda: None)
+
+
+# --- mailbox retries ----------------------------------------------------------------------------
+
+
+def test_a_mailbox_resume_that_cannot_tell_stays_pending_and_starts_nothing_twice(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path, fast: None
+) -> None:
+    """`crew_send_resume` is what the mailbox calls, now and on every retry."""
+    del fast
+    transcript_only(ctx, fake_claude, tmp_path)
+    with pytest.raises(StartUnknownError):
+        core.crew_send_resume(ctx, SID, "x", lambda: None)
+    assert len(bg_starts(fake_claude)) == 1
+    with pytest.raises(StartUnknownError, match="earlier start"):  # the retry, inside the grace
+        core.crew_send_resume(ctx, SID, "x", lambda: None)
+    assert len(bg_starts(fake_claude)) == 1
+
+
+def test_the_mailbox_keeps_a_message_pending_on_cannot_tell(
+    ctx: core.Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_sessions.crew import mailbox  # ruff: ignore[import-outside-top-level] only this test needs it
+
+    monkeypatch.setattr(mailbox, "_resume", unknown)
+    monkeypatch.setattr(mailbox, "_stopped", lambda *_a: True)
+    monkeypatch.setattr(mailbox, "_status", lambda *_a: None)
+    status, detail = mailbox._finish_delivery(ctx, SID, {"id": "m1"}, "resume", stopped=True)
+    assert status == "pending"
+    assert detail.startswith("resume could not be confirmed: START UNKNOWN")
+
+
+# --- F2: tmux, once the pane exists ---------------------------------------------------------------
+
+
+def list_fails_after_the_pane_starts(
+    fake: FakeClaude, monkeypatch: pytest.MonkeyPatch, *, once: bool
+) -> None:
+    """From the moment the pane exists, `claude agents` exits 1: for one call, or throughout."""
+    real = tmux.Server.start
+
+    def start_then_down(self: tmux.Server, *args: object, **kwargs: object) -> str:
+        pane = real(self, *args, **kwargs)  # pyrefly: ignore[bad-argument-type] passes through
+        spec = {"rc": 1, "stderr": "daemon says no"}
+        if once:
+            counter = next(fake.root.rglob("agents.calls"), None)
+            n = int(counter.read_text().strip() or "0") if counter else 0
+            fake.set(f"agents_cmd.{n + 1}", **spec)
+        else:
+            fake.set("agents_cmd", **spec)
+            fake.set("agents_all_cmd", **spec)
+        return pane
+
+    monkeypatch.setattr(tmux.Server, "start", start_then_down)
+
+
+def test_new_on_tmux_whose_list_fails_once_is_started(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    list_fails_after_the_pane_starts(fake_claude, monkeypatch, once=True)
+    assert start(ctx, agents).session.session_id == UUID
+
+
+def test_new_on_tmux_whose_list_fails_throughout_is_cannot_tell(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    list_fails_after_the_pane_starts(fake_claude, monkeypatch, once=False)
+    with pytest.raises(StartUnknownError, match="START UNKNOWN") as seen:
+        start(ctx, agents)
+    assert "daemon says no" in str(seen.value)
+    assert UUID in sessions.read(ctx.paths)  # recorded before the start: `ccs ls` shows it
+
+
+def stopped_tmux_session(ctx: core.Context, agents: Path) -> None:
+    start(ctx, agents)
+    core.stop_session(ctx, "t1", pacing=TMUX_PACE)
+
+
+def test_resume_on_tmux_whose_list_fails_once_is_started(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stopped_tmux_session(ctx, agents)
+    list_fails_after_the_pane_starts(fake_claude, monkeypatch, once=True)
+    result = core.resume_session(ctx, "t1", detach=True, pacing=TMUX_PACE)
+    assert result.session.session_id == UUID
+
+
+def test_resume_on_tmux_whose_list_fails_throughout_is_cannot_tell(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stopped_tmux_session(ctx, agents)
+    list_fails_after_the_pane_starts(fake_claude, monkeypatch, once=False)
+    with pytest.raises(StartUnknownError, match="START UNKNOWN"):
+        core.resume_session(ctx, "t1", detach=True, pacing=TMUX_PACE)
+
+
+def test_tmux_cannot_tell_is_exit_4_over_the_cli_and_a_result_over_mcp(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    agents: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fast: None,
+) -> None:
+    del fast, ctx
+    list_fails_after_the_pane_starts(fake_claude, monkeypatch, once=False)
+    monkeypatch.setattr(core, "Pacing", lambda *a, **k: TMUX_PACE)  # keep the wait short
+    out = CliRunner().invoke(cli.app, ["new", "-d", "--tmux", "--name", "t1", str(agents)])
+    assert out.exit_code == 4, out.output
+    assert out.output.startswith("START UNKNOWN:")

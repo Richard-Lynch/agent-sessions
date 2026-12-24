@@ -21,7 +21,12 @@ from uuid import UUID, uuid4
 from agent_sessions import core, keepalive, registry, sessions
 from agent_sessions.claude.state import State
 from agent_sessions.crew import access, identity, lineage, rooms
-from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
+from agent_sessions.errors import (
+    CcError,
+    NotConfirmedError,
+    SourceUnreadableError,
+    StartUnknownError,
+)
 
 NOTICE_LIMIT = 700
 EXPIRY_SECONDS = 86400
@@ -1120,6 +1125,8 @@ def _finish_delivery(
     elif stopped:
         try:
             _resume(ctx, uuid, str(message.get("from") or ""))
+        except StartUnknownError as error:  # not a failure: stays pending, nothing is started
+            status, detail = "pending", f"resume could not be confirmed: {error}"
         except CcError as error:
             status, detail = "pending", f"resume refused: {error}"
         else:

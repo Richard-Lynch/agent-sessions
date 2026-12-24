@@ -25,7 +25,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NoReturn
 
 from agent_sessions import (
     __version__,
@@ -1119,13 +1119,26 @@ def lifecycle_event(
     )
 
 
+def raise_audited(error: CcError, write: Callable[[], object]) -> NoReturn:
+    """Write the audit line for a failure, then raise `error` itself.
+
+    A write that fails adds a line to the message; it never changes the error's type or exit code
+    (a "cannot tell" start must stay one: https://github.com/Richard-Lynch/agent-sessions/issues/204).
+    """
+    try:
+        write()
+    except (CcError, OSError) as audit_error:
+        error.args = (f"{error}; additionally, audit persistence failed: {audit_error}",)
+    raise error
+
+
 @contextlib.contextmanager
 def audit_lifecycle_failure(ctx: Context, kind: str, ref: str, by: str) -> Generator[None]:
     try:
         yield
     except CcError as error:
-        lifecycle_event(ctx, kind, ref, by, ref, str(error))
-        raise
+        reason = str(error)
+        raise_audited(error, lambda: lifecycle_event(ctx, kind, ref, by, ref, reason))
 
 
 def stop_session(
@@ -2209,14 +2222,7 @@ def crew_spawn(
             result = _crew_spawn(ctx, caller, request, event, locks.close)
     except CcError as error:
         event["error"] = str(error)
-        try:
-            events.append(ctx.paths, event)
-        except CcError as audit_error:
-            msg = f"{error}; additionally, audit persistence failed: {audit_error}"
-            raise (StartUnknownError if isinstance(error, StartUnknownError) else CcError)(
-                msg
-            ) from error
-        raise
+        raise_audited(error, lambda: events.append(ctx.paths, event))
     try:
         events.append(ctx.paths, event)
     except CcError as error:
@@ -3393,17 +3399,14 @@ def _registered(
     conversation is observed once more: live on tmux is the session, anything else fails.
     """
     deadline = time.monotonic() + pacing.find_wait
+    looks: list[Look] = []
+    why = ""
     while True:
-        found = next((p for p in server.panes() or () if p.id == pane), None)
-        if found is None or found.dead:
-            status = f"exited {found.dead_status}" if found is not None else "exited"
-            screen_tail = server.capture(pane)[-1500:] if found is not None else ""
-            msg = f"claude in tmux pane {pane} {status} right after starting\n{screen_tail}"
-            raise _DiedError(msg)
-        listed = read_account_sessions(ctx, account, include_all=False)
-        mine = next((s for s in listed if s.pid == found.pid and not s.background), None)
+        look, mine, said = _tmux_look(ctx, server, pane, account)
         if mine is not None:
             return mine
+        looks.append(look)
+        why = said or why
         if time.monotonic() >= deadline:
             break
         pacing.sleep(pacing.poll)
@@ -3411,13 +3414,55 @@ def _registered(
     if seen.where is Where.TMUX and seen.live is not None:
         return seen.live
     if seen.where is Where.UNKNOWN:
+        looks.append(Look.UNREADABLE)
+        why = seen.why
+    else:
+        looks.append(Look.ABSENT)
+    # The pane is up: a claude that is not listed, or a list that cannot be read, is not a failure.
+    if decide(printed_id=True, looks=looks, resume=bool(uuid)) is Outcome.UNKNOWN:
+        known = f"cannot read claude's session list ({why})" if why else "claude has not listed it"
         msg = (
-            f"START UNKNOWN: ccs cannot tell whether claude started in tmux pane {pane} "
-            f"({seen.why}).\nCheck: `ccs ls`.\nDo not start it again yet: it may still come up."
+            f"START UNKNOWN: claude in tmux pane {pane} has not registered within "
+            f"{pacing.find_wait:g} s: {known}.\nCheck: `ccs ls`.\n"
+            f"It may still be starting: do not start it again yet."
         )
         raise StartUnknownError(msg)
     msg = f"claude in tmux pane {pane} did not register within {pacing.find_wait:g} s"
     raise CcError(msg)
+
+
+def _tmux_look(
+    ctx: Context, server: tmux.Server, pane: str, account: Account | None
+) -> tuple[Look, Session | None, str]:
+    """One look at a started pane: its claude's record, or why the look could not be read.
+
+    Raises:
+        _DiedError: the pane is gone or dead (a failure for sure). tmux or `claude agents` not
+            answering is a look that was not read, never a failure.
+    """
+    try:
+        found = next((p for p in server.panes() or () if p.id == pane), None)
+    except CcError as error:
+        return Look.UNREADABLE, None, str(error)
+    if found is None or found.dead:
+        status = f"exited {found.dead_status}" if found is not None else "exited"
+        tail = _pane_screen(server, pane) if found is not None else ""
+        msg = f"claude in tmux pane {pane} {status} right after starting\n{tail}"
+        raise _DiedError(msg)
+    try:
+        listed = read_account_sessions(ctx, account, include_all=False)
+    except CcError as error:
+        return Look.UNREADABLE, None, str(error)
+    mine = next((s for s in listed if s.pid == found.pid and not s.background), None)
+    return (Look.LIVE, mine, "") if mine is not None else (Look.ABSENT, None, "")
+
+
+def _pane_screen(server: tmux.Server, pane: str) -> str:
+    """The last of a dead pane's screen; empty if tmux cannot say (the pane is dead either way)."""
+    try:
+        return server.capture(pane)[-1500:]
+    except CcError:
+        return ""
 
 
 def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
@@ -3866,7 +3911,7 @@ def _earlier_attempt(who: str, record: sessions.Record | None) -> StartUnknownEr
     left = max(0, round(began + START_GRACE - time.time()))
     return StartUnknownError(
         f"START UNKNOWN: an earlier start of {who} printed a job id that ccs could not confirm, "
-        f"and nothing new is listed for it.\nCheck: look for {who} in `ccs ls`.\n"
+        f"and no running session shows for it yet.\nCheck: look for {who} in `ccs ls`.\n"
         f"Not starting a second one for another {left} s; after that `ccs resume {who}` starts "
         f"it again if nothing runs."
     )
@@ -3892,9 +3937,10 @@ def _resume_held(
     # cc's note counts whatever claude lists: it can still show the job as it was before.
     failed = seen.job is not None and seen.job.state is State.FAILED
     noted = _launch_noted(record) and not failed
-    earlier = noted and record is not None and bool(record.unconfirmed)
-    listed = _is_starting(seen.job, record) or (noted and not earlier)  # no process yet
-    # This call starts nothing, so only an earlier unconfirmed attempt can make it unknown.
+    # An unconfirmed attempt inside its grace wins over whatever a job that is not running shows
+    # (absent, stopped, dead, failed, no process): only a running one changes that, above.
+    earlier = _launch_noted(record) and record is not None and bool(record.unconfirmed)
+    listed = not earlier and (_is_starting(seen.job, record) or noted)  # no process yet
     look = Look.NO_PROCESS if listed else Look.ABSENT
     outcome = decide(printed_id=False, looks=[look], resume=True, earlier_attempt=earlier)
     if outcome is Outcome.UNKNOWN:

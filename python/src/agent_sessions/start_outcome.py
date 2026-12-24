@@ -41,8 +41,13 @@ def decide(
     `looks` are every look so far, in order. `earlier_attempt` is a recorded attempt, inside the
     grace, that was never confirmed (it counts for a resume only: a new conversation has no id to
     record it under).
+
+    A session seen running is started, whatever was seen before or printed (so rows 3 and 7 of
+    the table apply only when none was seen running); after that a look that showed it failed or
+    ended is failed for good; a start that was never confirmed, or whose list could not be read,
+    is unknown.
     """
-    if Look.LIVE in looks:
+    if Look.LIVE in looks:  # a session seen running is started, whatever was seen or printed before
         return Outcome.STARTED
     if Look.ENDED in looks:  # seen at any look, the last included: a later gap never undoes it
         return Outcome.FAILED
