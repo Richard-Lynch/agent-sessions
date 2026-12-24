@@ -1159,7 +1159,8 @@ With no `[accounts]` table, `ccs` reads and writes the folder `claude` itself wo
 background jobs (`jobs/`), the Remote Control link files and the global config file where folder
 trust is recorded: `<folder>/.config.json` when that file exists, else `<folder>/.claude.json`. With
 the variable unset (or set but not used, below) nothing differs from before, and `~/.claude.json`
-stays the file. `ccs` never writes `~/.claude.json` when the variable names another folder.
+stays the file. A global config file that is a link is written through to its target (atomically),
+not replaced; if the target cannot be written, trust is not recorded and `ccs` says why. `ccs` never writes `~/.claude.json` when the variable names another folder.
 
 What `ccs` does with an odd value, since it cannot ask `claude`:
 
@@ -1189,7 +1190,7 @@ approvals read `~/.claude/settings.json`, and a crew session's transcripts are r
 (looser settings, none, forged files). With the variable set (whichever folder it names, `~/.claude` spelt out too), those commands
 refuse and say why; run them without it, or configure `[accounts]`. The trust check does not accept
 the variable's folder's own "trusted" mark in place of the `trusted-dirs` list (`--trust` or `[trust]
-auto` still approve and record it there). Tying these checks to the folder a session was launched
+auto` still approve and record it there; a folder already trusted there and listed is left alone). Tying these checks to the folder a session was launched
 with would lift the refusal; it is not built.
 
 With `[accounts]`, none of this applies: an account's folder is its `config_dir` and the caller's
@@ -1513,8 +1514,9 @@ own cooldown. With no `[accounts]` there is one account, `default`.
 - **Which account.** From the `CLAUDE_CONFIG_DIR` the statusline runs with: unset is the home
   account, exactly an account's `config_dir` is that account. Any other folder (a trailing slash,
   `~/.claude` spelt out, an empty value) is credited to nobody and changes nothing. With no
-  `[accounts]` the statusline counts when it names the same Claude folder as `ccs` does (see
-  "Claude's folder with no accounts"); another folder is another login and is not credited.
+  `[accounts]` there is one account, `default`, and only a statusline with the variable unset is
+  credited to it: a statusline that has `CLAUDE_CONFIG_DIR` set records nothing (ccs cannot check
+  it against anything but itself), even though the other commands follow the variable.
 - **Merging.** A window is replaced only by one that resets later, or resets at the same time and
   is higher. Samples that arrive late, twice, in any order or together give the same file, and a
   sample without a window never removes one. A window above 100 counts as 100.

@@ -138,6 +138,11 @@ def grant(key: Path, paths: Paths, *, attempts: int = GRANT_ATTEMPTS) -> None:
     if not path.parent.is_dir():  # claude creates its own folder; cc never does
         msg = f"{path.parent} does not exist, so there is nowhere to record trust; not creating it"
         raise CcError(msg)
+    # A global config file that is a link is written through to its target, never replaced.
+    target = Path(os.path.realpath(path))
+    if target != path and not target.parent.is_dir():
+        msg = f"{path} is a link to {target}, whose folder does not exist; not touching it"
+        raise CcError(msg)
     for _ in range(attempts):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -155,12 +160,16 @@ def grant(key: Path, paths: Paths, *, attempts: int = GRANT_ATTEMPTS) -> None:
             msg = f"{path}: projects[{str(key)!r}] is not an object; not touching it"
             raise CcError(msg)
         entry["hasTrustDialogAccepted"] = True
-        mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
-        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".claude.json.")
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
-            json.dump(data, out, indent=2)
-        Path(tmp).chmod(mode)
-        Path(tmp).replace(path)
+        mode = target.stat().st_mode & 0o777 if target.exists() else 0o600
+        try:
+            fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".claude.json.")
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                json.dump(data, out, indent=2)
+            Path(tmp).chmod(mode)
+            Path(tmp).replace(target)
+        except OSError as error:
+            msg = f"cannot write {target} (the global config file {path}): {error}; not touching it"
+            raise CcError(msg) from error
         time.sleep(GRANT_SETTLE)
         if is_trusted(key, paths):
             return
@@ -181,16 +190,26 @@ def ensure_trusted(
     key = trust_key(work_dir)
     # A folder the caller's `CLAUDE_CONFIG_DIR` names (`~/.claude` itself too) is the caller's own
     # file: its "trusted" never stands in for the approvals list (issue #242).
-    if not paths.claude_from_env and is_trusted(key, paths, in_repo=is_repo(work_dir)):
+    trusted = is_trusted(key, paths, in_repo=is_repo(work_dir))
+    if trusted and not paths.claude_from_env:
         return None
     notes: list[str] = []
     if approve_now and approve(key, paths):
         notes.append(f"approved {key} in {paths.trusted_dirs}")
+    if trusted and is_approved(key, paths):  # both: nothing to write (a write can drop Claude's)
+        return "; ".join(notes) or None
     if auto and not is_approved(key, paths):
         grant(key, paths)
         notes.append(f"trusted {key} for Claude Code (auto)")
         return "; ".join(notes)
     if not is_approved(key, paths):
+        if trusted:  # trusted in the variable's folder, which is not taken on its word
+            msg = (
+                f"{key} is trusted in {paths.claude_json}, but CLAUDE_CONFIG_DIR is set, so ccs "
+                f"doesn't take that folder's word for it. Approve it with --trust, or add it to "
+                f"{paths.trusted_dirs}"
+            )
+            raise UntrustedError(msg)
         msg = (
             f"{key} isn't a trusted folder, so `claude --bg` would refuse it (and an interactive "
             f"session would wait at the trust prompt). Re-run with --trust, or add it to "

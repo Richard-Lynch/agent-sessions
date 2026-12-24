@@ -25,7 +25,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from agent_sessions.claude import folder as claude_folder
 from agent_sessions.claude.process import ambient_env
 from agent_sessions.claude.small_json import read_small_json
 from agent_sessions.config import Config, Paths, expand, load_config
@@ -339,17 +338,6 @@ def merged(stored: Evidence, new: dict[str, Window]) -> Evidence:
     return Evidence(windows, stored.mark)
 
 
-def _same_folder(home: Path, caller: str | None) -> bool:
-    """With no `[accounts]`: does a process with `CLAUDE_CONFIG_DIR=caller` use the folder ccs does?
-
-    ccs's own folder is `claude.folder.resolve` of its environment (issue #242); a statusline
-    under another folder is another login, so it is not credited to the one account.
-    """
-    mine = claude_folder.resolve(home, ambient_env()).path
-    theirs = claude_folder.resolve(home, {} if caller is None else {claude_folder.ENV: caller})
-    return theirs.path == mine
-
-
 def account_here(config: Config, home: Path, folder: str | None) -> str | None:
     """The account a process with `CLAUDE_CONFIG_DIR=folder` (None: unset) runs under, or None.
 
@@ -357,7 +345,7 @@ def account_here(config: Config, home: Path, folder: str | None) -> str | None:
     home account. Anything else is never credited to an account.
     """
     if config.accounts is None:
-        return DEFAULT_ACCOUNT if _same_folder(home, folder) else None
+        return DEFAULT_ACCOUNT if folder is None else None
     for account in config.accounts.accounts:
         if account.home and folder is None:
             return account.name
