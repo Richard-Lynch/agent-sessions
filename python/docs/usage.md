@@ -156,7 +156,7 @@ file or the phone link, recording the session, writing the audit event, binding 
 never turns starting it into a failure: the start succeeds (exit 0, apart from attaching to it
 afterwards, which has its own result as before) and prints a note saying what failed and what to
 do next, and the MCP result says `started: true` with the same note under `notes`. A
-failure ccs saw (claude refused, or the session ended as it started) stays an error, exit 1, and
+failure ccs saw (claude refused, or the session is listed as ended with no process) stays an error, exit 1, and
 is never undone by a later listing that cannot be read. So:
 
 | Outcome | CLI | MCP |
@@ -166,8 +166,9 @@ is never undone by a later listing that cannot be read. So:
 
 When claude printed the session's id but ccs cannot confirm it (`claude agents` fails or never
 lists it), that is an error whose message says so and to look for the id in `ccs ls` before
-starting it again; it promises nothing more. A job first seen as failed or ended at the very last
-look is a failure that says what was seen. One exception to "a later step is a note": a keepalive
+starting it again; it promises nothing more. A job first seen listed as ended with no process at the
+very last look is a failure that says what was seen. Nothing is promised for a job listed as ended
+that still has a process: as before, a listed process counts as started. One exception to "a later step is a note": a keepalive
 restart that could not apply the entry's flags (claude would not drop the saved job) stays an
 error, because the change asked for did not happen; its message says the session is running and
 not to start it again.

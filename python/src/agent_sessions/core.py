@@ -1888,7 +1888,7 @@ class _Expected:
             and bool(self.session_id)
             and s.session_id != self.session_id
             and s.background
-            and _running(s)
+            and s.live
             and bool(self.name)
             and s.name == self.name
             and s.cwd == self.cwd
@@ -1898,16 +1898,6 @@ class _Expected:
 
 class _EndedError(CcError):
     """A listing showed the session ended as it started: a definite failure, never forgotten."""
-
-
-def _ended_listing(session: Session) -> bool:
-    """Claude's own `state` says it ended: `claude/state.py` decides that before any pid does."""
-    return session.state in {State.FAILED, State.STOPPED}
-
-
-def _running(session: Session) -> bool:
-    """A process is listed for it and its state does not say it ended."""
-    return session.live and not _ended_listing(session)
 
 
 def _ended_at_once(claude: Claude, ended: Session, name: str) -> CcError:
@@ -1953,9 +1943,7 @@ def _find_started(
     while True:
         found, unread = _listing(ctx, account, started=started)
         matched = [s for s in found if expected.matches(s, short_id)]
-        # A job listed as failed or exited that still lists a pid is looked at again until the wait
-        # ends (a resume may list the old final state first): only then it is a failure.
-        live = [s for s in matched if _running(s)]
+        live = [s for s in matched if s.live]
         if live:
             return live[0]
         # A session whose record went away is not listed, not starting. A list that cannot be read
@@ -3380,26 +3368,21 @@ def _registered(
     raise CcError(msg)
 
 
-def _gone(job: Session) -> bool:
-    """No process, and not merely a job claude has not started a process for yet."""
-    return not job.live and job.state is not State.DEAD
-
-
 def _started_slowly(ctx: Context, launch: Launch, before: Session | None) -> Session | None:
     """Issue #13 §4 step 6: after the wait, observe once more. Live on bg: that is the session.
 
-    A job that ended or failed since the launch, first seen now, is a failure that says so (never
-    "may still be starting"). Otherwise None, and the caller's error stands. Cannot tell: say so;
-    nothing here ever suggests starting it again by hand.
+    A job listed as ended with no process since the launch, first seen now, is a failure that says
+    so (never "may still be starting"). Otherwise None, and the caller's error stands. Cannot tell:
+    say so; nothing here ever suggests starting it again by hand.
     """
     seen = observe(ctx, launch.uuid, launch.account)
     if seen.where is Where.UNKNOWN:
         msg = f"cannot tell whether {launch.name or launch.uuid} started ({seen.why}); `ccs ls`"
         raise SourceUnreadableError(msg)
-    if seen.where is Where.BG and seen.live is not None and not _ended_listing(seen.live):
+    if seen.where is Where.BG:
         return seen.live
-    job = seen.live or seen.job
-    if job is not None and job != before and (_ended_listing(job) or _gone(job)):
+    job = seen.job
+    if job is not None and job != before and not job.live and job.state is not State.DEAD:
         raise _ended_at_once(ctx.claude_for(launch.account), job, launch.name or launch.uuid)
     return None
 
