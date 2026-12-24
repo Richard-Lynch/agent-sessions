@@ -1152,6 +1152,40 @@ arguments name. `ccs shell-init` prints the same text, for
 completing, or for a ccs that PATH does not reach (set `[accounts] shim_dir`), the same rules the
 aliases follow; run any `ccs` command (`ccs --version` will do) to write it.
 
+## Claude's folder with no accounts
+
+With no `[accounts]` table, `ccs` reads and writes the folder `claude` itself would use: the one
+`CLAUDE_CONFIG_DIR` names, else `~/.claude`. That covers the transcripts (`projects/`), the
+background jobs (`jobs/`), the Remote Control link files and the global config file where folder
+trust is recorded: `<folder>/.config.json` when that file exists, else `<folder>/.claude.json`. With
+the variable unset (or set but not used, below) nothing differs from before, and `~/.claude.json`
+stays the file. `ccs` never writes `~/.claude.json` when the variable names another folder.
+
+What `ccs` does with an odd value, since it cannot ask `claude`:
+
+| Value                                  | What `ccs` does                                                                                                        |
+| -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| Empty                                  | Treated as unset: `~/.claude`.                                                                                         |
+| Relative, or starting with `~`         | Not used: `claude` would resolve it against each session's own folder, and nothing expands `~`. `~/.claude`, reported.  |
+| A trailing slash                       | The same folder.                                                                                                       |
+| A folder that does not exist           | Read as holding nothing. `ccs` never creates it; recording trust refuses and says so.                                  |
+| A link                                 | Followed, never replaced.                                                                                              |
+
+`ccs doctor` prints `claude folder: <path> (<why>)` and the global config file in use, and a `!!`
+line for a value it does not use.
+
+**Only a caller that has the variable sees that folder.** The variable belongs to the process that
+has it. A `ccs` started from your shell with it set uses the folder; the supervisor started by
+launchd, a hook, or an MCP server another program started has no such variable unless its own
+environment sets it, and then reads `~/.claude`, which is a different folder from the one your
+shell sees. `ccs` does not copy the variable between callers. If everything must use one folder,
+give that process the variable (a launchd plist's `EnvironmentVariables`, say), or configure
+`[accounts]`, where each account names its folder and a caller's variable is dropped. `ccs doctor`
+run in each place shows which folder that caller uses.
+
+With `[accounts]`, none of this applies: an account's folder is its `config_dir` and the caller's
+`CLAUDE_CONFIG_DIR` is never passed on.
+
 ## Accounts
 
 An account is a Claude Code config directory someone logged in to. Accounts are fully isolated:
@@ -1449,9 +1483,8 @@ account, and `list_sessions` rows carry `account`. `accounts_status`,
 `set_default_override(target, for_minutes=None, until=None)` and `clear_default_override` expose
 account status and the override. No MCP tool adds accounts or logs in.
 
-This release does not include usage tracking, cooling or statusline ingest, honouring
-`$CLAUDE_CONFIG_DIR` in single-account mode, sharing conversations across accounts, or moving
-sessions between accounts.
+This release does not include usage tracking, cooling or statusline ingest, sharing conversations
+across accounts, or moving sessions between accounts.
 
 ### How much usage each account has left: `ccs usage`
 
@@ -1470,7 +1503,9 @@ own cooldown. With no `[accounts]` there is one account, `default`.
 
 - **Which account.** From the `CLAUDE_CONFIG_DIR` the statusline runs with: unset is the home
   account, exactly an account's `config_dir` is that account. Any other folder (a trailing slash,
-  `~/.claude` spelt out, an empty value) is credited to nobody and changes nothing.
+  `~/.claude` spelt out, an empty value) is credited to nobody and changes nothing. With no
+  `[accounts]` the statusline counts when it names the same Claude folder as `ccs` does (see
+  "Claude's folder with no accounts"); another folder is another login and is not credited.
 - **Merging.** A window is replaced only by one that resets later, or resets at the same time and
   is higher. Samples that arrive late, twice, in any order or together give the same file, and a
   sample without a window never removes one. A window above 100 counts as 100.

@@ -16,10 +16,13 @@ import math
 import re
 import shlex
 import tomllib
+from collections.abc import Mapping
 from dataclasses import MISSING, dataclass, field, fields, replace
 from pathlib import Path
 from typing import get_origin, get_type_hints
 
+from agent_sessions.claude import folder
+from agent_sessions.claude.process import ambient_env
 from agent_sessions.errors import ConfigError
 
 # `claude --permission-mode` accepts these. cc adds two words of its own: `danger`
@@ -888,14 +891,28 @@ class Paths:
     claude_json: Path
     log_dir: Path
     state_dir: Path
+    # Claude's own folder, and why it is that one (`claude.folder`); None: `~/.claude`.
+    claude_dir: Path | None = None
+    claude_dir_why: str = ""
 
     @classmethod
-    def build(cls, home: Path, config: Config) -> "Paths":
+    def build(cls, home: Path, config: Config, environ: Mapping[str, str] | None = None) -> "Paths":
+        """Paths under `home`. With no `[accounts]` Claude's folder follows `CLAUDE_CONFIG_DIR`.
+
+        `environ` is the caller's environment (default: this process's). With `[accounts]` it is
+        ignored: the home account's paths are the fixed ones.
+        """
+        env = ambient_env() if environ is None else environ
+        found = folder.resolve(home, env)
+        if config.accounts is not None:
+            found = folder.Folder(home / ".claude", "the home account")
         return cls(
             home=home,
             config_file=config_path(home),
             trusted_dirs=home / ".config" / "cc" / "trusted-dirs",
-            claude_json=home / ".claude.json",
+            claude_json=folder.global_config(home, found, env),
+            claude_dir=found.path,
+            claude_dir_why=found.why,
             log_dir=expand(config.logs.dir, home),
             state_dir=home / ".local" / "state" / "cc",
         )
@@ -912,8 +929,13 @@ class Paths:
 
     @property
     def projects_dir(self) -> Path:
-        """Claude's transcripts: `~/.claude/projects/<encoded cwd>/<uuid>.jsonl` (read-only)."""
-        return self.home / ".claude" / "projects"
+        """Claude's transcripts: `<folder>/projects/<encoded cwd>/<uuid>.jsonl` (read-only)."""
+        return self.claude_folder / "projects"
+
+    @property
+    def claude_folder(self) -> Path:
+        """Claude's folder: `~/.claude`, or what `CLAUDE_CONFIG_DIR` names with no `[accounts]`."""
+        return self.claude_dir or self.home / ".claude"
 
     @property
     def transcript_cache(self) -> Path:

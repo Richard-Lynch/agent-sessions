@@ -38,7 +38,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from agent_sessions import quota, usage
-from agent_sessions.claude.process import Claude, clean_env
+from agent_sessions.claude import folder
+from agent_sessions.claude.process import Claude, ambient_env, clean_env
 from agent_sessions.claude.trust import trust_key
 from agent_sessions.config import Account, Accounts, Config, Paths, expand
 from agent_sessions.errors import CcError, ConfigError, SourceUnreadableError
@@ -178,22 +179,26 @@ class ClaudePaths:
 
 
 def claude_paths(config: Config, account: Account | None, home: Path) -> ClaudePaths:
-    """The account's paths; the fixed `~/.claude` ones for the home account or no `[accounts]`.
+    """The account's paths; the fixed `~/.claude` ones for the home account.
 
-    For another account Claude reads `<dir>/.config.json` when it exists, else
-    `<dir>/.claude<suffix>.json` (the suffix is `-custom-oauth` when
-    `CLAUDE_CODE_CUSTOM_OAUTH_URL` is set).
+    With no `[accounts]` it is the folder `CLAUDE_CONFIG_DIR` names (`claude.folder`). For another
+    account Claude reads `<dir>/.config.json` when it exists, else `<dir>/.claude<suffix>.json`
+    (the suffix is `-custom-oauth` when `CLAUDE_CODE_CUSTOM_OAUTH_URL` is set).
     """
-    if config.accounts is None or account is None or account.home:
+    environ = ambient_env()
+    if config.accounts is None:  # the one rule for a caller's `CLAUDE_CONFIG_DIR`
+        found = folder.resolve(home, environ)
+        base = found.path
+        return ClaudePaths(
+            base, folder.global_config(home, found, environ), base / "projects", base / "jobs"
+        )
+    if account is None or account.home:
         base = home / ".claude"
         return ClaudePaths(base, home / ".claude.json", base / "projects", base / "jobs")
     base = account_dir(account, home)
-    global_config = base / ".config.json"
-    if not global_config.is_file():
-        environ = os.environ  # ruff: ignore[banned-api] Claude itself reads this variable
-        suffix = "-custom-oauth" if environ.get("CLAUDE_CODE_CUSTOM_OAUTH_URL") else ""
-        global_config = base / f".claude{suffix}.json"
-    return ClaudePaths(base, global_config, base / "projects", base / "jobs")
+    return ClaudePaths(
+        base, folder.global_config_in(base, environ), base / "projects", base / "jobs"
+    )
 
 
 def paths_for(paths: Paths, config: Config, account: Account | None) -> Paths:

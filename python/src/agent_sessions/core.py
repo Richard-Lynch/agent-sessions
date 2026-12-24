@@ -45,6 +45,7 @@ from agent_sessions import (
 from agent_sessions.ages import age, age_seconds, format_age
 from agent_sessions.claude import (
     attach_pty,
+    folder,
     jobs,
     legacy_tmux,
     process_file,
@@ -62,7 +63,13 @@ from agent_sessions.claude.debug_log import (
     follow_rotation,
     read_bridge,
 )
-from agent_sessions.claude.process import Claude, Output, clean_env, without_colour_choice
+from agent_sessions.claude.process import (
+    Claude,
+    Output,
+    ambient_env,
+    clean_env,
+    without_colour_choice,
+)
 from agent_sessions.claude.small_json import JOB_LIMIT, LOGIN_LIMIT, read_small_json
 from agent_sessions.claude.state import (
     RECORD_KIND,
@@ -2125,9 +2132,9 @@ def _claude_dir(ctx: Context, session: Session) -> Path:
 
 
 def _account_dir(ctx: Context, account: Account | None) -> Path:
-    """`account`'s claude directory (`~/.claude` with no `[accounts]`)."""
+    """`account`'s claude directory (with no `[accounts]`: `Paths.claude_folder`)."""
     if account is None:
-        return ctx.paths.home / ".claude"
+        return ctx.paths.claude_folder
     return accounts.claude_paths(ctx.config, account, ctx.paths.home).jobs.parent
 
 
@@ -4699,7 +4706,7 @@ def keepalive_account(ctx: Context, entry: Keepalive) -> Account | None:
 
 def _jobs_of(ctx: Context, account: Account | None) -> jobs.JobsRead:
     if account is None:
-        return jobs.read_jobs(ctx.paths.home)
+        return jobs.read_jobs_dir(ctx.paths.claude_folder / "jobs")
     return jobs.read_jobs_dir(accounts.claude_paths(ctx.config, account, ctx.paths.home).jobs)
 
 
@@ -4801,7 +4808,7 @@ def doctor(ctx: Context) -> Report:
     unknown = sorted({_unknown_label(s) for s in reg.sessions if s.state is State.UNKNOWN})
     if unknown:
         add(f"unknown status values seen: {', '.join(unknown)} (mapped to `unknown`)", problem=True)
-    read = jobs.read_jobs(ctx.paths.home)
+    read = _jobs_of(ctx, None)
     add(
         f"claude jobs: {read.status}; pins: {', '.join(read.pins) or 'none'}",
         problem=read.status.startswith("cannot"),
@@ -4828,11 +4835,9 @@ def doctor(ctx: Context) -> Report:
     for line, bad in (*_room_doctor_lines(ctx), *_throttle_doctor_lines(ctx)):
         add(line, problem=bad)
     add(f"config: {ctx.config.path or 'defaults (no file)'}")
-    if ctx.multi:
-        for line, bad in _account_doctor_lines(ctx, reg.running_jobs):
-            add(line, problem=bad)
-    else:
-        line, bad = _mcp_finding("", ctx.paths.claude_json)
+    for line, bad in (
+        _account_doctor_lines(ctx, reg.running_jobs) if ctx.multi else _single_account_lines(ctx)
+    ):
         add(line, problem=bad)
     return Report(lines=tuple(lines), problems=tuple(problems))
 
@@ -5234,6 +5239,31 @@ def _environment_findings(ctx: Context) -> list[Finding]:
             (a.name for a in table.accounts if accounts.config_dir(a, home) == caller), "no account"
         )
         out.append((f"CLAUDE_CONFIG_DIR: {caller} (called from {match}; never passed on)", False))
+    return out
+
+
+def _single_account_lines(ctx: Context) -> list[Finding]:
+    """With no `[accounts]`: the Claude folder in use, then its MCP registration."""
+    return [*_claude_folder_lines(ctx), _mcp_finding("", ctx.paths.claude_json)]
+
+
+def _claude_folder_lines(ctx: Context) -> list[Finding]:
+    """With no `[accounts]`: which Claude folder this ccs uses, and why (issue #242).
+
+    A ccs started without `CLAUDE_CONFIG_DIR` (the launchd supervisor, a hook, an MCP server
+    another program started) reads `~/.claude`, not the folder the owner's shell names. Nothing
+    here carries the variable across; `[accounts]` is the way to name a folder for every caller.
+    """
+    paths = ctx.paths
+    found = folder.resolve(paths.home, ambient_env())
+    out: list[Finding] = [(f"claude folder: {found.path} ({found.why})", found.ignored)]
+    out.append((f"claude global config: {paths.claude_json}", False))
+    if found.from_env:
+        note = (
+            f"claude folder: only a ccs that has {folder.ENV} set uses it; the supervisor, "
+            "hooks and the MCP server read ~/.claude when started without it"
+        )
+        out.append((note, False))
     return out
 
 

@@ -129,12 +129,15 @@ def is_trusted(key: Path, paths: Paths, *, in_repo: bool = True) -> bool:
 
 
 def grant(key: Path, paths: Paths, *, attempts: int = GRANT_ATTEMPTS) -> None:
-    """Set hasTrustDialogAccepted for `key`, preserving everything else in ~/.claude.json.
+    """Set hasTrustDialogAccepted for `key`, preserving everything else in the global config file.
 
     Running sessions rewrite the file too, so write atomically from a fresh read and re-check
     afterwards; retry if a concurrent write dropped it.
     """
     path = paths.claude_json
+    if not path.parent.is_dir():  # claude creates its own folder; cc never does
+        msg = f"{path.parent} does not exist, so there is nowhere to record trust; not creating it"
+        raise CcError(msg)
     for _ in range(attempts):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
