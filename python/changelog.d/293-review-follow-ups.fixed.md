@@ -1,1 +1,0 @@
-Crew mail: with [send] while_attached on, a message refused because a terminal was attached is tried on the next pass instead of waiting; a message is no longer held after the clock is set back; the send gate's wait phrases are shared with the retry.

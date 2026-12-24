@@ -88,7 +88,7 @@ def test_two_accounts_and_a_pool() -> None:
         ("[accounts.a]\nconfig_dir = ''\n[pools.p]\naccounts = ['zz']\n", "not an account"),
         ("[accounts.a]\nconfig_dir = ''\n[pools.p]\naccounts = []\n", "non-empty"),
         ("[accounts.a]\nconfig_dir = ''\n[pools.p]\naccounts = ['a', 'a']\n", "twice"),
-        ("[accounts.a]\nconfig_dir = ''\n[pools.p]\nx = 1\n", "exactly one key"),
+        ("[accounts.a]\nconfig_dir = ''\n[pools.p]\nx = 1\n", "takes the keys accounts and choose"),
         ("[accounts.a]\nconfig_dir = ''\n[repos]\n'~/x' = 'zz'\n", "not an account or pool"),
         (
             "[[keepalive]]\nkey = 'k'\npermission = 'plan'\naccount = 'a'\n",
