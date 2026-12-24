@@ -5,7 +5,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -766,7 +766,7 @@ class Running:
     def add(
         self,
         n: int,
-        process: dict[str, object] | str | None,
+        process: Callable[[], dict[str, object] | str | None] | dict[str, object] | str | None,
         *,
         flags: tuple[str, ...] | str = RC,
     ) -> None:
@@ -777,6 +777,8 @@ class Running:
         folder.mkdir(parents=True, exist_ok=True)
         text = flags if isinstance(flags, str) else json.dumps({"respawnFlags": list(flags)})
         (folder / "state.json").write_text(text)
+        if callable(process):
+            process = process()  # made now: its start is measured from the test, not collection
         if process is not None:
             path = self.home / ".claude" / "sessions" / f"{2000 + n}.json"
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -832,11 +834,11 @@ def test_doctor_says_nothing_when_there_are_no_remote_control_sessions(running: 
     [
         ("damaged process file", "{not json", RC),
         ("no process file", None, RC),
-        ("no start time", _process("session_abc", age=None), RC),
-        ("a link that is not one", _process("nonsense"), RC),
-        ("another session's file (a reused pid)", _process("session_abc", sid="other"), RC),
-        ("too young, though its job started long ago", _process(age=5), RC),
-        ("unreadable saved flags", _process("session_abc"), "{not json"),
+        ("no start time", lambda: _process("session_abc", age=None), RC),
+        ("a link that is not one", lambda: _process("nonsense"), RC),
+        ("another session's file (a reused pid)", lambda: _process("session_abc", sid="other"), RC),
+        ("too young, though its job started long ago", lambda: _process(age=5), RC),
+        ("unreadable saved flags", lambda: _process("session_abc"), "{not json"),
     ],
 )
 def test_doctor_says_nothing_when_a_session_cannot_be_judged(
