@@ -2300,8 +2300,13 @@ def _gate(ctx: Context, account: Account) -> accounts.Gate:
 
 def _quota_notes(pool: str, chosen: str, ranking: quota.Ranking) -> list[str]:
     """What the start says about a pool that chooses by quota: the note, and the reason."""
-    lines = [f"pool {pool}: {ranking.note}"] if ranking.note else []
-    if ranking.decided and (why := ranking.reason_of(chosen)):
+    lines = [f"pool {pool}: {ranking.note}"] if ranking.note and ranking.order else []
+    if not (ranking.decided and (why := ranking.reason_of(chosen))):
+        return lines
+    if ranking.is_passed_over(chosen):
+        used = why.removesuffix(", passed over")
+        lines.append(f"pool {pool}: chose {chosen}: no better account could be used; its {used}")
+    else:
         lines.append(f"pool {pool}: chose {chosen} by quota ({why})")
     return lines
 

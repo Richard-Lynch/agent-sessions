@@ -87,7 +87,7 @@ class Status:
 
     def __str__(self) -> str:
         if self.kind is Kind.COOLING and self.until is not None:
-            return f"cooling until {_when(self.until)} ({self.why})"
+            return f"cooling until {when(self.until)} ({self.why})"
         return f"{self.kind.value} ({self.why})" if self.why else self.kind.value
 
 
@@ -95,7 +95,7 @@ def _moment(epoch: float) -> datetime:
     return datetime.fromtimestamp(epoch, UTC)
 
 
-def _when(moment: datetime) -> str:
+def when(moment: datetime) -> str:
     local = moment.astimezone()
     today = datetime.now(tz=local.tzinfo).date()
     return f"{local:%H:%M}" if local.date() == today else f"{local:%Y-%m-%d %H:%M}"
@@ -533,11 +533,11 @@ def format_rows(rows: list[Row]) -> str:
         for key in WINDOWS:
             window = (row.evidence or Evidence()).windows.get(key)
             cells.append(
-                f"{round(window.percent, 1):g}% to {_when(_moment(window.resets_at))}"
+                f"{round(window.percent, 1):g}% to {when(_moment(window.resets_at))}"
                 if window
                 else "-"
             )
-        cells.append(_when(row.updated) if row.updated else "-")
+        cells.append(when(row.updated) if row.updated else "-")
         body.append(tuple(cells))
     widths = [max(len(line[i]) for line in body) for i in range(len(head))]
     return "\n".join(

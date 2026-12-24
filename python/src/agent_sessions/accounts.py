@@ -816,6 +816,14 @@ def quota_ranking(
         for n in members(config, target)
         if usage_of(n).kind in (usage.Kind.AVAILABLE, usage.Kind.UNKNOWN)
     ]
+    if not usable:
+        cooling = any(usage_of(n).kind is usage.Kind.COOLING for n in members(config, target))
+        note = (
+            "every usable account is cooling: a start takes the one whose cooling ends first"
+            if cooling
+            else "no account of the pool can be used"
+        )
+        return quota.Ranking((), (), decided=False, note=note)
     try:
         candidates = []
         for name in usable:
@@ -841,6 +849,7 @@ class PoolOrder:
     pool: str
     ranking: quota.Ranking
     left_out: tuple[tuple[str, str], ...]  # (account, why) of those a start skips
+    cooling_first: str = ""  # with nobody free: the account whose cooling ends first, and when
 
 
 def quota_orders(config: Config, state_dir: Path, now: datetime) -> list[PoolOrder]:
@@ -860,7 +869,17 @@ def quota_orders(config: Config, state_dir: Path, now: datetime) -> list[PoolOrd
         if ranking is None:
             continue
         left_out = tuple((n, str(usage_of(n))) for n in pool_members if n not in ranking.order)
-        found.append(PoolOrder(pool, ranking, left_out))
+        first = ""
+        if not ranking.order:
+            ends = [
+                (st.until, n)
+                for n in pool_members
+                if (st := usage_of(n)).kind is usage.Kind.COOLING and st.until is not None
+            ]
+            if ends:
+                until, name = min(ends)
+                first = f"{name} (cooling until {usage.when(until)})"
+        found.append(PoolOrder(pool, ranking, left_out, first))
     return found
 
 
@@ -875,6 +894,8 @@ def format_orders(orders: list[PoolOrder]) -> str:
         for rank, name in enumerate(order.ranking.order, 1):
             why = reasons.get(name)
             lines.append(f"  {rank}. {name}" + (f": {why}" if why else ""))
+        if order.cooling_first:
+            lines.append(f"  a start would use {order.cooling_first}")
         lines.extend(f"  -  {name}: left out, {why}" for name, why in order.left_out)
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)

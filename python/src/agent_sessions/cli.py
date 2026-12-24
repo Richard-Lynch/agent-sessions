@@ -2186,7 +2186,8 @@ def usage_command(
     statusline passes to `ccs usage ingest`, and the cooldowns you mark. No evidence is
     "unknown", never "available". `[accounts] limit_percent` is the percent at which a window
     counts as cooling. Pools skip a cooling account; `ccs list` names it. For a pool with
-    `choose = "quota"` it also shows the order a new session would use, and why.
+    `choose = "quota"` it also shows the order a new session would use, and why (from local
+    files only, with no login check: a signed-out account can show first while a start skips it).
     """
     if ctx.invoked_subcommand is not None:
         return

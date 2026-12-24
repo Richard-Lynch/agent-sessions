@@ -195,7 +195,7 @@ def test_when_the_five_hour_rule_leaves_nobody_the_most_left_goes_first_and_it_i
         NOW,
     )
     assert ranking.order == ("b", "a", "c")
-    assert "every account is nearly at its 5-hour limit" in ranking.note
+    assert "every account is nearly at a 5-hour or weekly limit" in ranking.note
     assert "passed over" in ranking.reason_of("a")
 
 
@@ -382,7 +382,7 @@ def test_cooling_and_unreadable_accounts_are_left_out_and_listed_as_before() -> 
     assert any(n.startswith("pool p: skipped b (cooling until") for n in notes)
     name, notes = allocate("p", {"b": CANNOT}, NUMBERS)
     assert name == "c"
-    assert "pool p: skipped b: usage unreadable" in notes or any("skipped b" in n for n in notes)
+    assert "pool p: skipped b: usage cannot tell (unreadable)" in notes
 
 
 def test_a_failed_identity_check_goes_on_down_the_ranking() -> None:
@@ -648,24 +648,112 @@ def test_the_supervisor_keeps_the_entry_account(
     assert {c["config_dir"] for c in calls_of(fake_claude, ["respawn"])} == {str(home / SUB2_DIR)}
 
 
-def test_only_new_and_explain_and_ccs_claude_ever_choose() -> None:
-    """Move, resume, restart, heal and the supervisor have no path to `choose_account`."""
-    src = Path(cli.__file__).parent
-    callers: set[str] = set()
-    for path in src.rglob("*.py"):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for fn in ast.walk(tree):
+def callers_of(*targets: str) -> set[str]:
+    """`file:function` of every function in the package that calls one of `targets` by name."""
+    found: set[str] = set()
+    for path in Path(cli.__file__).parent.rglob("*.py"):
+        for fn in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
                 continue
             for node in ast.walk(fn):
                 if isinstance(node, ast.Call):
                     name = getattr(node.func, "attr", getattr(node.func, "id", ""))
-                    if name in {"choose_account", "quota_ranking"}:
-                        callers.add(f"{path.name}:{fn.name}")
-    assert callers == {
+                    if name in targets:
+                        found.add(f"{path.name}:{fn.name}")
+    return found
+
+
+def test_only_new_and_explain_and_ccs_claude_ever_choose() -> None:
+    """Move, resume, restart, heal and the supervisor have no path to choosing an account.
+
+    Each step down the chain is listed with its allowed callers, so a new caller fails here.
+    """
+    assert callers_of("choose_account", "quota_ranking") == {
         "core.py:_plan_new",  # `ccs new` and the crew's spawn: new conversations
         "core.py:explain_new",
         "core.py:passthrough_command",  # `ccs claude`, with no usage (by_usage=False)
         "core.py:choose_account",
         "accounts.py:quota_orders",  # `ccs usage`, which only reads
-    }, callers
+    }
+    assert callers_of("_plan_new") == {"core.py:new_session", "core.py:new_session_held"}
+    assert callers_of("allocate") == {"core.py:choose_account"}
+
+
+# --- review follow-ups --------------------------------------------------------------------------
+
+
+def test_every_account_cooling_is_not_called_no_numbers() -> None:
+    ranking = quota.rank([], NOW)
+    assert "no usage numbers" not in ranking.note
+    config = parse_config(THREE)
+    ranked = accounts.quota_ranking(config, "p", lambda n: COOLING, NUMBERS.get, NOW_DT)
+    assert ranked is not None
+    assert ranked.order == ()
+    assert (
+        ranked.note
+        == "every usable account is cooling: a start takes the one whose cooling ends first"
+    )
+
+
+@pytest.mark.parametrize(
+    ("used", "hours", "passed_over"),
+    [
+        (94.9, 1, False),  # 5.1% left
+        (95.0, 1, False),  # exactly 5% left is not under 5
+        (95.1, 1, True),
+        (99, 0.5, False),  # resets in exactly 30 minutes
+        (99, 0.5 + 1 / HOUR, True),
+        (99.9, 24 * 3, True),
+    ],
+)
+def test_weekly_floor_edges(used: float, hours: float, passed_over: bool) -> None:
+    low = cand("a", Window(used, NOW + hours * HOUR))
+    assert quota.rank([low], NOW).reasons[0].tight is passed_over
+    if passed_over:  # to the back, whatever it would score per day
+        assert order(low, cand("b", week(50, 6))) == ["b", "a"]
+
+
+def test_three_percent_left_resetting_in_an_hour_does_not_beat_sixty_percent_in_six_days() -> None:
+    ranking = quota.rank([cand("a", week(97, 1 / 24)), cand("b", week(40, 6))], NOW)
+    assert ranking.order == ("b", "a")
+    assert (
+        ranking.reason_of("a") == "weekly window nearly used (3% left, resets in 1 h), passed over"
+    )
+
+
+def test_both_accounts_under_five_percent_the_most_left_goes_first_and_it_is_said() -> None:
+    ranking = quota.rank([cand("a", week(97, 2)), cand("b", week(96, 2))], NOW)
+    assert ranking.order == ("b", "a")
+    assert "every account is nearly at a 5-hour or weekly limit" in ranking.note
+
+
+def test_a_nearly_used_weekly_window_and_five_hour_window_are_both_said() -> None:
+    ranking = quota.rank([cand("a", week(97, 2), five(90, 3))], NOW)
+    assert "5-hour window nearly used (10% left" in ranking.reason_of("a")
+    assert "weekly window nearly used (3% left" in ranking.reason_of("a")
+
+
+def test_all_cooling_through_the_commands(quota_ctx: core.Context, work: Path) -> None:
+    write_week(quota_ctx, "sub1", 100, 2)
+    write_week(quota_ctx, "sub2", 100, 1)
+    out = runner.invoke(cli.app, ["usage"]).stdout
+    assert "no usage numbers" not in out
+    assert "a start would use sub2 (cooling until" in out
+    chosen = core.choose_account(quota_ctx, core.NewRequest(pool="subs"), work)
+    assert any("every usable account is cooling; using sub2" in n for n in chosen.notes)
+    assert not any("no usage numbers" in n for n in chosen.notes)
+
+
+def test_a_note_for_an_account_that_was_passed_over_says_what_happened(
+    quota_ctx: core.Context, work: Path
+) -> None:
+    write_week(quota_ctx, "sub1", 97, 2)  # 3% left
+    write_week(quota_ctx, "sub2", 96, 2)  # 4% left
+    chosen = core.choose_account(quota_ctx, core.NewRequest(pool="subs"), work)
+    assert chosen.account is not None
+    assert chosen.account.name == "sub2"
+    assert (
+        "pool subs: chose sub2: no better account could be used; "
+        "its weekly window nearly used (4% left, resets in 2 days)"
+    ) in chosen.notes
+    assert not any("by quota" in n and "passed over" in n for n in chosen.notes)

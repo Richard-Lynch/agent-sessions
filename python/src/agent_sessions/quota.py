@@ -7,8 +7,9 @@ The rule, for the accounts a pool has already left out nothing from (cooling, si
 unreadable ones never get here):
 
 1. An account whose five-hour window is nearly used (under `FIVE_HOUR_MIN_LEFT` percent left, and
-   not resetting within `FIVE_HOUR_SOON`) goes to the back, most five-hour allowance first. An
-   unknown or expired five-hour window neither counts against an account nor for it.
+   not resetting within `FIVE_HOUR_SOON`), or whose weekly window is (under `WEEKLY_MIN_LEFT`,
+   not resetting within `WEEKLY_SOON`), goes to the back, the one with most left first. An
+   unknown or expired window neither counts against an account nor for it.
 2. The rest are ranked by weekly allowance per day until the weekly reset: percent left times the
    account's weight, over the days left, never fewer than `MIN_DAYS` (so a reset minutes away
    cannot blow the figure up). A weekly window whose reset has passed counts as unused: 100% left
@@ -25,6 +26,8 @@ from agent_sessions.usage import Window
 
 FIVE_HOUR_MIN_LEFT = 15.0  # percent left under which a session would soon stop
 FIVE_HOUR_SOON = 30 * 60.0  # unless the window resets within this many seconds
+WEEKLY_MIN_LEFT = 5.0  # percent of the week left under which a session would stop almost at once
+WEEKLY_SOON = 30 * 60.0  # unless the weekly window resets within this many seconds
 CLOSE = 0.10  # within this share of the best allowance per day counts as the same
 MIN_DAYS = 0.25  # the floor under the days left: 6 hours
 WEEK_DAYS = 7.0
@@ -57,6 +60,9 @@ class Ranking:
 
     def reason_of(self, name: str) -> str:
         return next((r.text for r in self.reasons if r.account == name), "")
+
+    def is_passed_over(self, name: str) -> bool:
+        return any(r.account == name and r.tight for r in self.reasons)
 
 
 def _span(seconds: float) -> str:
@@ -103,12 +109,46 @@ def _five_hour_left(candidate: Candidate, now: float) -> float | None:
     return max(0.0, 100.0 - window.percent)
 
 
+def _weekly_left(candidate: Candidate, now: float) -> float | None:
+    window = candidate.seven_day
+    if window is None or window.resets_at <= now:
+        return None
+    return max(0.0, 100.0 - window.percent)
+
+
+def _why_tight(candidate: Candidate, now: float) -> list[tuple[float, str]]:
+    """(percent left, wording) for each window of `candidate` that is nearly used."""
+    found: list[tuple[float, str]] = []
+    for label, window, left, minimum, soon in (
+        (
+            "5-hour",
+            candidate.five_hour,
+            _five_hour_left(candidate, now),
+            FIVE_HOUR_MIN_LEFT,
+            FIVE_HOUR_SOON,
+        ),
+        ("weekly", candidate.seven_day, _weekly_left(candidate, now), WEEKLY_MIN_LEFT, WEEKLY_SOON),
+    ):
+        if (
+            window is not None
+            and left is not None
+            and left < minimum
+            and window.resets_at - now > soon
+        ):
+            found.append(
+                (
+                    left,
+                    (
+                        f"{label} window nearly used ({_pct(left)} left, "
+                        f"resets in {_span(window.resets_at - now)})"
+                    ),
+                )
+            )
+    return found
+
+
 def _tight(candidate: Candidate, now: float) -> bool:
-    left = _five_hour_left(candidate, now)
-    window = candidate.five_hour
-    if left is None or window is None:
-        return False
-    return left < FIVE_HOUR_MIN_LEFT and window.resets_at - now > FIVE_HOUR_SOON
+    return bool(_why_tight(candidate, now))
 
 
 def _unknown_five_hour(candidate: Candidate) -> str:
@@ -122,6 +162,8 @@ def rank(candidates: Sequence[Candidate], now: float) -> Ranking:
     ranking.
     """
     pool_order = tuple(c.name for c in candidates)
+    if not candidates:
+        return Ranking((), (), decided=False, note="no account can be ranked")
     if not any(c.five_hour or c.seven_day for c in candidates):
         reasons = tuple(Reason(c.name, "no usage numbers yet", None) for c in candidates)
         return Ranking(
@@ -150,17 +192,16 @@ def rank(candidates: Sequence[Candidate], now: float) -> Ranking:
         if left_now is not None:
             text += f" ({_pct(left_now)} of the 5-hour window left)"
         placed.append(Reason(c.name, text, None))
-    for c in sorted(tight, key=lambda c: -(_five_hour_left(c, now) or 0.0)):  # stable
-        left_now = _five_hour_left(c, now) or 0.0
-        resets = (c.five_hour.resets_at - now) if c.five_hour else 0.0
-        text = (
-            f"5-hour window nearly used ({_pct(left_now)} left, resets in {_span(resets)}), "
-            "passed over"
-        )
-        placed.append(Reason(c.name, text, None, tight=True))
+
+    def least_left(c: Candidate) -> float:
+        return min(left for left, _ in _why_tight(c, now))
+
+    for c in sorted(tight, key=lambda c: -least_left(c)):  # stable: pool order on ties
+        wording = " and ".join(text for _, text in _why_tight(c, now))
+        placed.append(Reason(c.name, f"{wording}, passed over", None, tight=True))
     note = (
         ""
         if open_
-        else "every account is nearly at its 5-hour limit: taking the one with the most left"
+        else "every account is nearly at a 5-hour or weekly limit: taking the one with most left"
     )
     return Ranking(tuple(r.account for r in placed), tuple(placed), decided=True, note=note)

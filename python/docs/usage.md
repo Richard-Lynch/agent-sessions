@@ -1330,7 +1330,11 @@ numbers (see `ccs usage`), its `weight`, the pool's order and the time:
    exactly as above. If the rule cannot decide for any reason, the pool's order is used with a
    note: choosing never stops a start that would have worked.
 2. An account whose five-hour window is nearly used (under 15% left, unless it resets within 30
-   minutes) goes to the back, the one with most left first. A five-hour window that is not known
+   minutes), or whose weekly window is (under 5% left, unless it resets within 30 minutes), goes to
+   the back, the one with most left first; it is used only when no better account can be, and the
+   start says so ("chose sub1: no better account could be used; its weekly window nearly used
+   (3% left, resets in 2 days)"). Without this, 3% left resetting in an hour would beat 60% left in
+   6 days and a new session would stop almost at once. A five-hour window that is not known
    (Claude Code reports only the weekly window today) neither rules an account out nor counts as
    free; the reason says "5-hour not known".
 3. The rest are ranked by weekly allowance per day: percent left, times `weight`, divided by the
@@ -1368,6 +1372,10 @@ Things to know:
 - Only new conversations (`ccs new`, `--explain`, and a crew spawn) use the rule. `--account` always
   wins; resume, move, restart, heal and the supervisor keep a session's account; `ccs claude` keeps
   taking the pool's first account that passes the identity check.
+- `ccs usage` reads local files only and makes no identity check, so an account that is signed out
+  can show as first while a start skips it (the start's notes say so).
+- When every account is cooling, `ccs usage` says "a start would use X (cooling until …)", the one
+  whose cooling ends first.
 - Numbers can be old. A window past its reset counts as unused, but a window that has not reset is
   taken as stored, though a session elsewhere may have used more since.
 
