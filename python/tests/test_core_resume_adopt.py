@@ -5,7 +5,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Generator, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -732,3 +732,185 @@ def test_doctor_without_claude_or_ps(fake_claude: FakeClaude, home: Path) -> Non
     assert "daemon: cannot read: no `ps` on PATH" in text
     assert "source process table: cannot read" in text
     assert len(report.problems) >= 2
+
+
+# --- doctor: phone links (https://github.com/Richard-Lynch/agent-sessions/issues/204) -------------
+
+RC = ("--remote-control", "demo")
+ABSENT = object()  # no `bridgeSessionId` field in the process file
+
+
+def _stamp(seconds_ago: float) -> str:
+    return time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(time.time() - seconds_ago))
+
+
+def _process(
+    bridge: object = ABSENT,
+    *,
+    age: float | None = 3600,
+    sid: str | None = None,
+    millis: float | str | None = "same",
+) -> dict[str, object]:
+    """A process file: `age` seconds since it started (None: no `procStart`), `millis` its own
+    `startedAt` in ms (default: the same moment; None: missing).
+    """
+    data: dict[str, object] = {"pid": 0, "sessionId": sid or ""}
+    if age is not None:
+        data["procStart"] = _stamp(age)
+    if millis == "same":
+        millis = (time.time() - (age or 0)) * 1000
+    if isinstance(millis, float):
+        data["startedAt"] = int(millis)
+    if bridge is not ABSENT:
+        data["bridgeSessionId"] = bridge
+    return data
+
+
+class Running:
+    """Running background sessions, each with saved flags and a process file."""
+
+    def __init__(self, fake: FakeClaude, home: Path) -> None:
+        self.fake, self.home = fake, home
+        self.records: list[dict[str, object]] = []
+
+    def add(
+        self,
+        n: int,
+        process: Callable[[], dict[str, object] | str | None] | dict[str, object] | str | None,
+        *,
+        flags: tuple[str, ...] | str = RC,
+    ) -> None:
+        """Session `n`: `process` its file (str: damaged; None: none), `flags` its saved ones."""
+        sid, job = f"sid-{n}", f"{n:08x}"
+        self.records.append(bg_record(f"s{n}", id=job, sessionId=sid, pid=2000 + n))
+        folder = self.home / ".claude" / "jobs" / job
+        folder.mkdir(parents=True, exist_ok=True)
+        text = flags if isinstance(flags, str) else json.dumps({"respawnFlags": list(flags)})
+        (folder / "state.json").write_text(text)
+        if callable(process):
+            process = process()  # made now: its start is measured from the test, not collection
+        if process is not None:
+            path = self.home / ".claude" / "sessions" / f"{2000 + n}.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(process, dict):
+                process = json.dumps(
+                    {**process, "pid": 2000 + n, "sessionId": process["sessionId"] or sid}
+                )
+            path.write_text(process)
+
+    def lines(self, *, list_ok: bool = True) -> list[str]:
+        listing: list[dict[str, object]] | str = self.records if list_ok else "not json"
+        self.fake.agents(listing)
+        self.fake.agents(listing, include_all=True)
+        ctx = core.Context.load(self.home, tmux_dir=self.fake.tools.tmux_dir)
+        report = core.doctor(ctx)
+        found = [line for line in report.lines if line.startswith("phone links")]
+        assert all(line in report.problems for line in found)
+        return found
+
+
+@pytest.fixture
+def running(fake_claude: FakeClaude, home: Path) -> Running:
+    return Running(fake_claude, home)
+
+
+def test_doctor_says_when_no_session_records_a_phone_link(running: Running) -> None:
+    running.add(1, _process())
+    running.add(2, _process(None))  # Remote Control turned off: not counted
+    running.add(3, _process(), flags=("--permission-mode", "plan"))  # never had it: not counted
+    [line] = running.lines()
+    assert line.startswith("phone links: Remote Control is on for 1 running session(s) but")
+
+
+def test_doctor_says_nothing_when_one_session_has_a_link(running: Running) -> None:
+    running.add(1, _process())
+    running.add(2, _process("session_abc"))
+    assert running.lines() == []
+
+
+def test_doctor_says_nothing_when_every_field_is_null(running: Running) -> None:
+    running.add(1, _process(None))
+    running.add(2, _process(None))
+    assert running.lines() == []
+
+
+def test_doctor_says_nothing_when_there_are_no_remote_control_sessions(running: Running) -> None:
+    running.add(1, _process(), flags=("--permission-mode", "plan"))
+    assert running.lines() == []
+
+
+@pytest.mark.parametrize(
+    ("what", "process", "flags"),
+    [
+        ("damaged process file", "{not json", RC),
+        ("no process file", None, RC),
+        ("no start time", lambda: _process(age=None), RC),
+        ("no startedAt in the file", lambda: _process(millis=None), RC),
+        (
+            "startedAt in the future",
+            lambda: _process(millis=(time.time() + 3600) * 1000),
+            RC,
+        ),
+        (
+            "procStart in the future",
+            lambda: _process(age=-3600),
+            RC,
+        ),
+        ("a link that is not one", lambda: _process("nonsense"), RC),
+        ("another session's file (a reused pid)", lambda: _process(sid="other"), RC),
+        ("too young, though its job started long ago", lambda: _process(age=5), RC),
+        ("unreadable saved flags", _process, "{not json"),
+    ],
+)
+def test_doctor_says_nothing_when_a_session_cannot_be_judged(
+    running: Running,
+    what: str,
+    process: dict[str, object] | str | None,
+    flags: tuple[str, ...] | str,
+) -> None:
+    """Session 1 would be reported; session 2 cannot be judged, so nothing is claimed."""
+    running.add(1, _process())
+    running.add(2, process, flags=flags)
+    assert running.lines() == [], what
+
+
+def test_doctor_says_nothing_when_the_session_list_cannot_be_read(running: Running) -> None:
+    running.add(1, _process())
+    assert running.lines(list_ok=False) == []
+
+
+@pytest.fixture
+def zone(monkeypatch: pytest.MonkeyPatch) -> Generator[Callable[[str], None]]:
+    def switch(name: str) -> None:
+        monkeypatch.setenv("TZ", name)
+        time.tzset()
+
+    yield switch
+    monkeypatch.undo()
+    time.tzset()
+
+
+@pytest.mark.parametrize("later", ["Etc/GMT-1", "Etc/GMT+1"], ids=["east", "west"])
+def test_doctor_is_not_fooled_by_a_change_of_time_zone(
+    running: Running, zone: Callable[[str], None], later: str
+) -> None:
+    """A process started 5 seconds ago, then the zone changes by an hour either way: still young.
+
+    `procStart` has no zone, so the new zone puts it an hour back or forward; the file's own
+    `startedAt` does not move, and a process counts as old only if both say so.
+    """
+    zone("UTC")
+    running.add(1, _process())  # old in either zone
+    running.add(2, _process(age=5))  # young: only its `startedAt` still says so after the change
+    zone(later)
+    assert running.lines() == []
+
+
+@pytest.mark.parametrize("later", ["Etc/GMT-1", "Etc/GMT+1"], ids=["east", "west"])
+def test_doctor_still_reports_an_old_process_after_a_change_of_zone(
+    running: Running, zone: Callable[[str], None], later: str
+) -> None:
+    zone("UTC")
+    running.add(1, _process(age=7 * 3600))
+    zone(later)
+    assert len(running.lines()) == 1

@@ -151,6 +151,17 @@ that. On a slow machine a background session can also be **starting**: Claude ha
 process for it after 30 seconds. ccs manages it already, so do not start it again; `ccs ls` shows
 when it runs. `resume` and `adopt` report the same, and `stop` works on it too.
 
+If Claude stops recording a phone link (`bridgeSessionId` in a session's process file), every start
+would end as RC pending. `ccs doctor` says so, as a problem, when every running background session
+started with Remote Control that it can judge has no such field at all. A field that is there but
+null means Remote Control was turned off, and that session is not counted. It says nothing when any
+session has a link, or when any cannot be judged: an unreadable session list, saved flags or process
+file, no start time in it, or a process under two minutes old. Age counts only if both the process
+file's `procStart` (a local-time string, so a change of time zone moves it) and its own `startedAt`
+(milliseconds since the epoch) are older than that; a missing or future one means it says nothing.
+The job's `startedAt`, which a resumed job keeps, is not used. A clock corrected within two minutes
+of a start is an accepted limit.
+
 Once a session has started, a step that fails after it (reading claude's session list, the debug
 file or the phone link, recording the session, writing the audit event, binding a keepalive entry)
 never turns starting it into a failure: the start succeeds (exit 0, apart from attaching to it
@@ -955,6 +966,29 @@ This holds too when a file changes while ccs looks at it: ccs moves the old shim
 what it moved, and puts back anything that is not its own. A command of that name is missing for that
 instant, and only when its shim changes. What ccs cannot see is a program that already has
 the shim open and writes into it at that very moment.
+
+A shim is written to a temp file and hard-linked into place, which never replaces a file. Before
+anything is moved, ccs checks that the file system has hard links by linking the temp file to a
+second name and removing that. Where it has none (exFAT: "not permitted" or "not supported"), the
+shim is created at its name with an exclusive create, which never replaces a file either; the old
+shim is kept aside until the new one is in place. If another file has the name by then, it is a
+collision and is left alone. Any other error is reported and nothing is touched. A file ccs sets
+aside is first made a placeholder holding the shim's own text, so a directory is not moved onto it and a
+killed run leaves a whole shim, which is removed once a day old.
+
+Three limits are accepted. A ccs killed in the instant between creating a temp file and writing it
+leaves an empty hidden file (`.NAME.xxxx`) beside the shims; ccs never deletes an empty file, since
+it cannot show it made it. And without hard links, an alias file whose write fails (a full disk) or
+is cut short (ccs killed) is left at its name: ccs removes and restores nothing there, since another
+program may have the name by then. The error says "could not finish writing PATH"; look at that
+file, and if it is an unfinished ccs alias, delete it and run ccs again, which makes the shim again
+from the config. Until then a file that is not a whole shim is reported as a collision; one that
+holds the whole text is a shim, and the next run takes it. A last limit: a ccs paused for more than a
+day between two steps, while a folder with the alias's name appears, and then killed, leaves that
+folder beside its place under a hidden name; nothing is deleted.
+
+Whole leftovers (a temp file or moved-aside shim that holds a shim of this ccs and config) are
+removed once a day old (a minute, before).
 
 Two things follow from this. Changing `shim_dir` leaves the shims in the old folder: ccs writes
 the new ones but never sweeps the old folder, so delete the old shims by hand. And an exact,

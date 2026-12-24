@@ -1,5 +1,6 @@
 """`[aliases]` and `cli_alias`: the config, the shims and their sync, and `ccs account aliases`."""
 
+import errno
 import json
 import os
 import re
@@ -10,8 +11,9 @@ import sys
 import tempfile
 import threading
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Self
 
 import pytest
 from typer.testing import CliRunner
@@ -1168,3 +1170,367 @@ def test_account_rows_carry_the_alias() -> None:
     )
     assert row.as_dict()["cli_alias"] == "cc2"
     assert replace(row, cli_alias="").as_dict()["cli_alias"] is None
+
+
+# --- no hard links, and what a killed run leaves (https://github.com/Richard-Lynch/agent-sessions/issues/204)
+#
+# Each row is a step of a write, a rewrite or a removal where ccs is killed (a process of its own,
+# ended with `os._exit`, so no clean-up runs) or another program acts; what is on disk then and what
+# the next run does. The pull request has the same table.
+
+ONE = '[aliases]\ncc1 = ["--account", "sub1"]\n'
+KILLED = 77
+NO_LINK_ERRNOS = sorted({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS})
+
+DIES = """
+import os, sys
+from pathlib import Path
+from agent_sessions import aliases
+from agent_sessions.config import load_config
+
+home, ccs = Path(sys.argv[1]), Path(sys.argv[2])
+owner = {"os": os, "aliases": aliases}[sys.argv[3]]
+name, when, only, nth, nolinks, dirswap = sys.argv[4:10]
+
+
+def refuse(*args, **kwargs):
+    raise PermissionError(1, "Operation not permitted")
+
+
+if nolinks == "1":
+    os.link = refuse
+real, calls = getattr(owner, name), 0
+
+
+def wrapper(*args, **kwargs):
+    global calls
+    if only and Path(str(args[0])).name != only:
+        return real(*args, **kwargs)
+    calls += 1
+    if calls < int(nth):
+        return real(*args, **kwargs)
+    if when == "after":
+        try:
+            real(*args, **kwargs)
+        except OSError:
+            pass  # a step that fails is still a step ccs was killed straight after
+    os._exit(77)
+
+
+if dirswap == "1":  # a folder takes the name after ccs read the shim, before it moves it aside
+    take = aliases._take
+
+    def swapped(path, seen):
+        path.unlink()
+        path.mkdir()
+        (path / "x").write_text("x")
+        return take(path, seen)
+
+    aliases._take = swapped
+setattr(owner, name, wrapper)
+aliases.sync(load_config(home), home, ccs)
+os._exit(5)  # the step was never reached
+"""
+
+
+def die_at(
+    home: Path, ccs: Path, where: str, *, nolinks: bool = False, dirswap: bool = False
+) -> None:
+    """Sync in a process killed at `where`: `owner.name[:only[:nth]] before|after`."""
+    call, when = where.split(" ")
+    owner, rest = call.split(".", 1)
+    name, _, tail = rest.partition(":")
+    only, _, nth = tail.partition(":")
+    args = [owner, name, when, only, nth or "1", "1" if nolinks else "0", "1" if dirswap else "0"]
+    done = subprocess.run(
+        [sys.executable, "-c", DIES, str(home), str(ccs), *args], check=False, timeout=60
+    )
+    assert done.returncode == KILLED, where
+
+
+def no_links(monkeypatch: pytest.MonkeyPatch, code: int = errno.EPERM) -> None:
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(os, "link", refuse)
+
+
+def listing(path: Path) -> list[str]:
+    """The names beside ccs (not ccs itself), a dotted temp or set-aside name as `.cc1.*`."""
+    return sorted(
+        re.sub(r"^(\.cc1)\.[0-9a-z_]+$", r"\1.*", p.name) for p in path.iterdir() if p.name != "ccs"
+    )
+
+
+def prepare(home: Path, ccs: Path, text: str, *, old: bool) -> None:
+    write_config(home, text)
+    if old:  # a shim for other arguments
+        shim = ccs.parent / "cc1"
+        shim.write_text(aliases.shim_text(["--account", "old"], ccs, home), encoding="utf-8")
+        shim.chmod(aliases.SHIM_MODE)
+
+
+@pytest.mark.parametrize("code", NO_LINK_ERRNOS, ids=errno.errorcode.get)
+def test_without_hard_links_shims_are_created_updated_and_removed(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    no_links(monkeypatch, code)
+    path = ccs.parent / "cc1"
+    assert [s.status for s in aliases.sync(config(ONE), home, ccs)] == ["written"]
+    assert path.read_text(encoding="utf-8") == aliases.shim_text(ON["sub1"], ccs, home)
+    assert path.stat().st_mode & 0o777 == 0o755
+    changed = parse_config('[aliases]\ncc1 = ["--account", "sub2"]\n')
+    assert [s.status for s in aliases.sync(changed, home, ccs)] == ["written"]
+    assert path.read_text(encoding="utf-8") == aliases.shim_text(ON["sub2"], ccs, home)
+    assert [s.status for s in aliases.sync(changed, home, ccs)] == ["ok"]
+    assert [s.status for s in aliases.sync(parse_config(""), home, ccs)] == ["removed"]
+    assert listing(ccs.parent) == []
+
+
+@pytest.mark.parametrize(
+    "code", [errno.EIO, errno.ENOSPC, errno.EACCES, errno.EMLINK], ids=errno.errorcode.get
+)
+@pytest.mark.parametrize("old", [False, True], ids=["new", "rewrite"])
+def test_an_error_that_is_not_about_links_touches_nothing(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, code: int, old: bool
+) -> None:
+    prepare(home, ccs, ONE, old=old)
+    path = ccs.parent / "cc1"
+    before = path.read_text() if old else None
+    inode = path.stat().st_ino if old else None
+    no_links(monkeypatch, code)
+    [shim] = aliases.sync(config(ONE), home, ccs)
+    assert shim.status.startswith("error:")
+    assert (path.read_text() if old else None) == before
+    assert (path.stat().st_ino if old else None) == inode  # the very file, never moved
+    assert listing(ccs.parent) == (["cc1"] if old else [])
+
+
+@pytest.mark.parametrize("old", [False, True], ids=["new", "rewrite"])
+@by_kind
+def test_without_hard_links_a_file_that_appears_at_the_worst_moment_is_left_alone(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, put: Put, old: bool
+) -> None:
+    prepare(home, ccs, ONE, old=old)
+    swap = Swap(ccs.parent / "cc1", put)
+    real = os.link
+
+    def probe_then_swap(src: object, dst: object, **kwargs: object) -> None:
+        if swap.inode == 0 and Path(str(dst)).name == "cc1":
+            return
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", probe_then_swap)
+    original = aliases._create
+
+    def create_after_swap(path: Path, text: str) -> bool:
+        swap()  # between the old shim moving aside and the exclusive create
+        return original(path, text)
+
+    monkeypatch.setattr(aliases, "_create", create_after_swap)
+    del real
+    assert [s.status for s in aliases.sync(config(ONE), home, ccs)] == ["collision"]
+    assert swap.path.lstat().st_ino == swap.inode  # theirs, untouched
+
+
+def full_disk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Writing the text of the shim being created fails, as on a full disk (the write itself)."""
+    real = os.fdopen
+
+    class Failing:
+        def __init__(self, fd: int) -> None:
+            self.fd = fd
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            os.close(self.fd)
+
+        def write(self, _text: str) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    def fdopen(fd: int, *args: object, **kwargs: object) -> object:
+        if os.fstat(fd).st_mode & 0o777 == aliases.SHIM_MODE:  # only the shim at its name
+            return Failing(fd)
+        return real(fd, *args, **kwargs)  # pyrefly: ignore[no-matching-overload] passed through
+
+    monkeypatch.setattr(os, "fdopen", fdopen)
+
+
+@pytest.mark.parametrize("old", [False, True], ids=["new", "rewrite"])
+def test_without_hard_links_a_failed_write_leaves_the_file_and_says_so(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, old: bool
+) -> None:
+    """Nothing is removed or restored: another program may have the name by then."""
+    prepare(home, ccs, ONE, old=old)
+    path = ccs.parent / "cc1"
+    before = path.read_text() if old else ""
+    no_links(monkeypatch)
+    full_disk(monkeypatch)
+    [shim] = aliases.sync(config(ONE), home, ccs)
+    assert shim.status.startswith("error:")
+    assert f"could not finish writing {path}" in shim.status
+    assert "look at that file, and if it is an unfinished ccs alias, delete it" in shim.status
+    assert path.exists()  # left, for the owner to look at
+    if old:  # the old shim is beside, whole, for `_stale`
+        [aside] = [p for p in ccs.parent.iterdir() if p.name.startswith(".cc1.")]
+        assert aside.read_text() == before
+    monkeypatch.undo()
+    path.unlink()
+    assert [s.status for s in aliases.sync(config(ONE), home, ccs)] == ["written"]  # run again
+
+
+@pytest.mark.parametrize("kind", ["new", "old"])
+def test_the_set_aside_copy_is_a_whole_shim_that_reads_back_as_the_one_seen(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """In the new format and the old: so `_stale` takes it if ccs is killed there."""
+    path = ccs.parent / "cc1"
+    text = (
+        aliases.shim_text(ON["sub1"], ccs, home) if kind == "new" else old_shim("sub1", ccs, home)
+    )
+    path.write_text(text, encoding="utf-8")
+    seen = aliases.read_shim(path)
+    assert seen is not None
+    before: list[aliases.Written | None] = []
+    original = Path.replace
+
+    def watch(self: Path, target: Path) -> Path:
+        before.append(aliases.read_shim(Path(target)))  # the placeholder, before the rename
+        return original(self, target)
+
+    monkeypatch.setattr(Path, "replace", watch)
+    taken, aside = aliases._take(path, seen)
+    assert taken
+    assert before == [seen]
+    assert aside is not None
+    assert aliases.read_shim(aside) == seen
+
+
+def test_a_folder_is_never_moved_even_if_ccs_is_killed_there(home: Path, ccs: Path) -> None:
+    prepare(home, ccs, ONE, old=True)
+    die_at(home, ccs, "os.replace:cc1 after", dirswap=True)
+    path = ccs.parent / "cc1"
+    assert path.is_dir()  # at its own name, not hidden
+    assert (path / "x").read_text() == "x"
+    leftover = [p for p in ccs.parent.iterdir() if p.name.startswith(".cc1.")]
+    assert leftover
+    assert all(aliases.read_shim(p) is not None for p in leftover)  # whole shims, never empty
+
+
+@dataclass(frozen=True)
+class Kill:
+    name: str
+    links: bool
+    old: bool  # a shim for other arguments was there before
+    where: str
+    left: tuple[str, ...]  # the names beside ccs after the kill
+    status: str  # what the next run says once the leftovers are old enough
+
+
+KILL_ROWS = [
+    Kill(
+        "L1 temp created, empty", True, False, "aliases._temp_beside after", (".cc1.*",), "written"
+    ),
+    Kill("L3 probe linked", True, False, "os.link::1 after", (".cc1.*", ".cc1.*"), "written"),
+    Kill("L4 probe removed, not placed", True, False, "os.link::2 before", (".cc1.*",), "written"),
+    Kill("L5 placed", True, False, "os.link::2 after", ("cc1", ".cc1.*"), "ok"),
+    Kill(
+        "L6 rewrite, old aside", True, True, "aliases._take after", (".cc1.*", ".cc1.*"), "written"
+    ),
+    Kill(
+        "N1 no links, temp written", False, False, "aliases._create before", (".cc1.*",), "written"
+    ),
+    Kill(
+        "N2 no links, created, empty",
+        False,
+        False,
+        "os.open:cc1 after",
+        ("cc1", ".cc1.*"),
+        "collision",
+    ),
+    Kill(
+        "N3 no links, rewrite, old aside",
+        False,
+        True,
+        "aliases._create before",
+        (".cc1.*", ".cc1.*"),
+        "written",
+    ),
+    Kill(
+        "N4 no links, rewrite, created, empty",
+        False,
+        True,
+        "os.open:cc1 after",
+        ("cc1", ".cc1.*", ".cc1.*"),
+        "collision",
+    ),
+]
+
+
+@pytest.mark.parametrize("row", KILL_ROWS, ids=[row.name.split(" ", 1)[0] for row in KILL_ROWS])
+def test_a_killed_run_leaves_what_the_table_says_and_the_next_run_copes(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, row: Kill
+) -> None:
+    prepare(home, ccs, ONE, old=row.old)
+    path = ccs.parent / "cc1"
+    die_at(home, ccs, row.where, nolinks=not row.links)
+    assert listing(ccs.parent) == sorted(row.left), row.name
+    if not row.links:
+        no_links(monkeypatch)
+    monkeypatch.setattr(aliases, "_TEMP_AGE", 0.0)  # the dead run's files are old enough
+    shim = next(s for s in aliases.sync(config(ONE), home, ccs) if s.alias == "cc1")
+    assert shim.status == row.status, row.name
+    if row.status == "collision":  # an empty file at the name: not shown to be ccs's, untouched
+        assert path.read_text() == ""
+    else:
+        assert path.read_text() == aliases.shim_text(ON["sub1"], ccs, home), row.name
+        assert path.stat().st_mode & 0o777 == 0o755
+    # Whole leftovers (valid shims) go; the empty one a kill leaves between creating a temp file
+    # and writing it is never deleted: ccs cannot show it made it.
+    assert [n for n in listing(ccs.parent) if n.startswith(".")] == (
+        [".cc1.*"] if row.name.startswith("L1") else []
+    ), row.name
+
+
+CALLS = ("link", "unlink", "rename", "replace", "open", "fchmod", "symlink", "mkdir", "rmdir")
+
+
+def count_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    seen: list[str] = []
+    for name in CALLS:
+        real = getattr(os, name)
+
+        def counted(
+            *args: object, _real: Callable[..., object] = real, _name: str = name, **kw: object
+        ) -> object:
+            seen.append(_name)
+            return _real(*args, **kw)
+
+        monkeypatch.setattr(os, name, counted)
+    return seen
+
+
+def test_a_run_with_nothing_to_change_makes_no_extra_calls(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    aliases.sync(config(ONE), home, ccs)
+    seen = count_calls(monkeypatch)
+    assert [s.status for s in aliases.sync(config(ONE), home, ccs)] == ["ok"]
+    assert seen == []
+
+
+def test_writing_with_links_adds_only_the_probe(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On main a write links once; now it links the probe, removes it, then does the same."""
+    seen = count_calls(monkeypatch)
+    assert [s.status for s in aliases.sync(config(ONE), home, ccs)] == ["written"]
+    # main: open (the temp file), link, unlink (the temp file). Now also the probe's link, unlink.
+    assert seen == ["open", "link", "unlink", "link", "unlink"]
+    seen.clear()
+    changed = parse_config('[aliases]\ncc1 = ["--account", "sub2"]\n')
+    assert [s.status for s in aliases.sync(changed, home, ccs)] == ["written"]
+    # main: open, open (the placeholder), replace, unlink, link, unlink. Now also the probe.
+    assert seen == ["open", "link", "unlink", "open", "replace", "unlink", "link", "unlink"]

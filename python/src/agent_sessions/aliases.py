@@ -11,9 +11,11 @@ and a stale one only when it came from this ccs and this config file; anything e
 name is a collision, reported and left alone.
 """
 
+import errno
 import hashlib
 import os
 import re
+import secrets
 import shlex
 import shutil
 import stat
@@ -31,7 +33,15 @@ from agent_sessions.errors import CcError
 MARKER = "# managed by ccs: cli_alias"
 SHIM_MODE = 0o755
 _HEAD = f"#!/bin/sh\n{MARKER} "  # how every shim starts: anything else is not read further
-_TEMP_AGE = 60.0  # seconds: a run is done with its temp files long before
+# What link(2) says where the file system has no hard links (exFAT: EPERM; others ENOTSUP,
+# EOPNOTSUPP or ENOSYS). Any other error is not about links and ends the write as an error.
+_NO_LINKS = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS})
+_OPEN_NEW = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+# Seconds before a dotted file is taken for a dead run's. A day, so a run that is only paused (a
+# laptop asleep) is never mistaken for one. Accepted limit: a run paused for more than that between
+# two steps, while a folder with the alias's name appears, and then killed leaves that folder beside
+# its place under a hidden name; nothing is deleted.
+_TEMP_AGE = 24 * 3600.0
 _MAX_SIZE = 64 * 1024  # room for the longest arguments the config takes, and two long paths
 _COMMENT = re.compile(
     rf"\A{re.escape(MARKER)} \(from (.+)\); edit the config, not this file \[[0-9a-f]+\]\Z"
@@ -211,13 +221,17 @@ def _write(path: Path, text: str, seen: Written | None) -> bool:
     """Put a shim at `path` in place of the one `seen` there, or where nothing was (None).
 
     False when something else is there by now: it is left alone. The text goes to a temp file first
-    and is hard-linked into place, which never replaces a file and never shows half a one.
+    and is hard-linked into place, which never replaces a file and never shows half a one. Whether
+    links work is found out first (`_links`), before anything is moved; where they do not, the shim
+    is created at its name instead (`_write_without_links`).
     """
     fd, temp = _temp_beside(path)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as out:
             out.write(text)
         temp.chmod(SHIM_MODE)
+        if not _links(path, temp):
+            return _write_without_links(path, text, seen)
         if seen is not None and not _remove(path, seen):
             return False
         try:
@@ -229,29 +243,101 @@ def _write(path: Path, text: str, seen: Written | None) -> bool:
         temp.unlink(missing_ok=True)
 
 
+def _links(path: Path, temp: Path) -> bool:
+    """Whether the file system has hard links: link `temp` to a second name, and remove that.
+
+    Only the errors a file system without links gives mean no; any other is raised, with nothing
+    yet touched.
+    """
+    probe = _unused_beside(path)
+    try:
+        os.link(temp, probe)
+    except OSError as error:
+        if error.errno in _NO_LINKS:
+            return False
+        raise
+    probe.unlink(missing_ok=True)
+    return True
+
+
+def _unused_beside(path: Path) -> Path:
+    """A name only this run knows, dotted like every temp name (`_in_use` and `_stale` know it)."""
+    return path.with_name(f".{path.name}.{secrets.token_hex(8)}")
+
+
+def _write_without_links(path: Path, text: str, seen: Written | None) -> bool:
+    """`_write` where there are no hard links: an exclusive create, which never replaces a file.
+
+    The old shim stays aside (`_take`) until the new one is in place, and if it never is, `_stale`
+    removes it once it is old. False when another file has the name: it is left alone.
+    """
+    old: Path | None = None
+    if seen is not None:
+        taken, old = _take(path, seen)
+        if not taken:
+            return False
+    placed = _create(path, text)
+    if placed and old is not None:
+        old.unlink(missing_ok=True)  # the new shim is in place
+    return placed
+
+
+def _create(path: Path, text: str) -> bool:
+    """Create `path` with `text` and the shim's mode, exclusively; False if anything is there.
+
+    Nothing is removed or restored if the write fails: another program may have the name by then.
+    The file is left, and the error says to look at it first: it may be another program's by then.
+    """
+    try:
+        fd = os.open(path, _OPEN_NEW, 0o700)
+    except FileExistsError:
+        return False
+    try:
+        os.fchmod(fd, SHIM_MODE)  # before the text, so nothing is left to fail once it is written
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(text)
+    except OSError as error:
+        msg = (
+            f"could not finish writing {path} ({error.strerror or error}); look at that file, "
+            "and if it is an unfinished ccs alias, delete it and run ccs again"
+        )
+        raise OSError(error.errno, msg) from error
+    return True
+
+
 def _remove(path: Path, seen: Written) -> bool:
-    """Remove the shim `seen` at `path`; False when something else is there by now.
+    """Remove the shim `seen` at `path`; False when something else is there by now."""
+    taken, aside = _take(path, seen)
+    if aside is not None:
+        aside.unlink(missing_ok=True)
+    return taken
+
+
+def _take(path: Path, seen: Written) -> tuple[bool, Path | None]:
+    """Move the shim `seen` at `path` aside: (True, where it is), (True, None) if it is gone.
 
     No system call removes a file only if it is still the one that was read. So whatever is there
-    is first renamed to a name only this run knows, then read: the shim is deleted, anything else
-    goes back.
+    is first renamed to a name only this run knows, then read: the shim stays aside, anything else
+    goes back and the answer is (False, None). The name is a file already, so a directory is not
+    moved onto it, and it holds the shim's own text, so that a run killed here leaves a whole shim
+    (which `_stale` removes), never an empty file.
     """
     fd, aside = _temp_beside(path)
-    os.close(fd)
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        out.write(_text(seen.arguments, seen.executable, seen.config))
     try:
         path.replace(aside)
     except OSError as error:
         aside.unlink()
         if isinstance(error, FileNotFoundError):  # another ccs run was first
-            return True
+            return True, None
         if isinstance(error, NotADirectoryError):  # a directory is there now: it did not move
-            return False
+            return False, None
         raise
     if read_shim(aside) == seen:
-        aside.unlink(missing_ok=True)
-        return True
+        return True, aside
     _put_back(aside, path)
-    return False
+    return False, None
 
 
 def _put_back(aside: Path, path: Path) -> None:
