@@ -8,7 +8,12 @@ import pytest
 
 from agent_sessions import core, keepalive, mcp_server, registry, sessions
 from agent_sessions.claude import argv, process_tree
-from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
+from agent_sessions.errors import (
+    CcError,
+    NotConfirmedError,
+    SourceUnreadableError,
+    StartUnknownError,
+)
 from tests.conftest import FakeClaude
 from tests.test_core_new import CONNECTED, FAST, ID, SID, record
 from tests.test_supervise import configured
@@ -445,7 +450,7 @@ def test_a_record_that_appears_late_is_the_session_not_a_failure(
     assert "started slowly: its record appeared after the wait" in result.notes
     (fake_claude.root / "bg.started").unlink()
     fake_claude.agents([stopped_at(tmp_path)], include_all=True)
-    with pytest.raises(CcError, match="no session 0c0c0c0c appeared"):
+    with pytest.raises(StartUnknownError, match="still lists the old job"):
         core.resume_session(ctx, "t1", detach=True, pacing=FAST)
 
 

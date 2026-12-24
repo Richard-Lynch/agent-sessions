@@ -46,7 +46,7 @@ from agent_sessions.claude.debug_log import (
 from agent_sessions.claude.state import Session, State
 from agent_sessions.config import Keepalive
 from agent_sessions.crew import escalation, mailbox
-from agent_sessions.errors import AttachUnknownError, CcError
+from agent_sessions.errors import AttachUnknownError, CcError, StartUnknownError
 
 type Notifier = Callable[[str, str], None]
 
@@ -579,6 +579,9 @@ class Supervisor:
                 pacing=self.pacing,
                 account=self.account_of(entry) or None,
             )
+        except StartUnknownError as error:  # not a failure: no retry before the grace has passed
+            mem.next_restart_at = max(mem.next_restart_at, now + core.START_GRACE)
+            return f"resume of {binding.session_id} could not be confirmed: {error}"
         except CcError as error:
             return f"resume of {binding.session_id} failed: {error}"
         if result.outcome == core.STARTING:  # resumed just now, or found starting: let it come up
@@ -606,6 +609,10 @@ class Supervisor:
         request = self._fresh_request(entry, session)
         try:
             result = core.new_session_held(self.ctx, request, self.pacing)
+        except StartUnknownError as error:  # not a failure: no retry before the grace has passed
+            mem = self.memory(entry.key)
+            mem.next_restart_at = max(mem.next_restart_at, time.time() + core.START_GRACE)
+            return f"fresh start could not be confirmed: {error}"
         except CcError as error:
             return f"fresh start failed: {error}"
         mem = self.memory(entry.key)

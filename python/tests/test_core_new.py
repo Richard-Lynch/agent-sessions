@@ -11,7 +11,7 @@ import pytest
 from agent_sessions import core
 from agent_sessions.claude import process
 from agent_sessions.config import config_path
-from agent_sessions.errors import CcError, ClaudeFailedError
+from agent_sessions.errors import CcError, ClaudeFailedError, StartUnknownError
 from tests.conftest import FakeClaude
 
 ID = "0a0a0a0a"
@@ -291,7 +291,7 @@ def test_a_new_session_whose_record_goes_away_is_not_starting(
 ) -> None:
     slow_start(fake_claude, 2)
     fake_claude.agents([], include_all=True)
-    with pytest.raises(CcError, match=f"no session {ID} appeared"):
+    with pytest.raises(StartUnknownError, match=f"no session {ID} is listed"):
         core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
 
 
@@ -300,7 +300,7 @@ def test_a_session_that_never_appears_may_still_be_starting(
 ) -> None:
     arm(fake_claude)
     fake_claude.agents([], include_all=True)
-    with pytest.raises(CcError, match=f"look for {ID} in `ccs ls` before starting it again"):
+    with pytest.raises(StartUnknownError, match=f"look for {ID} in `ccs ls`"):
         core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), FAST)
 
 
