@@ -1677,6 +1677,7 @@ def completion_candidates(
     completion ever reads it. A listing that read every account is saved for the next Tab.
     """
     now = time.time() if now is None else now
+    began = time.time()  # the listing begins here: a change made after this is not in it
     try:
         ctx = load()
         every = kind is CompletionKind.RESUMABLE
@@ -1693,7 +1694,8 @@ def completion_candidates(
         found = [*found, *registry.record_sessions(records, found, _home_name(ctx))]
     entries = _tab_entries(found, frozenset(records))
     if not unreadable:  # an account that could not be read is never saved as having no sessions
-        tab.save(ctx.paths.home, entries, multi=ctx.multi, scope="all" if every else tab.LIVE)
+        scope = "all" if every else tab.LIVE
+        tab.save(ctx.paths.home, entries, multi=ctx.multi, scope=scope, started=began)
     return tab.candidates(kind, incomplete, entries, multi=ctx.multi, now=now, account=account)
 
 
@@ -2333,6 +2335,8 @@ def choose_account(
         ranking,
     )
     why = ranking.reason_of(account.name) if ranking else ""
+    if ranking is not None and ranking.is_passed_over(account.name):
+        why = f"no better account could be used; its {why.removesuffix(', passed over')}"
     if ranking is not None:
         notes = [*notes, *_quota_notes(choice.target, account.name, ranking)]
     pool = accounts.table(ctx.config).pool(choice.target) is not None

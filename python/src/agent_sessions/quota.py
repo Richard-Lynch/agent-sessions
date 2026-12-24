@@ -48,7 +48,7 @@ class Reason:
     account: str
     text: str  # one line a person understands
     per_day: float | None  # weighted weekly percent left per day; None when not known
-    tight: bool = False  # the five-hour window is nearly used
+    tight: bool = False  # a window (five-hour or weekly) is nearly used: passed over
 
 
 @dataclass(frozen=True)

@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 import typer
+import typer.core
 import typer.main
 from typer.testing import CliRunner
 
@@ -97,7 +98,7 @@ def test_the_file_holds_only_what_completion_shows_and_is_private(
     assert not list(path.parent.glob(".completion-*.tmp"))  # written atomically, nothing left
 
 
-# --- a file that cannot be trusted is not used ---------------------------------------------------
+# --- a file that cannot be trusted is not used --------------------------------------------------
 
 
 def damaged(path: Path, kind: str) -> None:
@@ -233,7 +234,7 @@ def test_a_record_changed_after_the_file_was_saved_makes_it_stale(
     assert tab.load(ctx.paths.home, scope="live") is None
 
 
-# --- only completion reads the file ---------------------------------------------------------------
+# --- only completion reads the file -------------------------------------------------------------
 
 
 def test_nothing_but_completion_reads_the_saved_list() -> None:
@@ -386,7 +387,7 @@ def test_a_tab_the_file_answers_does_not_import_the_cli(
     assert '"alpha"' in done.stdout
 
 
-# --- what reaches the shell is plain text: zsh evaluates it twice ---------------------------
+# --- what reaches the shell is plain text: zsh evaluates it twice -------------------------------
 
 ZSH = shutil.which("zsh")
 ORDINARY = ["alpha", "my-session_2", "résumé 日本語", "fix:thing", "v1.2 (b)", "a b+c@d/e", "why?"]
@@ -520,3 +521,237 @@ def test_only_plain_text_reaches_a_completion() -> None:
     for i, hostile in enumerate(HOSTILE, 1):  # each odd-named session is offered by its id
         if not tab.is_plain(hostile.format(m="M")):
             assert f"1000000{i}" in values
+
+
+# --- every completer is safe, not only the ones that remember -----------------------------------
+
+
+Param = typer.core.TyperArgument | typer.core.TyperOption
+Found = list[tuple[str, Param, typer.Context]]
+
+
+def walk(command: typer.core.TyperGroup | typer.core.TyperCommand, parent: typer.Context) -> Found:
+    """Every parameter of the command tree that completes, with the context to complete it in."""
+    found: Found = []
+    context = typer.Context(command, parent=parent)
+    for param in command.params:
+        if isinstance(param, Param) and param._custom_shell_complete is not None:
+            found.append((command.name or "ccs", param, context))
+    for child in getattr(command, "commands", {}).values():  # (only a group has them)
+        found.extend(walk(child, context))
+    return found
+
+
+def test_every_completion_in_the_command_tree_hands_over_plain_text_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hostile = [(text.format(m="M"), text.format(m="M")) for text in HOSTILE]
+    hostile += [("a  b", "x"), (" lead", "x"), ("trail ", "x")]
+    hostile += [(f"{text.format(m='M')}", f"pool {text.format(m='M')}") for text in HOSTILE]
+    ordinary = [("alpha", "pool · fine text")]  # (the pool completer keeps "pool" notes)
+
+    def hostile_list(*_a: object, **_k: object) -> list[tuple[str, str]]:
+        return [*hostile, *ordinary]
+
+    for name in (
+        "completion_candidates",
+        "account_candidates",
+        "keepalive_candidates",
+        "dir_candidates",
+    ):
+        monkeypatch.setattr(core, name, hostile_list)
+    group = typer.main.get_group(cli.app)
+    found = walk(group, typer.Context(group))
+    assert len(found) >= 20  # the tree really was walked (a vanishing walk proves nothing)
+    for where, param, context in found:
+        for item in param.shell_complete(context, ""):
+            assert tab.is_plain(item.value), (where, param.name, item.value)
+            assert tab.is_plain(item.help or ""), (where, param.name, item.help)
+        offered = [item.value for item in param.shell_complete(context, "")]
+        assert "alpha" in offered, (where, param.name)
+
+
+# --- a damaged saved file is a file that cannot be used -----------------------------------------
+
+
+def written_file(ctx: core.Context, text: str) -> None:
+    path = tab.cache_file(ctx.paths.home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o600)
+
+
+def valid_body(**change: object) -> dict[str, object]:
+    row = ["background", True, "idle", "alpha", "10000001", 4001, "sub1", "project", None, False]
+    body: dict[str, object] = {
+        "v": tab.VERSION,
+        "written": time.time(),
+        "began": time.time(),
+        "scope": "live",
+        "multi": False,
+        "entries": [row],
+    }
+    return {**body, **change}
+
+
+def file_written(written: str) -> str:
+    version = tab.VERSION
+    times = f'"written": {written}, "began": {written}'
+    return f'{{"v": {version}, {times}, "scope": "live", "multi": false, "entries": []}}'
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        file_written("1" + "0" * 400),
+        "[" * 100_000 + "]" * 100_000,
+        file_written("1e999"),
+        file_written("NaN"),
+    ],
+    ids=["400 digits", "deep nesting", "infinite", "not a number"],
+)
+def test_a_file_with_an_absurd_number_or_nesting_is_listed_as_usual(
+    ctx: core.Context, text: str
+) -> None:
+    written_file(ctx, text)
+    assert tab.load(ctx.paths.home, scope="live") is None
+
+
+@pytest.mark.parametrize("field", [5, 8])
+def test_a_pid_or_a_start_time_beyond_any_clock_makes_the_file_unusable(
+    ctx: core.Context, field: int
+) -> None:
+    body = valid_body()
+    rows = body["entries"]
+    assert isinstance(rows, list)
+    rows[0][field] = 10**400
+    written_file(ctx, json.dumps(body))
+    assert tab.load(ctx.paths.home, scope="live") is None
+    rows[0][field] = 4001
+    written_file(ctx, json.dumps(body))
+    assert tab.load(ctx.paths.home, scope="live") is not None  # the control: a sane one loads
+
+
+def test_a_tab_over_a_damaged_file_still_completes_by_listing(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    staged(fake_claude, "alpha")
+    written_file(ctx, file_written("1" + "0" * 400))
+    assert list(complete(ctx))[:1] == ["alpha"]
+
+
+# --- zsh folds spaces, so a name with odd ones is offered by its id -----------------------------
+
+
+@pytest.mark.parametrize("name", ["a  b", " lead", "trail ", "   "])
+def test_a_name_whose_spaces_zsh_would_fold_is_offered_by_its_id(name: str) -> None:
+    found = tab.candidates(
+        "live", "", [entry_for(name), entry_for("fine name", n=2)], multi=False, now=time.time()
+    )
+    values = [value for value, _ in found]
+    assert name not in values
+    assert "10000001" in values  # by its id
+    assert "fine name" in values  # one space between words is kept
+    help_ = dict(found)["10000001"]
+    assert "  " not in help_
+    assert help_ == help_.strip()
+
+
+@pytest.mark.skipif(ZSH is None, reason="needs zsh")
+def test_what_zsh_inserts_is_the_name_that_was_offered(
+    ctx: core.Context, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    entries = [entry_for(n, n=i) for i, n in enumerate(["a  b", " lead", "trail ", "fine name"], 1)]
+    for output in both_paths(ctx, entries, monkeypatch).values():
+        offered = zsh_offers(output, tmp_path)
+        names = [line.split(":", 1)[0].replace("\\", "") for line in offered]
+        for name in names:
+            assert name in {"fine name", "10000001", "10000002", "10000003", "10000004"}, name
+
+
+# --- a listing that began before a change is never kept -----------------------------------------
+
+
+def test_a_listing_that_began_before_a_stop_finished_is_not_saved(ctx: core.Context) -> None:
+    began = time.time()
+    time.sleep(0.01)
+    tab.invalidate(ctx.paths.home)  # the stop finishes while that Tab's listing is still running
+    tab.save(ctx.paths.home, [entry_for("alpha")], multi=False, scope="live", started=began)
+    assert tab.load(ctx.paths.home, scope="live") is None
+    assert not tab.cache_file(ctx.paths.home).exists()
+    tab.save(
+        ctx.paths.home, [entry_for("alpha")], multi=False, scope="live"
+    )  # one that began after
+    assert tab.load(ctx.paths.home, scope="live") is not None
+
+
+def test_a_file_written_before_a_change_is_not_used_after_it(ctx: core.Context) -> None:
+    began = time.time()
+    tab.save(ctx.paths.home, [entry_for("alpha")], multi=False, scope="live", started=began)
+    assert tab.load(ctx.paths.home, scope="live") is not None
+    time.sleep(0.01)
+    tab.invalidate(ctx.paths.home)
+    tab.save(ctx.paths.home, [entry_for("alpha")], multi=False, scope="live", started=began)
+    assert tab.load(ctx.paths.home, scope="live") is None
+
+
+def test_a_change_during_the_write_removes_the_file(
+    ctx: core.Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    began = time.time()
+    real = tab._invalidated_ns
+    calls = []
+
+    def late(home: Path) -> int:
+        calls.append(1)
+        return 0 if len(calls) == 1 else time.time_ns() + 10**9  # lands after the first look
+
+    monkeypatch.setattr(tab, "_invalidated_ns", late)
+    tab.save(ctx.paths.home, [entry_for("alpha")], multi=False, scope="live", started=began)
+    monkeypatch.setattr(tab, "_invalidated_ns", real)
+    assert not tab.cache_file(ctx.paths.home).exists()
+
+
+def test_load_refuses_a_file_whose_listing_began_before_the_last_change(ctx: core.Context) -> None:
+    began = time.time()
+    tab.save(ctx.paths.home, [entry_for("alpha")], multi=False, scope="live", started=began)
+    stamp = tab.cache_file(ctx.paths.home).with_name("completion.invalidated")
+    stamp.touch()  # the change landed, and the file survived it (a save that raced the stop)
+    os.utime(stamp, ns=(time.time_ns(), time.time_ns()))
+    assert tab.cache_file(ctx.paths.home).exists()
+    assert tab.load(ctx.paths.home, scope="live") is None
+
+
+def test_a_listing_that_took_twelve_seconds_is_used_by_the_next_tab(ctx: core.Context) -> None:
+    tab.save(
+        ctx.paths.home,
+        [entry_for("alpha")],
+        multi=False,
+        scope="live",
+        started=time.time() - 12,  # a slow machine: the listing began 12 s before it was saved
+    )
+    saved = tab.load(ctx.paths.home, scope="live")
+    assert saved is not None  # the lifetime counts from when the file was written
+    assert saved.began < saved.written - 11
+
+
+def test_a_slow_listing_that_began_before_a_change_is_still_refused(ctx: core.Context) -> None:
+    began = time.time() - 12
+    tab.save(ctx.paths.home, [entry_for("alpha")], multi=False, scope="live", started=began)
+    stamp = tab.cache_file(ctx.paths.home).with_name("completion.invalidated")
+    stamp.touch()
+    os.utime(stamp, ns=(int((began + 5) * 1e9),) * 2)  # a change 7 s ago, in the middle of it
+    assert tab.load(ctx.paths.home, scope="live") is None
+    records = tab._records_file(ctx.paths.home)
+    stamp.unlink()
+    records.parent.mkdir(parents=True, exist_ok=True)
+    records.write_text("{}")
+    os.utime(records, ns=(int((began + 5) * 1e9),) * 2)  # sessions.json changed during it
+    assert tab.load(ctx.paths.home, scope="live") is None
+
+
+def test_a_file_from_before_the_listing_start_was_kept_counts_as_absent(ctx: core.Context) -> None:
+    old = valid_body()
+    del old["began"]
+    written_file(ctx, json.dumps(old))
+    assert tab.load(ctx.paths.home, scope="live") is None  # not an error, just not usable
