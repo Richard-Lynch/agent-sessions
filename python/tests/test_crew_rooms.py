@@ -399,7 +399,7 @@ def test_room_send_reports_unreadable_throttle_timestamp(ctx, fake_claude, monke
     path = mailbox._throttle_path(ctx, ids[0])
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text('{"id": "x", "at": "invalid"}\n')
-    with pytest.raises(CcError, match="cannot read crew mailbox timestamp"):
+    with pytest.raises(CcError, match=r"send limit file .* is damaged"):
         mailbox.send(ctx, who, "room:review", "hello")
 
 
@@ -795,6 +795,9 @@ DAMAGED = {
     "release not text": '{"release": 5}\n',
     "release null": '{"release": null}\n',
     "not json": "garbage\n",
+    "no timezone": '{"id": "x", "at": "2026-12-24T00:00:00"}\n',
+    "date only": '{"id": "x", "at": "2026-12-24"}\n',
+    "nested too deeply": "[" * 200000 + "\n",
     "no final newline": '{"id": "x", "at": "2999-01-01T00:00:00+00:00"}',
     "truncated row": '{"id": "x", "at": "2999-01-01T00:0',
     "old expired row then null": '{"id": "o", "at": "2000-01-01T00:00:00+00:00"}\nnull\n',
@@ -813,7 +816,7 @@ def test_a_damaged_throttle_row_refuses_every_send_and_is_left_alone(
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(DAMAGED[damage].encode())
     before = path.read_bytes()
-    with pytest.raises(SourceUnreadableError, match="cannot read crew mailbox timestamp"):
+    with pytest.raises(SourceUnreadableError, match=r"send limit file .* is damaged"):
         _sends(ctx, ids, callers[0])[kind]("hello")
     assert path.read_bytes() == before
 
