@@ -800,37 +800,50 @@ already waiting, and lowering it never stops a running job: new jobs wait until 
 number run.
 
 **It behaves as if ccs were not there.** Once a slot is free ccs *becomes* COMMAND: the same
-process, so the same exit status, signals, Ctrl+C, terminal, input, output and working directory,
-and nothing of ccs left running. Its only trace is an environment variable, `CCS_HEAVY_SLOT`, and
-an open file descriptor (number 100 or above) that holds the slot. ccs's own lines go to stderr
-only: while a job waits it says once, then every two minutes, who holds the slot (session, repo,
-command, since when) and how many are ahead; a job that starts at once prints nothing.
+process, so the same exit status, signals, Ctrl+C, terminal, input, output, working directory and
+signal mask, and nothing of ccs left running. It leaves no environment variable and no open file
+behind. One limit: Python starts with SIGPIPE and SIGXFSZ ignored, so ccs puts those two back to
+the default before it runs COMMAND; a caller that had deliberately ignored them loses that. ccs's
+own lines go to stderr only, and never delay COMMAND (a closed or full stderr is skipped): while a
+job waits it says once, then every two minutes, who holds the slot (session, repo, command, since
+when) and how many are ahead; a job that starts at once prints nothing.
 
-**What it stores and shows.** Only the program's name and, for `make`, its target names (no
-options, no `NAME=value`): arguments can hold secrets, so the command line never reaches a file or
-a message. State is under `~/.local/state/cc/heavy/`.
+**What it stores and shows.** Only the program's name and, for `make`, its target names, and only
+when every option on the line is one ccs can read exactly (`-j 4`, `-C dir`, `--no-print-directory`
+and the like; `NAME=value` words are skipped); any other `make` line shows just `make`. A first word
+holding `=` shows as `command`. Arguments can hold secrets, so the command line never reaches a
+file or a message, and a record read back is cleaned (control characters, line breaks, length)
+before it is shown. State is under `~/.local/state/cc/heavy/`, files 0600 in a folder 0700 that
+must belong to you and not be a link; otherwise it is a queue fault.
 
-**The slot follows the command.** The slot is an operating-system lock on a file the command holds
-open, so it is freed the moment the command ends, however it ends (`kill -9`, the terminal closing,
-a crash), with no daemon, timeout or clean-up run. A process the command left behind (a server it
-started, the children of a `make` that was killed) inherits that file too; so that it cannot hold a
-slot for good, a waiting job treats a slot whose recorded process is gone as free, and replaces its
-file. The cost: such leftovers may still be using the machine while the next job starts.
+**The slot is a process.** A slot is a small record: the process id of the job and that process's
+start time, as text exactly as the system reports it (never converted, so a different `TZ` does not
+matter). The slot is taken while that exact process lives and free otherwise, so it is freed the
+moment COMMAND ends however it ends (`kill -9`, the terminal closing, a crash), with no daemon,
+timeout or clean-up run, and a recycled process id is not mistaken for the job. A start time that
+cannot be read is a queue fault. What this gives up, stated plainly:
 
-**Order.** Waiting jobs are served in the order they arrived, and nobody is passed: a job takes a
-slot only when fewer jobs are ahead of it than there are free slots. A waiting job that has stopped
-answering for ten seconds (suspended with Ctrl+Z, or the laptop slept) is skipped until it wakes and
-then keeps its place. Jobs that arrive within the same few microseconds may swap places.
+- Children that outlive COMMAND (a server it started, the children of a `make` that was killed) do
+  not hold the slot: they may still be using the machine while the next job starts.
+- The limit is not exact if someone deletes or edits the state files: a missing or damaged record
+  counts as a free slot, so new jobs may start while the old ones run.
 
-**Nesting.** A wrapped command that wraps another (make calling make) does not wait for itself: the
-inner `ccs heavy` finds the slot its parent holds and runs at once. The environment variable only
-counts while the slot file it names is still the one this very process holds open, so a marker that
-outlived its job (a session started from inside one) queues like any other job.
+**Order.** Waiting jobs are let in by arrival order, and nobody is passed: a job takes a slot only
+when fewer live jobs are ahead of it than there are free slots. With several free slots two waiting
+jobs may start in either order. A waiting job that has stopped answering for ten seconds (suspended
+with Ctrl+Z, or the laptop slept) is skipped until it wakes and then keeps its place.
 
-**If the queue itself is broken** (no state folder, an unreadable config file, no lock support, the
-queue lock stuck) `ccs heavy` says so once and runs COMMAND anyway. It never needs the network or a
-running ccs service. `ccs list` shows one line, `heavy jobs: …`, only while something holds a slot
-or waits.
+**Nesting.** A wrapped command that wraps another (make calling make, a script calling
+`subprocess.run`) does not wait for itself: the inner `ccs heavy` sees that one of its ancestor
+processes holds a slot and runs at once. There is nothing to inherit, so a process that has left the
+job (a server it started, a session started from inside it) is no longer inside it and queues like
+any other.
+
+**If the queue itself is broken** (no state folder, a folder that is a link or not yours, an
+unreadable config file, no lock support, the queue lock stuck, an unreadable start time or process
+table) `ccs heavy` says so once and runs COMMAND anyway. It never needs the network or a running
+ccs service. `ccs list` shows one line, `heavy jobs: …`, only while something holds a slot or
+waits, and whatever the state holds cannot break it.
 
 | Exit status | Meaning |
 | ----------- | ------- |
@@ -1299,7 +1312,7 @@ command does exactly one of three things with it:
 | `~/.local/state/cc/keepalive.json`             | Keepalive bindings (key to session id).                                                                                                                                                                                 |
 | `~/.local/state/cc/sessions.json`              | One record per conversation cc manages: where `resume` starts it, its folder, name, launch options and account. Never anything about a process. 0.8's `started.json` is folded into it on first use and then only read. |
 | `~/.local/state/cc/paused/<key>`               | A keepalive entry's pause flag.                                                                                                                                                                                         |
-| `~/.local/state/cc/heavy/`                     | `ccs heavy`: one lock file and one record per slot, one ticket per waiting job, and `queue.lock`. Safe to delete: running jobs keep their slot until they end. |
+| `~/.local/state/cc/heavy/`                     | `ccs heavy`: one record per slot, one ticket per waiting job, and `queue.lock`. Deleting them frees the slots at once: running jobs no longer count (see "Heavy jobs"). |
 | `~/.local/state/cc/locks/`                     | One lifecycle lock per conversation (`<uuid>.lock`), so a stop, restart or resume never races another.                                                                                                                  |
 | `~/.config/cc/overrides.toml`                  | The default override (`ccs account use`); written only by cc, mode 0600.                                                                                                                                                |
 | `~/.local/state/cc/accounts.json`              | Each account's pinned login fingerprint (a hash), mode 0600.                                                                                                                                                            |
