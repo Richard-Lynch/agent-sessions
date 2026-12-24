@@ -161,7 +161,7 @@ def test_observe_and_list_see_it_on_tmux(
     shown = next(line for line in lines if f"\t{UUID}\t" in line)
     assert shown.split("\t")[3] == picker.SCREEN
     assert "backend  tmux" in shown
-    assert "enter: attach (prefix+d or Ctrl+Z returns)" in shown
+    assert "enter: attach (Ctrl+Z or prefix+d leaves; Shift+Ctrl+Z or Ctrl+\\ opens view)" in shown
     live = core.completion_candidates(core.CompletionKind.LIVE, "t", load=lambda: ctx)
     assert [value for value, _ in live] == ["t1"]
     del fake_claude

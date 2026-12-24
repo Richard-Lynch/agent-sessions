@@ -168,9 +168,11 @@ class PickerConfig:
 
 @dataclass(frozen=True)
 class AttachConfig:
-    """`[attach]`: what happens when you detach (Ctrl+Z) from a session cc attached."""
+    """`[attach]`: whether Shift+Ctrl+Z (or Ctrl+Backslash) from a tmux session opens the view."""
 
-    view: bool = True  # back to the agents view (needs fzf); false: back to the shell
+    view: bool = (
+        True  # the agents view those keys open (needs fzf); false: they detach to the shell
+    )
 
 
 @dataclass(frozen=True)

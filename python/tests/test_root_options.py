@@ -16,6 +16,7 @@ from typer.core import TyperGroup, TyperOption
 from typer.testing import CliRunner
 
 from agent_sessions import account_ops, aliases, cli, core, picker, root_options, sessions
+from agent_sessions.claude import tmux
 from agent_sessions.crew import mailbox
 from agent_sessions.errors import CcError
 from agent_sessions.mcp_server import server
@@ -458,7 +459,8 @@ def test_the_agents_view_after_an_attach_stays_on_the_sessions_account(
 ) -> None:
     on_both(fake_claude)
     seen: list[str] = []
-    monkeypatch.setattr(cli, "_run_attached", lambda *_args: 0)
+    monkeypatch.setattr(cli, "_tmux_attach", lambda _argv: True)
+    monkeypatch.setattr(cli, "_run_attached", lambda *_args: tmux.LEAVE_VIEW_STATUS)
     monkeypatch.setattr(
         picker, "pick", lambda *_args, scope, **_kw: seen.append(scope.account) or None
     )

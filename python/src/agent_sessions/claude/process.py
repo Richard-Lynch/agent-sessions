@@ -9,7 +9,7 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -27,6 +27,11 @@ AUTH_TIMEOUT = 20.0
 # is nested inside the parent and can attach to the wrong Remote Control bridge or messaging socket
 # (ported from new_session.py). `CLAUDE_JOB_DIR` names the calling background job: an interactive
 # claude that inherits it takes that job's name (spike S, issue #13).
+# Set by ccs on the one tmux client it runs with the agents view on (the leave keys read it). Only
+# the ccs that starts that client may set it: `forget_leave_marker` drops an inherited one when ccs
+# starts, so nothing ccs launches afterwards (a tmux server, a session, a pane, a client) has it.
+LEAVE_VIEW_ENV = "CCS_LEAVE_VIEW"
+
 _SESSION_ENV = re.compile(
     r"^(CLAUDECODE|CCS_ACCOUNT|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_JOB_DIR"
     r"|CLAUDE_CODE_(ENTRYPOINT|EXECPATH|SESSION_\w+|SESSION|BRIDGE_\w+|MESSAGING_\w+|CHILD_SESSION))$"
@@ -38,10 +43,18 @@ _SESSION_ENV = re.compile(
 COLOUR_ENV = frozenset({"NO_COLOR", "FORCE_COLOR", "CLICOLOR", "CLICOLOR_FORCE"})
 
 
+def _environ() -> MutableMapping[str, str]:
+    return os.environ  # ruff: ignore[banned-api] the child's environment is this one, filtered
+
+
 def ambient_env() -> dict[str, str]:
     """This process's environment."""
-    environ = os.environ  # ruff: ignore[banned-api] the child's environment is this one, filtered
-    return dict(environ)
+    return dict(_environ())
+
+
+def forget_leave_marker() -> None:
+    """Drop an inherited `LEAVE_VIEW_ENV` from this process: ccs's own start-up, once."""
+    _environ().pop(LEAVE_VIEW_ENV, None)
 
 
 def clean_env() -> dict[str, str]:

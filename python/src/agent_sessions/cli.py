@@ -33,6 +33,7 @@ from agent_sessions import (
     title,
 )
 from agent_sessions._output import _started
+from agent_sessions.claude import process, tmux
 from agent_sessions.claude.screen import ansi
 from agent_sessions.config import PickerConfig, load_config
 from agent_sessions.crew import access, approvals, escalation, identity, mailbox, results, rooms
@@ -140,7 +141,7 @@ def _run_attached(argv: list[str], env: dict[str, str] | None) -> int:
     job of its own (`foreground.run`): Ctrl+C and Ctrl+Z reach only it, so ccs never dies of the
     SIGINT nor is suspended with it, and a client that suspends itself is ended (`SUSPENDED`).
     """
-    if "attach-session" not in argv:  # a bg session's claude: it sets no title of its own
+    if not _tmux_attach(argv):  # a bg session's claude: it sets no title of its own
         return foreground.run(argv, env)
     with title.kept(sys.stdout):  # tmux's `set-titles` names the tab; it never gives it back
         return foreground.run(argv, env)
@@ -151,29 +152,61 @@ def _left_on_purpose(status: int) -> bool:
     return status in (0, foreground.SUSPENDED) or foreground.left_by_ctrl_c(status)
 
 
-def _attach_here(target: core.AttachTarget) -> None:
-    """Attach in this terminal. A detach then lands on the agents view, not the shell.
+def _with_view(target: core.AttachTarget) -> dict[str, str] | None:
+    """The client's environment; a tmux client run with the view on also carries LEAVE_VIEW_ENV.
 
-    The detach is Claude's Ctrl+Z for a bg session (or Ctrl+C twice from Claude's own agents view,
-    or a Ctrl+Z there, which ccs turns from a suspend into a way out: issue #62), and tmux's
-    prefix+d (or Ctrl+Z, issue #13 §6B) for a tmux one: each ends the child, quietly. In the
-    view (it opens in normal mode), enter attaches the next session (resuming a stopped one) and
-    one q or esc leaves to the shell.
-    Without fzf, or with `[attach] view = false`, ccs becomes the attach command as before. A
-    `switch` (already inside cc's tmux) returns at once, so ccs runs it and is done: drawing the
-    view would draw it in the pane just left.
+    That variable is what makes Shift+Ctrl+Z end the tmux client with status 211 (see
+    `tmux.LEAVE_VIEW_STATUS`): only the clients ccs runs with the view on have it, so the keys are
+    a plain detach for every other client of the same server, whatever ccs set last. ccs's own
+    environment never has it (`process.forget_leave_marker` runs first thing in `entry`), so
+    neither does anything it starts, an explicit `target.env` included.
+    """
+    if not _tmux_attach(target.argv):
+        return target.env
+    env = process.ambient_env() if target.env is None else target.env
+    return {**env, tmux.LEAVE_VIEW_ENV: "1"}
+
+
+def _tmux_attach(argv: list[str]) -> bool:
+    """Whether `argv` is a `tmux attach-session` client (the one kind that can ask for the view)."""
+    return "attach-session" in argv
+
+
+def _attach_here(target: core.AttachTarget) -> None:
+    """Attach in this terminal. Where you land depends on how you left (issue #210).
+
+    A tmux session: Ctrl+Z and prefix+d detach to the shell, and so does Ctrl+C twice on an empty
+    prompt, which is Claude quitting (the session closes). Shift+Ctrl+Z, or Ctrl+Backslash for a
+    terminal that cannot report Shift, detach with a status that is the key's own (the client ccs
+    runs has `tmux.LEAVE_VIEW_ENV`, and the tmux binding exits `tmux.LEAVE_VIEW_STATUS` for it) and
+    land on the agents view: enter attaches the next session (resuming a stopped one) and one q or
+    esc leaves to the shell. Any other way out (a lost
+    connection, a crash, `ccs stop`, the session ending by itself) lands on the shell.
+    A bg session: every way out lands on the shell (ccs cannot see the key; Claude's own Ctrl+Z
+    detaches, and Ctrl+C twice detaches into Claude's own agents view), with a line saying that
+    `ccs` opens the agents view.
+    Without fzf, or with `[attach] view = false`, ccs becomes the attach command as before and the
+    two tmux keys detach like Ctrl+Z. A `switch` (already inside cc's tmux) returns at once, so ccs
+    runs it and is done: drawing the view would draw it in the pane just left.
     With a root `--account` the view opens on the account of the session just left.
     """
     fzf = _fzf()
     with _reporting():
         context = core.Context.load()
+    if "attach-session" in target.argv or "switch-client" in target.argv:
+        core.agents_server(context).set_leave_bindings()  # the same whatever the config
     if target.switch or fzf is None or not context.config.attach.view:
         _exec_in(target.argv, target.env)
         return
     while True:
-        status = _run_attached(target.argv, target.env)
-        if not _left_on_purpose(status):
+        status = _run_attached(target.argv, _with_view(target))
+        by_key = _tmux_attach(target.argv) and status == tmux.LEAVE_VIEW_STATUS
+        if not _left_on_purpose(status) and not by_key:
             typer.echo(f"`{Path(target.argv[0]).name} attach` exited {status}", err=True)
+        if not by_key:
+            if not _tmux_attach(target.argv) and _left_on_purpose(status):
+                typer.echo("`ccs` opens the agents view.", err=True)
+            return
         shown = target.account if root_options.current().account else ""
         chosen = _agents_view(context, fzf, target, shown)
         if chosen is None:
@@ -813,10 +846,22 @@ def _attach(
         bool, typer.Option("--nest", help="Attach a tmux session from inside another tmux.")
     ] = False,
 ) -> None:
-    """Open the session in this terminal (`claude attach`, or tmux). It keeps running after.
+    r"""Open the session in this terminal (`claude attach`, or tmux).
 
-    Ctrl+Z (and, in tmux, prefix+d) returns to the agents view; so do Ctrl+C twice and Ctrl+Z
-    from Claude's own agents view, which Ctrl+C twice and `/exit` open.
+    A tmux session: Ctrl+Z or prefix+d leaves it running and lands on the shell; Shift+Ctrl+Z, or
+    Ctrl+Backslash where the terminal cannot report Shift, does the same and opens the agents view.
+    Ctrl+C twice on an empty prompt closes it (Claude quits; one Ctrl+C clears typed text or
+    interrupts a reply) and lands on the shell. Shift+Ctrl+C is not bound.
+
+    A background session (`claude attach`): every way out keeps it running and lands on the shell,
+    and `ccs` opens the agents view. Ctrl+Z, Left on an empty prompt and /exit detach; Ctrl+C
+    twice on an empty prompt detaches into Claude's own agents view (it never closes a background
+    session: `/stop` or `ccs stop` does). Shift+Ctrl+Z and Ctrl+Backslash do nothing special.
+
+    A lost connection or a session that ends by itself lands on the shell. With
+    `\[attach] view = false` (or no fzf) the view never opens and the Shift keys detach like
+    Ctrl+Z. ccs binds those two keys only if you have not (a key you bound is left alone); a
+    read-only client (`attach -r`) cannot use them: prefix+d leaves there.
     """
     if not _has_tty():
         msg = "attach needs a terminal (`ccs peek` shows the screen without one)"
@@ -2034,6 +2079,7 @@ def _refresh_init(run: aliases.Run) -> list[str]:
 
 def entry() -> None:
     """The `ccs` console script: `app`, after the `ccs DIR` rewrite, the shims and the zsh init."""
+    process.forget_leave_marker()  # before anything starts: only this ccs may set the marker
     argv = root_options.name_the_account(rewrite_argv(sys.argv[1:], COMMANDS))
     command = argv[root_options.scan(argv).command :]
     # `account aliases` shows its own sync. The cached zsh init file is kept in the same step, by

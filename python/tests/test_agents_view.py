@@ -1,4 +1,8 @@
-"""The agents view: a way out (Ctrl+Z, Ctrl+C) of a session ccs attached lands on ccs's own view."""
+"""The agents view: Shift+Ctrl+Z or Ctrl+Backslash out of a tmux session opens it (issue #210).
+
+Every other way out lands on the shell; a bg session is never seen leaving by key, so it always
+does.
+"""
 
 import signal
 import sys
@@ -8,6 +12,7 @@ import pytest
 from typer.testing import CliRunner
 
 from agent_sessions import cli, core, foreground, sessions
+from agent_sessions.claude import tmux
 from agent_sessions.config import AttachConfig, config_path, parse_config
 from agent_sessions.errors import ConfigError
 from tests.conftest import FakeClaude, fixture_json
@@ -24,9 +29,12 @@ def tty(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def attached(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
-    """Each `claude attach` the CLI runs as a child (status 0, as Claude's detach exits)."""
+    """Each attach the CLI runs as a child, as a tmux client that left by Shift+Ctrl+Z."""
     calls: list[list[str]] = []
-    monkeypatch.setattr(cli, "_run_attached", lambda argv, _env: calls.append(argv) or 0)
+    monkeypatch.setattr(cli, "_tmux_attach", lambda _argv: True)
+    monkeypatch.setattr(
+        cli, "_run_attached", lambda argv, _env: calls.append(argv) or tmux.LEAVE_VIEW_STATUS
+    )
     return calls
 
 
@@ -138,7 +146,7 @@ def test_a_failed_action_in_the_view_is_reported_and_the_view_returns(
     assert len(attached) == 1
 
 
-def test_a_failing_attach_is_said_and_still_shows_the_view(
+def test_a_failing_attach_is_said_and_lands_on_the_shell(
     fake_claude: FakeClaude, tty: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     del tty
@@ -147,7 +155,7 @@ def test_a_failing_attach_is_said_and_still_shows_the_view(
     result = runner.invoke(cli.app, ["attach", "demo"])
     assert result.exit_code == 0, result.output
     assert "`claude attach` exited 1" in result.output
-    assert (fake_claude.tools.root / "fzf_argv.txt").exists()
+    assert not (fake_claude.tools.root / "fzf_argv.txt").exists()
 
 
 @pytest.mark.parametrize(
@@ -157,9 +165,10 @@ def test_a_failing_attach_is_said_and_still_shows_the_view(
         -signal.SIGINT,  # a Ctrl+C that landed while the client was leaving
         128 + signal.SIGINT,
         foreground.SUSPENDED,  # Ctrl+Z in Claude's own agents view
+        tmux.LEAVE_VIEW_STATUS,  # a status only a tmux binding makes: not a bg client's
     ],
 )
-def test_every_way_out_lands_on_the_view_quietly(
+def test_every_way_out_of_a_bg_session_lands_on_the_shell_with_a_hint(
     fake_claude: FakeClaude,
     tty: None,
     monkeypatch: pytest.MonkeyPatch,
@@ -170,8 +179,41 @@ def test_every_way_out_lands_on_the_view_quietly(
     fake_claude.agents(fixture_json("agents_live.json"))
     result = runner.invoke(cli.app, ["attach", "demo"])
     assert result.exit_code == 0, result.output
-    assert "exited" not in result.output
-    assert (fake_claude.tools.root / "fzf_argv.txt").exists()
+    assert not (fake_claude.tools.root / "fzf_argv.txt").exists()
+    if status == tmux.LEAVE_VIEW_STATUS:  # not a way out of a bg client: said, as any other
+        assert "exited" in result.output
+    else:
+        assert "exited" not in result.output
+        assert "`ccs` opens the agents view." in result.output
+
+
+@pytest.mark.parametrize(
+    ("status", "view", "said"),
+    [
+        (tmux.LEAVE_VIEW_STATUS, True, False),  # Shift+Ctrl+Z or Ctrl+\\
+        (0, False, False),  # Ctrl+Z, prefix+d, the session closing, tmux's [exited]
+        (1, False, True),  # tmux failed
+        (-signal.SIGHUP, False, True),  # the client was killed
+        (-signal.SIGINT, False, False),
+    ],
+)
+def test_a_tmux_client_lands_on_the_view_only_by_the_leave_key(
+    fake_claude: FakeClaude,
+    tty: None,
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    view: bool,
+    said: bool,
+) -> None:
+    del tty
+    monkeypatch.setattr(cli, "_tmux_attach", lambda _argv: True)
+    monkeypatch.setattr(cli, "_run_attached", lambda _argv, _env: status)
+    fake_claude.agents(fixture_json("agents_live.json"))
+    result = runner.invoke(cli.app, ["attach", "demo"])
+    assert result.exit_code == 0, result.output
+    assert (fake_claude.tools.root / "fzf_argv.txt").exists() is view
+    assert ("exited" in result.output) is said
+    assert "opens the agents view" not in result.output
 
 
 def test_view_off_or_no_fzf_means_exec_as_before(
