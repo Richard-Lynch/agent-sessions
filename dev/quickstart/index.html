@@ -550,7 +550,7 @@ starts one without attaching.</p>
 fresh branch, so two sessions in one repo never edit the same files. <code>ccs list</code> still shows the
 repo's name. <code>--no-worktree</code> runs in the folder itself; <code>[new] worktree = "never"</code> in the config
 makes that the default. Worktrees stay when their session ends: <code>ccs doctor</code> lists them.</p>
-<p>Press <strong>Ctrl+Z</strong> to detach. The session keeps working, and you land on ccs's agents view:
+<p>Press <strong>Ctrl+Z</strong> to detach: the session keeps working and you land on the shell (a tmux session also takes <strong>prefix+d</strong>). <strong>Shift+Ctrl+Z</strong>, or <strong>Ctrl+\</strong> if your terminal cannot report Shift, detaches to ccs's agents view from a tmux session; from a background session run <code>ccs</code> to open it:
 pick another session with <strong>enter</strong>, or press <strong>q</strong> or <strong>esc</strong> to get back to the shell.</p>
 <div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>list
 </code></pre></div>
@@ -562,7 +562,7 @@ shows the session's screen. <code>ccs list --plain</code> prints the table inste
 the same picker when you leave the session out: <code>ccs peek</code> on its own lets you choose one.</p>
 <div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>attach<span class="w"> </span>my-repo-0930
 </code></pre></div>
-<p>Opens a running session in this terminal (<code>claude attach</code>). Ctrl+Z returns.</p>
+<p>Opens a running session in this terminal (<code>claude attach</code>). Ctrl+Z leaves it running and returns to the shell.</p>
 <div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>peek<span class="w"> </span>my-repo-0930
 ccs<span class="w"> </span>send<span class="w"> </span>my-repo-0930<span class="w"> </span><span class="s2">"run the tests and tell me what fails"</span>
 </code></pre></div>
