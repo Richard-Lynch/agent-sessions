@@ -775,7 +775,16 @@ def test_usage_lists_every_account_and_says_unknown_for_no_data(home: Path) -> N
         ("sub1", "cooling"),
         ("sub2", "unknown"),
     ]
-    assert set(as_json[0]) == {"account", "state", "until", "why", "windows", "mark", "updated"}
+    assert set(as_json[0]) == {
+        "account",
+        "state",
+        "until",
+        "why",
+        "windows",
+        "mark",
+        "updated",
+        "quota",  # issue 287: gained; the rest are as they were
+    }
 
 
 def test_usage_mark_and_clear_commands(home: Path) -> None:
