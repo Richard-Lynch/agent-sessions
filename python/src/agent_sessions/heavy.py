@@ -48,6 +48,7 @@ from pathlib import Path
 
 from agent_sessions.claude import process_tree
 from agent_sessions.claude.process import ambient_env
+from agent_sessions.claude.small_json import read_small_json
 from agent_sessions.claude.terminal_text import printable
 from agent_sessions.config import config_path, load_config
 from agent_sessions.errors import SourceUnreadableError
@@ -67,6 +68,7 @@ MAX_PID = 1 << 22  # the largest pid any supported system hands out
 MAX_RECORD = 64 * 1024
 MAX_SHOWN = 60  # characters of a name shown on other people's terminals
 MAX_TARGETS = 3
+ZOMBIE = "ZX"  # process states that are over: a zombie only waits for its parent to reap it
 START_FIELD = 19  # `starttime` in /proc/PID/stat, counted after the command name
 UNNAMED = "command"  # shown for a program name that is not a plain word
 SAFE_WORD = re.compile(r"\A[A-Za-z0-9_./:+@%-]{1,100}\Z")
@@ -107,7 +109,12 @@ class GaveUpError(Exception):
 
 
 def say(text: str) -> None:
-    """A line on stderr that can never stop or delay the command: closed, broken or full is fine."""
+    """A line on stderr that can never stop or delay the command: closed, broken or full is fine.
+
+    Under PIPE_BUF, so a pipe that is ready takes it whole in one write. The flags of the shared
+    stderr are never changed. What is left: another writer can fill the pipe between the check and
+    the write, and the write then waits for the reader.
+    """
     data = text.encode(errors="replace")[:511] + b"\n"  # small enough to be one atomic write
     if sys.stderr is not None:
         with contextlib.suppress(OSError, ValueError):
@@ -320,7 +327,7 @@ def started_text(pid: int) -> str | None:
     if _proc_available():
         try:
             fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
-            return f"proc:{fields[START_FIELD]}"
+            return None if fields[0] in ZOMBIE else f"proc:{fields[START_FIELD]}"
         except FileNotFoundError:
             return None
         except (OSError, IndexError) as error:
@@ -332,7 +339,7 @@ def started_text(pid: int) -> str | None:
         raise QueueFaultError(msg)
     try:
         done = subprocess.run(
-            [ps, "-o", "lstart=", "-p", str(pid)],
+            [ps, "-o", "lstart=,stat=", "-p", str(pid)],
             check=False,
             capture_output=True,
             text=True,
@@ -342,10 +349,11 @@ def started_text(pid: int) -> str | None:
     except (OSError, subprocess.TimeoutExpired) as error:
         msg = f"cannot read the start time of process {pid}: {error}"
         raise QueueFaultError(msg) from error
-    text = " ".join(done.stdout.split())
-    if done.returncode == 0 and text:
-        return f"ps:{text}"
-    if done.returncode == 1 and not text and not done.stderr.strip():
+    words = done.stdout.split()
+    if done.returncode == 0 and len(words) > 1:
+        # The state comes last and changes (S, then Z), so it is not part of the start time.
+        return None if words[-1][0] in ZOMBIE else f"ps:{' '.join(words[:-1])}"
+    if done.returncode == 1 and not words and not done.stderr.strip() and not _pid_exists(pid):
         return None
     msg = f"`ps` cannot give the start time of process {pid} (exit {done.returncode})"
     raise QueueFaultError(msg)
@@ -434,16 +442,9 @@ def _queue_lock(directory: Path) -> Generator[None]:
 
 def _read(path: Path, limit: int = MAX_RECORD) -> dict[str, object] | None:
     """A JSON object from a small regular file, else `None` (missing, damaged, a link, too big)."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    except OSError:
+    if path.is_symlink():  # `read_small_json` follows links and never blocks on a pipe
         return None
-    try:
-        data: object = json.loads(os.read(fd, limit))
-    except (OSError, ValueError):
-        return None
-    finally:
-        os.close(fd)
+    data = read_small_json(path, limit)
     return data if isinstance(data, dict) else None
 
 
@@ -511,8 +512,9 @@ class Config:
 
     @classmethod
     def load(cls, home: Path) -> "Config":
-        loaded = cls(home, load_config(home).heavy.slots)
-        loaded.stamp = loaded._stamp()
+        loaded = cls(home, 1)
+        loaded.stamp = loaded._stamp()  # before the read: an edit in between is seen next time
+        loaded.slots = load_config(home).heavy.slots
         return loaded
 
     def _stamp(self) -> int:
@@ -524,7 +526,7 @@ class Config:
     def refresh(self) -> None:
         stamp = self._stamp()
         if stamp != self.stamp:
-            self.stamp = stamp
+            self.stamp = stamp  # taken before the read, as in `load`
             with contextlib.suppress(Exception):  # a bad edit keeps the last good number
                 self.slots = load_config(self.home).heavy.slots
 
