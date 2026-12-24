@@ -5,6 +5,7 @@ live in `leave_keys_harness` (standard library only, so they also run without py
 """
 
 import shutil
+from pathlib import Path
 
 import pytest
 
@@ -43,3 +44,45 @@ def test_the_keys_pass_unchanged_in_a_pane_that_is_not_ccs() -> None:
     for bound, unbound in h.keys_pass_unchanged_in_a_pane_that_is_not_ccs().values():
         assert bound == unbound
         assert bound  # and the pane did get something
+
+
+@pytest.mark.parametrize("first_view", [True, False])
+@pytest.mark.parametrize("key", [h.SHIFT_CTRL_Z, h.CTRL_BACKSLASH])
+def test_each_client_decides_for_itself_whichever_attached_first(
+    first_view: bool, key: bytes
+) -> None:
+    first, second = h.two_clients(first_view, key)
+    assert (first, second) == ((h.VIEW, 0) if first_view else (0, h.VIEW))
+
+
+def test_the_variable_is_in_no_environment_but_the_clients() -> None:
+    assert not any(h.the_variable_stays_in_the_client().values())
+
+
+@pytest.mark.parametrize("shell", [s for s in ("/bin/sh", "/bin/bash", "zsh") if shutil.which(s)])
+@pytest.mark.parametrize("key", [h.SHIFT_CTRL_Z, h.CTRL_BACKSLASH])
+def test_the_same_command_works_in_each_default_shell(shell: str, key: bytes) -> None:
+    path = shutil.which(shell) or shell
+    assert h.a_shell(path, key, view=True) == (h.VIEW, True)
+    assert h.a_shell(path, key, view=False) == (0, True)
+
+
+def test_a_failing_startup_file_lands_on_the_shell_and_closes_nothing(tmp_path: Path) -> None:
+    (tmp_path / "fail").write_text("exit 1\n")
+    (tmp_path / ".zshenv").write_text("exit 1\n")
+    cases = [("/bin/bash", {"BASH_ENV": str(tmp_path / "fail")})]
+    if shutil.which("zsh"):
+        cases.append((shutil.which("zsh") or "", {"ZDOTDIR": str(tmp_path)}))
+    for shell, env in cases:
+        status, alive = h.a_shell(shell, h.SHIFT_CTRL_Z, view=True, env=env)
+        assert status == 1  # neither the view's status nor a clean detach: the shell
+        assert alive  # and the session is still running
+
+
+@pytest.mark.parametrize("key", ["C-\\", "C-S-z"])
+@pytest.mark.parametrize("ccs_pane", [True, False])
+def test_a_key_the_owner_bound_is_left_alone(key: str, ccs_pane: bool) -> None:
+    theirs, window, status = h.the_owners_binding(key, ccs_pane)
+    assert theirs  # the binding is still the owner's
+    assert window == "1"  # and it ran (next-window), in a ccs pane and in any other
+    assert status is None  # the client was not detached

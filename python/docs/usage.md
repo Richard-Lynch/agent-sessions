@@ -382,25 +382,37 @@ back to the shell (q only, with an fzf older than 0.46). `ccs` opens it any time
 | connection lost, crash, `ccs stop`, the session ending by itself | **shell**, nothing closed by ccs | **shell** |
 
 How it works. For tmux, ccs binds the two keys on the `agents` server at every attach, for cc's
-panes only (the same way as Ctrl+Z): they run `detach-client -E 'exit 211'`, so the tmux client
-that pressed the key ends with status 211, which ccs reads. The status belongs to that one client:
-nothing is written anywhere, so another client or session, an earlier press or a reused pid
-cannot be mistaken for it, and a crash or a lost connection ends with some other status. In any
-other pane on that server the keys reach the program byte for byte as before. With
-`[attach] view = false` (or no fzf) they are bound as a plain detach, like Ctrl+Z. ccs never
-closes a session and never reads a screen: Ctrl+C twice closes a tmux session because Claude
-quits, by its own rule (the first press clears typed text or interrupts a reply). A background
-session has no tmux: ccs runs `claude attach` as it always did and cannot see which key left, so
-Shift+Ctrl+Z and Ctrl+Backslash do nothing special there.
+panes only (the same way as Ctrl+Z), and the two in one tmux command, so never one without the
+other. The binding is the same whatever your config and whichever client attached last: it
+detaches with `detach-client -E`, a command tmux runs in that client's own process, which exits
+211 only if the client has `CCS_LEAVE_VIEW` set. ccs sets it on the clients it runs with the agents
+view on, and on no other: a client with `[attach] view = false` (or no fzf), a plain `tmux attach`
+and a client of an older ccs all detach with status 0, like Ctrl+Z. The variable belongs to the
+client alone: it is not in the session, a pane or the server's environment. Nothing is written
+anywhere, so another client or session, an earlier press or a reused pid cannot be mistaken for
+the key, and a crash or a lost connection ends with some other status. In any other pane on that
+server the keys reach the program byte for byte as before. ccs never closes a session and never
+reads a screen: Ctrl+C twice closes a tmux session because Claude quits, by its own rule (the
+first press clears typed text or interrupts a reply). A background session has no tmux: ccs runs
+`claude attach` as it always did and cannot see which key left, so Shift+Ctrl+Z and
+Ctrl+Backslash do nothing special there.
+
+Your own keys come first: before binding a key ccs reads what the server has for it, and sets it
+only if it is unbound or already ccs's own (in this form or an earlier one). A key you bound
+yourself (say Ctrl+Backslash to `next-window`) is never replaced; that key then does what you
+bound, and the other still works. Limits: the command runs in tmux's `default-shell` (sh, bash and
+zsh are tested), so a shell startup file that stops `exit` from running (BASH_ENV or `.zshenv`
+that exits 1) breaks the status for every shell, and ccs then lands on the shell, never on the
+view and never closing anything. A read-only tmux client (`attach -r`) cannot use the keys, as
+with Ctrl+Z; prefix+d is the way out there.
 
 Shift needs the terminal to report it: tmux asks for that (`CSI > 4;2 m`) when the server's
 `extended-keys` is `on` or `always`; ccs changes no tmux or iTerm setting. Where Shift is not
 reported Shift+Ctrl+Z arrives as plain Ctrl+Z (shell); Ctrl+Backslash always works. Ctrl+Backslash
-is unbound in Claude Code, tmux and iTerm. A plain `tmux attach` (not run by ccs) detaches on
-either key too, with exit status 211. Sessions already running, and clients started by an older
-ccs, get the bindings the next time a newer ccs attaches to the server; an older ccs only sets
-Ctrl+Z again, which leaves the two keys alone. Without them an older ccs's client lands on the
-agents view after any exit, as before.
+is unbound in Claude Code, tmux and iTerm. Sessions already running, and clients started by an
+older ccs, get the bindings the next time a newer ccs attaches to the server; an older ccs only
+sets Ctrl+Z again, which leaves the two keys alone. An older ccs's client ends with status 211
+after Shift+Ctrl+Z, which it reports as an attach error before opening its view.
 
 ccs runs the client as a foreground job of its own, as a shell does, so Ctrl+C and Ctrl+Z reach
 only the client: ccs is never killed or suspended with it. However the client ends, ccs then

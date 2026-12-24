@@ -13,6 +13,7 @@ Every command has a timeout: a server that does not answer is unreadable ("canno
 
 import contextlib
 import os
+import re
 import secrets
 import stat
 import subprocess
@@ -59,34 +60,70 @@ CTRL_Z_BINDING = (
     "send-keys C-z",
 )
 # Leaving a cc session for the agents view (issue #210). Shift+Ctrl+Z and Ctrl+\ (for a terminal
-# that cannot report Shift) detach like Ctrl+Z, but the detach carries an exit status
-# (`detach-client -E 'exit N'`: the tmux client execs the command in place, so its own process ends
-# with N). The status belongs to the one client that pressed the key: no file, no server option, so
-# another client, another session, an older press or a reused pid cannot be taken for it, and a
-# crash, a lost connection, `ccs stop` or a session ending by itself ends with some other status.
+# that cannot report Shift) detach like Ctrl+Z, and the tmux client that pressed the key ends with
+# status 211 when ccs asked for it. `detach-client -E` execs a shell command in the client's own
+# process (so with the client's own environment), and the command is `exit 211` only when the client
+# has LEAVE_VIEW_ENV set: ccs sets it on the client it runs with the view on, and on no other. The
+# bindings are therefore the same whatever the config, each client decides for itself, and a plain
+# `tmux attach`, a client of an older ccs, a client with the view off all end with status 0 like
+# Ctrl+Z. The variable is the client's own: it is not in a session, a pane or the global
+# environment (update-environment never lists it). Nothing is written anywhere: another client,
+# another session, an earlier press or a reused pid cannot be taken for it, and a crash, a lost
+# connection, `ccs stop` or a session ending by itself ends with some other status. The command
+# runs in tmux's `default-shell` (sh, bash, zsh and fish read it alike); a startup file that stops
+# `exit` from running makes the client end with that failure's status: the shell, never the view.
 # In any pane that is not cc's the key is passed on unchanged (`send-keys` of the same key: checked
 # byte for byte against the unbound key, with and without extended keys asked for by the pane).
-# With the view off (or no fzf) the same keys are a plain detach, like Ctrl+Z.
+# ccs binds a key only when it is unbound or already cc's own (it mentions `@agents_uuid`): a key
+# the owner bound is left alone, and the leave key then does what the owner bound.
 LEAVE_VIEW_STATUS = 211
+LEAVE_VIEW_ENV = "CCS_LEAVE_VIEW"
 LEAVE_KEYS = ("C-S-z", "C-\\")
+_LEAVE_COMMAND = (
+    f"detach-client -E 'test -n \"${LEAVE_VIEW_ENV}\" && exit {LEAVE_VIEW_STATUS}; exit 0'"
+)
+_ROOT_BINDING = re.compile(r"^bind-key\s+(?:-\S+\s+)*?-T\s+root\s+(\S+)\s*(.*)$")
 
 
-def leave_bindings(*, view: bool) -> tuple[tuple[str, ...], ...]:
-    """The `bind-key` commands for the two keys above, for the server (set at every attach)."""
-    detach = f"detach-client -E 'exit {LEAVE_VIEW_STATUS}'" if view else "detach-client"
-    return tuple(
-        (
-            "bind-key",
-            "-n",
-            key,
-            "if-shell",
-            "-F",
-            f"#{{{UUID_OPTION}}}",
-            detach,
-            f"send-keys {key.replace(chr(92), chr(92) * 2)}",
-        )
-        for key in LEAVE_KEYS
+def leave_binding(key: str) -> tuple[str, ...]:
+    """The `bind-key` command for one leave key (the same whatever the config)."""
+    return (
+        "bind-key",
+        "-n",
+        key,
+        "if-shell",
+        "-F",
+        f"#{{{UUID_OPTION}}}",
+        _LEAVE_COMMAND,
+        f"send-keys {key.replace(chr(92), chr(92) * 2)}",
     )
+
+
+def leave_keys_to_bind(root_listing: str) -> tuple[str, ...]:
+    """The leave keys to bind given `list-keys -T root`: those unbound or already cc's own.
+
+    A key cc already bound in this form is left as it is (nothing to do); in an earlier form it is
+    bound again; one the owner bound (no `@agents_uuid` in it) is never touched.
+    """
+    found = {}
+    for line in root_listing.splitlines():
+        match = _ROOT_BINDING.match(line)
+        if match:
+            found[match[1].replace("\\\\", "\\")] = match[2]
+    wanted = []
+    for key in LEAVE_KEYS:
+        command = found.get(key)
+        if command is None or (UUID_OPTION in command and LEAVE_VIEW_ENV not in command):
+            wanted.append(key)
+    return tuple(wanted)
+
+
+def leave_bindings(keys: tuple[str, ...] = LEAVE_KEYS) -> tuple[str, ...]:
+    """One tmux command line binding all of `keys`: a single call, so not one without the rest."""
+    words: list[str] = []
+    for key in keys:
+        words += [*leave_binding(key), ";"]
+    return tuple(words[:-1])
 
 
 # The label (issue #236): a cc window shows its session's name, and so does the terminal tab while
@@ -509,11 +546,15 @@ class Server:
         self.run("select-window", "-t", pane)
         self.run("select-pane", "-t", pane)
 
-    def set_leave_bindings(self, *, view: bool) -> None:
-        """Bind the leave keys for the agents view (best effort: a failure leaves the old ones)."""
+    def set_leave_bindings(self) -> None:
+        """Bind the leave keys that are unbound or cc's own (best effort, one tmux call to set).
+
+        A failure to read the bindings sets nothing; a key the owner bound is left alone.
+        """
         with contextlib.suppress(SourceUnreadableError):
-            for command in leave_bindings(view=view):
-                self.run(*command)
+            wanted = leave_keys_to_bind(self.run("list-keys", "-T", "root"))
+            if wanted:
+                self.run(*leave_bindings(wanted))
 
     def attach_argv(self, name: str) -> list[str]:
         return [self.exe, "-S", str(self.socket), "attach-session", "-t", f"={name}"]
