@@ -1,0 +1,1 @@
+Tab completion is sturdier: a saved list with an absurd number or nesting is treated as damaged (the next Tab lists as usual), a session whose name has doubled, leading or trailing spaces is offered by its id because zsh would fold them into another name, and a Tab whose listing began before a `ccs stop`, `new` or `resume` finished no longer saves its out-of-date list.

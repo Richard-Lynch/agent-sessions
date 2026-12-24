@@ -45,13 +45,22 @@ _PUNCTUATION = frozenset(" ._-+,@/·()=:#%~?")
 
 
 def is_plain(text: str) -> bool:
-    """Whether `text` holds nothing but what `_PUNCTUATION` and letters and digits allow."""
-    return all(char.isalnum() or char in _PUNCTUATION for char in text)
+    """Whether `text` is plain.
+
+    Only what `_PUNCTUATION` and letters and digits allow, and no space that zsh would fold away
+    (a leading, a trailing or a doubled one), so what the shell inserts is the text offered.
+    """
+    return (
+        all(char.isalnum() or char in _PUNCTUATION for char in text)
+        and text == text.strip(" ")
+        and "  " not in text
+    )
 
 
 def plain(text: str) -> str:
-    """`text` with every character it may not carry shown as `?` (for a description)."""
-    return "".join(char if char.isalnum() or char in _PUNCTUATION else "?" for char in text)
+    """`text` with every character it may not carry shown as `?`, spaces folded (a description)."""
+    shown = "".join(char if char.isalnum() or char in _PUNCTUATION else "?" for char in text)
+    return " ".join(part for part in shown.split(" ") if part)
 
 
 def safe(found: list[Candidate]) -> list[Candidate]:
@@ -144,12 +153,34 @@ def _records_file(home: Path) -> Path:
     return home / ".local" / "state" / "cc" / "sessions.json"
 
 
-def save(home: Path, entries: list[Entry], *, multi: bool, scope: str) -> None:
-    """Keep what a listing showed, for the next Tab. Never raises: a failed save is no save."""
+def _stamp_file(home: Path) -> Path:
+    return home / ".cache" / "cc" / "completion.invalidated"
+
+
+def _invalidated_ns(home: Path) -> int:
+    """When ccs last changed something (`invalidate`), in ns; 0 when it never did."""
+    try:
+        return _stamp_file(home).stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def save(
+    home: Path, entries: list[Entry], *, multi: bool, scope: str, started: float | None = None
+) -> None:
+    """Keep what a listing showed, for the next Tab. Never raises: a failed save is no save.
+
+    `started` is when that listing began (default: now). A listing that began before the last
+    change ccs made may show the world before it, so it is not saved, and the file says when its
+    listing began, which `load` compares with the last change as well.
+    """
     path = cache_file(home)
+    started = time.time() if started is None else started
+    if _invalidated_ns(home) >= int(started * 1e9):
+        return  # a stop, a new session... finished since this listing began
     body = {
         "v": VERSION,
-        "written": time.time(),
+        "written": started,
         "scope": scope,
         "multi": multi,
         "entries": [
@@ -165,6 +196,8 @@ def save(home: Path, entries: list[Entry], *, multi: bool, scope: str) -> None:
             json.dump(body, handle)
         Path(tmp).chmod(0o600)
         Path(tmp).replace(path)
+        if _invalidated_ns(home) >= int(started * 1e9):  # a change landed while it was written
+            path.unlink()
     except (OSError, ValueError):
         if tmp:
             with contextlib.suppress(OSError):
@@ -172,7 +205,15 @@ def save(home: Path, entries: list[Entry], *, multi: bool, scope: str) -> None:
 
 
 def invalidate(home: Path) -> None:
-    """A change ccs made: the next Tab lists again. Never raises."""
+    """A change ccs made: the next Tab lists again. Never raises.
+
+    No listing that began before this moment is kept either (`save`, `load`).
+    """
+    with contextlib.suppress(OSError):
+        stamp = _stamp_file(home)
+        stamp.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        stamp.touch(mode=0o600)
+        os.utime(stamp, ns=(time.time_ns(), time.time_ns()))
     with contextlib.suppress(OSError):
         cache_file(home).unlink()
 
@@ -193,8 +234,10 @@ def load(home: Path, *, scope: str, now: float | None = None) -> Saved | None:
         saved = _read(cache_file(home))
         records = _records_file(home)
         newer = records.exists() and records.stat().st_mtime_ns >= saved.modified_ns
-    except (OSError, ValueError, KeyError, TypeError, IndexError):
-        return None
+    except (OSError, ValueError, KeyError, TypeError, IndexError, OverflowError, RecursionError):
+        return None  # (a damaged file is a file that cannot be used, however it is damaged)
+    if _invalidated_ns(home) >= int(saved.written * 1e9):
+        return None  # something changed since the listing it holds began
     if newer or not (0 <= now - saved.written <= FRESH):
         return None  # a change ccs made since, or too old (or from the future)
     if saved.scope not in {"all", scope}:
@@ -224,6 +267,7 @@ def _read(path: Path) -> Saved:
     if (
         isinstance(written, bool)
         or not isinstance(written, int | float)
+        or not 0 <= written <= _MAX_EPOCH
         or not isinstance(rows, list)
         or scope not in {"live", "all"}
         or not isinstance(multi, bool)
@@ -231,6 +275,14 @@ def _read(path: Path) -> Saved:
         raise ValueError(path)
     entries = [_entry(row) for row in rows]  # every row well formed, or none is trusted
     return Saved(entries, multi, scope, float(written), info.st_mtime_ns)
+
+
+_MAX_EPOCH = 1e12  # seconds: far beyond any real clock, far below what a float cannot hold
+_MAX_INT = 2**53  # a pid or a millisecond clock never gets near it
+
+
+def _small_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and abs(value) <= _MAX_INT
 
 
 def _entry(row: object) -> Entry:
@@ -242,8 +294,8 @@ def _entry(row: object) -> Entry:
         not all(isinstance(s, str) for s in strings)
         or not isinstance(live, bool)
         or not isinstance(ours, bool)
-        or not (pid is None or (isinstance(pid, int) and not isinstance(pid, bool)))
-        or not (started is None or (isinstance(started, int) and not isinstance(started, bool)))
+        or not (pid is None or _small_int(pid))
+        or not (started is None or _small_int(started))
     ):
         raise ValueError(row)
     State(state)  # an unknown state is a damaged file

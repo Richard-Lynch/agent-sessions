@@ -1676,6 +1676,7 @@ def completion_candidates(
     completion ever reads it. A listing that read every account is saved for the next Tab.
     """
     now = time.time() if now is None else now
+    began = time.time()  # the listing begins here: a change made after this is not in it
     try:
         ctx = load()
         every = kind is CompletionKind.RESUMABLE
@@ -1692,7 +1693,8 @@ def completion_candidates(
         found = [*found, *registry.record_sessions(records, found, _home_name(ctx))]
     entries = _tab_entries(found, frozenset(records))
     if not unreadable:  # an account that could not be read is never saved as having no sessions
-        tab.save(ctx.paths.home, entries, multi=ctx.multi, scope="all" if every else tab.LIVE)
+        scope = "all" if every else tab.LIVE
+        tab.save(ctx.paths.home, entries, multi=ctx.multi, scope=scope, started=began)
     return tab.candidates(kind, incomplete, entries, multi=ctx.multi, now=now, account=account)
 
 
