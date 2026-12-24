@@ -702,7 +702,6 @@ def test_doctor_clean(
         json.dumps({"respawnFlags": ["--remote-control", "demo", "--permission-mode", "plan"]})
     )
     (home / ".claude" / "jobs" / "pins.json").write_text(json.dumps([ID]))
-    fake_claude.process(SID, "session_demo")  # Claude records the session's phone link
     config_path(home).parent.mkdir(parents=True)
     config_path(home).write_text('[[keepalive]]\nkey = "k"\nname = "demo"\npermission = "plan"\n')
     bound = core.Context.load(home, tmux_dir=fake_claude.tools.tmux_dir)
@@ -737,78 +736,121 @@ def test_doctor_without_claude_or_ps(fake_claude: FakeClaude, home: Path) -> Non
 
 # --- doctor: phone links (https://github.com/Richard-Lynch/agent-sessions/issues/204) -------------
 
+RC = ("--remote-control", "demo")
+ABSENT = object()  # no `bridgeSessionId` field in the process file
 
-def _link_world(
-    fake: FakeClaude,
-    home: Path,
-    *,
-    records: list[dict[str, object]],
-    flags: tuple[str, ...] = ("--remote-control", "demo"),
-) -> core.Context:
-    """Running sessions `records`, each with saved flags `flags`; Claude's own files not written."""
-    fake.agents(records)
-    fake.agents(records, include_all=True)
-    for item in records:
-        folder = home / ".claude" / "jobs" / str(item["id"])
+
+def _stamp(seconds_ago: float) -> str:
+    return time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(time.time() - seconds_ago))
+
+
+def _process(
+    bridge: object = ABSENT, *, age: float | None = 3600, sid: str | None = None
+) -> dict[str, object]:
+    """A process file: `age` seconds since the process started (None: no start time)."""
+    data: dict[str, object] = {"pid": 0, "sessionId": sid or "", "startedAt": 1_700_000_000_000}
+    if age is not None:
+        data["procStart"] = _stamp(age)
+    if bridge is not ABSENT:
+        data["bridgeSessionId"] = bridge
+    return data
+
+
+class Running:
+    """Running background sessions, each with saved flags and a process file."""
+
+    def __init__(self, fake: FakeClaude, home: Path) -> None:
+        self.fake, self.home = fake, home
+        self.records: list[dict[str, object]] = []
+
+    def add(
+        self,
+        n: int,
+        process: dict[str, object] | str | None,
+        *,
+        flags: tuple[str, ...] | str = RC,
+    ) -> None:
+        """Session `n`: `process` its file (str: damaged; None: none), `flags` its saved ones."""
+        sid, job = f"sid-{n}", f"{n:08x}"
+        self.records.append(bg_record(f"s{n}", id=job, sessionId=sid, pid=2000 + n))
+        folder = self.home / ".claude" / "jobs" / job
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / "state.json").write_text(json.dumps({"respawnFlags": list(flags)}))
-    return core.Context.load(home, tmux_dir=fake.tools.tmux_dir)
+        text = flags if isinstance(flags, str) else json.dumps({"respawnFlags": list(flags)})
+        (folder / "state.json").write_text(text)
+        if process is not None:
+            path = self.home / ".claude" / "sessions" / f"{2000 + n}.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(process, dict):
+                process = json.dumps(
+                    {**process, "pid": 2000 + n, "sessionId": process["sessionId"] or sid}
+                )
+            path.write_text(process)
+
+    def lines(self, *, list_ok: bool = True) -> list[str]:
+        listing: list[dict[str, object]] | str = self.records if list_ok else "not json"
+        self.fake.agents(listing)
+        self.fake.agents(listing, include_all=True)
+        ctx = core.Context.load(self.home, tmux_dir=self.fake.tools.tmux_dir)
+        report = core.doctor(ctx)
+        found = [line for line in report.lines if line.startswith("phone links")]
+        assert all(line in report.problems for line in found)
+        return found
 
 
-def _link_lines(ctx: core.Context) -> list[str]:
-    return [line for line in core.doctor(ctx).lines if line.startswith("phone links")]
+@pytest.fixture
+def running(fake_claude: FakeClaude, home: Path) -> Running:
+    return Running(fake_claude, home)
 
 
-def _old() -> dict[str, object]:
-    return bg_record("demo", startedAt=int((time.time() - 3600) * 1000))
-
-
-def test_doctor_says_when_no_session_has_a_phone_link(fake_claude: FakeClaude, home: Path) -> None:
-    ctx = _link_world(fake_claude, home, records=[_old()])
-    report = core.doctor(ctx)
-    [line] = _link_lines(ctx)
+def test_doctor_says_when_no_session_records_a_phone_link(running: Running) -> None:
+    running.add(1, _process())
+    running.add(2, _process(None))  # Remote Control turned off: not counted
+    running.add(3, _process(), flags=("--permission-mode", "plan"))  # never had it: not counted
+    [line] = running.lines()
     assert line.startswith("phone links: Remote Control is on for 1 running session(s) but")
-    assert line in report.problems  # reported and counted like every other finding
 
 
-def test_doctor_is_silent_when_one_session_has_a_link(fake_claude: FakeClaude, home: Path) -> None:
-    other = {**_old(), "id": "0b0b0b0b", "sessionId": "other-session", "pid": 1002}
-    ctx = _link_world(fake_claude, home, records=[_old(), other])
-    fake_claude.process("other-session", "session_abc", pid=1002)
-    assert _link_lines(ctx) == []
+def test_doctor_says_nothing_when_one_session_has_a_link(running: Running) -> None:
+    running.add(1, _process())
+    running.add(2, _process("session_abc"))
+    assert running.lines() == []
 
 
-def test_doctor_is_silent_without_remote_control_sessions(
-    fake_claude: FakeClaude, home: Path
+def test_doctor_says_nothing_when_every_field_is_null(running: Running) -> None:
+    running.add(1, _process(None))
+    running.add(2, _process(None))
+    assert running.lines() == []
+
+
+def test_doctor_says_nothing_when_there_are_no_remote_control_sessions(running: Running) -> None:
+    running.add(1, _process(), flags=("--permission-mode", "plan"))
+    assert running.lines() == []
+
+
+@pytest.mark.parametrize(
+    ("what", "process", "flags"),
+    [
+        ("damaged process file", "{not json", RC),
+        ("no process file", None, RC),
+        ("no start time", _process("session_abc", age=None), RC),
+        ("a link that is not one", _process("nonsense"), RC),
+        ("another session's file (a reused pid)", _process("session_abc", sid="other"), RC),
+        ("too young, though its job started long ago", _process(age=5), RC),
+        ("unreadable saved flags", _process("session_abc"), "{not json"),
+    ],
+)
+def test_doctor_says_nothing_when_a_session_cannot_be_judged(
+    running: Running,
+    what: str,
+    process: dict[str, object] | str | None,
+    flags: tuple[str, ...] | str,
 ) -> None:
-    ctx = _link_world(fake_claude, home, records=[_old()], flags=("--permission-mode", "plan"))
-    assert _link_lines(ctx) == []
-    empty = _link_world(fake_claude, home, records=[])
-    assert _link_lines(empty) == []
+    """Session 1 would be reported; session 2 cannot be judged, so nothing is claimed."""
+    running.add(1, _process())
+    running.add(2, process, flags=flags)
+    assert running.lines() == [], what
 
 
-def test_doctor_is_silent_for_a_session_too_new_for_its_link(
-    fake_claude: FakeClaude, home: Path
-) -> None:
-    new = bg_record("demo", startedAt=int((time.time() - 5) * 1000))
-    ctx = _link_world(fake_claude, home, records=[new])
-    assert _link_lines(ctx) == []
-
-
-def test_doctor_is_silent_when_it_cannot_read_the_session_list(
-    fake_claude: FakeClaude, home: Path
-) -> None:
-    ctx = _link_world(fake_claude, home, records=[_old()])
-    fake_claude.agents("not json")
-    fake_claude.agents("not json", include_all=True)
-    report = core.doctor(ctx)
-    assert any(line.startswith("source ") and "cannot read" in line for line in report.lines)
-    assert not any(line.startswith("phone links") for line in report.lines)
-
-
-def test_doctor_is_silent_when_it_cannot_tell_what_a_session_was_started_with(
-    fake_claude: FakeClaude, home: Path
-) -> None:
-    ctx = _link_world(fake_claude, home, records=[_old()])
-    (home / ".claude" / "jobs" / ID / "state.json").write_text("{not json")
-    assert _link_lines(ctx) == []
+def test_doctor_says_nothing_when_the_session_list_cannot_be_read(running: Running) -> None:
+    running.add(1, _process())
+    assert running.lines(list_ok=False) == []

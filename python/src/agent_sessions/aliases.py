@@ -9,19 +9,9 @@ Each alias is a shim, a three-line sh script written beside the running ccs (or 
 removed. Only a file that is exactly a shim ccs wrote (`read_shim`) is ever rewritten or removed,
 and a stale one only when it came from this ccs and this config file; anything else with an alias's
 name is a collision, reported and left alone.
-
-A shim is written to a temp file and hard-linked into place, which never replaces a file and never
-shows half of one. Where the file system has no hard links (exFAT), the shim is created at its name
-with an exclusive create instead, which never replaces a file either.
-
-The files ccs makes beside the shims have names no other program picks, `.NAME.ccs-tmp-NONCE` (the
-run's own temp file, locked while the run lives) and `.NAME.ccs-aside-NONCE` (a file moved aside for
-a moment), with a random NONCE shared by one run's files. The name is how a leftover is shown to be
-ccs's own, whatever it holds, and the lock how it is shown not to be in use: `_sweep`.
 """
 
 import errno
-import fcntl
 import hashlib
 import os
 import re
@@ -30,9 +20,9 @@ import shlex
 import shutil
 import stat
 import sys
+import tempfile
 import time
-from collections.abc import Generator, Iterable
-from contextlib import contextmanager, suppress
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -43,15 +33,11 @@ from agent_sessions.errors import CcError
 MARKER = "# managed by ccs: cli_alias"
 SHIM_MODE = 0o755
 _HEAD = f"#!/bin/sh\n{MARKER} "  # how every shim starts: anything else is not read further
-_TEMP_AGE = 60.0  # seconds: a run is done with its temp files long before
-_STALLED = 24 * 3600.0  # where locks cannot be tried: a run that stood still this long is dead
-# What link(2) says where the file system has no hard links (exFAT: EPERM, others ENOTSUP or
-# EOPNOTSUPP, ENOSYS on a few). Any other error is not about links and is never fallen back on.
+# What link(2) says where the file system has no hard links (exFAT: EPERM; others ENOTSUP,
+# EOPNOTSUPP or ENOSYS). Any other error is not about links and ends the write as an error.
 _NO_LINKS = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS})
-_OWNED = re.compile(
-    r"\A\.(?P<alias>.+)\.ccs-(?P<kind>tmp|aside)-(?P<nonce>[0-9a-f]{32})(?:-[2-9])?\Z"
-)
 _OPEN_NEW = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+_TEMP_AGE = 60.0  # seconds: a run is done with its temp files long before
 _MAX_SIZE = 64 * 1024  # room for the longest arguments the config takes, and two long paths
 _COMMENT = re.compile(
     rf"\A{re.escape(MARKER)} \(from (.+)\); edit the config, not this file \[[0-9a-f]+\]\Z"
@@ -221,97 +207,89 @@ def _file_id(path: Path) -> tuple[int, int] | None:
     return info.st_dev, info.st_ino
 
 
-def _owned_name(path: Path, kind: str, nonce: str) -> Path:
-    return path.with_name(f".{path.name}.ccs-{kind}-{nonce}")
-
-
 def _temp_beside(path: Path) -> tuple[int, Path]:
-    """This run's temp file beside `path`, open and locked; the name starts with a dot.
-
-    The name is ccs's own (`_OWNED`), so a leftover is known by it. The lock lasts as long as the
-    run does, so no other run takes it for a leftover. A file system that cannot lock is left to
-    `_busy`'s age rule.
-    """
-    temp = _owned_name(path, "tmp", secrets.token_hex(16))
-    fd = os.open(temp, _OPEN_NEW, 0o600)
-    with suppress(OSError):  # no locks here: `_busy` goes by age
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    return fd, temp
-
-
-@contextmanager
-def _claimed(path: Path) -> Generator[tuple[int, Path]]:
-    """`_temp_beside`, removed and unlocked at the end: one run's claim on the files by `path`."""
-    fd, temp = _temp_beside(path)
-    try:
-        yield fd, temp
-    finally:
-        temp.unlink(missing_ok=True)
-        os.close(fd)
-
-
-def _aside_of(temp: Path, number: int = 1) -> Path:
-    """Where this run sets a file aside: the temp's name with `aside` for `tmp`, same NONCE.
-
-    A run that needs a second place (`number` 2) takes `-2` after it, so its files are still told
-    by the temp's lock.
-    """
-    head, _, nonce = temp.name.rpartition(".ccs-tmp-")
-    return temp.with_name(f"{head}.ccs-aside-{nonce}" + (f"-{number}" if number > 1 else ""))
+    """A new file in the same folder, open; its name starts with a dot, as no alias's can."""
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    return fd, Path(name)
 
 
 def _write(path: Path, text: str, seen: Written | None) -> bool:
     """Put a shim at `path` in place of the one `seen` there, or where nothing was (None).
 
     False when something else is there by now: it is left alone. The text goes to a temp file first
-    and is hard-linked into place, which never replaces a file and never shows half a one (`_place`
-    says what happens where it cannot). The shim that was there is kept aside until the new one is
-    in place, and put back if it cannot be.
+    and is hard-linked into place, which never replaces a file and never shows half a one. Whether
+    links work is found out first (`_links`), before anything is moved; where they do not, the shim
+    is created at its name instead (`_write_without_links`).
     """
-    with _claimed(path) as (fd, temp):
-        with os.fdopen(os.dup(fd), "w", encoding="utf-8") as out:
-            out.write(text)
-        os.fchmod(fd, SHIM_MODE)
-        old: Path | None = None
-        if seen is not None:
-            taken, old = _take(path, seen, temp)
-            if not taken:
-                return False
-        try:
-            placed = _place(temp, path, text)
-        except OSError:
-            if old is not None:  # the link just failed, so no more is tried: a rename back
-                with suppress(OSError):  # it stays beside as `old`, and `_sweep` clears it
-                    _move_back(old, path)
-            raise
-        if old is not None:
-            old.unlink(missing_ok=True)  # ccs's own, and replaced (or not wanted back)
-        return placed
-
-
-def _place(temp: Path, path: Path, text: str) -> bool:
-    """Make `temp`'s file appear at `path` without replacing anything; False if one is there.
-
-    A hard link does it whole and at once. Where the file system has none, an exclusive create
-    does it without replacing, but it exists before it is full: `_create`.
-    """
+    fd, temp = _temp_beside(path)
     try:
-        os.link(temp, path, follow_symlinks=False)
-    except FileExistsError:
-        return False
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(text)
+        temp.chmod(SHIM_MODE)
+        if not _links(path, temp):
+            return _write_without_links(path, text, seen)
+        if seen is not None and not _remove(path, seen):
+            return False
+        try:
+            path.hardlink_to(temp)
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _links(path: Path, temp: Path) -> bool:
+    """Whether the file system has hard links: link `temp` to a second name, and remove that.
+
+    Only the errors a file system without links gives mean no; any other is raised, with nothing
+    yet touched.
+    """
+    probe = _unused_beside(path)
+    try:
+        os.link(temp, probe)
     except OSError as error:
-        if error.errno not in _NO_LINKS:
-            raise
-        return _create(path, text, temp)
+        if error.errno in _NO_LINKS:
+            return False
+        raise
+    probe.unlink(missing_ok=True)
     return True
 
 
-def _create(path: Path, text: str, claim: Path) -> bool:
-    """Create the shim at `path` with an exclusive create; False if something is there.
+def _unused_beside(path: Path) -> Path:
+    """A name only this run knows, dotted like every temp name (`_in_use` and `_stale` know it)."""
+    return path.with_name(f".{path.name}.{secrets.token_hex(8)}")
 
-    A failure while writing (a full disk) removes the half file again, if it is still the one made
-    here. A run killed in this step leaves it: that file is empty or short and is not told from
-    another program's, so it is reported as a collision and left alone.
+
+def _write_without_links(path: Path, text: str, seen: Written | None) -> bool:
+    """`_write` where there are no hard links: an exclusive create, which never replaces a file.
+
+    The old shim is kept aside until the new one, or else the old one again, is in place. False
+    when another file has the name by then: it is left alone.
+    """
+    old: Path | None = None
+    if seen is not None:
+        taken, old = _take(path, seen)
+        if not taken:
+            return False
+    try:
+        placed = _create(path, text)
+    except OSError:
+        if old is None:
+            raise
+        if not _create(path, old.read_text(encoding="utf-8")):  # its own text
+            return False  # another file has the name: a collision; the copy stays for `_stale`
+        old.unlink(missing_ok=True)
+        raise
+    if placed and old is not None:
+        old.unlink(missing_ok=True)
+    return placed
+
+
+def _create(path: Path, text: str) -> bool:
+    """Create `path` with `text` and the shim's mode, exclusively; False if anything is there.
+
+    A write that fails (a full disk) removes the half file again, if it is still the one made here.
     """
     try:
         fd = os.open(path, _OPEN_NEW, 0o700)
@@ -324,33 +302,28 @@ def _create(path: Path, text: str, claim: Path) -> bool:
             out.flush()
             os.fchmod(out.fileno(), SHIM_MODE)
     except OSError:
-        _discard(path, made, claim)
+        if _file_id(path) == (made.st_dev, made.st_ino):
+            path.unlink(missing_ok=True)
         raise
     return True
 
 
-def _discard(path: Path, made: os.stat_result, claim: Path) -> None:
-    """Remove what this run made at `path` (`made`), unless another file is there by now."""
-    aside = _aside_of(claim, 2)
-    try:
-        path.replace(aside)
-    except FileNotFoundError:
-        return
-    info = aside.lstat()
-    if (info.st_dev, info.st_ino) == (made.st_dev, made.st_ino):
-        aside.unlink()
-    else:
-        _try_put_back(aside, path)
+def _remove(path: Path, seen: Written) -> bool:
+    """Remove the shim `seen` at `path`; False when something else is there by now."""
+    taken, aside = _take(path, seen)
+    if aside is not None:
+        aside.unlink(missing_ok=True)
+    return taken
 
 
-def _take(path: Path, seen: Written, claim: Path) -> tuple[bool, Path | None]:
-    """Move the shim `seen` at `path` aside: (True, where it is), or (True, None) if it is gone.
+def _take(path: Path, seen: Written) -> tuple[bool, Path | None]:
+    """Move the shim `seen` at `path` aside: (True, where it is), (True, None) if it is gone.
 
     No system call removes a file only if it is still the one that was read. So whatever is there
-    is first renamed to a name only this run knows, then read: the shim stays there, anything else
+    is first renamed to a name only this run knows, then read: the shim stays aside, anything else
     goes back and the answer is (False, None).
     """
-    aside = _aside_of(claim)
+    aside = _unused_beside(path)
     try:
         path.replace(aside)
     except FileNotFoundError:  # another ccs run was first
@@ -361,68 +334,20 @@ def _take(path: Path, seen: Written, claim: Path) -> tuple[bool, Path | None]:
     return False, None
 
 
-def _remove(path: Path, seen: Written) -> bool:
-    """Remove the shim `seen` at `path`; False when something else is there by now."""
-    with _claimed(path) as (_fd, temp):
-        taken, aside = _take(path, seen, temp)
-        if aside is not None:
-            aside.unlink(missing_ok=True)
-        return taken
-
-
-def _try_put_back(aside: Path, path: Path) -> None:
-    """`_put_back` for a file that is already ccs's to lose: if it cannot, `_sweep` does."""
-    with suppress(OSError):  # it stays beside as `aside`
-        _put_back(aside, path)
-
-
 def _put_back(aside: Path, path: Path) -> None:
-    """Return what is not the shim `_take` was after, unless another file has the name by now.
-
-    A hard link puts it back without replacing anything. Where that is not possible (no hard links
-    here, or the file is another user's) `_move_back` does, and only an error that is not about
-    links ends it as it is: the file stays beside, as `aside`.
-    """
+    """Return what is not the shim `_remove` was after, unless another file has the name by now."""
     try:
         os.link(aside, path, follow_symlinks=False)
     except OSError as error:
-        free = _file_id(path) is None
-        if free and error.errno in _NO_LINKS:
-            try:
-                _move_back(aside, path)
-            except FileExistsError:
-                pass  # taken since: below
-            else:
+        if _file_id(path) is not None:
+            if read_shim(aside) is not None:  # two other ccs runs: the later one's shim stands
+                aside.unlink(missing_ok=True)
                 return
-        elif free:
-            raise
-        if read_shim(aside) is not None:  # two other ccs runs: the later one's shim stands
-            aside.unlink(missing_ok=True)
-            return
-        msg = f"another file took its place; the one found there is kept as {aside}"
-        raise OSError(error.errno, msg) from error
+            msg = f"another file took its place; the one found there is kept as {aside}"
+            raise OSError(error.errno, msg) from error
+        aside.rename(path)  # it cannot be hard-linked (another user's file, say)
     else:
         aside.unlink()
-
-
-def _move_back(aside: Path, path: Path) -> None:
-    """Rename `aside` to `path` where nothing is, even where no link can be made.
-
-    A rename replaces what is there, so a file is created at `path` first (an exclusive create,
-    which fails if anything is there, `FileExistsError`) and renamed over. A directory cannot be
-    renamed over a file; it is renamed, which only replaces an empty directory.
-    """
-    if stat.S_ISDIR(aside.lstat().st_mode):
-        Path(aside).rename(path)
-        return
-    os.close(os.open(path, _OPEN_NEW, 0o600))
-    made = _file_id(path)
-    try:
-        Path(aside).replace(path)
-    except OSError:
-        if _file_id(path) == made:
-            path.unlink()
-        raise
 
 
 @dataclass(frozen=True)
@@ -499,84 +424,19 @@ def _stale(
     found: list[tuple[Path, Written]] = []
     for path in entries:
         shim = read_shim(path) if path.name not in wanted else None
-        if shim is None or shim.config != source or _busy(path):
+        if shim is None or shim.config != source or _in_use(path):
             continue
-        if _ours(shim, executable):
+        if shim.executable == executable or not shim.executable.exists():
             found.append((path, shim))
     return found
 
 
-def _ours(shim: Written, executable: Path) -> bool:
-    """Whether a shim that came from this config is this ccs's to remove (or one that is broken)."""
-    return shim.executable == executable or not shim.executable.exists()
-
-
-def _busy(path: Path) -> bool:
-    """Whether a ccs run may still be working with this dotted file, so it is left to that run.
-
-    A new file always is. An old one with ccs's own name (`_OWNED`) is while its run's temp file is
-    locked, and where locks cannot be tried, until it is a day old. Any other dotted file is a
-    leftover of an older ccs, told by what it holds and old once it is not new.
-    """
+def _in_use(path: Path) -> bool:
+    """Whether this is a temp file so new that a ccs run may be working with it."""
     try:
-        age = time.time() - path.lstat().st_ctime
+        return path.name.startswith(".") and time.time() - path.lstat().st_ctime < _TEMP_AGE
     except OSError:
         return True
-    owned = _OWNED.match(path.name)
-    if owned is None:
-        return path.name.startswith(".") and age < _TEMP_AGE
-    if age < _TEMP_AGE:
-        return True
-    return _locked(_owned_name(path.with_name(owned["alias"]), "tmp", owned["nonce"]), age)
-
-
-def _locked(holder: Path, age: float) -> bool:
-    """Whether some run holds `holder`'s lock (the run is alive); `age` is how old its files are."""
-    try:
-        fd = os.open(holder, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return True
-    except OSError:  # this file system cannot lock: only a very old file is not in use
-        return age < _STALLED
-    finally:
-        os.close(fd)
-    return False
-
-
-def _sweep(directory: Path, executable: Path, home: Path) -> None:
-    """Clean up what killed ccs runs left beside the shims, none that a run is still using.
-
-    ccs's own temp file goes, whatever it holds: its name shows ccs made it. A file set aside is
-    what another file's place was taken by: a shim of this ccs goes, anything else is put back
-    where it was if nothing is there now, and otherwise stays. Asides are looked at first: they are
-    held by their run's temp file.
-    """
-    try:
-        entries = sorted(directory.iterdir())
-    except OSError:
-        return
-    source = _source(home)
-    for path in entries:
-        owned = _OWNED.match(path.name)
-        if owned is None or _busy(path):
-            continue
-        try:
-            if owned["kind"] == "tmp":
-                path.unlink(missing_ok=True)
-                continue
-            shim = read_shim(path)
-            if shim is not None and shim.config == source and _ours(shim, executable):
-                path.unlink(missing_ok=True)
-            else:
-                _put_back(path, directory / owned["alias"])
-        except OSError:
-            continue  # left for the next run: nothing is lost by leaving it
 
 
 def _clear(path: Path, seen: Written) -> str | None:
@@ -604,8 +464,6 @@ def sync(config: Config, home: Path, executable: Path, *, write: bool = True) ->
     """Reconcile the shims with the config; with `write=False`, only say what would change."""
     directory = shim_dir(config, home, executable)
     wanted = configured(config)
-    if write:
-        _sweep(directory, executable, home)
     shims: list[Shim] = []
     for alias, arguments in wanted.items():
         path = directory / alias
