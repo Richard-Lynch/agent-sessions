@@ -1,1 +1,0 @@
-`ccs usage` shows what each Claude account has left (available, cooling until when, unknown, or cannot tell) from the usage windows a statusline passes to `ccs usage ingest` and from `ccs usage mark` / `ccs usage clear`; `[accounts] limit_percent` sets the percent at which a window counts as cooling. Nothing chooses an account by it yet.
