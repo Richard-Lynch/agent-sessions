@@ -668,6 +668,8 @@ def _print_started(result: core.NewResult) -> None:
     )
     typer.echo(f"  phone:  {result.link or 'not seen yet; `ccs list` shows RC once it connects'}")
     typer.echo(f"  attach: ccs attach {result.session.name or _shown_id(result.session)}")
+    # By id: it outlives a rename, and stopped sessions can share a name.
+    typer.echo(f"  resume: ccs resume {result.session.session_id or result.session.id}")
     typer.echo(f"  debug:  {result.debug_log}")
 
 
@@ -857,6 +859,27 @@ def doctor() -> None:
     typer.echo("ok")
 
 
+def _resume_to_attach(
+    ctx: core.Context, stopped: core.Session, *, nest: bool
+) -> core.AttachTarget | None:
+    """Offer to resume the stopped session `attach` was given; what to attach to if it was.
+
+    `None` when it runs but cannot be attached to from here (the receipt's notes say why).
+    """
+    uuid = stopped.session_id
+    who = f"{stopped.name} ({uuid})" if stopped.name else uuid
+    if not typer.confirm(f"{who} is {stopped.state.value}. Resume it?", default=True):
+        typer.echo(f"not resumed; `ccs resume {uuid}` brings it back", err=True)
+        raise typer.Exit(EXIT_ERROR)
+    with _reporting():
+        result = core.resume_session(ctx, uuid, detach=nest)
+    _print_started(result)
+    if not nest:
+        return _attach_started(result)
+    with _reporting():
+        return core.attach_target(ctx, uuid, nest=True)
+
+
 def _attach(
     session: LiveSession = None,
     *,
@@ -880,14 +903,27 @@ def _attach(
     `\[attach] view = false` (or no fzf) the view never opens and the Shift keys detach like
     Ctrl+Z. ccs binds those two keys only if you have not (a key you bound is left alone); a
     read-only client (`attach -r`) cannot use them: prefix+d leaves there.
+
+    A stopped session: asks whether to resume it, then attaches.
     """
     if not _has_tty():
         msg = "attach needs a terminal (`ccs peek` shows the screen without one)"
         raise typer.BadParameter(msg)
     context, session = _pick_session(session, "attach")
+    target: core.AttachTarget | core.Session | None
     with _reporting():
-        target = core.attach_target(context, session, nest=nest)
-    _attach_here(target)
+        try:
+            target = core.attach_target(context, session, nest=nest)
+        except SourceUnreadableError:
+            raise
+        except CcError:
+            target = core.stopped_instead(context, session)
+            if target is None:
+                raise
+    if isinstance(target, core.Session):
+        target = _resume_to_attach(context, target, nest=nest)
+    if target is not None:
+        _attach_here(target)
 
 
 app.command("attach")(_attach)
