@@ -134,6 +134,8 @@ REFUSED_ARGS = {
     "account add": ["x", "--config-dir", "~/.x"],
     "account rm": ["x"],
     "account use": ["sub2"],
+    "usage mark": ["x"],
+    "usage clear": ["x"],
     "crew room": ["r"],
     "crew approve": ["x"],
     "crew deny": ["x"],

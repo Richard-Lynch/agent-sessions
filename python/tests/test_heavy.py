@@ -761,6 +761,9 @@ def test_start_times_fall_back_to_ps_with_a_fixed_environment(
     monkeypatch.setattr(heavy.subprocess, "run", fake_run)
     monkeypatch.setattr(heavy.shutil, "which", lambda _name: "/bin/ps")
     assert heavy.started_text(1) == "ps:Thu Dec 24 10:33:41 2026"
+    monkeypatch.setattr(
+        heavy, "_pid_exists", lambda _pid: False
+    )  # not the real pid 2 (Linux has it)
     assert heavy.started_text(2) is None  # `ps` found nothing and there is no such process
     monkeypatch.setattr(heavy, "_pid_exists", lambda _pid: True)
     with pytest.raises(heavy.QueueFaultError):  # nothing from `ps` for a process that exists
@@ -789,25 +792,23 @@ def test_an_unreaped_child_is_gone(home: Path) -> None:
         child.wait(timeout=20)
 
 
-def test_a_pipe_or_a_link_named_like_a_record_cannot_hang_anything(
-    processes: Start, home: Path, tmp_path: Path
-) -> None:
-    """`ccs heavy` and the `ccs list` line, each in a process under a time limit."""
+def plant_hostile_records(home: Path, tmp_path: Path) -> list[Path]:
+    """A pipe and a link to a file, each named like a slot's record, made afresh."""
     directory = heavy.state_dir(home)
-    directory.mkdir(parents=True, mode=0o700)
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    for name in ("slot-0.json", "slot-1.json"):
+        (directory / name).unlink(missing_ok=True)
     os.mkfifo(directory / "slot-0.json")
     real = tmp_path / "real.json"
     real.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
     (directory / "slot-1.json").symlink_to(real)
-    assert heavy._read(directory / "slot-0.json") is None
-    assert heavy._read(directory / "slot-1.json") is None
-    assert finish(processes(["--max-wait", "5", "--", "true"]))[0] == 0
-    code = (
-        "from pathlib import Path; from agent_sessions import heavy; "
-        "print(repr(heavy.dashboard_line(Path.home())))"
-    )
+    return [directory / "slot-0.json", directory / "slot-1.json"]
+
+
+def run_python(code: str, home: Path) -> subprocess.CompletedProcess[str]:
+    """`code` in its own process under a time limit: a hang fails the test, it does not stop it."""
     env = {"PATH": ambient_env().get("PATH", ""), "HOME": str(home)}
-    done = subprocess.run(
+    return subprocess.run(
         [sys.executable, "-c", code],
         env=env,
         capture_output=True,
@@ -815,6 +816,26 @@ def test_a_pipe_or_a_link_named_like_a_record_cannot_hang_anything(
         timeout=20,
         check=False,
     )
+
+
+def test_a_pipe_or_a_link_named_like_a_record_cannot_hang_anything(
+    processes: Start, home: Path, tmp_path: Path
+) -> None:
+    """The reader, `ccs heavy` and the `ccs list` line, each in a process under a time limit."""
+    pipe, link = plant_hostile_records(home, tmp_path)
+    read = run_python(
+        "from pathlib import Path; from agent_sessions import heavy; "
+        f"print([heavy._read(Path(p)) for p in {[str(pipe), str(link)]!r}])",
+        home,
+    )
+    assert (read.returncode, read.stdout) == (0, "[None, None]\n")
+    assert finish(processes(["--max-wait", "5", "--", "true"]))[0] == 0
+    plant_hostile_records(home, tmp_path)  # the run above replaced the pipe with its own record
+    code = (
+        "from pathlib import Path; from agent_sessions import heavy; "
+        "print(repr(heavy.dashboard_line(Path.home())))"
+    )
+    done = run_python(code, home)
     assert (done.returncode, done.stdout) == (0, "''\n")
 
 
