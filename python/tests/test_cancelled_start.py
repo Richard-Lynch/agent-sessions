@@ -18,10 +18,11 @@ from pathlib import Path
 
 import pytest
 
-from agent_sessions import core, foreground, sessions, start_guard, start_undo
-from agent_sessions.claude import tmux
+from agent_sessions import cli, core, foreground, sessions, start_guard, start_undo
+from agent_sessions.claude import process, tmux
 from tests import test_tmux_backend
-from tests.conftest import FakeClaude
+from tests.conftest import FakeClaude, fixture_json
+from tests.test_cli import ID, armed, runner
 from tests.test_tmux_backend import (
     PACE,
     UUID,
@@ -416,13 +417,13 @@ def test_a_worktree_with_a_file_claude_left_is_kept(
 ) -> None:
     (repo / ".git" / "info" / "exclude").write_text("*.log\n")
     fake_claude.set("interactive", debug_lines=[], **spec)
-    cancel_in_worktree(ctx, fake_claude, repo, monkeypatch)
+    pids = cancel_in_worktree(ctx, fake_claude, repo, monkeypatch)
     assert worktree_of(repo).exists()
     assert "worktree-wt1" in branches(repo)
     err = capsys.readouterr().err
     assert str(worktree_of(repo)) in err
     assert "kept" in err
-    assert not alive(pane_pid(fake_claude))  # the session itself is stopped all the same
+    assert not alive(pids[0])  # the session itself is stopped all the same
     assert UUID not in sessions.read(ctx.paths)
 
 
@@ -524,7 +525,11 @@ def test_a_signal_while_the_client_cannot_start_still_cancels(
     pids: list[int] = []
     request = core.NewRequest(dir=str(agents), name="t1", backend="tmux")
 
-    def popen(*_args: object, **_kwargs: object) -> subprocess.Popen[bytes]:
+    real = subprocess.Popen
+
+    def popen(argv: list[str], *args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        if argv != ["no-such-client"]:
+            return real(argv, *args, **kwargs)  # type: ignore[arg-type] a pass-through wrapper
         os.kill(os.getpid(), signal.SIGINT)
         time.sleep(0.2)
         raise FileNotFoundError
@@ -541,6 +546,106 @@ def test_a_signal_while_the_client_cannot_start_still_cancels(
     assert ended.value.code == 130
     assert not alive(pids[0])
     assert sessions.read(ctx.paths) == {}
+
+
+# --- the background mode --------------------------------------------------------------------
+
+
+def bg_cancelled(ctx: core.Context, work: Path) -> int | str | None:
+    request = core.NewRequest(dir=str(work), name="t1", detach=True, backend="bg")
+    with pytest.raises(SystemExit) as ended, start_undo.cancellable(ctx, attach=False):
+        core.new_session(ctx, request, PACE)
+    return ended.value.code
+
+
+def stopped(fake: FakeClaude) -> list[str]:
+    return [a[1] for a in fake.argvs() if a[0] == "stop"]
+
+
+def listed(fake: FakeClaude, work: Path, *extra: dict[str, object]) -> None:
+    """The jobs claude lists: this start's (just now), and `extra` ones."""
+    armed(fake, work)
+    mine = {**fixture_json("agents_live.json")[0], "name": "t1", "cwd": str(work.resolve())}
+    mine["startedAt"] = int(time.time() * 1000) + 5000
+    fake.agents([mine, *extra], include_all=True)
+
+
+def test_a_cancel_after_claude_printed_the_id_stops_that_job(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    listed(fake_claude, work)
+    interrupt(monkeypatch, core, "_await_start")
+    assert bg_cancelled(ctx, work) == 130
+    assert stopped(fake_claude) == [ID]
+    assert sessions.read(ctx.paths) == {}
+
+
+def test_a_cancel_before_claude_printed_the_id_finds_the_job_by_name_and_time(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    listed(fake_claude, work)
+    interrupt(monkeypatch, process.Claude, "start_background", after=True)
+    assert bg_cancelled(ctx, work) == 130
+    assert stopped(fake_claude) == [ID]
+    assert sessions.read(ctx.paths) == {}
+
+
+def test_when_two_jobs_fit_nothing_is_stopped(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    twin = {**fixture_json("agents_live.json")[0], "id": "0b0b0b0b", "name": "t1"}
+    twin.update(cwd=str(work.resolve()), startedAt=int(time.time() * 1000) + 5000, pid=1002)
+    listed(fake_claude, work, twin)
+    interrupt(monkeypatch, process.Claude, "start_background", after=True)
+    assert bg_cancelled(ctx, work) == 130
+    assert stopped(fake_claude) == []
+    assert "none was stopped" in capsys.readouterr().err
+
+
+def test_an_older_job_of_the_same_name_is_never_stopped(
+    ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    listed(fake_claude, work)
+    old = {**fixture_json("agents_live.json")[0], "name": "t1", "cwd": str(work.resolve())}
+    fake_claude.agents([old], include_all=True)  # startedAt long ago: not this start's
+    interrupt(monkeypatch, process.Claude, "start_background", after=True)
+    assert bg_cancelled(ctx, work) == 130
+    assert stopped(fake_claude) == []
+
+
+# --- the CLI ------------------------------------------------------------------------------------
+
+
+def test_the_cli_new_exits_130_and_says_so(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    agents: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    interrupt(monkeypatch, core, "_wait_for_rc")
+    result = runner.invoke(
+        cli.app, ["new", "-d", str(agents), "-n", "t1", "--tmux"], catch_exceptions=False
+    )
+    assert result.exit_code == 130
+    assert sessions.read(ctx.paths) == {}
+    assert "cancelled" in result.output
 
 
 # --- the callers that are not a person at a terminal ----------------------------------------------

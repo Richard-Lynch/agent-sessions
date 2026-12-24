@@ -1,0 +1,1 @@
+Cancelling `ccs new`, `ccs resume` or bare `ccs` before you are attached (Ctrl+C, or closing the terminal) now undoes the start: the session it was starting is stopped, its record and launch files and any untouched worktree and branch it made are removed, and a resumed conversation goes back to stopped. `ccs doctor` lists a start that was killed outright.
