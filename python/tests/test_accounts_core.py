@@ -1675,3 +1675,58 @@ def test_a_root_that_gets_its_conversation_id_is_stopped_under_that_conversation
     assert keys[:2] == [ID, SID]
     assert during == [True, True]
     assert stopped_jobs(fake_claude) == [CHILD_ID, ID]
+
+
+# --- a row in the full listing is not proof that the job runs -------------------------------------
+
+
+def stopped_but_listed(fake: FakeClaude) -> None:
+    gone = root_job(pid=None, status=None, state="stopped")
+    for full in (False, True):
+        agents_on(fake, [gone, child_job()], include_all=full)
+
+
+@pytest.mark.parametrize("still", [None, renamed_extra], ids=["caller", "supervisor"])
+def test_a_chosen_job_that_is_listed_as_stopped_is_refused_before_its_children(
+    multi: core.Context,
+    fake_claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    still: Callable[[core.Session], bool] | None,
+) -> None:
+    chosen = crew_pair(multi, fake_claude)
+    swap_when_root_is_locked(monkeypatch, lambda: stopped_but_listed(fake_claude))
+    with pytest.raises(CcError, match="has ended"):
+        core.stop_session(multi, SID, found=core.Chosen(chosen, still), pacing=FAST)
+    assert stopped_jobs(fake_claude) == []  # no `claude stop` call at all
+
+
+def test_by_name_a_job_listed_as_stopped_meanwhile_goes_on_as_main_does(
+    multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crew_pair(multi, fake_claude)
+    swap_when_root_is_locked(monkeypatch, lambda: stopped_but_listed(fake_claude))
+    core.stop_session(multi, "t1", pacing=FAST)
+    assert stopped_jobs(fake_claude) == [CHILD_ID]  # the root "was not running"
+
+
+@pytest.mark.parametrize("how", ["by-name", "chosen"])
+def test_a_job_that_is_still_starting_is_not_taken_for_a_stopped_one(
+    multi: core.Context, fake_claude: FakeClaude, how: str
+) -> None:
+    mine = crew_pair(multi, fake_claude)
+    now = int(time.time() * 1000)
+    starting_root = root_job(pid=None, status=None, startedAt=now)
+    for full in (False, True):
+        agents_on(fake_claude, [starting_root, child_job()], include_all=full)
+    sessions.update(
+        multi.paths,
+        SID,
+        lambda r: replace(r, starting_since=datetime.now(tz=UTC).isoformat()) if r else r,
+    )
+    if how == "chosen":
+        core.stop_session(
+            multi, SID, found=core.Chosen(replace(mine, pid=None, started_at_ms=now)), pacing=FAST
+        )
+    else:
+        core.stop_session(multi, "t1", pacing=FAST)
+    assert ID in stopped_jobs(fake_claude)  # asked to stop, as for any starting job

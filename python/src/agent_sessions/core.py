@@ -1152,6 +1152,46 @@ def _lock_key(session: Session) -> str:
     return session.session_id or session.id
 
 
+def _refuse_if_run_elsewhere(
+    ctx: Context, chosen: Session, same: Session | None, uuid: str, rows: list[Session]
+) -> None:
+    """Refuse unless `uuid` runs nowhere but as `same` (the full listing, `ps` and the panes)."""
+    who = chosen.name or chosen.ref
+    others = [
+        s
+        for s in rows
+        if uuid
+        and s.session_id == uuid
+        and s.live
+        and (
+            same is None
+            or (s.account, s.background, s.id) != (same.account, same.background, same.id)
+        )
+    ]
+    if others:
+        where = ", ".join(
+            sorted({f"{s.account or 'this account'} ({s.kind} {s.ref})" for s in others})
+        )
+        msg = (
+            f"not stopping {who}: its conversation now also runs as {where}; "
+            f"`ccs ls` shows what runs now"
+        )
+        raise CcError(msg)
+    if uuid:
+        seen = observe(ctx, uuid, ctx.account(chosen.account))
+        seen.refuse_unsure(who)
+        if seen.where is Where.EXTERNAL:
+            msg = f"not stopping {who}: its conversation now runs outside cc (`ccs adopt`)"
+            raise CcError(msg)
+        running = seen.live
+        if running is not None and same is not None and running.id != same.id:
+            msg = f"not stopping {who}: it now runs as job {running.id}, not {same.id}"
+            raise CcError(msg)
+        if running is not None and same is None:
+            msg = f"not stopping {who}: its conversation now runs as job {running.ref}"
+            raise CcError(msg)
+
+
 def _confirm_root(ctx: Context, picked: Chosen) -> Session:
     """The root as it is now, or a refusal: it is the same job, running its conversation, alone.
 
@@ -1188,42 +1228,19 @@ def _confirm_root(ctx: Context, picked: Chosen) -> Session:
         )
         raise CcError(msg)
     uuid = (same.session_id if same is not None else "") or chosen.session_id
-    others = [
-        s
-        for s in rows
-        if uuid
-        and s.session_id == uuid
-        and s.live
-        and (
-            same is None
-            or (s.account, s.background, s.id) != (same.account, same.background, same.id)
-        )
-    ]
-    if others:
-        where = ", ".join(
-            sorted({f"{s.account or 'this account'} ({s.kind} {s.ref})" for s in others})
-        )
-        msg = (
-            f"not stopping {who}: its conversation now also runs as {where}; "
-            f"`ccs ls` shows what runs now"
-        )
-        raise CcError(msg)
-    if uuid:
-        seen = observe(ctx, uuid, ctx.account(chosen.account))
-        seen.refuse_unsure(who)
-        if seen.where is Where.EXTERNAL:
-            msg = f"not stopping {who}: its conversation now runs outside cc (`ccs adopt`)"
-            raise CcError(msg)
-        running = seen.live
-        if running is not None and same is not None and running.id != same.id:
-            msg = f"not stopping {who}: it now runs as job {running.id}, not {same.id}"
-            raise CcError(msg)
-        if running is not None and same is None:
-            msg = f"not stopping {who}: its conversation now runs as job {running.ref}"
-            raise CcError(msg)
+    _refuse_if_run_elsewhere(ctx, chosen, same, uuid, rows)
     if same is None:
         if picked.by_ref:
             return chosen  # ended meanwhile, or a stopped pane: `stop_held` says so, as always
+        msg = (
+            f"not stopping {who}: that job has ended since it was chosen; `ccs ls` shows what runs"
+        )
+        raise CcError(msg)
+    if (
+        not picked.by_ref
+        and not same.live
+        and settled_state(ctx, same, _records_or_none(ctx.paths)) is not State.STARTING
+    ):  # listed, but nothing runs (a stopped job keeps its row): ended, as when the row is gone
         msg = (
             f"not stopping {who}: that job has ended since it was chosen; `ccs ls` shows what runs"
         )
