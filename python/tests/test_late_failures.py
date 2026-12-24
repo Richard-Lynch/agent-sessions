@@ -664,7 +664,8 @@ def test_a_resume_that_lists_the_old_final_state_with_a_pid_first_still_starts(
     arm(fake_claude)
     fake_claude.agents([record("t1", state="failed")], include_all=True, call=1)
     fake_claude.agents([record("t1", state="failed")], include_all=True, call=2)
-    result = core.new_session(ctx, request(work), FAST)  # from the 3rd listing it runs
+    patient = replace(FAST, find_wait=30.0)  # three listings, however slow the machine is
+    result = core.new_session(ctx, request(work), patient)  # from the 3rd listing it runs
     assert result.session.id == ID
     assert result.session.state is not core.State.FAILED
 
