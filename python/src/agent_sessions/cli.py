@@ -1511,7 +1511,13 @@ def crew_repair_command(
         ),
     ],
 ) -> None:
-    """Repair a damaged send limit file: keep a copy, then make the sender wait a full minute."""
+    """Repair a damaged send limit file: keep a copy, then make the sender wait a full minute.
+
+    Owner only. This version refuses every send from the sender for a full minute whatever limit
+    it is configured with. A ccs that predates this only counts the rows the repair leaves, one per
+    send allowed by the limit in force when you ran it, so it waits a full minute only if its own
+    limit is no higher.
+    """
     with _reporting():
         ctx = core.Context.load()
         who = identity.caller(ctx)
