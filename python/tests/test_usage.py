@@ -876,7 +876,7 @@ def test_f2_a_linked_usage_folder_is_not_followed_or_changed(home: Path, tmp_pat
     assert list(elsewhere.iterdir()) == []
     assert stat.S_IMODE(elsewhere.stat().st_mode) == 0o755
     assert shown(home).kind is usage.Kind.CANNOT_TELL
-    with pytest.raises(CcError, match="cannot read"):
+    with pytest.raises(CcError, match="is a link"):
         usage.mark(Config(), state(home), "default", at + timedelta(hours=1), at)
 
 

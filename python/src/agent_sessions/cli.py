@@ -1295,9 +1295,11 @@ def claude_passthrough(ctx: typer.Context) -> None:
             argv = context.claude.passthrough_argv(tuple(ctx.args))
             _exec_in(argv, context.exec_env(None))
             return
-        argv, env = core.passthrough_command(
+        argv, env, notes = core.passthrough_command(
             context, list(ctx.args), Path.cwd(), account=root_options.current().account or None
         )
+        for note in notes:  # stderr, so what claude prints on stdout is unchanged
+            typer.echo(note, err=True)
     _execve(argv, env)
 
 

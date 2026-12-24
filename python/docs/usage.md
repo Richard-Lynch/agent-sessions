@@ -1266,13 +1266,18 @@ cooling (see [`ccs usage`](#how-much-usage-each-account-has-left-ccs-usage)). `a
 cooling ends first is used, and the line says so with the time; when none can be used, `new`
 refuses and gives each account's reason. An account named directly (`--account`, an override or a
 rule naming an account) is always used, with one note if it is cooling; an override or rule that
-names a pool goes through the pool rule. Only new conversations are allocated: resume, move,
-restart, heal and the supervisor keep a session's account. `chosen_by` keeps its form
+names a pool goes through the pool rule. Only new conversations that ccs makes (`ccs new`, `--explain`) are
+allocated by usage: resume, move, restart, heal and the supervisor keep a session's account, and
+`ccs claude` forwards arbitrary arguments (`--continue`, `--resume`) that belong to one account, so
+it keeps choosing a pool's first account that passes the identity check, with no usage. If that
+account is cooling it says so on stderr and names `--account`; its notes also go to stderr, so
+what claude prints is unchanged. `chosen_by` keeps its form
 (`pool:<name>+<rule>`); the skipped accounts are in the `new` notes and `--explain`.
 
 `ccs list` and `ccs account ls` add a line for each account that is cooling, only while it is, with
-the time, the reason and a command to start on another account (`ccs new --account OTHER`, or
-`ccs account use OTHER --for 5h`), and one for an evidence file that cannot be read. They read
+the time, the reason and another account that has usage left (`ccs new --account OTHER`, or
+`ccs account use OTHER --for 5h`; the listing does not check logins, so it says "has usage left",
+not that it can launch), and one for an evidence file that cannot be read. They read
 local files only and never fail the listing. The lines are in `notices` of `--json` and of MCP
 `list_sessions`.
 `ccs new --explain` prints the winning rule and what it outranked, and starts nothing. `ccs new`

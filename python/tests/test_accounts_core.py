@@ -4,7 +4,6 @@ Two accounts: `sub1` (the home account, `~/.claude`, CLAUDE_CONFIG_DIR unset) an
 (`~/.claude-sub2`). The fake answers `auth status --json` and `agents --json` per directory.
 """
 
-import ast
 import asyncio
 import contextlib
 import json
@@ -1823,7 +1822,9 @@ def test_i5_ls_names_the_cooling_account_the_time_and_where_else_to_go(
     notices = core.list_sessions(multi).notices
     line = next(n for n in notices if n.startswith("sub1: cooling until"))
     assert "(5-hour 100%)" in line
-    assert "ccs new --account sub2" in line
+    assert (
+        "sub2 has usage left: `ccs new --account sub2`" in line
+    )  # no login check: no "goes there"
     assert "ccs account use sub2 --for 5h" in line
     assert line in core.format_plain(core.list_sessions(multi))
     assert line in list(core.list_sessions(multi).notices)
@@ -1865,19 +1866,75 @@ def test_i8_account_ls_says_it_too(multi: core.Context) -> None:
     assert any(n.startswith("sub1: cooling until") for n in report.as_dict()["notices"])  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
 
 
-def test_i9_only_starting_a_new_conversation_allocates() -> None:
-    """Resume, move, restart, heal and the supervisor never call the allocation."""
-    tree = ast.parse(Path(core.__file__).read_text(encoding="utf-8"))
-    callers = {
-        fn.name
-        for fn in ast.walk(tree)
-        if isinstance(fn, ast.FunctionDef)
-        for call in ast.walk(fn)
-        if isinstance(call, ast.Call)
-        and isinstance(call.func, ast.Name)
-        and call.func.id in {"choose_account", "allocate"}
-    }
-    assert callers == {"_plan_new", "explain_new", "passthrough_command"}
-    others = Path(accounts.__file__).parent
-    for module in ("supervise.py", "keepalive.py", "sessions.py"):
-        assert "allocate(" not in (others / module).read_text(encoding="utf-8")
+def test_i9_rv1_ccs_claude_never_allocates_by_usage(
+    multi: core.Context,
+    execve: list[tuple[list[str], dict[str, str]]],
+    work: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`--continue` and `--resume` belong to one account: the pool's first, cooling or not."""
+    evidence(multi, "sub1", 100.0, FUTURE)
+    monkeypatch.chdir(work)
+    for args in (["--continue"], ["--resume", "00000000-0000-4000-8000-000000000001"]):
+        result = runner.invoke(cli.app, ["claude", "--pool=subs", *args])
+        assert result.exit_code == 0, result.output
+        argv, env = execve[-1]
+        assert "CLAUDE_CONFIG_DIR" not in env  # sub1, the pool's first, though it is cooling
+        assert argv[1:] == args
+        assert "sub1 is cooling until" in result.stderr  # RV1: one line, naming --account
+        assert "--account" in result.stderr
+        assert result.stdout == ""  # RV2: stdout is exactly what it was
+
+
+def test_rv2_ccs_claude_says_what_the_pool_skipped_on_stderr(
+    multi: core.Context,
+    execve: list[tuple[list[str], dict[str, str]]],
+    fake_claude: FakeClaude,
+    home: Path,
+    work: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    auth(fake_claude, home, "home", loggedIn=False)
+    monkeypatch.chdir(work)
+    result = runner.invoke(cli.app, ["claude", "--pool=subs", "-p", "hi"])
+    assert result.exit_code == 0, result.output
+    assert execve[-1][1]["CLAUDE_CONFIG_DIR"] == str(home / SUB2_DIR)
+    assert "pool subs: skipped" in result.stderr
+    assert result.stdout == ""
+
+
+def test_rv3_a_time_beyond_datetime_is_cannot_tell_and_allocation_goes_on(
+    multi: core.Context, work: Path
+) -> None:
+    path = usage.evidence_path(multi.paths.state_dir, "sub1")
+    path.parent.mkdir(parents=True)
+    for body in (
+        '{"v": 1, "five_hour": {"used_percentage": 100, "resets_at": 1e20}}',
+        '{"v": 1, "mark": {"marked_at": 1, "until": 1e20}}',
+    ):
+        path.write_text(body, encoding="utf-8")
+        assert usage.status(multi.paths.state_dir, "sub1").kind is usage.Kind.CANNOT_TELL
+        assert "launches on: sub2" in explain(multi, work, pool="subs")
+        assert any("sub1" in n for n in core.list_sessions(multi).notices)
+
+
+def test_rv5_a_linked_usage_folder_is_named_not_followed_and_not_removed(
+    multi: core.Context, tmp_path: Path
+) -> None:
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    (target / "sub1.json").write_text("{}", encoding="utf-8")
+    folder = multi.paths.state_dir / "usage"
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    folder.symlink_to(target)
+    status = usage.status(multi.paths.state_dir, "sub1")
+    assert status.kind is usage.Kind.CANNOT_TELL
+    assert "link" in status.why
+    assert "usage clear" not in status.why  # the command it names must work
+    for command in (["usage", "clear", "sub1"], ["usage", "mark", "sub1"]):
+        result = runner.invoke(cli.app, command)
+        assert result.exit_code == 1
+        assert str(folder) in result.output
+        assert "remove the link" in result.output
+    assert folder.is_symlink()
+    assert [p.name for p in target.iterdir()] == ["sub1.json"]

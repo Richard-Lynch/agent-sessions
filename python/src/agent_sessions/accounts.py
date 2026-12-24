@@ -864,7 +864,8 @@ def usage_notices(config: Config, paths: Paths, now: datetime | None = None) -> 
         if status.kind is usage.Kind.COOLING:
             other = next((n for n in free if n != name), None)
             hint = (
-                f"; `ccs new --account {other}` or `ccs account use {other} --for 5h` goes there"
+                f"; {other} has usage left: `ccs new --account {other}` or "
+                f"`ccs account use {other} --for 5h`"
                 if other
                 else "; no other account is free"
             )

@@ -2142,7 +2142,9 @@ def _gate(ctx: Context, account: Account) -> accounts.Gate:
     return accounts.Gate(ctx.config, ctx.paths, ctx.claude_for(account))
 
 
-def choose_account(ctx: Context, request: NewRequest, work_dir: Path) -> AccountChoice:
+def choose_account(
+    ctx: Context, request: NewRequest, work_dir: Path, *, by_usage: bool = True
+) -> AccountChoice:
     """Issue #14 §5: which account a new conversation in `work_dir` runs on, identity-checked.
 
     With no `[accounts]` nothing is read (no `.cc.toml`, no override) and `--account` is refused.
@@ -2159,11 +2161,12 @@ def choose_account(ctx: Context, request: NewRequest, work_dir: Path) -> Account
     )
     choice = selection.choice
     limit = accounts.table(ctx.config).limit_percent
+    unused = usage.Status(usage.Kind.UNKNOWN)  # `ccs claude` allocates as it always did
     account, notes = accounts.allocate(
         ctx.config,
         choice.target,
         lambda a: accounts.check_launch(_gate(ctx, a), a, work_dir),
-        lambda name: usage.status(ctx.paths.state_dir, name, limit=limit),
+        lambda name: usage.status(ctx.paths.state_dir, name, limit=limit) if by_usage else unused,
     )
     pool = accounts.table(ctx.config).pool(choice.target) is not None
     chosen_by = f"pool:{choice.target}+{choice.chosen_by}" if pool else choice.chosen_by
@@ -3628,8 +3631,12 @@ def exec_environment(account: str | None, home: Path | None = None) -> dict[str,
 
 def passthrough_command(
     ctx: Context, args: list[str], cwd: Path, *, account: str | None = None
-) -> tuple[list[str], dict[str, str]]:
+) -> tuple[list[str], dict[str, str], list[str]]:
     """`cc claude [--account N | --pool P] [--force-settings] ARGS…` in multi-account mode.
+
+    The third result is what to say on stderr. A pool is not chosen by usage here: ARGS may
+    continue or resume a conversation that belongs to one account, so the account is the pool's
+    first that passes the identity check, as before usage existed; if it is cooling, a line says so.
 
     The account follows the same rules as `new` for `cwd`, and the identity check runs before the
     exec. The exec inherits this environment with only the account variables adjusted. `account`
@@ -3660,9 +3667,20 @@ def passthrough_command(
     if account is None and pool is None:
         account = default
     request = NewRequest(account=account, pool=pool, extra=tuple(rest), force_settings=force)
-    chosen = choose_account(ctx, request, cwd)
+    chosen = choose_account(ctx, request, cwd, by_usage=False)
+    notes = list(chosen.notes)
+    if chosen.account is not None:
+        status = usage.status(
+            ctx.paths.state_dir,
+            chosen.account.name,
+            limit=accounts.table(ctx.config).limit_percent,
+        )
+        if status.kind is usage.Kind.COOLING:
+            notes.append(
+                f"{chosen.account.name} is {status}; `--account NAME` runs another account"
+            )
     env = ctx.exec_env(chosen.account) or {}
-    return ctx.claude_for(chosen.account).passthrough_argv(tuple(rest)), env
+    return ctx.claude_for(chosen.account).passthrough_argv(tuple(rest)), env, notes
 
 
 # --- resume ---------------------------------------------------------------------------------------

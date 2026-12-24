@@ -44,6 +44,7 @@ AHEAD = {"five_hour": timedelta(hours=5), "seven_day": timedelta(days=7)}
 CLOCK_SLACK = timedelta(minutes=10)
 EXIT_NOT_STORED = 3  # `ingest --exit-status` when nothing was kept
 FILE_LIMIT = 16 * 1024
+MAX_EPOCH = 253_402_300_799  # the last second datetime can hold (9999-12-31)
 VERSION = 1
 
 
@@ -141,7 +142,12 @@ def _mark(raw: object) -> Mark | None:
     if not isinstance(raw, dict) or set(raw) != {"marked_at", "until"}:
         return None
     marked_at, until = _number(raw["marked_at"]), _number(raw["until"])
-    if marked_at is None or until is None:
+    if (
+        marked_at is None
+        or until is None
+        or not 0 < marked_at <= MAX_EPOCH
+        or not 0 < until <= MAX_EPOCH
+    ):
         return None
     return Mark(int(marked_at), int(until))
 
@@ -154,7 +160,7 @@ def _decode(data: object) -> Evidence | None:
     windows: dict[str, Window] = {}
     for key in WINDOWS:
         if key in data:
-            found = _window(data[key], math.inf)
+            found = _window(data[key], MAX_EPOCH)
             if found is None:
                 return None
             windows[key] = found
@@ -173,6 +179,13 @@ def _encode(evidence: Evidence) -> str:
     if evidence.mark is not None:
         body["mark"] = {"marked_at": evidence.mark.marked_at, "until": evidence.mark.until}
     return json.dumps(body, sort_keys=True) + "\n"
+
+
+def _link_problem(path: Path) -> str | None:
+    """Why `path`'s folder cannot be used, when it is a link (never followed, never removed)."""
+    if path.parent.is_symlink():
+        return f"{path.parent} is a link, which ccs does not follow; remove the link"
+    return None
 
 
 def read(path: Path) -> Evidence | None:
@@ -263,6 +276,9 @@ def status(
     and the owner's mark if it has not ended. No evidence, or none still in force, is unknown.
     """
     moment = (now or datetime.now(UTC)).timestamp()
+    linked = _link_problem(evidence_path(state_dir, name))
+    if linked:
+        return Status(Kind.CANNOT_TELL, why=linked)
     try:
         found = read(evidence_path(state_dir, name))
     except UnreadableError:
@@ -419,6 +435,8 @@ def mark(
 ) -> Mark:
     """Record that `name` is cooling until `until` (replacing an earlier mark; windows kept)."""
     path = evidence_path(state_dir, _known(config, name))
+    if linked := _link_problem(path):
+        raise CcError(linked)
     moment = now or datetime.now(UTC)
     if until <= moment:
         msg = "the mark's end is not in the future"
@@ -438,6 +456,8 @@ def mark(
 def clear(config: Config, state_dir: Path, name: str) -> bool:
     """Remove all of `name`'s evidence, windows and mark; False when there was none."""
     path = evidence_path(state_dir, _known(config, name))
+    if linked := _link_problem(path):
+        raise CcError(linked)
     if not path.parent.is_dir():
         return False
     with _locked(path, MARK_WAIT) as held:
