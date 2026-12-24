@@ -21,6 +21,7 @@ from tests.conftest import FIXTURES, FakeClaude, fixture_json, screen_fixture
 
 runner = CliRunner()
 ID = "0a0a0a0a"
+SID = "00000000-0000-4000-8000-00000000000a"
 LINK = "https://claude.ai/code/session_0000000000000000"
 
 
@@ -161,7 +162,8 @@ def test_new_detached_prints_the_report(
     assert lines[1] == f"RC connected: t1 ({ID}) in {work.resolve()}"
     assert lines[2] == f"  phone:  {LINK}"
     assert lines[3] == "  attach: ccs attach t1"
-    assert lines[4].startswith("  debug:  ")
+    assert lines[4] == f"  resume: ccs resume {SID}"
+    assert lines[5].startswith("  debug:  ")
     assert execs == []
     bg = next(argv for argv in fake_claude.argvs() if argv[0] == "--bg")
     assert bg[bg.index("--permission-mode") + 1] == "plan"
@@ -458,8 +460,97 @@ def test_resume_bare_then_attach(
     assert result.exit_code == 0, result.output
     assert f"RC connected: t1 ({ID})" in result.output
     assert f"  phone:  {LINK}\n" in result.output
+    assert f"  attach: ccs attach t1\n  resume: ccs resume {SID}\n" in result.output
     assert execs == [[str(fake_claude.bin_dir / "claude"), "attach", ID]]
-    assert ["--bg", "--resume", "00000000-0000-4000-8000-00000000000a"] in fake_claude.argvs()
+    assert ["--bg", "--resume", SID] in fake_claude.argvs()
+
+
+@pytest.mark.usefixtures("trusted_tmp", "tty", "fast_resume")
+@pytest.mark.parametrize("ref", ["t1", ID, SID])
+def test_attach_to_a_stopped_session_offers_to_resume_it(
+    fake_claude: FakeClaude, tmp_path: Path, execs: list[list[str]], ref: str
+) -> None:
+    live = {**fixture_json("agents_live.json")[0], "name": "t1", "cwd": str(tmp_path)}
+    fake_claude.agents([])
+    fake_claude.agents([stopped_record(tmp_path)], include_all=True, before_start=True)
+    fake_claude.agents([live], include_all=True)
+    fake_claude.set("bg", stdout=bg_line(), debug_lines=CONNECTED)
+    fake_claude.logs(ID, "")
+    result = runner.invoke(app, ["attach", ref], input="\n")
+    assert result.exit_code == 0, result.output
+    assert f"t1 ({SID}) is stopped. Resume it? [Y/n]" in result.output
+    assert ["--bg", "--resume", SID] in fake_claude.argvs()
+    assert execs == [[str(fake_claude.bin_dir / "claude"), "attach", ID]]
+
+
+@pytest.mark.usefixtures("tty")
+def test_attach_to_a_dead_job_claude_still_lists_offers_to_resume_it(
+    fake_claude: FakeClaude, tmp_path: Path, execs: list[list[str]]
+) -> None:
+    dead = {**stopped_record(tmp_path), "state": "blocked"}  # its process went with a restart
+    fake_claude.agents([dead])
+    fake_claude.agents([dead], include_all=True)
+    result = runner.invoke(app, ["attach", "t1"], input="n\n")
+    assert result.exit_code == 1, result.output
+    assert f"t1 ({SID}) is dead. Resume it? [Y/n]" in result.output
+    assert execs == []
+
+
+@pytest.mark.usefixtures("trusted_tmp", "tty", "fast_resume")
+def test_attach_to_a_stopped_session_starts_nothing_on_no(
+    fake_claude: FakeClaude, tmp_path: Path, execs: list[list[str]]
+) -> None:
+    fake_claude.agents([])
+    fake_claude.agents([stopped_record(tmp_path)], include_all=True)
+    result = runner.invoke(app, ["attach", "t1"], input="n\n")
+    assert result.exit_code == 1, result.output
+    assert f"`ccs resume {SID}` brings it back" in result.output
+    assert not any(argv[0] == "--bg" for argv in fake_claude.argvs())
+    assert execs == []
+
+
+@pytest.mark.usefixtures("tty", "fast_resume")
+def test_attach_offering_a_resume_still_refuses_an_untrusted_folder(
+    fake_claude: FakeClaude, tmp_path: Path, execs: list[list[str]]
+) -> None:
+    fake_claude.agents([])
+    fake_claude.agents([stopped_record(tmp_path)], include_all=True)
+    result = runner.invoke(app, ["attach", "t1"], input="y\n")
+    assert result.exit_code == 1, result.output
+    assert "isn't a trusted folder" in result.output
+    assert not any(argv[0] == "--bg" for argv in fake_claude.argvs())
+    assert execs == []
+
+
+@pytest.mark.usefixtures("tty")
+def test_attach_lists_stopped_sessions_that_share_the_name(
+    fake_claude: FakeClaude, tmp_path: Path, execs: list[list[str]]
+) -> None:
+    other = {**stopped_record(tmp_path), "id": "0c0c0c0c", "sessionId": SID[:-1] + "c"}
+    fake_claude.agents([])
+    fake_claude.agents([stopped_record(tmp_path), other], include_all=True)
+    result = runner.invoke(app, ["attach", "t1"])
+    assert result.exit_code == 1, result.output
+    assert "names 2 sessions; resume one by id" in result.output
+    assert ID in result.output
+    assert "0c0c0c0c" in result.output
+    assert "Resume it?" not in result.output
+    assert execs == []
+
+
+@pytest.mark.usefixtures("tty")
+def test_attach_offers_no_resume_when_live_sessions_share_the_name(
+    fake_claude: FakeClaude, tmp_path: Path, execs: list[list[str]]
+) -> None:
+    live = {**fixture_json("agents_live.json")[0], "name": "t1", "cwd": str(tmp_path)}
+    twin = {**live, "id": "0c0c0c0c", "sessionId": SID[:-1] + "c"}
+    fake_claude.agents([live, twin])
+    fake_claude.agents([live, twin], include_all=True)
+    result = runner.invoke(app, ["attach", "t1"])
+    assert result.exit_code == 1, result.output
+    assert "use the id" in result.output
+    assert "Resume it?" not in result.output
+    assert execs == []
 
 
 @pytest.mark.usefixtures("trusted_tmp")

@@ -479,7 +479,10 @@ Ctrl+Z in Claude's own agents view there leaves a suspended `claude` job (`fg` r
 and `--json` are always plain). A background session's screen is rendered at the size its terminal
 really has (read from Claude Code's own cursor moves), so its status and rule rows come out whole.
 `attach` takes `--nest`
-for a tmux session from inside another tmux server.
+for a tmux session from inside another tmux server. Given a stopped session, `attach` asks whether
+to resume it (enter means yes) and then attaches; answering no starts nothing and prints its
+`ccs resume` command. `new`, `resume` and `adopt` print that command too, under `attach:`, by id:
+it is the one to use from a terminal's restored scrollback after a restart.
 
 `send` attaches privately, waits for a prompt it recognises, requires the input box to be
 **empty** (it never clears what someone else typed), types the text as a bracketed paste, presses

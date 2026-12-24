@@ -6,8 +6,9 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
-from agent_sessions import core, picker_keys, sessions
+from agent_sessions import cli, core, picker_keys, sessions
 from agent_sessions.claude import tmux
 from agent_sessions.errors import CcError, NotTypedError, SourceUnreadableError
 from tests.conftest import FakeClaude
@@ -189,6 +190,37 @@ def test_attach_and_peek_refuse_a_session_that_is_not_in_tmux(
     core.stop_session(ctx, "t1", pacing=PACE)
     with pytest.raises(CcError, match="no session named 't1'"):
         core.attach_target(ctx, "t1")
+    del fake_claude
+
+
+@pytest.mark.parametrize("nest", [False, True])
+def test_attach_resumes_a_stopped_tmux_session_in_tmux(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    agents: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    nest: bool,
+) -> None:
+    start(ctx, agents)
+    core.stop_session(ctx, "t1", pacing=PACE)
+    resume = core.resume_session
+    targets: list[core.AttachTarget] = []
+    monkeypatch.setattr(core.Context, "load", lambda: ctx)
+    monkeypatch.setattr(cli, "_has_tty", lambda: True)
+    monkeypatch.setattr(cli, "_attach_here", targets.append)
+    monkeypatch.setattr(
+        core,
+        "resume_session",
+        lambda ctx, ref, *, detach: resume(ctx, ref, detach=detach, pacing=PACE),
+    )
+    argv = ["attach", "t1", *(["--nest"] if nest else [])]
+    result = CliRunner().invoke(cli.app, argv, input="y\n")
+    assert result.exit_code == 0, result.output
+    assert f"t1 ({UUID}) is stopped. Resume it? [Y/n]" in result.output
+    assert f"  resume: ccs resume {UUID}\n" in result.output
+    assert "attach-session" in targets[0].argv
+    assert sessions.read(ctx.paths)[UUID].backend == sessions.TMUX
     del fake_claude
 
 

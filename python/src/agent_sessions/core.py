@@ -1048,6 +1048,13 @@ def attach_target(ctx: Context, ref: str, *, nest: bool = False) -> AttachTarget
     session = resolve_session(ctx, ref, read_sessions(ctx, include_all=False))
     account = ctx.account(session.account)
     if session.background:
+        ended = effective_state(session, sessions.get(ctx.paths, session.session_id))
+        if not ended.live and ended.state in RESUMABLE_STATES:  # claude still lists a dead job
+            msg = (
+                f"{session.name or session.ref} is {ended.state.value}; "
+                f"`ccs resume {session.session_id}` brings it back"
+            )
+            raise CcError(msg)
         argv = ctx.claude_for(account).attach_argv(session.id)
         return AttachTarget(argv, ctx.exec_env(account), session.ref, account=session.account)
     seen = observe(ctx, session.session_id, account)
@@ -3721,6 +3728,24 @@ def resolve_resumable(ref: str, reg: registry.Registry, only: str = "") -> Sessi
         else f"no session named {ref!r}"
     )
     raise CcError(msg)
+
+
+def stopped_instead(ctx: Context, ref: str) -> Session | None:
+    """The stopped session `ref` names, for `attach` to offer to resume once nothing live resolved.
+
+    `None` when a live session has that name (why it cannot be attached to is the error to show),
+    or when the session is still starting.
+
+    Raises:
+        CcError: nothing matches, or several stopped sessions share the name (listed with ids).
+    """
+    reg = ctx.read(include_all=True, with_transcripts=True, with_subagents=False)
+    here = [s for s in reg.sessions if not ctx.only or s.account == ctx.only]
+    if any(s.live and _names(s, ref) for s in here):
+        return None
+    found = resolve_resumable(ref, reg, ctx.only)
+    found = effective_state(found, sessions.get(ctx.paths, found.session_id))
+    return found if found.state in RESUMABLE_STATES else None
 
 
 def resume_session(  # ruff: ignore[too-many-arguments] one keyword per CLI/MCP input
