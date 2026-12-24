@@ -648,6 +648,9 @@ def _launch_noted(record: sessions.Record | None) -> bool:
         return False
 
 
+launch_noted = _launch_noted  # the public name, for `ccs account rm`
+
+
 def settled_state(ctx: Context, session: Session, records: dict[str, sessions.Record]) -> State:
     """Its `effective_state`, by its record only when cc manages it on this account."""
     managed = sessions.managed(records, session.session_id, session.account, _home_name(ctx))

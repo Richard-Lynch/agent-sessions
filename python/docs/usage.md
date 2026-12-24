@@ -1113,7 +1113,30 @@ ccs account ls --json
 ccs account status sub2       # check login and pin it on the first check
 ccs account status sub2 --repin  # after a deliberate re-login
 ccs account relink sub2       # recreate missing links; never replace a diverged entry
+ccs account rm sub2           # remove the links ccs made; says which config entries to take out
 ```
+
+`ccs account rm NAME` mirrors `add`: `add` makes the folder and its links and prints the table to
+add; `rm` removes the links and prints the entries to take out. **ccs never writes `config.toml`**,
+so the account stays configured, and keeps showing in `ccs account ls`, until you take
+`[accounts.NAME]` (and what the output lists: its `[picker.account_colors]` key, a pool member, a
+`[repos]` rule, a `[[keepalive]]` entry, an alias, `accounts.default`) out of the file, or out of
+the tool that renders it (an edit to a rendered file is overwritten at its next render).
+
+- It refuses, changing nothing, and lists why, while a running or starting session or the active
+  default override (the account, or a pool holding it) uses the account, and when it cannot tell: an
+  unreadable session list, records or tmux server, or a recorded tmux session whose pane runs but
+  that Claude has not listed yet. It refuses the home account.
+- It removes only a name in `accounts.share` whose link points at exactly `~/.claude/NAME`, the
+  link `add` made. A plain file or folder, or a link elsewhere, is left and named. A link is moved
+  aside, read, and only then deleted, so a file that takes its place meanwhile is put back, never
+  deleted.
+- It never touches the account's folder (login, history, transcripts), the Keychain item, the
+  pinned login in `accounts.json` or a transcript.
+- It is safe to run again: after a stop or an error on one link, the others are still handled and
+  the next run finishes (exit status 1 and "NOT FINISHED" while a link is not). A launch or
+  `ccs account use` at the same moment is not locked against; the worst result is a session that
+  starts without some shared settings (`ccs account relink`; `ccs doctor` says they are missing).
 
 Before every launch in multi-account mode cc runs `claude auth status --json` in the session's
 exact environment and folder. It refuses unless Claude is logged in with `authMethod` `claude.ai`,
@@ -1215,7 +1238,7 @@ command does exactly one of three things with it:
 | ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Runs on it**                      | `ccs` alone, `ccs DIR`, `new`, `claude`, `mcp install`, `crew spawn`, `account login`, `account status`, `account relink`                                                                           |
 | **Is limited to its sessions**      | `list`, `attach`, `resume`, `stop`, `peek`, `send`, `rename`, `move`, `tmux`, `bg`, `heal`, `restart`, `adopt`, `keep`, `crew tree`, `crew send`, `crew inbox`, `crew replies`                       |
-| **Refuses**, naming what to run     | `mcp`, `shell-init`, `supervise`, `doctor`, `account ls`, `account add`, `account use`, `account aliases`, and the `crew` commands about requests, rooms and the log                                |
+| **Refuses**, naming what to run     | `mcp`, `shell-init`, `supervise`, `doctor`, `account ls`, `account add`, `account rm`, `account use`, `account aliases`, and the `crew` commands about requests, rooms and the log                                |
 
 - The command's own `--account`, `--pool`, `mcp install --all` or account NAME wins over it.
 - A limited command lists, offers in its picker and matches only that account's sessions. A name

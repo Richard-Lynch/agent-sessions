@@ -22,6 +22,7 @@ from typer.core import TyperGroup
 from agent_sessions import (
     __version__,
     account_ops,
+    account_remove,
     aliases,
     core,
     foreground,
@@ -1859,7 +1860,7 @@ def mcp_install(
 
 account_app = typer.Typer(
     name="account",
-    help="Several Claude subscription accounts: add, log in, check, list, the default override.",
+    help="Several Claude accounts: add, remove, log in, check, list, the default override.",
     no_args_is_help=True,
 )
 app.add_typer(account_app, name="account")
@@ -1893,6 +1894,24 @@ def account_add(
     with _reporting():
         lines = account_ops.account_add(core.Context.load(), name, config_dir)
     typer.echo("\n".join(lines))
+
+
+@account_app.command("rm")
+def account_rm(
+    name: Annotated[str, typer.Argument(metavar="NAME", autocompletion=_complete_account)],
+) -> None:
+    """Remove the links ccs made in an account's folder, and say what to take out of the config.
+
+    ccs never writes config.toml: NAME stays configured until its entry is taken out (at its source
+    when another tool renders the file). Refuses, changing nothing, while a session or the default
+    override uses the account or that cannot be told. Never touches the folder, its login or
+    history, or the Keychain. Safe to run again; exits 1 when a link could not be handled.
+    """
+    with _reporting():
+        result = account_remove.account_rm(core.Context.load(), name)
+    typer.echo("\n".join(result.lines))
+    if not result.done:
+        raise typer.Exit(EXIT_ERROR)
 
 
 @account_app.command("login")
