@@ -159,7 +159,7 @@ def test_the_same_bindings_are_set_whatever_the_config(
 
 
 MARK = tmux.LEAVE_VIEW_ENV
-OUTER = {"PATH": "/usr/bin", "HOME": "/h", MARK: "1"}  # a marker inherited from an outer client
+CLEAN = {"PATH": "/usr/bin", "HOME": "/h"}  # an environment built from ccs's own, marker-free
 
 
 @pytest.fixture
@@ -175,71 +175,43 @@ def started(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict[str, str] |
 def test_the_client_with_the_view_gets_the_marker_and_the_rest_of_its_environment(
     fake_claude: FakeClaude, started: list[tuple[str, dict[str, str] | None]]
 ) -> None:
-    attach(TMUX_ATTACH, {"PATH": "/usr/bin", "HOME": "/h"})  # --nest or an account: explicit
-    assert started == [("run", {"PATH": "/usr/bin", "HOME": "/h", MARK: "1"})]
+    attach(TMUX_ATTACH, CLEAN)  # --nest or an account: explicit
+    attach(TMUX_ATTACH, None)  # inheriting: the ambient environment, and the marker
+    assert started[0] == ("run", {**CLEAN, MARK: "1"})
+    ambient = started[1][1]
+    assert ambient is not None
+    assert set(ambient) == {*process.ambient_env(), MARK}
 
 
-def test_an_inherited_marker_is_removed_on_every_path_a_client_starts(
+def test_every_other_client_inherits_exactly_what_it_would_without_ccs(
     fake_claude: FakeClaude,
     started: list[tuple[str, dict[str, str] | None]],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    clean = {"PATH": "/usr/bin", "HOME": "/h"}
-    monkeypatch.setenv(MARK, "1")  # ccs's own environment carries it (a pane of an outer ccs)
-    attach(TMUX_ATTACH, OUTER)  # --nest / an account, view on: set by this ccs, once
     switch = ["/usr/bin/tmux", "-S", "/x/s", "switch-client", "-t", "=x"]
-    attach(switch, OUTER, switch=True)  # a client in a pane
+    attach(switch, CLEAN, switch=True)
+    attach(switch, None, switch=True)
     config_path(Path.home()).parent.mkdir(parents=True, exist_ok=True)
-    config_path(Path.home()).write_text("[attach]\nview = false\n")
-    attach(TMUX_ATTACH, OUTER)  # view off, explicit environment
-    nested = started[-1][1]
-    assert nested == clean
-    attach(TMUX_ATTACH, None)  # view off, inheriting: the environment is made explicit, minus it
-    inheriting = started[-1][1]
-    assert inheriting is not None
-    assert MARK not in inheriting
-    assert set(inheriting) == {k for k in process.ambient_env() if k != MARK}  # names only
-    assert started[0] == ("run", {**clean, MARK: "1"})
-    assert started[1] == ("exec", clean)  # a switch
+    config_path(Path.home()).write_text("[attach]\nview = false\n")  # view off
+    attach(TMUX_ATTACH, CLEAN)
+    attach(TMUX_ATTACH, None)
+    fake_claude.tools.remove("fzf")  # no fzf
+    attach(TMUX_ATTACH, CLEAN)
+    assert started == [
+        ("exec", CLEAN),
+        ("exec", None),
+        ("exec", CLEAN),
+        ("exec", None),
+        ("exec", CLEAN),
+    ]
 
 
-def test_without_fzf_the_marker_is_removed_too(
+def test_a_bg_client_inherits_as_it_always_did(
     fake_claude: FakeClaude, started: list[tuple[str, dict[str, str] | None]]
 ) -> None:
-    fake_claude.tools.remove("fzf")
-    attach(TMUX_ATTACH, OUTER)
-    assert started == [("exec", {"PATH": "/usr/bin", "HOME": "/h"})]
-
-
-def test_a_bg_client_never_carries_the_marker(
-    fake_claude: FakeClaude,
-    started: list[tuple[str, dict[str, str] | None]],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
     fake_claude.agents(fixture_json("agents_live.json"))
-    monkeypatch.setenv(MARK, "1")
-    attach(["/usr/bin/claude", "attach", "0a0a0a0a"], OUTER)
+    attach(["/usr/bin/claude", "attach", "0a0a0a0a"], CLEAN)
     attach(["/usr/bin/claude", "attach", "0a0a0a0a"], None)
-    assert [env and MARK in env for _how, env in started] == [False, False]
-    assert started[1][1] is not None  # the inherited one is made explicit, without it
-
-
-def test_nothing_is_changed_when_there_is_no_marker_to_remove(
-    fake_claude: FakeClaude,
-    started: list[tuple[str, dict[str, str] | None]],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv(MARK, raising=False)
-    config_path(Path.home()).parent.mkdir(parents=True, exist_ok=True)
-    config_path(Path.home()).write_text("[attach]\nview = false\n")
-    attach(TMUX_ATTACH, None)
-    assert started == [("exec", None)]  # inherit, as before
-
-
-def test_the_launch_environment_never_carries_the_marker(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv(MARK, "1")
-    # every session, pane and background client is launched from this environment
-    assert (MARK in process.clean_env()) is False
+    assert started == [("run", CLEAN), ("run", None)]
 
 
 def test_a_bg_attach_sets_no_binding(fake_claude: FakeClaude, ran: list[tuple[str, ...]]) -> None:

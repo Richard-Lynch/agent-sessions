@@ -449,11 +449,21 @@ def _background(root: Path, data_root: Path, argv: list[str]) -> None:
     _answer(spec)
 
 
+ENV = os.environ  # ruff: ignore[banned-api] this is the fake: its env is its input
+
+
 def main(argv: list[str]) -> None:
     root = Path(os.environ["CCS_FAKE_CLAUDE_DIR"])  # ruff: ignore[banned-api] this is the fake, not the app
     seen = sorted(k for k in os.environ if k.startswith("CLAUDE"))  # ruff: ignore[banned-api] same
     config_dir = os.environ.get("CLAUDE_CONFIG_DIR")  # ruff: ignore[banned-api] same
-    call = {"argv": argv, "cwd": str(Path.cwd()), "claude_env": seen, "config_dir": config_dir}
+    marker = "CCS_LEAVE_VIEW" in ENV  # whether the name is set: never its value
+    call = {
+        "argv": argv,
+        "cwd": str(Path.cwd()),
+        "claude_env": seen,
+        "config_dir": config_dir,
+        "leave_marker": marker,
+    }
     append(root / "calls.jsonl", json.dumps(call) + "\n")
     if argv[:3] == ["auth", "status", "--json"]:
         _auth_status(root, config_dir)

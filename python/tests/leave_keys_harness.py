@@ -116,14 +116,8 @@ class Server:
         self.set_leave_bindings()
 
     def set_leave_bindings(self) -> None:
-        """What `tmux.Server.set_leave_bindings` does, through this server's own socket."""
-        free = []
-        for key in tmux.LEAVE_KEYS:
-            read = self.tmux("list-keys", "-T", "root", key)
-            if read.returncode and tmux.is_unbound(read.stderr, key):
-                free.append(key)
-        if free:
-            self.tmux(*tmux.leave_bindings(tuple(free)))
+        """What every attach does: the real `tmux.Server.set_leave_bindings`, on this server."""
+        tmux.Server(self.socket, exe=TMUX).set_leave_bindings()
 
     def tmux(self, *args: str, timeout: float = 10) -> subprocess.CompletedProcess[str]:
         return subprocess.run(

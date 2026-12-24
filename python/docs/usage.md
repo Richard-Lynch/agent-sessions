@@ -441,8 +441,9 @@ is unbound in Claude Code, tmux and iTerm. Sessions already running, and clients
 older ccs, get the bindings the next time a newer ccs attaches to the server; an older ccs only
 sets Ctrl+Z again, which leaves the two keys alone. An older ccs's client and a plain `tmux attach`
 have no `CCS_LEAVE_VIEW`, so on either key they detach with status 0 (the shell, as Ctrl+Z does).
-Only the ccs that starts a client sets that variable, and it removes it from the environment of
-every client, session and pane it starts, so one inherited from an outer session never counts.
+Only the ccs that starts a client sets that variable: ccs drops an inherited one from its own
+environment as the first thing it does, so nothing it starts (a tmux server, a session, a pane, a
+client, `ccs claude`) ever carries one from an outer session.
 
 ccs runs the client as a foreground job of its own, as a shell does, so Ctrl+C and Ctrl+Z reach
 only the client: ccs is never killed or suspended with it. However the client ends, ccs then
