@@ -164,7 +164,10 @@ def transcript(ctx: core.Context, record: sessions.Record, uuid: str) -> Path | 
     if record.account and account is None:
         msg = "session account is unavailable; repair account configuration"
         raise CcError(msg)
-    projects = ctx.lister(account).projects_dir if account else ctx.paths.projects_dir
+    if account:
+        projects = ctx.lister(account).projects_dir
+    else:  # a crew session's output is read from the owner's folder, not one a caller names
+        projects = core.fixed_claude_dir(ctx, None, "reading a session's transcript") / "projects"
     paths = _transcripts(projects, uuid)
     if len(paths) > 1:
         msg = "multiple transcripts for session; resolve the duplicate"
