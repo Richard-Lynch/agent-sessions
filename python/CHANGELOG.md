@@ -7,6 +7,18 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.41.0] - 2026-12-24
+
+### Added
+
+- A tmux session's window and your terminal tab show the session's name and follow a rename; sessions already running get it on the next read (#246)
+
+### Fixed
+
+- Two multi-account edge cases: a stop that MCP or the supervisor asks for on a job it already chose now confirms that same job (its account and job id, not a lookup by conversation id) under the conversation's lock before any child is stopped, and refuses it if it was replaced, moved, changed conversation, runs elsewhere or has ended; and `restart --fresh` and the supervisor check the folder the launch will use, so a missing or relative keepalive `dir` is refused before the old session is stopped (#257)
+- One unreadable room history no longer blocks a direct send, an access request or a send to another room: the send limit counts room messages in the sender's own throttle file instead of reading every room history (a room message sent by a session still on an older ccs is not counted by the new limit for its first minute). (#258)
+- A damaged send limit file no longer blocks its sender until someone repairs it by hand: the refusal names the file and `ccs crew repair SENDER` (owner only) keeps a copy of it and makes the sender wait a full minute, whatever limit is configured (a ccs that predates this only counts the rows left, so it waits a full minute only if its limit is no higher than the one in force at the repair), and `ccs doctor` reports damaged files without changing them. A time without a timezone, or a deeply nested line, now counts as damage. (#259)
+
 ## [0.40.2] - 2026-12-24
 
 ### Changed

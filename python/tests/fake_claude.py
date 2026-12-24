@@ -188,7 +188,7 @@ def _agents(root: Path, data_root: Path, argv: list[str]) -> None:
     text = data.read_text(encoding="utf-8") if data.exists() else "[]"
     _answer(
         _spec(root, "agents_cmd"),
-        _with_interactive(data_root, _after_rm(root, _after_stops(root, text))),
+        _with_interactive(data_root, _after_rm(root, _after_stops(root, data_root, text))),
     )
 
 
@@ -290,12 +290,19 @@ def _interactive(root: Path, data_root: Path, argv: list[str]) -> None:
     sys.exit(0)
 
 
-def _after_stops(root: Path, text: str) -> str:
-    """The listing with every session `stop` stopped since the last start: no pid, stopped."""
+def _after_stops(root: Path, data_root: Path, text: str) -> str:
+    """The listing with every session `stop` stopped since the last start: no pid, stopped.
+
+    Stops are kept per account (its listing folder): another account's job can share the id.
+    """
     stopped = root / "stopped.json"
     if not stopped.exists():
         return text
-    ids = set(json.loads(stopped.read_text(encoding="utf-8")))
+    ids = {
+        key.removeprefix(f"{data_root}|")
+        for key in json.loads(stopped.read_text(encoding="utf-8"))
+        if key.startswith(f"{data_root}|")
+    }
     try:
         records = json.loads(text)
     except ValueError:
@@ -319,7 +326,7 @@ def _stop(root: Path, data_root: Path, job_id: str) -> None:
     if spec.get("rc", 0) == 0:
         stopped = root / "stopped.json"
         ids = json.loads(stopped.read_text(encoding="utf-8")) if stopped.exists() else []
-        publish(stopped, json.dumps([*ids, job_id]))
+        publish(stopped, json.dumps([*ids, f"{data_root}|{job_id}"]))
         tools = Path(os.environ["CCS_FAKE_TOOLS_DIR"])  # ruff: ignore[banned-api] the fake's seam
         gone = root / "fake_gone.json"
         pids = json.loads(gone.read_text(encoding="utf-8")) if gone.exists() else []

@@ -1121,26 +1121,167 @@ def stop_session(
     force: bool = False,
     pacing: Pacing | None = None,
     result: StopResult | None = None,
+    found: Chosen | None = None,
 ) -> Session:
-    """Stop descendants first, then the target; preserve the target's historical return value."""
+    """Stop descendants first, then the target; preserve the target's historical return value.
+
+    `found` is a session the caller already resolved. It is not looked up again by `ref`, but
+    once the lifecycle lock is held it is found again in the fresh listing by its account and
+    job id (a tmux row has none: its conversation id), and refused, before any descendant is
+    stopped, when that job has ended, moved account, or its conversation runs as another job.
+    """
     outcome = result if result is not None else StopResult()
     with contextlib.ExitStack() as stack:
         with audit_lifecycle_failure(ctx, "stop-failed", ref, outcome.by):
             stack.enter_context(keepalive.crew_lifecycle_lock(ctx.paths))
-        return _stop_session_locked(ctx, ref, force=force, pacing=pacing, outcome=outcome)
+        return _stop_session_locked(
+            ctx, ref, force=force, pacing=pacing, outcome=outcome, resolved=found
+        )
+
+
+@dataclass(frozen=True)
+class Chosen:
+    """A session a caller picked before the stop: the stop checks it is still that job.
+
+    `still` is the caller's own test that the fresh row is still what it meant to stop.
+    """
+
+    session: Session
+    still: Callable[[Session], bool] | None = None
+
+
+def _lock_key(session: Session) -> str:
+    """The lock other ccs commands take for it: its conversation, else (starting) its job."""
+    return session.session_id or session.id
+
+
+def _runs(ctx: Context, session: Session, records: dict[str, sessions.Record]) -> bool:
+    """A process exists for it, or it is still starting (a stopped job keeps its row)."""
+    return session.live or settled_state(ctx, session, records) is State.STARTING
+
+
+def _confirm_root(ctx: Context, picked: Chosen) -> Session:
+    """The chosen job as it is now, or a refusal: the same job, running, and alone on its chat.
+
+    Read from the FULL listing of every account and `ps`, under the lock of the conversation the
+    root has now. It must still be listed, running or starting, on the conversation it was chosen
+    with; no other running or starting job, account or pane may run that conversation, nor a
+    process outside cc. A job that is gone from the listing, or listed as stopped, has ended: the
+    caller chose it, so nothing is stopped.
+    """
+    chosen = picked.session
+    who = chosen.name or chosen.ref
+    rows = read_sessions(ctx, include_all=True)  # any account unreadable: refused, as everywhere
+    records = _records_or_none(ctx.paths)
+    same = next(
+        (
+            s
+            for s in rows
+            if s.account == chosen.account
+            and s.background == chosen.background
+            and (s.id == chosen.id if chosen.id else s.session_id == chosen.session_id)
+        ),
+        None,
+    )
+    uuid = (same.session_id if same is not None else "") or chosen.session_id
+    key = (same.account, same.background, same.id) if same is not None else None
+    others = [
+        s
+        for s in rows
+        if uuid
+        and s.session_id == uuid
+        and _runs(ctx, s, records)
+        and (s.account, s.background, s.id) != key
+    ]
+    if others:
+        where = ", ".join(
+            sorted({f"{s.account or 'this account'} ({s.kind} {s.ref})" for s in others})
+        )
+        msg = (
+            f"not stopping {who}: its conversation now also runs as {where}; "
+            f"`ccs ls` shows what runs now"
+        )
+        raise CcError(msg)
+    if same is None or not _runs(ctx, same, records):
+        msg = (
+            f"not stopping {who}: that job has ended since it was chosen; `ccs ls` shows what runs"
+        )
+        raise CcError(msg)
+    if not chosen.id and chosen.pid is not None and same.pid != chosen.pid:
+        msg = (  # a tmux row has no job id: the process is what was chosen
+            f"not stopping {who}: it was replaced since it was chosen (another process runs it "
+            f"now); `ccs ls` shows what runs"
+        )
+        raise CcError(msg)
+    if chosen.session_id and same.session_id != chosen.session_id:
+        msg = (
+            f"not stopping {who}: that job now runs another conversation (/clear or /resume); "
+            f"stop it again to stop the session as it is now"
+        )
+        raise CcError(msg)
+    seen = observe(ctx, uuid, ctx.account(same.account))
+    seen.refuse_unsure(who)
+    if (seen.live is None or seen.live.id != same.id) and settled_state(
+        ctx, same, records
+    ) is not State.STARTING:
+        msg = (  # listed with a pid that is gone: nothing runs
+            f"not stopping {who}: that job has ended since it was chosen; `ccs ls` shows what runs"
+        )
+        raise CcError(msg)
+    if seen.where is Where.EXTERNAL or (seen.live is not None and seen.live.id != same.id):
+        msg = f"not stopping {who}: its conversation now runs elsewhere (`ccs ls`)"
+        raise CcError(msg)
+    if picked.still is not None and not picked.still(same):
+        msg = f"not stopping {who}: it is no longer what was chosen (`ccs ls`)"
+        raise CcError(msg)
+    return same
+
+
+def _lock_confirmed_root(ctx: Context, held: contextlib.ExitStack, picked: Chosen) -> Session:
+    """Lock the root's conversation and confirm the root under that lock, in at most two tries.
+
+    The key can change between the look and the lock (a job gets its conversation id): the first
+    lock is then let go, never held with another, and the second try confirms under the new key.
+    """
+    key = _lock_key(picked.session)
+    for _ in range(2):
+        attempt = contextlib.ExitStack()
+        attempt.enter_context(keepalive.session_lock(ctx.paths, key))
+        try:
+            confirmed = _confirm_root(ctx, picked)
+        except BaseException:
+            attempt.close()
+            raise
+        if _lock_key(confirmed) == key:
+            held.enter_context(attempt.pop_all())
+            return confirmed
+        attempt.close()
+        key = _lock_key(confirmed)
+    who = picked.session.name or picked.session.ref
+    msg = f"not stopping {who}: its conversation changed twice while it waited; stop it again"
+    raise CcError(msg)
 
 
 def _stop_session_locked(
-    ctx: Context, ref: str, *, force: bool, pacing: Pacing | None, outcome: StopResult
+    ctx: Context,
+    ref: str,
+    *,
+    force: bool,
+    pacing: Pacing | None,
+    outcome: StopResult,
+    resolved: Chosen | None = None,
 ) -> Session:
     with audit_lifecycle_failure(ctx, "stop-failed", ref, outcome.by):
         found = read_sessions(ctx, include_all=False)
-        try:
-            target = resolve_stoppable(ctx, ref, found)
-        except CcError:
-            target = _stopped_tmux(ctx, ref)
-            if target is None:
-                raise
+        if resolved is not None:  # the caller chose the job: confirmed under its lock below
+            target = resolved.session
+        else:
+            try:
+                target = resolve_stoppable(ctx, ref, found)
+            except CcError:
+                target = _stopped_tmux(ctx, ref)
+                if target is None:
+                    raise
         root = target.session_id or target.id
         entry = keepalive_entry(ctx, target)
     if entry is not None and not force:
@@ -1150,6 +1291,8 @@ def _stop_session_locked(
         )
         lifecycle_event(ctx, "stop-skipped", root, outcome.by, root, msg)
         raise CcError(msg)
+    if resolved is not None:
+        return _stop_chosen(ctx, resolved, found, force=force, pacing=pacing, outcome=outcome)
     with audit_lifecycle_failure(ctx, "stop-failed", root, outcome.by):
         events.validate(ctx.paths)
         _cascade(ctx, target, found, outcome, pacing)
@@ -1158,6 +1301,42 @@ def _stop_session_locked(
     except CcError as error:
         lifecycle_event(ctx, "stop-failed", root, outcome.by, root, str(error))
         raise
+    outcome.stopped.append(root)
+    lifecycle_event(ctx, "stop", root, outcome.by, root)
+    return target
+
+
+def _stop_chosen(
+    ctx: Context,
+    picked: Chosen,
+    found: list[Session],
+    *,
+    force: bool,
+    pacing: Pacing | None,
+    outcome: StopResult,
+) -> Session:
+    """Stop the job a caller chose, and only that job (MCP stop, the supervisor's extra copies).
+
+    The lock of the root's conversation is held from the check that confirms the job to its stop,
+    children included. Lock order: crew lifecycle, then this one, then each child's; no one takes
+    a child's lock and then the root's, and the crew lock serializes every other cascade. Holding
+    it keeps ccs's own actors from swapping the job meanwhile; only claude itself can, outside our
+    locks, and `stop_held` refuses a job that is not the chosen one. With many slow children the
+    root's lock is held for as long as they take.
+    """
+    root = _lock_key(picked.session)
+    pid = picked.session.pid if not picked.session.id else None  # a tmux row: that process
+    with contextlib.ExitStack() as held:
+        with audit_lifecycle_failure(ctx, "stop-failed", root, outcome.by):
+            target = _lock_confirmed_root(ctx, held, picked)
+            root = _lock_key(target)
+            events.validate(ctx.paths)
+            _cascade(ctx, target, found, outcome, pacing)
+        try:
+            _stop_one(ctx, target, force=force, pacing=pacing, held=True, only=(target.id, pid))
+        except CcError as error:
+            lifecycle_event(ctx, "stop-failed", root, outcome.by, root, str(error))
+            raise
     outcome.stopped.append(root)
     lifecycle_event(ctx, "stop", root, outcome.by, root)
     return target
@@ -1237,7 +1416,20 @@ def _cascade_order(ctx: Context, root: str, outcome: StopResult) -> list[str]:
     return ordered
 
 
-def _stop_one(ctx: Context, session: Session, *, force: bool, pacing: Pacing | None) -> None:
+def _stop_one(
+    ctx: Context,
+    session: Session,
+    *,
+    force: bool,
+    pacing: Pacing | None,
+    held: bool = False,
+    only: tuple[str, int | None] | None = None,
+) -> None:
+    """Stop one session under its own lock (`held`: the caller already holds it).
+
+    `only`, when given, is the (job id, pid) that may be stopped: the pid is for a job without an
+    id (a tmux pane), else None.
+    """
     entry = keepalive_entry(ctx, session)
     if entry is not None:
         if not force:
@@ -1250,8 +1442,14 @@ def _stop_one(ctx: Context, session: Session, *, force: bool, pacing: Pacing | N
     if not session.live and not session.session_id:  # nothing to observe it by
         msg = f"{session.name or session.ref} has no conversation id yet; stop it again shortly"
         raise CcError(msg)
-    with keepalive.session_lock(ctx.paths, session.session_id or session.id):
-        stop_held(ctx, session.session_id, ctx.account(session.account), pacing or Pacing())
+    with contextlib.ExitStack() as stack:
+        if not held:
+            stack.enter_context(keepalive.session_lock(ctx.paths, session.session_id or session.id))
+        args = (ctx, session.session_id, ctx.account(session.account), pacing or Pacing())
+        if only is not None:
+            stop_held(*args, job=only[0], pid=only[1])
+        else:
+            stop_held(*args)
 
 
 def crew_target(ctx: Context, caller: Caller, ref: str) -> str:
@@ -2190,11 +2388,37 @@ def new_session_held(
     return _finish(ctx, started, pacing)
 
 
+def _launch_target(ctx: Context, request: NewRequest) -> str:
+    cfg = ctx.config.new
+    return request.dir or (cfg.detached_default_dir if request.detach else ".")
+
+
+def launch_dir(ctx: Context, request: NewRequest) -> Path:
+    """The folder a launch of `request` runs in: `_plan_new`'s own lookup, nothing created.
+
+    Raises:
+        CcError: the folder does not exist (the launch would be refused as well), or is a
+            repository the launch would first have to clone: clone it before restarting.
+    """
+    code_dir = expand(ctx.config.new.code_dir, ctx.paths.home)
+    return resolve_dir(_launch_target(ctx, request), code_dir, create=False, clone=False)[0]
+
+
+def check_replacement_account(ctx: Context, session: Session, request: NewRequest) -> None:
+    """`check_session_account` for the replacement `request` starts, in the folder it will use.
+
+    The folder is looked up only with accounts: without them there is no gate to feed.
+    """
+    if ctx.account(session.account) is not None:
+        check_session_account(ctx, session, launch_dir(ctx, request))
+
+
 def _plan_new(ctx: Context, request: NewRequest, *, unique: bool) -> tuple[Launch, list[str]]:
     cfg = ctx.config.new
-    target = request.dir or (cfg.detached_default_dir if request.detach else ".")
     work_dir, notes = resolve_dir(
-        target, expand(cfg.code_dir, ctx.paths.home), create=request.create_dir
+        _launch_target(ctx, request),
+        expand(cfg.code_dir, ctx.paths.home),
+        create=request.create_dir,
     )
     chosen = choose_account(ctx, request, work_dir)
     notes.extend(chosen.notes)
@@ -2469,8 +2693,19 @@ def _stop_starting(
 ENDED_READS = 2
 
 
-def stop_held(ctx: Context, uuid: str, account: Account | None, pacing: Pacing = Pacing()) -> str:
+def stop_held(
+    ctx: Context,
+    uuid: str,
+    account: Account | None,
+    pacing: Pacing = Pacing(),
+    *,
+    job: str = "",
+    pid: int | None = None,
+) -> str:
     """`stop(uuid)` (issue #13 §4) for a caller holding the uuid's lock; returns the evidence.
+
+    With `job`, only that job is stopped: the one the conversation runs as now must be it. With
+    `pid` (a job without an id, a tmux pane), only that process.
 
     On bg: `claude stop` with the account's claude, then the pid gone and no pid listed. Outside
     cc: refused (that is `adopt`). Stopped: nothing to do. Cannot tell: refused.
@@ -2480,6 +2715,9 @@ def stop_held(ctx: Context, uuid: str, account: Account | None, pacing: Pacing =
     who = (shown.name or shown.ref) if shown else uuid
     record = _record_of(ctx, uuid, who)  # unreadable or a conflict: refused
     seen.refuse_unsure(who)
+    if job and shown is not None and shown.id != job:
+        msg = f"not stopping {who}: it now runs as job {shown.id}, not the chosen {job}"
+        raise CcError(msg)
     if seen.where is Where.STOPPED and _is_starting(seen.job, record):
         starting = seen.job
         seen = _stop_starting(ctx, seen, account, who, pacing)
@@ -2492,6 +2730,12 @@ def stop_held(ctx: Context, uuid: str, account: Account | None, pacing: Pacing =
             return f"{who} was not running; removed its dead pane {seen.pane.id}"
         return f"{who} was not running"
     live = seen.live
+    if job and live.id != job:  # a job that came up while a starting one was being stopped
+        msg = f"not stopping {who}: it now runs as job {live.id}, not the chosen {job}"
+        raise CcError(msg)
+    if pid is not None and live.pid != pid:
+        msg = f"not stopping {who}: it was replaced since it was chosen (pid {live.pid}, not {pid})"
+        raise CcError(msg)
     if seen.where is Where.EXTERNAL:
         msg = f"{who} runs outside cc (pid {live.pid}); stop it where it runs, or `ccs adopt` it"
         raise CcError(msg)
@@ -4350,6 +4594,11 @@ def peek(ctx: Context, ref: str, *, lines: int = 40) -> Peek:
         if stopped is None:
             raise
         return _peek_pane(ctx, stopped, lines)
+    return peek_session(ctx, session, lines=lines)
+
+
+def peek_session(ctx: Context, session: Session, *, lines: int = 40) -> Peek:
+    """`peek` for a session the caller already resolved: no second lookup by id."""
     if not session.background:
         return _peek_pane(ctx, session, lines)
     raw = ctx.claude_for(session.account).logs(session.id)
@@ -4503,8 +4752,10 @@ def _wait_idle(ctx: Context, session: Session, seconds: float, pacing: Pacing) -
     current = session
     while current.state is not State.IDLE and time.monotonic() < deadline:
         pacing.sleep(pacing.poll)
-        # By its ref (short id, else conversation id), never `id` alone: a tmux row has none.
-        current = resolve_session(ctx, session.ref, read_sessions(ctx, include_all=False))
+        # By its ref (short id, else conversation id), never `id` alone: a tmux row has none. Only
+        # among its own account's sessions: another account can hold the same id.
+        own = [s for s in read_sessions(ctx, include_all=False) if s.account == session.account]
+        current = resolve_session(ctx, session.ref, own)
     return current
 
 
@@ -4559,7 +4810,11 @@ def _is_busy(ctx: Context, session: Session) -> bool:
     except CcError:
         return False
     return any(
-        s.session_id == session.session_id and s.live and s.state is State.BUSY for s in listed
+        s.session_id == session.session_id
+        and s.account == session.account
+        and s.live
+        and s.state is State.BUSY
+        for s in listed
     )
 
 
@@ -4968,7 +5223,10 @@ def rename_session(ctx: Context, ref: str, new_name: str, pacing: Pacing = Pacin
             listed = read_sessions(ctx, include_all=False)
         except CcError:
             return False
-        return any(s.session_id == session.session_id and s.name == wanted for s in listed)
+        return any(
+            s.session_id == session.session_id and s.account == session.account and s.name == wanted
+            for s in listed
+        )
 
     with keepalive.session_lock(ctx.paths, session.session_id or session.id):
         result = send_message_held(
@@ -5140,8 +5398,7 @@ def restart_session(
         # BEFORE the stop, so a refusal leaves the session running.
         _refuse_from_inside(session)
         request = _replacement(ctx, session, entry)
-        replacement_dir = expand(entry.dir, ctx.paths.home) if entry else Path(session.cwd)
-        check_session_account(ctx, session, replacement_dir)
+        check_replacement_account(ctx, session, request)
         stop_held(ctx, session.session_id, account, pacing)
         result = new_session_held(ctx, request, pacing)
         if entry is not None:
