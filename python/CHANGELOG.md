@@ -7,6 +7,18 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.44.0] - 2026-12-24
+
+### Added
+
+- A pool now takes the first account that passes the identity check and is not cooling (usage unknown counts as usable, unreadable evidence does not), says which accounts it skipped and why, uses the one that stops cooling first when all are cooling, and `ccs list` / `ccs account ls` name a cooling account, until when, and a command to use another. (#280)
+- `ccs restore` lists the sessions a restart or a crash took and resumes the ones you pick (`--all`, by name, or at a prompt), and a Mac notification says when some were lost. (#288)
+
+### Fixed
+
+- `ccs usage ingest` keeps resets that differ by less than a second in order, refuses a reset further ahead than its window is long, and never reads or writes evidence through a link; `--exit-status` lets a statusline learn, silently, whether a sample was kept. (#280)
+- The listing hint for a cooling account says "has usage left" only for an account whose usage is known; one with no evidence is named as "usage is not known, it can be tried", after any known one. (#289)
+
 ## [0.43.0] - 2026-12-24
 
 ### Added
