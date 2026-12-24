@@ -6,6 +6,7 @@ inside the grace. `start_outcome.decide` rules on every row of the table (the fi
 file); the rest shows each surface (the second half).
 """
 
+import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -413,7 +414,7 @@ def test_the_mailbox_keeps_a_message_pending_on_cannot_tell(
     monkeypatch.setattr(mailbox, "_status", lambda *_a: None)
     status, detail = mailbox._finish_delivery(ctx, SID, {"id": "m1"}, "resume", stopped=True)
     assert status == "pending"
-    assert detail.startswith("resume could not be confirmed: START UNKNOWN")
+    assert detail.startswith("resume refused: could not be confirmed: START UNKNOWN")
 
 
 # --- F2: tmux, once the pane exists ---------------------------------------------------------------
@@ -421,7 +422,7 @@ def test_the_mailbox_keeps_a_message_pending_on_cannot_tell(
 
 def list_fails_after_the_pane_starts(
     fake: FakeClaude, monkeypatch: pytest.MonkeyPatch, *, once: bool
-) -> None:
+) -> Callable[..., str]:
     """From the moment the pane exists, `claude agents` exits 1: for one call, or throughout."""
     real = tmux.Server.start
 
@@ -438,6 +439,7 @@ def list_fails_after_the_pane_starts(
         return pane
 
     monkeypatch.setattr(tmux.Server, "start", start_then_down)
+    return real
 
 
 def test_new_on_tmux_whose_list_fails_once_is_started(
@@ -493,3 +495,91 @@ def test_tmux_cannot_tell_is_exit_4_over_the_cli_and_a_result_over_mcp(
     out = CliRunner().invoke(cli.app, ["new", "-d", "--tmux", "--name", "t1", str(agents)])
     assert out.exit_code == 4, out.output
     assert out.output.startswith("START UNKNOWN:")
+    pane_and_record_gone(fake_claude)  # the list works again until the next pane starts
+    data = call("new_session", directory=str(agents), name="t2", backend="tmux", trust=True)
+    assert isinstance(data, dict)
+    assert (data["started"], data["start_unknown"], data["do_not_start_again"]) == (
+        None,
+        True,
+        True,
+    )
+
+
+def claude_resumes(fake: FakeClaude) -> int:
+    return len(
+        [c for c in fake.calls() if isinstance(c["argv"], list) and c["argv"][:1] == ["--resume"]]
+    )
+
+
+def pane_and_record_gone(fake: FakeClaude) -> None:
+    """The unregistered pane has since gone, and claude's list works again."""
+    path = fake.tools.root / "tmuxstate.json"
+    state = json.loads(path.read_text())
+    state["panes"] = []
+    path.write_text(json.dumps(state))
+    for registered in (fake.root / "interactive").glob("*.json"):
+        registered.unlink()
+    fake.set("agents_cmd")
+    fake.set("agents_all_cmd")
+
+
+def test_n2_a_tmux_cannot_tell_is_recorded_and_a_resume_inside_the_grace_starts_nothing(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stopped_tmux_session(ctx, agents)
+    real_start = list_fails_after_the_pane_starts(fake_claude, monkeypatch, once=False)
+    with pytest.raises(StartUnknownError):
+        core.resume_session(ctx, "t1", detach=True, pacing=TMUX_PACE)
+    noted = sessions.read(ctx.paths)[UUID]
+    assert noted.starting_since
+    assert noted.unconfirmed == noted.starting_since
+    assert claude_resumes(fake_claude) == 1
+    pane_and_record_gone(fake_claude)
+    monkeypatch.setattr(tmux.Server, "start", real_start)
+    with pytest.raises(StartUnknownError, match="earlier start"):
+        core.resume_session(ctx, "t1", detach=True, pacing=TMUX_PACE)
+    assert claude_resumes(fake_claude) == 1
+    past = time.strftime(
+        "%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - core.START_GRACE - 30)
+    )
+    sessions.update(
+        ctx.paths, UUID, lambda r: None if r is None else sessions.replace(r, starting_since=past)
+    )
+    assert core.resume_session(ctx, "t1", detach=True, pacing=TMUX_PACE).session.session_id == UUID
+    assert claude_resumes(fake_claude) == 2
+
+
+def test_n2_a_new_tmux_session_that_cannot_tell_is_recorded_with_its_id(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    list_fails_after_the_pane_starts(fake_claude, monkeypatch, once=False)
+    with pytest.raises(StartUnknownError):
+        start(ctx, agents)
+    noted = sessions.read(ctx.paths)[UUID]
+    assert noted.unconfirmed
+    assert noted.unconfirmed == noted.starting_since
+
+
+@pytest.mark.parametrize("resuming", [False, True])
+def test_n3_a_pane_seen_dead_at_the_last_observation_is_a_failure_with_its_screen(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    agents: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    resuming: bool,
+) -> None:
+    if resuming:
+        stopped_tmux_session(ctx, agents)
+    fake_claude.set("interactive", rc=3)  # claude dies at once
+    monkeypatch.setattr(
+        core, "_tmux_look", lambda *_a: (Look.ABSENT, None, "")
+    )  # the polls miss it
+
+    def launch() -> object:
+        if resuming:
+            return core.resume_session(ctx, "t1", detach=True, pacing=TMUX_PACE)
+        return start(ctx, agents)
+
+    with pytest.raises(CcError, match="exited 3 right after starting") as seen:
+        launch()
+    assert not isinstance(seen.value, StartUnknownError)

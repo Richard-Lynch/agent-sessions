@@ -3229,18 +3229,7 @@ def _launch_tmux(
         if not resuming:  # no pane, no claude: nothing to manage
             sessions.update(ctx.paths, uuid, lambda _: None)
         raise
-    try:
-        session = _registered(ctx, server, pane, uuid, account, pacing)
-    except _DiedError:
-        if not resuming:  # it never ran: no conversation to manage
-            sessions.update(ctx.paths, uuid, lambda _: None)
-        raise
-    except CcError as error:
-        msg = (
-            f"{error}. It is recorded as {uuid} ({launch.name}): `ccs ls` shows it once claude "
-            f"registers, and `ccs stop {uuid}` stops it"
-        )
-        raise type(error)(msg) from error
+    session = _registered_recorded(ctx, (server, pane), launch, (uuid, since), pacing)
     if session.session_id != uuid:
         stop_process(
             session.pid or 0, process_tree.started_at(session.pid or 0) or "", sleep=pacing.sleep
@@ -3262,6 +3251,47 @@ def _launch_tmux(
     # The background job it was moved from stays stopped: see `effective_state`.
     _refresh_record(ctx, uuid, record, pane, notes)
     return Started(launch, session, debug_log, since, tuple(notes), pane=pane)
+
+
+def _registered_recorded(
+    ctx: Context,
+    where: tuple[tmux.Server, str],
+    launch: Launch,
+    began: tuple[str, float],
+    pacing: Pacing,
+) -> Session:
+    """`_registered`, with what a start that did not register leaves behind in cc's record."""
+    (server, pane), (uuid, since) = where, began
+    try:
+        return _registered(ctx, server, pane, uuid, launch.account, pacing)
+    except _DiedError:
+        if not launch.uuid:  # it never ran: no conversation to manage
+            sessions.update(ctx.paths, uuid, lambda _: None)
+        raise
+    except CcError as error:
+        if isinstance(error, StartUnknownError):
+            _note_unconfirmed(ctx, uuid, since, error)
+        msg = (
+            f"{error}. It is recorded as {uuid} ({launch.name}): `ccs ls` shows it once claude "
+            f"registers, and `ccs stop {uuid}` stops it"
+        )
+        raise type(error)(msg) from error
+
+
+def _note_unconfirmed(ctx: Context, uuid: str, since: float, error: StartUnknownError) -> None:
+    """Record a tmux start that could not be confirmed, as a background one is: a retry waits.
+
+    A record that cannot be saved adds a line to the message and changes nothing else.
+    """
+    noted = datetime.fromtimestamp(since, tz=UTC).isoformat(timespec="seconds")
+    try:
+        sessions.update(
+            ctx.paths,
+            uuid,
+            lambda r: None if r is None else replace(r, starting_since=noted, unconfirmed=noted),
+        )
+    except (CcError, OSError) as saving:
+        error.args = (f"{error}\nAlso: cc could not record this attempt ({saving}).",)
 
 
 def _refresh_record(
@@ -3413,6 +3443,8 @@ def _registered(
     seen = observe(ctx, uuid, account)
     if seen.where is Where.TMUX and seen.live is not None:
         return seen.live
+    if seen.where is Where.STOPPED and (seen.pane is None or seen.pane.dead):
+        raise _pane_gone(server, pane, seen.pane)  # it died after the last look: a failure
     if seen.where is Where.UNKNOWN:
         looks.append(Look.UNREADABLE)
         why = seen.why
@@ -3445,16 +3477,23 @@ def _tmux_look(
     except CcError as error:
         return Look.UNREADABLE, None, str(error)
     if found is None or found.dead:
-        status = f"exited {found.dead_status}" if found is not None else "exited"
-        tail = _pane_screen(server, pane) if found is not None else ""
-        msg = f"claude in tmux pane {pane} {status} right after starting\n{tail}"
-        raise _DiedError(msg)
+        raise _pane_gone(server, pane, found)
     try:
         listed = read_account_sessions(ctx, account, include_all=False)
     except CcError as error:
         return Look.UNREADABLE, None, str(error)
     mine = next((s for s in listed if s.pid == found.pid and not s.background), None)
     return (Look.LIVE, mine, "") if mine is not None else (Look.ABSENT, None, "")
+
+
+def _pane_gone(server: tmux.Server, pane: str, found: tmux.Pane | None) -> _DiedError:
+    """The failure for a pane that is gone or dead (`found`), with its screen if there is one.
+
+    Both `_tmux_look` and the last observation judge a pane with this.
+    """
+    status = f"exited {found.dead_status}" if found is not None else "exited"
+    tail = _pane_screen(server, pane) if found is not None else ""
+    return _DiedError(f"claude in tmux pane {pane} {status} right after starting\n{tail}")
 
 
 def _pane_screen(server: tmux.Server, pane: str) -> str:
@@ -3940,6 +3979,7 @@ def _resume_held(
     # An unconfirmed attempt inside its grace wins over whatever a job that is not running shows
     # (absent, stopped, dead, failed, no process): only a running one changes that, above.
     earlier = _launch_noted(record) and record is not None and bool(record.unconfirmed)
+    earlier = earlier and not (seen.pane is not None and seen.pane.dead)  # seen dead: it failed
     listed = not earlier and (_is_starting(seen.job, record) or noted)  # no process yet
     look = Look.NO_PROCESS if listed else Look.ABSENT
     outcome = decide(printed_id=False, looks=[look], resume=True, earlier_attempt=earlier)

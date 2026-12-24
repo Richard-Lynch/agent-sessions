@@ -173,6 +173,12 @@ def _read(ctx: core.Context, uuid: str, *, snapshot: bool = False) -> list[dict[
     return result
 
 
+# A pending message whose detail starts so was never typed into its recipient, so it is tried
+# again once the recipient is idle. The writer and `_messages` both use it (an older ccs knows only
+# this text, so a "cannot tell" resume is written under it too).
+NOT_TYPED = "resume refused: "
+
+
 def _messages(ctx: core.Context, uuid: str, *, snapshot: bool = False) -> list[dict[str, object]]:
     messages: dict[str, dict[str, object]] = {}
     for record in _read(ctx, uuid, snapshot=snapshot):
@@ -190,7 +196,7 @@ def _messages(ctx: core.Context, uuid: str, *, snapshot: bool = False) -> list[d
             elif (
                 record.get("status") == "pending"
                 and detail not in ("recipient stopped", "queued system notice")
-                and not detail.startswith("resume refused: ")
+                and not detail.startswith(NOT_TYPED)
                 and not (detail == "" and messages[key].get("from") == "cc")
             ):
                 messages[key].setdefault("attempt_at", messages[key]["at"])
@@ -1126,9 +1132,9 @@ def _finish_delivery(
         try:
             _resume(ctx, uuid, str(message.get("from") or ""))
         except StartUnknownError as error:  # not a failure: stays pending, nothing is started
-            status, detail = "pending", f"resume could not be confirmed: {error}"
+            status, detail = "pending", f"{NOT_TYPED}could not be confirmed: {error}"
         except CcError as error:
-            status, detail = "pending", f"resume refused: {error}"
+            status, detail = "pending", f"{NOT_TYPED}{error}"
         else:
             status, detail = _deliver(ctx, uuid, message)
     else:
