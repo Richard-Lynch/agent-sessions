@@ -1502,6 +1502,40 @@ def crew_deny_command(ref: str, *, reason: Annotated[str, typer.Option("--reason
         typer.echo(f"denied {item['id']}")
 
 
+@crew_app.command("repair")
+def crew_repair_command(
+    sender: Annotated[
+        str,
+        typer.Argument(
+            help="The sender: `cli`, a session uuid or name, or the file name from `ccs doctor`."
+        ),
+    ],
+) -> None:
+    """Repair a damaged send limit file: keep a copy, then make the sender wait a full minute.
+
+    Owner only. This version refuses every send from the sender for a full minute whatever limit
+    it is configured with. A ccs that predates this only counts the rows the repair leaves, one per
+    send allowed by the limit in force when you ran it, so it waits a full minute only if its own
+    limit is no higher. Like every send limit it runs on the clock: a jump forward ends the wait
+    early, and a row dated more than a minute ahead counts as damage.
+    """
+    with _reporting():
+        ctx = core.Context.load()
+        who = identity.caller(ctx)
+        if who.origin != "unknown" or who.uuid is not None:
+            msg = "only the owner may repair a send limit; run this outside a session"
+            raise CcError(msg)
+        result = mailbox.repair_throttle(ctx, sender)
+    if result.state == "repaired":
+        typer.echo(f"repaired {result.path}")
+        typer.echo(f"kept the damaged file as {result.copy}")
+        typer.echo("the sender can send again after waiting a full minute")
+    elif result.state == "healthy":
+        typer.echo(f"{result.path} is healthy; nothing changed")
+    else:
+        typer.echo(f"{result.path} does not exist; nothing to repair")
+
+
 @crew_app.command("pending")
 def crew_pending_command(
     *,

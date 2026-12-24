@@ -4164,7 +4164,7 @@ def doctor(ctx: Context) -> Report:
     add(f"worktrees with no live session: {len(left)} (remove with `git worktree remove`)")
     for leftover in left:
         add(f"  {leftover.describe()}")
-    for line, bad in _room_doctor_lines(ctx):
+    for line, bad in (*_room_doctor_lines(ctx), *_throttle_doctor_lines(ctx)):
         add(line, problem=bad)
     add(f"config: {ctx.config.path or 'defaults (no file)'}")
     if ctx.multi:
@@ -4182,6 +4182,14 @@ def _room_doctor_lines(ctx: Context) -> list[tuple[str, bool]]:
         return [(f"empty room older than 7 days: {room}", False) for room in rooms.empty_old(ctx)]
     except CcError as error:
         return [(f"rooms: {error}", True)]
+
+
+def _throttle_doctor_lines(ctx: Context) -> list[tuple[str, bool]]:
+    """Damaged send limit files, read-only; only `ccs crew repair` changes one."""
+    mailbox = importlib.import_module("agent_sessions.crew.mailbox")
+    return [
+        (f"send limit file {path}: {text}", True) for path, text in mailbox.damaged_throttles(ctx)
+    ]
 
 
 ORPHANS_SHOWN = 5

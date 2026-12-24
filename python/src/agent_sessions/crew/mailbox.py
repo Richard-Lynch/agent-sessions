@@ -5,11 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import stat
 import time
 import unicodedata
 from collections import Counter
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -588,13 +591,26 @@ def store_access_notice(
         raise CcError(detail)
 
 
+THROTTLE_NAME = re.compile(
+    r"[0-9a-f]{64}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
+
+
+def _throttle_stem(sender: str) -> str:
+    """The file name (without extension) of a sender's throttle file: its uuid, else a hash."""
+    try:
+        return str(UUID(sender))
+    except ValueError:
+        return hashlib.sha256(sender.encode()).hexdigest()
+
+
+def _throttle_dir(ctx: core.Context) -> Path:
+    return ctx.paths.state_dir / "crew" / "throttle"
+
+
 def _throttle_path(ctx: core.Context, sender: str) -> Path:
     """The sender's private throttle file, independent of every recipient mailbox."""
-    try:
-        name = str(UUID(sender))
-    except ValueError:
-        name = hashlib.sha256(sender.encode()).hexdigest()
-    return ctx.paths.state_dir / "crew" / "throttle" / f"{name}.jsonl"
+    return _throttle_dir(ctx) / f"{_throttle_stem(sender)}.jsonl"
 
 
 def _throttle_window() -> datetime:
@@ -619,38 +635,93 @@ def _throttle_row(row: object) -> dict[str, object]:
         if not isinstance(row.get(key), str | None):
             msg = f"row {key} is not text"
             raise TypeError(msg)
-    datetime.fromisoformat(str(row["at"]))
+    if _throttle_fresh(str(row["at"])) is None:
+        msg = "row time is not a time with a timezone, or is more than a minute ahead"
+        raise ValueError(msg)
+    if "cooldown" in row and (
+        row["cooldown"] is not True or not str(row["id"]).startswith("repair-")
+    ):
+        msg = "cooldown mark is not true on a repair row"
+        raise ValueError(msg)
     return row
+
+
+def _throttle_fresh(text: str) -> bool | None:
+    """Is a row's time inside the window? None if some reader could not compare it (damage)."""
+    try:
+        at = datetime.fromisoformat(text)
+        if at.utcoffset() is None:
+            return None
+        # More than a window ahead means the clock was set back (or the row is wrong): damage the
+        # owner can repair, not a block that lasts until the clock catches up.
+        if at > datetime.now(tz=UTC) + timedelta(seconds=60):
+            return None
+        return at > _throttle_window()
+    except (ValueError, OverflowError):
+        return None
+
+
+def _throttle_ref(sender: str) -> str:
+    """What `ccs crew repair` takes for this sender: its uuid, `cli`, else its file's name."""
+    return sender if sender == "cli" or _throttle_stem(sender) == sender else _throttle_stem(sender)
+
+
+def _throttle_parse(content: bytes) -> list[dict[str, object]]:
+    """Every row of a throttle file, or ValueError naming what is wrong with it.
+
+    Every line's shape is checked before anything is filtered or pruned by age: a line that is not
+    a well-formed row must refuse the send, never be skipped and later rewritten away.
+    """
+    if content and not content.endswith(b"\n"):
+        msg = "incomplete final line"
+        raise ValueError(msg)
+    try:
+        return [_throttle_row(json.loads(line)) for line in content.splitlines()]
+    except RecursionError as error:
+        msg = "a line is nested too deeply"
+        raise ValueError(msg) from error
+    except (KeyError, TypeError, OverflowError) as error:
+        raise ValueError(str(error)) from error
+
+
+def _plain(text: str) -> str:
+    """`text` with control characters escaped, so nothing in it can drive a terminal."""
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode() for c in text)
+
+
+def _throttle_damaged(path: Path, ref: str, detail: str) -> SourceUnreadableError:
+    msg = (
+        f"the send limit file {_plain(str(path))} is damaged ({_plain(detail)}), so every send "
+        f"from this sender is refused. Ask the owner to run `ccs crew repair {ref}`: it keeps a "
+        "copy of the damaged file and the sender then waits a full minute before sending again."
+    )
+    return SourceUnreadableError(msg)
 
 
 def _throttle_recent(ctx: core.Context, sender: str) -> list[dict[str, object]]:
     """The sender's sends in the last minute; an unreadable line refuses the send."""
+    path = _throttle_path(ctx, sender)
     try:
-        content = _throttle_path(ctx, sender).read_bytes()
+        content = _read_regular(path, follow=True)
     except FileNotFoundError:
         return []
     except OSError as error:
-        msg = f"cannot read send throttle for {sender}: {error}; repair it"
+        msg = (
+            f"cannot read the send limit file {path}: {error}. It is not damaged, so "
+            "`ccs crew repair` will not touch it; fix its permissions or what is in its place."
+        )
         raise SourceUnreadableError(msg) from error
+    try:
+        rows = _throttle_parse(content)
+    except ValueError as error:
+        raise _throttle_damaged(path, _throttle_ref(sender), str(error)) from error
     sends: dict[str, dict[str, object]] = {}
     released: set[str] = set()
-    window = _throttle_window()
-    if content and not content.endswith(b"\n"):
-        detail = "incomplete final line"
-        msg = f"cannot read crew mailbox timestamp in the send throttle for {sender}: {detail}"
-        raise SourceUnreadableError(msg)
-    try:
-        # Check every line's shape before filtering or pruning by age: a line that is not a
-        # well-formed row must refuse the send, never be skipped and later rewritten away.
-        rows = [_throttle_row(json.loads(line)) for line in content.splitlines()]
-        for row in rows:
-            if isinstance(row.get("release"), str):
-                released.add(str(row["release"]))
-            elif datetime.fromisoformat(str(row["at"])) > window:
-                sends[str(row["id"])] = row
-    except (ValueError, KeyError, TypeError) as error:
-        msg = f"cannot read crew mailbox timestamp in the send throttle for {sender}: {error}"
-        raise SourceUnreadableError(msg) from error
+    for row in rows:
+        if isinstance(row.get("release"), str):
+            released.add(str(row["release"]))
+        elif _throttle_fresh(str(row["at"])):
+            sends[str(row["id"])] = row
     return [{**row, "refused": row["id"] in released} for row in sends.values()]
 
 
@@ -667,26 +738,220 @@ def _write_all(fd: int, data: bytes) -> None:
 
 def _throttle_write(ctx: core.Context, sender: str, rows: list[dict[str, object]]) -> None:
     """Replace the sender's throttle file atomically with owner-only permissions."""
-    path = _throttle_path(ctx, sender)
+    _throttle_replace(_throttle_path(ctx, sender), rows)
+
+
+def _throttle_replace(path: Path, rows: list[dict[str, object]]) -> None:
+    """Atomically replace a throttle file: a reader sees the old file or the new, never neither."""
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         path.parent.chmod(0o700)
-        temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        fd = os.open(temp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+        # A name nobody can predict, created exclusively and without following a link: a planted
+        # link at the name is never written through.
+        temp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+        fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
         try:
             os.fchmod(fd, 0o600)
             _write_all(fd, "".join(json.dumps(row) + "\n" for row in rows).encode())
+            os.close(fd)
+            temp.replace(path)
         except BaseException:
             # Keep the previous throttle file: never publish a partial replacement.
-            os.close(fd)
+            with suppress(OSError):
+                os.close(fd)
             with suppress(OSError):
                 temp.unlink()
             raise
-        os.close(fd)
-        temp.replace(path)
     except OSError as error:
         msg = f"cannot write send throttle: {error}; repair permissions and retry"
         raise CcError(msg) from error
+
+
+@dataclass(frozen=True)
+class ThrottleRepair:
+    """What `repair_throttle` found: the file, whether it needed repair, the copy it kept."""
+
+    path: Path
+    state: Literal["healthy", "missing", "repaired"]
+    copy: Path | None = None
+
+
+def _system_stem(ref: str, directory: Path) -> str | None:
+    """The file stem of a sender that is not a session (`cc`, say), if it has a throttle file."""
+    stem = _throttle_stem(ref)
+    return stem if (directory / f"{stem}.jsonl").is_file() else None
+
+
+def _throttle_stem_for(ctx: core.Context, ref: str) -> str:
+    """The throttle file stem for a sender given as `cli`, a uuid, a session name or a file name.
+
+    The result is always a name ccs makes (a canonical uuid or 64 lowercase hex digits): `ref` is
+    never used as a path.
+    """
+    if ref == "cli":
+        return _throttle_stem(ref)
+    try:
+        return str(UUID(ref))
+    except ValueError:
+        pass
+    directory = _throttle_dir(ctx)
+    if re.fullmatch(r"[0-9a-f]{64}", ref):
+        return ref
+    records = sessions.read(ctx.paths)
+    named = [key for key, record in records.items() if record.name == ref]
+    system = _system_stem(ref, directory)
+    if len(named) > 1:
+        msg = f"{ref!r} names several sessions ({', '.join(named)}); use one's uuid"
+        raise CcError(msg)
+    if named and system:
+        msg = (
+            f"{ref!r} is both a session ({named[0]}) and a sender that is not a session; "
+            f"use `{named[0]}` for the session or `{system}` for the other"
+        )
+        raise CcError(msg)
+    try:
+        return resolve(ctx, records, ref)
+    except CcError as error:
+        if system and str(error).startswith("no session"):
+            return system
+        raise
+
+
+def _stamp() -> str:
+    return datetime.now(tz=UTC).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _quarantine_copy(path: Path, content: bytes) -> Path:
+    """Keep the damaged bytes beside the file under a name nothing else holds, never overwriting."""
+    stamp = _stamp()
+    for attempt in range(1000):
+        copy = path.with_name(f"{path.name}.damaged-{stamp}{f'-{attempt}' if attempt else ''}")
+        try:
+            # O_EXCL: an existing copy, or a link planted at the name, is skipped, never followed.
+            fd = os.open(copy, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            continue
+        try:
+            os.fchmod(fd, 0o600)
+            _write_all(fd, content)
+            os.fsync(fd)
+        except BaseException:
+            os.close(fd)
+            with suppress(OSError):
+                copy.unlink()
+            raise
+        os.close(fd)
+        return copy
+    msg = f"cannot keep a copy of {path}: too many earlier copies; remove some and retry"
+    raise CcError(msg)
+
+
+def _read_regular(path: Path, *, follow: bool = False) -> bytes:
+    """The bytes of a regular file; FileNotFoundError if there is none.
+
+    Opened without blocking and checked afterwards, so a named pipe fails instead of hanging. A
+    link fails (ELOOP) unless `follow`: only the ordinary send reads through one, as it always did.
+    """
+    flags = os.O_RDONLY | os.O_NONBLOCK | (0 if follow else os.O_NOFOLLOW)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            msg = f"{path} is not a regular file"
+            raise OSError(msg)
+        with os.fdopen(os.dup(fd), "rb") as handle:
+            return handle.read()
+    finally:
+        os.close(fd)
+
+
+def repair_throttle(ctx: core.Context, ref: str) -> ThrottleRepair:
+    """Owner repair of a damaged send limit file: keep a copy, then start a full cooldown.
+
+    Under the sends' own lock. A healthy, missing, linked or unreadable (not damaged) file is not
+    touched. The copy is written first and the new file replaces the old atomically, so a crash
+    leaves the damaged file (still refusing) or the new one, never a missing file (which would mean
+    no limit).
+
+    The new file holds `max_sends_per_minute` send rows stamped now, each marked `cooldown`. This
+    version refuses every send while a marked row is inside the window, whatever limit its process
+    is configured with. A version that predates the mark counts the rows only, so it waits a full
+    window only if its own limit is no higher than the one in force here when the repair ran.
+    """
+    stem = _throttle_stem_for(ctx, ref)
+    if THROTTLE_NAME.fullmatch(stem) is None:  # nothing but a name ccs makes becomes a path
+        msg = f"{ref!r} is not a sender ccs knows"
+        raise CcError(msg)
+    directory = _throttle_dir(ctx)
+    path = directory / f"{stem}.jsonl"
+    with keepalive.crew_events_lock(ctx.paths):
+        if directory.is_symlink():
+            msg = f"{directory} is a link, not a folder ccs made; not repairing anything in it"
+            raise SourceUnreadableError(msg)
+        try:
+            content = _read_regular(path)
+        except FileNotFoundError:
+            return ThrottleRepair(path, "missing")
+        except OSError as error:
+            msg = (
+                f"cannot read the send limit file {path}: {error}. It is not damaged (or not a "
+                "plain file), so it is not repaired; fix its permissions or what is in its place."
+            )
+            raise SourceUnreadableError(msg) from error
+        try:
+            _throttle_parse(content)
+        except ValueError:
+            pass
+        else:
+            return ThrottleRepair(path, "healthy")
+        try:
+            copy = _quarantine_copy(path, content)
+        except OSError as error:
+            msg = f"cannot keep a copy of {path}: {error}; the file was not changed"
+            raise CcError(msg) from error
+        now = datetime.now(tz=UTC).isoformat()
+        cooldown: list[dict[str, object]] = [
+            {"id": f"repair-{uuid4()}", "at": now, "to": None, "body": None, "cooldown": True}
+            for _ in range(max(1, ctx.config.crew.max_sends_per_minute))
+        ]
+        _throttle_replace(path, cooldown)
+        return ThrottleRepair(path, "repaired", copy)
+
+
+def damaged_throttles(ctx: core.Context) -> list[tuple[str, str]]:
+    """Read-only: each throttle file that does not parse, with what is wrong (escaped for display).
+
+    A file that cannot be read at all is not corruption: it is reported, and repair refuses it. So
+    is a folder that cannot be listed; a folder that does not exist is simply clean. A repair
+    command is printed only for a file whose name ccs made.
+    """
+    directory = _throttle_dir(ctx)
+    try:
+        with os.scandir(directory) as entries:
+            names = sorted(e.name for e in entries if e.name.endswith(".jsonl"))
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        return [
+            (_plain(str(directory)), _plain(f"cannot be listed ({error}); fix its permissions"))
+        ]
+    found: list[tuple[str, str]] = []
+    for name in names:
+        path = directory / name
+        ours = THROTTLE_NAME.fullmatch(name.removesuffix(".jsonl")) is not None
+        try:
+            _throttle_parse(_read_regular(path))
+        except ValueError as error:
+            fix = (
+                f"the owner repairs it with `ccs crew repair {path.stem}`"
+                if ours
+                else "its name is not one ccs makes, so ccs will not repair it"
+            )
+            found.append((_plain(str(path)), _plain(f"damaged ({error}); {fix}")))
+        except OSError as error:
+            found.append(
+                (_plain(str(path)), _plain(f"unreadable ({error}); not damaged, so fix what it is"))
+            )
+    return found
 
 
 def _throttle_record(
@@ -746,9 +1011,14 @@ def check_sender_limits_locked(ctx: core.Context, uuid: str, message: dict[str, 
         for old in recent
     )
     counted = [old for old in recent if not old.get("refused")]
-    if duplicate or len(counted) >= ctx.config.crew.max_sends_per_minute:
+    cooling = any(old.get("cooldown") is True for old in counted)
+    if duplicate or cooling or len(counted) >= ctx.config.crew.max_sends_per_minute:
         detail = (
-            "duplicate message within 60 seconds" if duplicate else "[crew] max_sends_per_minute"
+            "duplicate message within 60 seconds"
+            if duplicate
+            else "send limit was repaired; the sender waits a full minute"
+            if cooling
+            else "[crew] max_sends_per_minute"
         )
         msg = f"{detail}; wait before retrying"
         raise CcError(msg)
@@ -1024,7 +1294,10 @@ def _check_room_throttle(ctx: core.Context, who: identity.Caller, name: str, tex
     sender = who.uuid or ""
     recent = _throttle_recent(ctx, sender)
     counted = [old for old in recent if not old.get("refused")]
-    if len(counted) >= ctx.config.crew.max_sends_per_minute or any(
+    if (
+        len(counted) >= ctx.config.crew.max_sends_per_minute
+        or any(old.get("cooldown") is True for old in counted)
+    ) or any(
         old.get("room") == name and old.get("body") == text and not old.get("refused")
         for old in recent
     ):
