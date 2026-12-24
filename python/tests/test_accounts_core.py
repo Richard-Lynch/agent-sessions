@@ -1473,57 +1473,6 @@ def moved_to_tmux(fake: FakeClaude, home: Path) -> None:
     (folder / "pane-root.json").write_text(pane.read_text())
 
 
-def test_ccs_stop_by_name_refuses_a_root_moved_to_tmux_while_it_waited(
-    multi: core.Context, fake_claude: FakeClaude, home: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    crew_pair(multi, fake_claude)
-    swap_when_root_is_locked(monkeypatch, lambda: moved_to_tmux(fake_claude, home))
-    result = runner.invoke(cli.app, ["stop", "t1"])
-    assert result.exit_code == 1, result.output
-    assert "not stopping t1" in result.output
-    assert stopped_jobs(fake_claude) == []  # the child is left running, the pane too
-
-
-def test_ccs_stop_by_name_refuses_a_root_now_on_two_accounts_before_its_children(
-    multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    crew_pair(multi, fake_claude)
-    swap_when_root_is_locked(
-        monkeypatch, lambda: fake_claude.agents([record("t1", id="0f0f0f0f", pid=1005)])
-    )
-    result = runner.invoke(cli.app, ["stop", "t1"])
-    assert result.exit_code == 1, result.output
-    assert "also runs as sub1" in result.output
-    assert stopped_jobs(fake_claude) == []
-
-
-def test_ccs_stop_by_name_of_a_root_that_ended_meanwhile_is_not_an_error(
-    multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    crew_pair(multi, fake_claude)
-    swap_when_root_is_locked(
-        monkeypatch, lambda: agents_on(fake_claude, [child_job()], include_all=False)
-    )
-    stopped = core.stop_session(multi, "t1", pacing=FAST)
-    assert stopped.session_id == SID  # as before: its children go, and the root "was not running"
-    assert stopped_jobs(fake_claude) == [CHILD_ID]
-
-
-def test_a_stop_by_name_with_an_unreadable_listing_under_the_lock_stops_nothing(
-    multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    crew_pair(multi, fake_claude)
-
-    def unreadable() -> None:
-        folder = fake_claude.root / "accounts" / SUB2_DIR
-        (folder / "agents.json").write_text("not json")
-
-    swap_when_root_is_locked(monkeypatch, unreadable)
-    with pytest.raises(CcError, match="cannot read"):
-        core.stop_session(multi, "t1", pacing=FAST)
-    assert stopped_jobs(fake_claude) == []
-
-
 def test_a_forced_stop_of_a_keepalive_session_still_stops_its_children_first(
     multi: core.Context, fake_claude: FakeClaude, home: Path
 ) -> None:
@@ -1541,8 +1490,8 @@ def test_a_forced_stop_of_a_keepalive_session_still_stops_its_children_first(
 # --- the root differs between being resolved and being checked: one table, both ways of asking ----
 #
 # Each row swaps what claude lists while the stop waits for the root's lock, then stops "t1" (which
-# has a child) by name and as a chosen job, through the real path, and asserts which `claude stop`
-# calls were made. The table with main's and the old behaviour is in the pull request.
+# has a child) as a chosen job, through the real path, and asserts which `claude stop` calls were
+# made. A stop by name is not part of this: it is unchanged (see the pull request).
 
 NEW_SID = SID.replace("a", "d")
 
@@ -1579,28 +1528,18 @@ REFUSED_ROWS: dict[str, Callable[[FakeClaude], None]] = {
 }
 
 
-@pytest.mark.parametrize("how", ["by-name", "chosen"])
 @pytest.mark.parametrize("row", list(REFUSED_ROWS))
 def test_the_root_that_differs_is_refused_before_any_child_is_stopped(
-    multi: core.Context,
-    fake_claude: FakeClaude,
-    monkeypatch: pytest.MonkeyPatch,
-    row: str,
-    how: str,
+    multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch, row: str
 ) -> None:
     chosen = crew_pair(multi, fake_claude)
     swap_when_root_is_locked(monkeypatch, lambda: REFUSED_ROWS[row](fake_claude))
-    ask = (
-        (lambda: core.stop_session(multi, "t1", pacing=FAST))
-        if how == "by-name"
-        else (lambda: core.stop_session(multi, SID, found=core.Chosen(chosen), pacing=FAST))
-    )
     with pytest.raises(CcError):
-        ask()
+        core.stop_session(multi, SID, found=core.Chosen(chosen), pacing=FAST)
     assert stopped_jobs(fake_claude) == []
 
 
-def test_a_root_that_really_ended_goes_on_by_name_and_is_refused_when_chosen(
+def test_a_chosen_root_that_really_ended_is_refused(
     multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     chosen = crew_pair(multi, fake_claude)
@@ -1610,22 +1549,8 @@ def test_a_root_that_really_ended_goes_on_by_name_and_is_refused_when_chosen(
     assert stopped_jobs(fake_claude) == []
 
 
-def test_a_root_that_really_ended_by_name_is_stopped_as_main_does(
-    multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    crew_pair(multi, fake_claude)
-    swap_when_root_is_locked(monkeypatch, lambda: ended_everywhere(fake_claude))
-    stopped = core.stop_session(multi, "t1", pacing=FAST)
-    assert stopped.session_id == SID
-    assert stopped_jobs(fake_claude) == [CHILD_ID]  # its child goes; the root "was not running"
-
-
-@pytest.mark.parametrize("how", ["by-name", "chosen"])
 def test_a_root_that_gets_its_conversation_id_is_stopped_under_that_conversations_lock(
-    multi: core.Context,
-    fake_claude: FakeClaude,
-    monkeypatch: pytest.MonkeyPatch,
-    how: str,
+    multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mine = crew_pair(multi, fake_claude)
     starting_root = root_job(sessionId="", pid=None, status=None, startedAt=int(time.time() * 1000))
@@ -1667,11 +1592,8 @@ def test_a_root_that_gets_its_conversation_id_is_stopped_under_that_conversation
 
     monkeypatch.setattr(keepalive, "session_lock", lock)
     monkeypatch.setattr(core, "_cascade", cascade)
-    if how == "by-name":
-        core.stop_session(multi, "t1", pacing=FAST)
-    else:
-        row = replace(mine, session_id="", pid=None)
-        core.stop_session(multi, ID, found=core.Chosen(row), pacing=FAST)
+    row = replace(mine, session_id="", pid=None)
+    core.stop_session(multi, ID, found=core.Chosen(row), pacing=FAST)
     assert keys[:2] == [ID, SID]
     assert during == [True, True]
     assert stopped_jobs(fake_claude) == [CHILD_ID, ID]
@@ -1700,18 +1622,8 @@ def test_a_chosen_job_that_is_listed_as_stopped_is_refused_before_its_children(
     assert stopped_jobs(fake_claude) == []  # no `claude stop` call at all
 
 
-def test_by_name_a_job_listed_as_stopped_meanwhile_goes_on_as_main_does(
-    multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    crew_pair(multi, fake_claude)
-    swap_when_root_is_locked(monkeypatch, lambda: stopped_but_listed(fake_claude))
-    core.stop_session(multi, "t1", pacing=FAST)
-    assert stopped_jobs(fake_claude) == [CHILD_ID]  # the root "was not running"
-
-
-@pytest.mark.parametrize("how", ["by-name", "chosen"])
 def test_a_job_that_is_still_starting_is_not_taken_for_a_stopped_one(
-    multi: core.Context, fake_claude: FakeClaude, how: str
+    multi: core.Context, fake_claude: FakeClaude
 ) -> None:
     mine = crew_pair(multi, fake_claude)
     now = int(time.time() * 1000)
@@ -1723,10 +1635,83 @@ def test_a_job_that_is_still_starting_is_not_taken_for_a_stopped_one(
         SID,
         lambda r: replace(r, starting_since=datetime.now(tz=UTC).isoformat()) if r else r,
     )
-    if how == "chosen":
-        core.stop_session(
-            multi, SID, found=core.Chosen(replace(mine, pid=None, started_at_ms=now)), pacing=FAST
-        )
-    else:
-        core.stop_session(multi, "t1", pacing=FAST)
+    core.stop_session(
+        multi, SID, found=core.Chosen(replace(mine, pid=None, started_at_ms=now)), pacing=FAST
+    )
     assert ID in stopped_jobs(fake_claude)  # asked to stop, as for any starting job
+
+
+def test_a_replacement_that_is_still_starting_counts_as_running_elsewhere(
+    multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chosen = crew_pair(multi, fake_claude)
+    now = int(time.time() * 1000)
+    sessions.update(
+        multi.paths,
+        SID,
+        lambda r: replace(r, starting_since=datetime.now(tz=UTC).isoformat()) if r else r,
+    )
+
+    def swap() -> None:  # the chosen job runs, and another job for the chat has no pid yet
+        starting = root_job(id="0b0b0b0b", pid=None, status=None, startedAt=now)
+        for full in (False, True):
+            agents_on(fake_claude, [root_job(), starting, child_job()], include_all=full)
+
+    swap_when_root_is_locked(monkeypatch, swap)
+    with pytest.raises(CcError):
+        core.stop_session(multi, SID, found=core.Chosen(chosen), pacing=FAST)
+    assert stopped_jobs(fake_claude) == []
+
+
+def test_a_chosen_job_missing_from_the_listing_is_refused_not_stopped_by_its_saved_pid(
+    multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chosen = crew_pair(multi, fake_claude)
+    swap_when_root_is_locked(monkeypatch, lambda: ended_everywhere(fake_claude))
+    with pytest.raises(CcError, match="has ended since it was chosen"):
+        core.stop_session(multi, SID, found=core.Chosen(chosen), pacing=FAST)
+    assert stopped_jobs(fake_claude) == []
+
+
+def test_a_job_that_replaces_the_starting_one_while_it_is_stopped_is_not_stopped(
+    multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = int(time.time() * 1000)
+    starting = root_job(pid=None, status=None, startedAt=now)
+    for full in (False, True):
+        agents_on(fake_claude, [starting], include_all=full)
+    sessions.update(
+        multi.paths,
+        SID,
+        lambda r: (
+            replace(r, starting_since=datetime.now(tz=UTC).isoformat())
+            if r
+            else sessions.Record("bg", "/", "t1", account="sub2")
+        ),
+    )
+    mine = next(s for s in core.read_sessions(multi, include_all=True) if s.name == "t1")
+
+    def replaced(
+        ctx: core.Context,
+        seen: core.Observed,
+        account: core.Account | None,
+        who: str,
+        pacing: core.Pacing,
+    ) -> core.Observed:
+        for full in (False, True):  # the starting job went away; a new one runs the chat
+            agents_on(fake_claude, [root_job(id="0b0b0b0b", pid=1004)], include_all=full)
+        return core.observe(ctx, SID, account)
+
+    monkeypatch.setattr(core, "_stop_starting", replaced)
+    with pytest.raises(CcError, match="now runs as job 0b0b0b0b"):
+        core.stop_session(multi, SID, found=core.Chosen(mine), pacing=FAST)
+    assert "0b0b0b0b" not in stopped_jobs(fake_claude)
+
+
+def test_a_chosen_row_that_was_renamed_since_but_still_matches_is_stopped(
+    multi: core.Context, fake_claude: FakeClaude
+) -> None:
+    chosen = crew_pair(multi, fake_claude)
+    stale = replace(chosen, name="before-the-rename")  # the row the caller holds is out of date
+    core.stop_session(multi, SID, found=core.Chosen(stale, renamed_extra), pacing=FAST)
+    assert stopped_jobs(fake_claude) == [CHILD_ID, ID]

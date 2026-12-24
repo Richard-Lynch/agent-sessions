@@ -210,7 +210,7 @@ def test_stopping_a_tmux_session_with_a_child_stops_the_child_then_the_pane(
             "sessionId": child,
             "name": "kid",
             "cwd": "/",
-            "pid": 7_777_777,  # no such process: claude lists it, ps does not
+            "pid": os.getpid(),  # a process that runs: only the fake `claude stop` ends it for `ps`
             "status": "idle",
             "state": "blocked",
             "startedAt": 1_700_000_000_000,
@@ -225,6 +225,18 @@ def test_stopping_a_tmux_session_with_a_child_stops_the_child_then_the_pane(
     assert stopped.session_id == UUID
     assert (result.stopped, result.skipped, result.failed) == ([child, UUID], [], []), result.failed
     assert state(fake_claude)["panes"] == []
+    stops = [a for a in fake_claude.argvs() if a[0] == "stop"]
+    assert [a[1] for a in stops] == ["0c0c0c0c"]  # the child, through claude, before the pane went
+
+
+def test_a_chosen_tmux_row_whose_pane_is_gone_is_refused(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path
+) -> None:
+    start(ctx, agents)
+    row = next(r for r in core.read_sessions(ctx, include_all=False) if r.session_id == UUID)
+    core.stop_session(ctx, "t1", pacing=PACE)  # the pane is closed meanwhile
+    with pytest.raises(CcError, match="has ended since it was chosen"):
+        core.stop_session(ctx, UUID, pacing=PACE, found=core.Chosen(row))
 
 
 def test_a_chosen_bg_root_that_is_a_tmux_pane_now_is_refused_before_its_children(
@@ -245,7 +257,7 @@ def test_a_chosen_bg_root_that_is_a_tmux_pane_now_is_refused_before_its_children
             "sessionId": child,
             "name": "kid",
             "cwd": "/",
-            "pid": 7_777_777,
+            "pid": os.getpid(),
             "status": "idle",
             "state": "blocked",
             "startedAt": 1_700_000_000_000,

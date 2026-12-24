@@ -312,7 +312,7 @@ def test_cascade_serializes_detach_and_spawn(ctx, monkeypatch):
     detached = threading.Event()
     spawned = threading.Event()
 
-    def stop(ctx, session_id, account, pacing, job=""):
+    def stop(ctx, session_id, account, pacing):
         if session_id == "child":
             entered.set()
             assert release.wait(5)
