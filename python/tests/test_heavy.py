@@ -77,36 +77,23 @@ def shell(script: str) -> list[str]:
     return ["--", "sh", "-c", script]
 
 
-def release_path(path: Path) -> Path:
-    return path.with_name(path.name + ".release")
-
-
 def holding(path: Path) -> str:
-    """A shell script that says it started, then holds its slot until `release(path)`."""
-    gate = release_path(path)
-    if not gate.exists():
-        os.mkfifo(gate)
-    return f"echo started > {shlex.quote(str(path))}; read gate < {shlex.quote(str(gate))} || :"
+    """A shell script that says it started, then holds its slot until `release(job)`.
+
+    It waits on its own stdin, so it also ends when pytest dies: nothing is left behind.
+    """
+    return f"echo started > {shlex.quote(str(path))}; read gate || :"
 
 
-def release(path: Path) -> None:
-    """Let the job held by `holding(path)` end, however slowly it got as far as waiting."""
-    gate = release_path(path)
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline:
-        try:
-            os.close(os.open(gate, os.O_WRONLY | os.O_NONBLOCK))
-        except OSError as error:
-            if error.errno != errno.ENXIO:  # ENXIO: the job has not opened its end yet
-                raise
-            time.sleep(0.05)
-        else:
-            return
-    pytest.fail("the held job never waited for its release")
+def release(job: subprocess.Popen[str]) -> None:
+    """Let the job held by `holding` end: it gets the line it waits for."""
+    assert job.stdin is not None
+    job.stdin.write("\n")
+    job.stdin.flush()
 
 
 def hold(start: Callable[..., subprocess.Popen[str]], path: Path) -> subprocess.Popen[str]:
-    """Start a job that holds its slot until the test releases it (or the fixture reaps it)."""
+    """Start a job that holds its slot until the test releases it (or pytest ends)."""
     child = start(shell(holding(path)))
     wait_for(path.exists)
     return child
@@ -192,7 +179,7 @@ def test_one_slot_and_secrets(processes: Start, home: Path, tmp_path: Path) -> N
         p.read_text(encoding="utf-8") for p in heavy.state_dir(home).iterdir() if p.is_file()
     ]
     assert all("SECRET_TOKEN_123" not in text for text in (shown, *on_disk))
-    release(a_started)
+    release(a)
     assert finish(a)[0] == 0
     code, _, err = finish(b)
     assert code == 0
@@ -207,14 +194,15 @@ def test_a_killed_holder_frees_its_slot_even_with_a_child_left_behind(
 ) -> None:
     """`kill -9` of the job: its leftover child does not keep the slot."""
     pidfile = tmp_path / "leftover.pid"
-    a = processes(shell(f"sleep 600 & echo $! > {quoted(pidfile)}; wait"))
+    a = processes(shell(f"sleep 60 & echo $! > {quoted(pidfile)}; wait"))
     wait_for(pidfile.exists)
     leftover = int(pidfile.read_text(encoding="utf-8"))
     try:
         assert seen(home).holders[0][1].pid == a.pid
         os.kill(a.pid, signal.SIGKILL)
         a.wait(timeout=20)
-        assert finish(processes(["--max-wait", "10", "--", "true"]))[0] == 0
+        # Free at once: no clock decides it.
+        assert finish(processes(["--max-wait", "0", "--", "true"]))[0] == 0
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.kill(leftover, signal.SIGKILL)
@@ -230,7 +218,7 @@ def test_a_killed_waiter_does_not_block_the_line(
     b.wait(timeout=20)
     c_path = tmp_path / "c"
     c = processes(shell(f"echo > {quoted(c_path)}"))
-    release(tmp_path / "a")
+    release(a)
     assert finish(a)[0] == 0
     assert finish(c)[0] == 0
     assert c_path.exists()
@@ -245,7 +233,7 @@ def test_arrival_order(processes: Start, home: Path, tmp_path: Path) -> None:
     for number, letter in enumerate("BCD", 1):
         waiting.append(processes(shell(f"printf {letter} >> {quoted(log)}")))
         wait_for(lambda number=number: len(seen(home).waiters) == number)
-    release(tmp_path / "a")
+    release(a)
     assert finish(a)[0] == 0
     assert all(finish(child)[0] == 0 for child in waiting)
     assert log.read_text(encoding="utf-8") == "BCD"
@@ -314,7 +302,7 @@ def test_timeout(processes: Start, tmp_path: Path) -> None:
     assert finish(processes(["--max-wait", "1", "--", "touch", str(target)]))[0] == 75
     assert not target.exists()
     assert finish(processes(["--max-wait", "0", "--", "true"]))[0] == 75
-    release(tmp_path / "a")
+    release(a)
     assert finish(a)[0] == 0
     assert finish(processes(["--max-wait", "0", "--", "true"]))[0] == 0
     assert finish(processes(["--max-wait", "x", "--", "true"]))[0] == 2
@@ -343,11 +331,12 @@ def test_a_detached_child_queues(processes: Start, tmp_path: Path) -> None:
     """A process that has left the job (reparented) is not nested: it waits like any other."""
     out = tmp_path / "out"
     later = quoted(*CCS, "--max-wait", "1", "--", "true")
-    script = f"(sh -c 'sleep 0.5; {later}; echo $? > {out}' &); exec sleep 600"
+    script = f"(sh -c 'sleep 0.5; {later}; echo $? > {out}' &); exec sleep 60"
     holder = processes(shell(script))
     wait_for(out.exists)
     assert out.read_text(encoding="utf-8").strip() == "75"
     holder.kill()
+    holder.wait(timeout=20)  # reaped, so the fixture's group kill finds it gone
 
 
 @pytest.mark.parametrize("damage", ["missing", "damaged", "huge-pid", "wrong-types"])
@@ -367,7 +356,7 @@ def test_a_missing_or_damaged_record_counts_as_free(
         }[damage]
         path.write_text(text, encoding="utf-8")
     assert finish(processes(["--max-wait", "5", "--", "true"]))[0] == 0
-    release(tmp_path / "a")
+    release(a)
     assert finish(a)[0] == 0
 
 
@@ -378,7 +367,7 @@ def test_the_start_time_does_not_depend_on_tz(processes: Start, tmp_path: Path) 
     wait_for(a_started.exists)
     waiter = processes(["--max-wait", "1.5", "--", "true"], extra={"TZ": "America/New_York"})
     assert finish(waiter)[0] == 75
-    release(a_started)
+    release(a)
     assert finish(a)[0] == 0
 
 
@@ -462,7 +451,7 @@ def test_slots_and_reduction(processes: Start, home: Path, tmp_path: Path) -> No
     assert finish(processes(["--max-wait", "0", "--", "true"]))[0] == 75
     set_slots(home, 1)
     assert finish(processes(["--max-wait", "0", "--", "true"]))[0] == 75
-    release(tmp_path / "a")
+    release(a)
     assert finish(a)[0] == 0
     assert finish(processes(["--max-wait", "0", "--", "true"]))[0] == 75  # one still runs
     b.kill()
@@ -489,7 +478,7 @@ def test_listing(
     assert listing["slots"] == 1
     assert listing["holders"][0]["command"] == "sh"
     assert listing["waiters"][0]["position"] == 1
-    release(tmp_path / "a")
+    release(a)
     assert finish(a)[0] == 0
     assert finish(b)[0] == 0
 
@@ -520,7 +509,7 @@ def test_state_deleted_while_waiting(processes: Start, home: Path, tmp_path: Pat
     wait_for(lambda: bool(seen(home).waiters))
     shutil.rmtree(heavy.state_dir(home))
     assert finish(b)[0] == 0
-    release(tmp_path / "a")
+    release(a)
     assert finish(a)[0] == 0
 
 
