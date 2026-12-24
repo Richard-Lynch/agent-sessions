@@ -59,6 +59,7 @@ from agent_sessions.claude.debug_log import (
     read_bridge,
 )
 from agent_sessions.claude.process import Claude, Output, clean_env, without_colour_choice
+from agent_sessions.claude.small_json import JOB_LIMIT, LOGIN_LIMIT, read_small_json
 from agent_sessions.claude.state import (
     RECORD_KIND,
     SHORT_ID,
@@ -258,6 +259,9 @@ class Row:
     # Its `claude attach` clients, by pid (a live background session's; () for any other); None
     # when they could not be read.
     attached: tuple[registry.Client, ...] | None = ()
+    # Why its account was chosen, as cc recorded it when it started the session (`cli`, `override`,
+    # `repo`, `rule`, `default`, `pool:NAME+…`, `session`, `adopt`); None when no record has one.
+    chosen_by: str | None = None
     repo: str = field(init=False)  # the REPO column: the folder's name, a worktree's repo's
     worktree: bool = field(init=False)  # it runs in a claude worktree (the card's `worktree`)
     age_s: int | None = field(init=False)  # seconds since it started (STARTED); None: unknown
@@ -306,6 +310,8 @@ class Row:
         data.update(asdict(self.session))
         if not self.multi:
             data.pop("account", None)
+        else:
+            data["chosen_by"] = self.chosen_by
         if not raw:
             for name in RAW_CLAUDE_FIELDS:
                 data.pop(name, None)
@@ -719,6 +725,7 @@ def _row(
         crew=crew,
         agents=reg.agents.get(session.ref, 0),
         attached=_attached_of(reg, session),
+        chosen_by=(record.chosen_by or None) if record else None,
         last_agent_at=agent_at,
         last_user_at=user_at,
         now=now,
@@ -830,7 +837,7 @@ def list_sessions(
         with ThreadPoolExecutor(max_workers=1) as pool:
             pending = pool.submit(_account_notices, ctx)
             reg = ctx.read(include_all=include_all)
-            notices = pending.result()
+            notices = [*pending.result(), *bridge_problems(ctx, reg.running_jobs)]
     else:
         reg = ctx.read(include_all=include_all)
     follow_rotation(ctx.paths.log_dir)
@@ -3392,6 +3399,9 @@ def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
     launch, session = started.launch, started.session
     claude = ctx.claude_for(launch.account)
     outcome, link, rc_notes = _wait_for_rc(ctx, started, pacing)
+    if launch.account is not None and ctx.multi:
+        note = started_bridge_note(ctx, launch.account, session.id)  # a note only: it has started
+        rc_notes.extend([note] if note else [])
     if launch.backend == sessions.TMUX:
         result = NewResult(
             session=session,
@@ -4389,7 +4399,7 @@ def doctor(ctx: Context) -> Report:
         add(line, problem=bad)
     add(f"config: {ctx.config.path or 'defaults (no file)'}")
     if ctx.multi:
-        for line, bad in _account_doctor_lines(ctx):
+        for line, bad in _account_doctor_lines(ctx, reg.running_jobs):
             add(line, problem=bad)
     else:
         line, bad = _mcp_finding("", ctx.paths.claude_json)
@@ -4632,25 +4642,86 @@ def _mcp_finding(prefix: str, global_config: Path) -> tuple[str, bool]:
 
 def _account_uuid(global_config: Path) -> str:
     """`oauthAccount.accountUuid`, one field, compared only with job bridge owners."""
-    try:
-        data = json.loads(global_config.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
+    data = read_small_json(global_config, LOGIN_LIMIT)
     oauth = data.get("oauthAccount") if isinstance(data, dict) else None
     value = oauth.get("accountUuid") if isinstance(oauth, dict) else None
     return value if isinstance(value, str) else ""
 
 
-def _bridge_line(ctx: Context, account: Account, global_config: Path) -> tuple[str, bool]:
-    jobs_read = _jobs_of(ctx, account).jobs.values()
-    owners = {job.bridge_owner for job in jobs_read if job.bridge_owner}
+BRIDGE_DIFFERS = "differs (a job's Remote Control runs as another login)"
+
+
+def _bridge_line(
+    ctx: Context, account: Account, global_config: Path, running: frozenset[str]
+) -> tuple[str, bool]:
+    """Whether the jobs running now (`running`: their ids) have Remote Control on this login.
+
+    Only those jobs' own files are read, by id, never the jobs folder: a stopped job keeps the
+    owner it had, and an old or hostile file must cost nothing. A job not known to run is not
+    counted either.
+    """
+    base = accounts.claude_paths(ctx.config, account, ctx.paths.home).jobs
+    owners: set[str] = set()
+    for job_id in sorted(running):
+        owner = _job_owner(base, job_id)
+        if owner:
+            owners.add(owner)
     mine = _account_uuid(global_config)
     prefix = f"account {account.name}: bridge owner"
     if not owners or not mine:
         return f"{prefix}: unknown", False
     if owners == {mine}:
         return f"{prefix}: matches", False
-    return f"{prefix}: differs (a job's Remote Control runs as another login)", True
+    return f"{prefix}: {BRIDGE_DIFFERS}", True
+
+
+def _job_owner(base: Path, job_id: str) -> str:
+    """The account a running job's Remote Control runs as, from its own file only; "" if unknown."""
+    if not job_id or "/" in job_id or job_id.startswith("."):
+        return ""
+    record = read_small_json(base / job_id / "state.json", JOB_LIMIT)
+    owner = record.get("bridgeOwnerAccountUuid") if isinstance(record, dict) else None
+    return owner if isinstance(owner, str) else ""
+
+
+def bridge_problem(ctx: Context, account: Account, running: dict[str, frozenset[str]]) -> str:
+    """`ccs doctor`'s bridge-owner line for `account` when it differs, else "".
+
+    `running` is what a listing the caller already read says runs (`registry.running_jobs`), so
+    this makes no `claude` call. Whatever cannot be read says nothing; this only adds a warning.
+    """
+    try:
+        paths = accounts.claude_paths(ctx.config, account, ctx.paths.home)
+        line, problem = _bridge_line(
+            ctx, account, paths.global_config, running.get(account.name, frozenset())
+        )
+    except (CcError, OSError, ValueError):
+        return ""
+    return line if problem else ""
+
+
+def bridge_problems(ctx: Context, running: dict[str, frozenset[str]]) -> list[str]:
+    """`bridge_problem` for every account, the lines there are."""
+    lines = (bridge_problem(ctx, a, running) for a in accounts.table(ctx.config).accounts)
+    return [line for line in lines if line]
+
+
+def started_bridge_note(ctx: Context, account: Account, job_id: str) -> str:
+    """After a launch: the warning when the new session's Remote Control is on another login.
+
+    It reads that one job's file, and the account's login file, once each, safely
+    (`read_small_json`); it never scans the other jobs, waits, or makes a `claude` call. The
+    session has started, so nothing here may fail it: any error at all gives no note.
+    """
+    try:
+        paths = accounts.claude_paths(ctx.config, account, ctx.paths.home)
+        owner = _job_owner(paths.jobs, job_id)
+        mine = _account_uuid(paths.global_config)
+    except Exception:  # ruff: ignore[blind-except] a note after a start never fails it, whatever the file holds
+        return ""
+    if not owner or not mine or owner == mine:
+        return ""
+    return f"account {account.name}: bridge owner: {BRIDGE_DIFFERS}"
 
 
 Finding = tuple[str, bool]  # a doctor line, and whether it is a problem
@@ -4676,7 +4747,11 @@ def _login_lines(
 
 
 def _one_account_lines(
-    ctx: Context, account: Account, status: accounts.AuthStatus | str, pinned: dict[str, str] | None
+    ctx: Context,
+    account: Account,
+    status: accounts.AuthStatus | str,
+    pinned: dict[str, str] | None,
+    running: frozenset[str],
 ) -> list[Finding]:
     home = ctx.paths.home
     table = accounts.table(ctx.config)
@@ -4694,7 +4769,7 @@ def _one_account_lines(
     )
     out.append((f"account {account.name}: global config: {paths.global_config}", False))
     out.append(_mcp_finding(f"account {account.name}: ", paths.global_config))
-    out.append(_bridge_line(ctx, account, paths.global_config))
+    out.append(_bridge_line(ctx, account, paths.global_config, running))
     return out
 
 
@@ -4732,7 +4807,7 @@ def _environment_findings(ctx: Context) -> list[Finding]:
     return out
 
 
-def _account_doctor_lines(ctx: Context) -> list[Finding]:
+def _account_doctor_lines(ctx: Context, running: dict[str, frozenset[str]]) -> list[Finding]:
     """Issue #14 §9: each account's login, directory, fingerprint, links, MCP, then the rest."""
     table = accounts.table(ctx.config)
     home = ctx.paths.home
@@ -4752,7 +4827,10 @@ def _account_doctor_lines(ctx: Context) -> list[Finding]:
     with ThreadPoolExecutor(max_workers=len(table.accounts)) as pool:
         statuses = list(pool.map(status_of, table.accounts))
     for account, status in zip(table.accounts, statuses, strict=True):
-        out.extend(_one_account_lines(ctx, account, status, pins.get(account.name)))
+        shown = _one_account_lines(
+            ctx, account, status, pins.get(account.name), running.get(account.name, frozenset())
+        )
+        out.extend(shown)
     seen = [p["fingerprint"] for p in pins.values() if p.get("fingerprint")]
     if len(seen) != len(set(seen)):
         out.append(("accounts: two accounts are pinned to the same login", True))

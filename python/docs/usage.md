@@ -1174,6 +1174,23 @@ same rules as `new` for the current folder, applies. The identity check runs
 first. Register the MCP server per account with `ccs mcp install --account NAME` or
 `ccs mcp install --all`.
 
+A running job's Remote Control can run as another login than the account's. `ccs doctor` says so
+as `bridge owner: differs`; `ccs account status`, `ccs account ls` and the notices of `ccs list`
+(and its `--json` `notices`) say the same line. Only jobs running now count: a stopped job keeps the
+owner it had and never warns, and a job that is not known to run is not counted. Only the running
+jobs' own files (and the account's login file) are read, by id, opened without blocking and read
+safely (a pipe, a huge or hopelessly nested file means no answer); the jobs folder is never
+scanned. The list and `ls` use the session list they already read; `account status` reads its
+account's list once, and says in one plain line when it could not (never a problem, never the exit
+status). After a
+session starts on an account, its own job file is read once and compared; a difference is a note on
+the started result (CLI and MCP), never a failure, and any problem reading the file means no note.
+
+`ccs list --json` and MCP `list_sessions` give each session's `chosen_by` with `[accounts]`: why its
+account was chosen, as cc recorded it when it started the session (`cli`, `override`, `repo`,
+`rule`, `default`, `pool:NAME+…`, `session`, `adopt`). A session with none recorded, such as one cc
+did not start, has `null`. No email, organisation or account id is in any JSON.
+
 `ccs doctor` reports each account's login, `configDirectory`, whether its fingerprint is pinned,
 matches and is unique, and whether links are ok, missing or diverged. It checks that per-account
 entries are not symlinks, and reports the global config file, cc MCP registration and bridge owner.
