@@ -286,10 +286,7 @@ def _parent_decide(
         parent = parents[0]
         try:
             mode, _ = core.crew_ceiling(ctx, parent, None)
-            settings = (
-                accounts.claude_paths(ctx.config, ctx.account(parent.account), ctx.paths.home).dir
-                / "settings.json"
-            )
+            settings = core.policy_settings(ctx, parent)
             allowed = permissions.approval_allowed(mode, str(item["tool_name"]), settings)
         except CcError as error:
             msg = f"{error}; owner can run ccs crew approve {ref}"

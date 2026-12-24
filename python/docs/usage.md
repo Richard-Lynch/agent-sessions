@@ -1183,6 +1183,15 @@ give that process the variable (a launchd plist's `EnvironmentVariables`, say), 
 `[accounts]`, where each account names its folder and a caller's variable is dropped. `ccs doctor`
 run in each place shows which folder that caller uses.
 
+**Permission checks never follow the variable.** The crew permission ceiling and a parent's
+approvals read `~/.claude/settings.json`, and a crew session's transcripts are read from
+`~/.claude/projects`, because a session could otherwise point the variable at a folder of its own
+(looser settings, none, forged files). With the variable naming another folder, those commands
+refuse and say why; run them without it, or configure `[accounts]`. The trust check does not accept
+a non-default folder's own "trusted" mark in place of the `trusted-dirs` list (`--trust` or `[trust]
+auto` still approve and record it there). Tying these checks to the folder a session was launched
+with would lift the refusal; it is not built.
+
 With `[accounts]`, none of this applies: an account's folder is its `config_dir` and the caller's
 `CLAUDE_CONFIG_DIR` is never passed on.
 

@@ -1,16 +1,20 @@
 """With no `[accounts]`, ccs uses the folder `claude` itself would (issue #242)."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from agent_sessions import accounts, core, usage
+from agent_sessions import accounts, core, sessions, usage
 from agent_sessions.claude import folder, jobs, trust
+from agent_sessions.claude.state import Session
 from agent_sessions.config import Paths, load_config
-from agent_sessions.errors import CcError
+from agent_sessions.crew import approvals, identity
+from agent_sessions.errors import CcError, UntrustedError
 from tests.conftest import FakeClaude
 from tests.test_accounts_core import write_config
+from tests.test_crew_mailbox import setup_mail
 
 ELSEWHERE = "elsewhere"
 JOB = "0a0a0a0a"
@@ -186,3 +190,116 @@ def test_a_statusline_under_the_same_folder_is_credited(home: Path, elsewhere: P
     config = load_config(home)
     assert usage.account_here(config, home, str(elsewhere)) == usage.DEFAULT_ACCOUNT
     assert usage.account_here(config, home, None) is None  # another folder: another login
+
+
+# --- security: a caller's variable never decides a permission check -----------------------------
+
+REFUSED = "CLAUDE_CONFIG_DIR names"
+
+
+def with_folder(ctx: core.Context, home: Path) -> core.Context:
+    """`ctx` as a ccs started with the caller's variable already set sees its paths."""
+    return replace(ctx, paths=Paths.build(home, ctx.config))
+
+
+def a_parent(home: Path) -> Session:
+    return Session("tmux", "pane", "p" * 36, "parent", "", 123, "idle", None, None)
+
+
+def settings_parent(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(core, "saved_options", lambda *_: core.SavedOptions(permission="settings"))
+
+
+def test_a_loose_folder_cannot_raise_the_ceiling(
+    ctx: core.Context, home: Path, elsewhere: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (elsewhere / "settings.json").write_text(
+        json.dumps({"permissions": {"defaultMode": "bypassPermissions"}})
+    )
+    settings_parent(monkeypatch)
+    with pytest.raises(CcError, match=REFUSED):
+        core.crew_ceiling(with_folder(ctx, home), a_parent(home), None)
+
+
+def test_a_folder_without_settings_cannot_raise_the_ceiling(
+    ctx: core.Context, home: Path, elsewhere: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings_parent(monkeypatch)
+    assert not (elsewhere / "settings.json").exists()
+    with pytest.raises(CcError, match=REFUSED):
+        core.crew_ceiling(with_folder(ctx, home), a_parent(home), None)
+
+
+def test_a_linked_or_broken_folder_cannot_raise_the_ceiling(
+    ctx: core.Context, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings_parent(monkeypatch)
+    (home / "real").mkdir()
+    (home / "real" / "settings.json").write_text("{not json")
+    (home / "link").symlink_to(home / "real")
+    for name in ("link", "gone"):
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / name))
+        with pytest.raises(CcError, match=REFUSED):
+            core.crew_ceiling(with_folder(ctx, home), a_parent(home), None)
+
+
+def test_the_default_folder_still_decides_the_ceiling(
+    ctx: core.Context, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (home / ".claude").mkdir()
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps({"permissions": {"defaultMode": "plan"}})
+    )
+    settings_parent(monkeypatch)
+    assert core.crew_ceiling(with_folder(ctx, home), a_parent(home), None) == ("plan", "")
+
+
+def test_a_child_cannot_approve_through_its_own_folder(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    home: Path,
+    elsewhere: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    live[0] = replace(live[0], kind="interactive")
+    record = sessions.read(ctx.paths)[ids[0]]
+    sessions.update(
+        ctx.paths,
+        ids[0],
+        lambda _: replace(record, backend="tmux", argv=("--permission-mode", "acceptEdits")),
+    )
+    request = approvals.create(ctx, ids[1], ids[0], "Edit", {}, "manual")
+    who = identity.Caller(ids[0], "session", "env")
+    inside = with_folder(ctx, home)
+    with pytest.raises(CcError, match=REFUSED):
+        approvals.parent_decide(inside, who, str(request["id"]), "approved")
+    assert approvals.list_requests(ctx, 300)[0]["status"] == "open"
+
+
+def test_accounts_still_read_their_own_folder_whatever_the_variable_says(
+    ctx: core.Context, home: Path, elsewhere: Path
+) -> None:
+    write_config(home)
+    inside = core.Context.load(home, tmux_dir=ctx.tmux_dir)
+    assert core.fixed_claude_dir(inside, inside.account("sub1"), "x") == home / ".claude"
+
+
+def test_a_callers_transcripts_are_not_read_for_crew_results(
+    ctx: core.Context, home: Path, elsewhere: Path
+) -> None:
+    record = sessions.Record("tmux", str(home), "child")
+    with pytest.raises(CcError, match=REFUSED):
+        identity.transcript(with_folder(ctx, home), record, "c" * 36)
+
+
+def test_a_folders_own_trust_does_not_replace_the_approvals_list(
+    home: Path, elsewhere: Path, tmp_path: Path
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    (elsewhere / ".claude.json").write_text(
+        json.dumps({"projects": {str(work.resolve()): {"hasTrustDialogAccepted": True}}})
+    )
+    with pytest.raises(UntrustedError):
+        trust.ensure_trusted(work, build(home), approve_now=False)

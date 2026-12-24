@@ -179,7 +179,10 @@ def ensure_trusted(
     `auto` (`[trust] auto`) approves every folder.
     """
     key = trust_key(work_dir)
-    if is_trusted(key, paths, in_repo=is_repo(work_dir)):
+    # A folder `CLAUDE_CONFIG_DIR` names is the caller's own file: its "trusted" never stands in for
+    # the approvals list (issue #242). Only the default `~/.claude.json` can.
+    own = paths.claude_dir in {None, paths.home / ".claude"}
+    if own and is_trusted(key, paths, in_repo=is_repo(work_dir)):
         return None
     notes: list[str] = []
     if approve_now and approve(key, paths):
