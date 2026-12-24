@@ -1201,6 +1201,12 @@ def _confirm_root(ctx: Context, picked: Chosen) -> Session:
             f"not stopping {who}: that job has ended since it was chosen; `ccs ls` shows what runs"
         )
         raise CcError(msg)
+    if not chosen.id and chosen.pid is not None and same.pid != chosen.pid:
+        msg = (  # a tmux row has no job id: the process is what was chosen
+            f"not stopping {who}: it was replaced since it was chosen (another process runs it "
+            f"now); `ccs ls` shows what runs"
+        )
+        raise CcError(msg)
     if chosen.session_id and same.session_id != chosen.session_id:
         msg = (
             f"not stopping {who}: that job now runs another conversation (/clear or /resume); "
@@ -1209,6 +1215,13 @@ def _confirm_root(ctx: Context, picked: Chosen) -> Session:
         raise CcError(msg)
     seen = observe(ctx, uuid, ctx.account(same.account))
     seen.refuse_unsure(who)
+    if (seen.live is None or seen.live.id != same.id) and settled_state(
+        ctx, same, records
+    ) is not State.STARTING:
+        msg = (  # listed with a pid that is gone: nothing runs
+            f"not stopping {who}: that job has ended since it was chosen; `ccs ls` shows what runs"
+        )
+        raise CcError(msg)
     if seen.where is Where.EXTERNAL or (seen.live is not None and seen.live.id != same.id):
         msg = f"not stopping {who}: its conversation now runs elsewhere (`ccs ls`)"
         raise CcError(msg)
@@ -1306,6 +1319,7 @@ def _stop_chosen(
     root's lock is held for as long as they take.
     """
     root = _lock_key(picked.session)
+    pid = picked.session.pid if not picked.session.id else None  # a tmux row: that process
     with contextlib.ExitStack() as held:
         with audit_lifecycle_failure(ctx, "stop-failed", root, outcome.by):
             target = _lock_confirmed_root(ctx, held, picked)
@@ -1313,7 +1327,7 @@ def _stop_chosen(
             events.validate(ctx.paths)
             _cascade(ctx, target, found, outcome, pacing)
         try:
-            _stop_one(ctx, target, force=force, pacing=pacing, held=True, job=target.id)
+            _stop_one(ctx, target, force=force, pacing=pacing, held=True, only=(target.id, pid))
         except CcError as error:
             lifecycle_event(ctx, "stop-failed", root, outcome.by, root, str(error))
             raise
@@ -1403,11 +1417,12 @@ def _stop_one(
     force: bool,
     pacing: Pacing | None,
     held: bool = False,
-    job: str = "",
+    only: tuple[str, int | None] | None = None,
 ) -> None:
     """Stop one session under its own lock (`held`: the caller already holds it).
 
-    `job`, when given, is the only job that may be stopped.
+    `only`, when given, is the (job id, pid) that may be stopped: the pid is for a job without an
+    id (a tmux pane), else None.
     """
     entry = keepalive_entry(ctx, session)
     if entry is not None:
@@ -1425,8 +1440,8 @@ def _stop_one(
         if not held:
             stack.enter_context(keepalive.session_lock(ctx.paths, session.session_id or session.id))
         args = (ctx, session.session_id, ctx.account(session.account), pacing or Pacing())
-        if job:
-            stop_held(*args, job=job)
+        if only is not None:
+            stop_held(*args, job=only[0], pid=only[1])
         else:
             stop_held(*args)
 
@@ -2673,11 +2688,18 @@ ENDED_READS = 2
 
 
 def stop_held(
-    ctx: Context, uuid: str, account: Account | None, pacing: Pacing = Pacing(), *, job: str = ""
+    ctx: Context,
+    uuid: str,
+    account: Account | None,
+    pacing: Pacing = Pacing(),
+    *,
+    job: str = "",
+    pid: int | None = None,
 ) -> str:
     """`stop(uuid)` (issue #13 §4) for a caller holding the uuid's lock; returns the evidence.
 
-    With `job`, only that job is stopped: the one the conversation runs as now must be it.
+    With `job`, only that job is stopped: the one the conversation runs as now must be it. With
+    `pid` (a job without an id, a tmux pane), only that process.
 
     On bg: `claude stop` with the account's claude, then the pid gone and no pid listed. Outside
     cc: refused (that is `adopt`). Stopped: nothing to do. Cannot tell: refused.
@@ -2704,6 +2726,9 @@ def stop_held(
     live = seen.live
     if job and live.id != job:  # a job that came up while a starting one was being stopped
         msg = f"not stopping {who}: it now runs as job {live.id}, not the chosen {job}"
+        raise CcError(msg)
+    if pid is not None and live.pid != pid:
+        msg = f"not stopping {who}: it was replaced since it was chosen (pid {live.pid}, not {pid})"
         raise CcError(msg)
     if seen.where is Where.EXTERNAL:
         msg = f"{who} runs outside cc (pid {live.pid}); stop it where it runs, or `ccs adopt` it"

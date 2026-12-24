@@ -1715,3 +1715,23 @@ def test_a_chosen_row_that_was_renamed_since_but_still_matches_is_stopped(
     stale = replace(chosen, name="before-the-rename")  # the row the caller holds is out of date
     core.stop_session(multi, SID, found=core.Chosen(stale, renamed_extra), pacing=FAST)
     assert stopped_jobs(fake_claude) == [CHILD_ID, ID]
+
+
+def test_a_chosen_job_listed_with_a_pid_that_is_gone_is_refused_before_its_children(
+    multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chosen = crew_pair(multi, fake_claude)
+    swap_when_root_is_locked(monkeypatch, lambda: fake_claude.tools.gone(chosen.pid or 0))
+    with pytest.raises(CcError, match="has ended since it was chosen"):
+        core.stop_session(multi, SID, found=core.Chosen(chosen), pacing=FAST)
+    assert stopped_jobs(fake_claude) == []  # the row stays listed; ps says nothing runs
+
+
+def test_a_chosen_bg_job_with_a_new_pid_under_the_same_job_id_is_still_the_job(
+    multi: core.Context, fake_claude: FakeClaude
+) -> None:
+    chosen = crew_pair(multi, fake_claude)
+    agents_on(fake_claude, [root_job(pid=1099), child_job()], include_all=False)
+    agents_on(fake_claude, [root_job(pid=1099), child_job()], include_all=True)
+    core.stop_session(multi, SID, found=core.Chosen(chosen), pacing=FAST)
+    assert stopped_jobs(fake_claude) == [CHILD_ID, ID]
