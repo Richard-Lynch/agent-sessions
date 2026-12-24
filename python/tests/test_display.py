@@ -457,3 +457,10 @@ def test_a_code_row_does_not_make_the_sentences_next_to_it_code() -> None:
         "  After that the release can go out, and keep the open items in mind as well",
     ]
     assert display._code_rows(texts) == [False, True, False]
+
+
+def test_a_sentence_naming_a_call_with_arguments_is_not_a_code_row() -> None:
+    assert not display._is_code_row(
+        "The loader calls fetch_all(client, urls) first, then parse(text, strict=True) on"
+    )
+    assert display._is_code_row("    result = fetch_all(client,")
