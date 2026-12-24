@@ -1,1 +1,0 @@
-ccs supervise repeats the waiting alert while a session stays at a prompt nobody answers: after the first, again 5 minutes later, then 30 minutes, then hourly, each saying how long the session has waited. `[supervise] waiting_repeat` sets the gaps (`[]` turns repeats off; `waiting_alert = 0` still turns every alert off) (https://github.com/Richard-Lynch/agent-sessions/issues/228)
