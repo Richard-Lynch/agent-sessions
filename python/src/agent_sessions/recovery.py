@@ -21,6 +21,7 @@ from datetime import datetime
 from pathlib import Path
 
 from agent_sessions import accounts, core, keepalive, registry, sessions
+from agent_sessions.claude import process_tree
 from agent_sessions.claude.state import Session, State
 from agent_sessions.errors import CcError, StartUnknownError
 
@@ -64,6 +65,7 @@ class Lost:
     at: float  # when the loss was found
     last_seen: float
     told: bool = False  # the owner has been notified
+    rebooted: bool = False  # the Mac went, so its old process cannot have outlived it
 
 
 @dataclass(frozen=True)
@@ -144,6 +146,7 @@ def read(ctx: core.Context) -> Book:
                 _number(item.get("at")),
                 _number(item.get("last_seen")),
                 told=item.get("told") is True,
+                rebooted=item.get("rebooted") is True,
             )
     return Book(
         _number(data.get("at")),
@@ -345,8 +348,10 @@ def _candidates(
     gone = {u: s for u, s in ran.items() if s.backend == sessions.BG and s.account in daemons}
     if no_tmux:
         in_tmux = {u: s for u, s in ran.items() if s.backend == sessions.TMUX}
-        # The server ends with its last session, so one alone may just have been closed.
-        if len(in_tmux) > 1:
+        # The server ends with its last session, so one alone may just have been closed; what
+        # started since may be in the new server.
+        before = [u for u in in_tmux if u in book.live or not hosts.tmux]
+        if len(before) > 1:
             gone.update(in_tmux)
     return gone
 
@@ -360,6 +365,16 @@ def _moved_on(uuid: str, records: dict[str, sessions.Record]) -> str:
         uuid = record.continued
         passed.add(uuid)
     return uuid
+
+
+def _outlived(item: Lost) -> bool:
+    """Whether a session listed under its old pid really still runs, its host gone.
+
+    A job can outlive its daemon, but claude can also list a pid that is long gone. A pane under
+    its old pid is only being taken down.
+    """
+    job = item.seen.backend == sessions.BG and not item.rebooted
+    return job and process_tree.running(item.seen.pid)
 
 
 def advance(
@@ -385,15 +400,15 @@ def advance(
     candidates = _candidates(ctx, book, hosts, records)
     if candidates:
         events = _events_since(ctx, book.at)
+        rebooted = book.hosts.boot != hosts.boot
         for was, seen in candidates.items():
             uuid = _moved_on(was, records)
             if events.get(uuid) == "stop" or _quit(ctx, uuid):
                 continue
-            lost[uuid] = Lost(replace(seen, uuid=uuid), now, book.at)
+            lost[uuid] = Lost(replace(seen, uuid=uuid), now, book.at, rebooted=rebooted)
     for uuid, item in list(lost.items()):
         again = running.get(uuid)
-        # A job can outlive its daemon. A pane under its old pid is only being taken down.
-        if again is not None and (again.pid != item.seen.pid or again.backend == sessions.BG):
+        if again is not None and (again.pid != item.seen.pid or _outlived(item)):
             del lost[uuid]
     left = {u: s for u, s in book.live.items() if s.account in skipped and u not in lost}
     return Book(now, hosts, {**left, **running}, lost)

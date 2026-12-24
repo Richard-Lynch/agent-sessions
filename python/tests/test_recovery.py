@@ -6,6 +6,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -43,6 +44,15 @@ def live(uuid: str, *, pid: int = 100, name: str = "", status: str = "idle") -> 
 
 
 ALL = [live(u, pid=100 + n) for n, u in enumerate((TMUX_1, TMUX_2, BG_1, BG_2))]
+
+
+@pytest.fixture(autouse=True)
+def alive(monkeypatch: pytest.MonkeyPatch) -> set[int]:
+    """The pids that run: every one of `ALL`, until a test takes some away."""
+    pids = {s.pid for s in ALL if s.pid is not None}
+    only_here = SimpleNamespace(running=lambda pid: pid in pids)
+    monkeypatch.setattr(recovery, "process_tree", only_here)
+    return pids
 
 
 @pytest.fixture
@@ -109,6 +119,29 @@ def test_a_job_adopted_late_by_a_new_daemon_is_not_lost_after_all(known: core.Co
     assert set(down.lost) == {BG_1, BG_2}
     new = replace(HOSTS, daemons={"": "21@2"})
     assert set(recovery.advance(known, down, ALL[:3], new, now=NOW + 75).lost) == {BG_2}
+
+
+def test_a_job_claude_still_lists_under_a_dead_pid_stays_lost(
+    known: core.Context, alive: set[int]
+) -> None:
+    rebooted = advanced(known, REBOOTED, found=ALL[2:])  # even if another process has the pid
+    assert {BG_1, BG_2} <= set(rebooted.lost)
+    again = recovery.advance(known, rebooted, ALL[2:], REBOOTED, now=NOW + 75)
+    assert {BG_1, BG_2} <= set(again.lost)
+    alive.clear()
+    crashed = advanced(known, replace(HOSTS, daemons={"": ""}), found=ALL)
+    assert set(crashed.lost) == {BG_1, BG_2}
+
+
+def test_closing_the_only_tmux_session_and_starting_another_loses_nothing(
+    known: core.Context,
+) -> None:
+    before = recovery.advance(known, recovery.Book(), ALL[:1], HOSTS, now=NOW)
+    new = "00000000-0000-4000-8000-0000000000f9"
+    made = sessions.Record(sessions.TMUX, "/w", "new", since="2033-05-18T03:33:25+00:00")
+    sessions.update(known.paths, new, lambda _: made)
+    after = recovery.advance(known, before, [], replace(HOSTS, tmux="11@2"), now=NOW + 60)
+    assert after.lost == {}
 
 
 def test_a_session_started_since_the_last_look_is_lost_with_its_server(known: core.Context) -> None:
