@@ -270,24 +270,33 @@ def _put_back(aside: Path, path: Path) -> None:
         aside.unlink()
 
 
-def _second_look(path: Path, seen: tuple[int, int] | None) -> str:
-    """What the file `seen` at `path` turns out to be, on a second read: shim | foreign | changed.
+@dataclass(frozen=True)
+class Look:
+    """What one look at a path found: `shim`, `foreign`, or `unknown` (look again)."""
 
-    One look is not enough to call a file foreign: a missing one may be a shim another ccs run has
-    set aside for a moment (`_remove`) and puts back as the same file. So it is read again, and
-    only a file that is there, the same, and not a shim is `foreign`. A file that is gone, or is
-    another one by now, is `changed`: not known yet, and to be looked at again.
+    answer: str
+    shim: Written | None = None
+    empty: bool = False  # nothing there before, during or after the look
+
+
+def _judge(path: Path) -> Look:
+    """One look at `path`: which file is there, what it says, and which file is there after.
+
+    Every combination of what a look can see has one meaning:
+    - a valid shim was read: `shim`, whatever the file was before and after;
+    - a file was read, is not a shim, and the same file was there before and after: `foreign`;
+    - anything else is `unknown`, to be looked at again: a missing file (another ccs run may have
+      it set aside for a moment, `_remove`, and puts back the same file), a file that is another
+      one by now, or none before and one after. `empty` marks the look that found nothing at all.
     """
-    if seen is None:
-        return "changed"
+    before = _file_id(path)
     shim, gone = _look(path)
+    after = _file_id(path)
     if shim is not None:
-        return "shim"
-    return "changed" if gone or _file_id(path) != seen else "foreign"
-
-
-def _foreign(path: Path, seen: tuple[int, int] | None) -> bool:
-    return _second_look(path, seen) == "foreign"
+        return Look("shim", shim)
+    if not gone and before is not None and before == after:
+        return Look("foreign")
+    return Look("unknown", empty=gone and before is None and after is None)
 
 
 _TRIES = 10  # looks at one path that other programs keep changing, before saying so
@@ -300,18 +309,16 @@ def _reconcile(path: Path, text: str, *, write: bool) -> str:
     such as while another ccs run does the same, it looks again.
     """
     for _ in range(_TRIES):
-        before = _file_id(path)
-        shim = read_shim(path)
-        if _current(path, text) and shim is not None:
+        found = _judge(path)
+        if found.answer == "foreign":
+            return "collision"
+        if found.answer == "unknown" and not found.empty:
+            continue  # set aside by another ccs run for a moment, or changed: look again
+        shim = found.shim
+        if shim is not None and _current(path, text):
             return "ok"
-        if _file_id(path) != before:
-            continue
-        if before is not None and shim is None:
-            if _foreign(path, before):
-                return "collision"
-            continue  # it was set aside by another ccs run for a moment: look again
         if not write:
-            return "outdated" if before else "missing"
+            return "outdated" if shim is not None else "missing"
         try:
             if _write(path, text, shim):
                 return "written"
@@ -355,22 +362,22 @@ def _in_use(path: Path) -> bool:
 def _clear(path: Path, seen: Written) -> str | None:
     """Remove the stale shim `seen` at `path`: its status, or `None` for another run's doing.
 
-    `removed`, `collision` (a file that is not a shim is there, read twice and the same), or the
-    error that it keeps changing, after as many looks as `_reconcile` takes. `None` when a shim is
-    there that another run wrote, or nothing is there any more. Looking again is never skipped.
+    `removed`, `collision` (`_judge`: a file that is not a shim, the same before and after the
+    read), or the error that it keeps changing, after as many looks as `_reconcile` takes. `None`
+    when a shim is there that another run wrote, or every look found nothing. A look that cannot
+    tell is never an answer: it is made again.
     """
     if _remove(path, seen):
         return "removed"
+    nothing = True
     for _ in range(_TRIES):
-        before = _file_id(path)
-        if read_shim(path) is not None or before is None:
+        found = _judge(path)
+        if found.answer == "shim":
             return None
-        outcome = _second_look(path, before)
-        if outcome == "shim":
-            return None
-        if outcome == "foreign":
+        if found.answer == "foreign":
             return "collision"
-    return "error: it keeps changing"
+        nothing = nothing and found.empty
+    return None if nothing else "error: it keeps changing"
 
 
 def sync(config: Config, home: Path, executable: Path, *, write: bool = True) -> list[Shim]:

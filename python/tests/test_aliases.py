@@ -586,7 +586,7 @@ class Beside:
         self.aside = threading.Event()
         self.go = threading.Event()
         self.thread = threading.Thread(target=self._remove_it)
-        put_back, read = aliases._put_back, aliases.read_shim
+        put_back, look = aliases._put_back, aliases._look
 
         def parked(aside: Path, to: Path) -> None:
             if threading.current_thread() is self.thread:
@@ -594,21 +594,21 @@ class Beside:
                 assert self.go.wait(10)
             put_back(aside, to)
 
-        def read_in_the_gap(asked: Path) -> aliases.Written | None:
+        def read_in_the_gap(asked: Path) -> tuple[aliases.Written | None, bool]:
             if asked != self.path:
-                return read(asked)
+                return look(asked)
             self.looks += 1
             if self.looks > 1:
-                return read(asked)
+                return look(asked)
             self.thread.start()
             assert self.aside.wait(10)
-            found = read(asked)  # the file is at the other run's side, not at its name
+            found = look(asked)  # the file is at the other run's side, not at its name
             self.go.set()
             self.thread.join(10)
             return found
 
         monkeypatch.setattr(aliases, "_put_back", parked)
-        monkeypatch.setattr(aliases, "read_shim", read_in_the_gap)
+        monkeypatch.setattr(aliases, "_look", read_in_the_gap)
 
     def _remove_it(self) -> None:
         elsewhere = aliases.Written(("older",), Path("/x/ccs"), "/x/config.toml")
@@ -644,13 +644,24 @@ def test_a_stale_shim_another_run_has_set_aside_is_not_a_collision(
 
 
 def stale_foreign(
-    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, before_read: Callable[[int, Path], None]
-) -> tuple[Path, list[aliases.Shim]]:
-    """Stale clean-up of `cc1`, where a file that is not a shim is. `before_read(n, path)` runs
-    before the n-th read of that file (from 1), so what happens between two looks is forced."""
+    home: Path,
+    ccs: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    before_read: Callable[[int, Path], None],
+    *,
+    put: bool = True,
+) -> tuple[Path, list[aliases.Shim], list[Path]]:
+    """Stale clean-up of `cc1`, where a file that is not a shim is (unless `put` is false).
+
+    `before_read(n, path)` runs before the n-th read of that file (from 1), after the look took
+    its file id, so what happens inside one look is forced. The reads are returned.
+    """
     path = ccs.parent / "cc1"
-    put_text(path)
+    if put:
+        put_text(path)
     monkeypatch.setattr(aliases, "_stale", lambda *_args: [(path, SEEN)])
+    if not put:  # a removal that finds nothing to take, as when another run has it set aside
+        monkeypatch.setattr(aliases, "_remove", lambda *_args: False)
     read = aliases._small_text
     reads: list[Path] = []
 
@@ -661,7 +672,7 @@ def stale_foreign(
         return read(asked)
 
     monkeypatch.setattr(aliases, "_small_text", change_then_read)
-    return path, aliases.sync(parse_config(""), home, ccs)
+    return path, aliases.sync(parse_config(""), home, ccs), reads
 
 
 def swap_for_another_foreign_file(home: Path, path: Path) -> None:
@@ -676,36 +687,101 @@ def swap_for_another_foreign_file(home: Path, path: Path) -> None:
 def test_a_foreign_file_replaced_by_another_foreign_file_is_a_collision(
     home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def replace_before_the_second_read(n: int, path: Path) -> None:
-        if n == 2:
+    def replace_during_the_first_look(n: int, path: Path) -> None:
+        if n == 1:
             swap_for_another_foreign_file(home, path)
 
-    path, shims = stale_foreign(home, ccs, monkeypatch, replace_before_the_second_read)
+    path, shims, _ = stale_foreign(home, ccs, monkeypatch, replace_during_the_first_look)
     assert [(s.alias, s.status) for s in shims] == [("cc1", "collision")]
     assert path.read_text(encoding="utf-8") in {"mine\n", "theirs\n"}  # left as it was found
+
+
+def test_a_foreign_file_put_back_between_the_id_and_the_read_is_a_collision(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first look takes the id while another run has the file set aside, then reads it back."""
+    path = ccs.parent / "cc1"
+    held = home / "held"
+    put_text(path)
+    monkeypatch.setattr(aliases, "_stale", lambda *_args: [(path, SEEN)])
+    file_id, small_text = aliases._file_id, aliases._small_text
+    asides: list[Path] = []
+
+    def id_while_set_aside(asked: Path) -> tuple[int, int] | None:
+        if asked == path and not asides:
+            asides.append(held)
+            path.rename(held)
+        return file_id(asked)
+
+    def read_after_put_back(asked: Path) -> str | None:
+        if asked == path and held.exists():
+            held.rename(path)
+        return small_text(asked)
+
+    monkeypatch.setattr(aliases, "_file_id", id_while_set_aside)
+    monkeypatch.setattr(aliases, "_small_text", read_after_put_back)
+    shims = aliases.sync(parse_config(""), home, ccs)
+    assert [(s.alias, s.status) for s in shims] == [("cc1", "collision")]
+    assert path.read_text(encoding="utf-8") == "mine\n"
 
 
 def test_a_file_that_keeps_changing_is_reported_after_the_same_number_of_looks(
     home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def replace_every_time(n: int, path: Path) -> None:
-        if n >= 2:
-            swap_for_another_foreign_file(home, path)
+    def replace_every_time(_n: int, path: Path) -> None:
+        swap_for_another_foreign_file(home, path)
 
-    _, shims = stale_foreign(home, ccs, monkeypatch, replace_every_time)
+    _, shims, reads = stale_foreign(home, ccs, monkeypatch, replace_every_time)
     assert [(s.alias, s.status) for s in shims] == [("cc1", "error: it keeps changing")]
+    assert len(reads) == aliases._TRIES
 
 
 def test_a_stale_file_that_is_gone_for_good_ends_the_clean_up_quietly(
     home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def remove_before_the_second_read(n: int, path: Path) -> None:
-        if n == 2:
-            path.unlink()
-
-    path, shims = stale_foreign(home, ccs, monkeypatch, remove_before_the_second_read)
+    path, shims, reads = stale_foreign(home, ccs, monkeypatch, lambda _n, _path: None, put=False)
     assert shims == []
     assert not path.exists()
+    assert len(reads) == aliases._TRIES  # ten looks at nothing, no waiting between them
+
+
+# What one look can see: the file id before, the read, the file id after. Each has one meaning.
+A, B = (1, 10), (1, 11)
+LOOKS = [
+    # each row: the id before, the read, the id after, the answer, whether it found nothing
+    (None, "gone", None, "unknown", True),
+    (None, "gone", A, "unknown", False),
+    (None, "shim", None, "shim", False),
+    (None, "shim", A, "shim", False),
+    (None, "other", None, "unknown", False),
+    (None, "other", A, "unknown", False),
+    (A, "gone", None, "unknown", False),
+    (A, "gone", A, "unknown", False),  # set aside by another run, put back as the same file
+    (A, "gone", B, "unknown", False),
+    (A, "shim", None, "shim", False),
+    (A, "shim", A, "shim", False),
+    (A, "shim", B, "shim", False),
+    (A, "other", None, "unknown", False),
+    (A, "other", A, "foreign", False),
+    (A, "other", B, "unknown", False),
+]
+
+
+@pytest.mark.parametrize(("before", "read", "after", "answer", "empty"), LOOKS)
+def test_one_look_gives_one_answer_for_what_it_saw(
+    monkeypatch: pytest.MonkeyPatch,
+    before: tuple[int, int] | None,
+    read: str,
+    after: tuple[int, int] | None,
+    answer: str,
+    empty: bool,
+) -> None:
+    ids = iter([before, after])
+    written = aliases.Written(("x",), Path("/x/ccs"), "/x/config.toml")
+    result = {"gone": (None, True), "shim": (written, False), "other": (None, False)}[read]
+    monkeypatch.setattr(aliases, "_file_id", lambda _path: next(ids))
+    monkeypatch.setattr(aliases, "_look", lambda _path: result)
+    assert aliases._judge(Path("/x/cc1")) == aliases.Look(answer, result[0], empty)
 
 
 def test_a_file_that_is_not_a_shim_is_still_a_collision_when_read_twice(
