@@ -766,6 +766,11 @@ def _process(
     return data
 
 
+def _old_millis() -> float:
+    """A `startedAt` an hour old, so a row's only reason for silence is the one it names."""
+    return (time.time() - 3600) * 1000
+
+
 class Running:
     """Running background sessions, each with saved flags and a process file."""
 
@@ -844,7 +849,7 @@ def test_doctor_says_nothing_when_there_are_no_remote_control_sessions(running: 
     [
         ("damaged process file", "{not json", RC),
         ("no process file", None, RC),
-        ("no start time", lambda: _process(age=None), RC),
+        ("no start time", lambda: _process(age=None, millis=_old_millis()), RC),
         ("no startedAt in the file", lambda: _process(millis=None), RC),
         (
             "startedAt in the future",
@@ -853,7 +858,7 @@ def test_doctor_says_nothing_when_there_are_no_remote_control_sessions(running: 
         ),
         (
             "procStart in the future",
-            lambda: _process(age=-3600),
+            lambda: _process(age=-3600, millis=_old_millis()),
             RC,
         ),
         ("a link that is not one", lambda: _process("nonsense"), RC),

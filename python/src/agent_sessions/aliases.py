@@ -293,7 +293,11 @@ def _create(path: Path, text: str) -> bool:
     except FileExistsError:
         return False
     try:
-        os.fchmod(fd, SHIM_MODE)  # before the text, so nothing is left to fail once it is written
+        try:
+            os.fchmod(fd, SHIM_MODE)  # before the text, so nothing is left to fail once written
+        except OSError:
+            os.close(fd)  # not yet in the closing context below
+            raise
         with os.fdopen(fd, "w", encoding="utf-8") as out:
             out.write(text)
     except OSError as error:
