@@ -579,6 +579,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#how-much-usage-each-account-has-left-ccs-usage" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        How much usage each account has left: <code>ccs usage</code>
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#one-account-for-any-command-ccs-account-name" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -902,6 +913,17 @@
     <span class="md-ellipsis">
       <span class="md-typeset">
         Choose an account
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#how-much-usage-each-account-has-left-ccs-usage" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        How much usage each account has left: <code>ccs usage</code>
       </span>
     </span>
   </a>
@@ -2369,6 +2391,7 @@ is read. To configure accounts in <code>~/.config/cc/config.toml</code>:</p>
 <span class="n">default</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"sub1"</span><span class="w">             </span><span class="c1"># optional; defaults to the home account</span>
 <span class="c1"># share = [...]             # optional; defaults to all seven configuration names</span>
 <span class="c1"># shim_dir = "~/bin"        # optional; where the [aliases] commands go (default: beside ccs)</span>
+<span class="c1"># limit_percent = 100       # optional; a usage window at or above this percent counts as cooling</span>
 
 <span class="k">[accounts.sub1]</span>
 <span class="n">config_dir</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">""</span><span class="w">              </span><span class="c1"># home: your existing ~/.claude login</span>
@@ -2394,7 +2417,7 @@ is read. To configure accounts in <code>~/.config/cc/config.toml</code>:</p>
 <p>Exactly one account has <code>config_dir = ""</code>, the home account. Other directories must be absolute
 or start with <code>~/</code>, with no trailing slash, <code>//</code>, <code>.</code> or <code>..</code> path segments. They must be physically
 distinct and not nested. Account and pool names share one namespace and must match
-<code>[a-z0-9][a-z0-9_-]*</code>; <code>default</code>, <code>share</code> and <code>shim_dir</code> are reserved.</p>
+<code>[a-z0-9][a-z0-9_-]*</code>; <code>default</code>, <code>share</code>, <code>shim_dir</code> and <code>limit_percent</code> are reserved.</p>
 <h3 id="a-command-per-account-cli_alias">A command per account: <code>cli_alias</code></h3>
 <p><code>cli_alias = "cc2"</code> on <code>[accounts.sub2]</code> is short for <code>cc2 = ["--account", "sub2"]</code> in
 <a href="#aliases-commands-of-your-own"><code>[aliases]</code></a>: a <code>cc2</code> command that is <code>ccs</code> on that account,
@@ -2538,6 +2561,45 @@ account status and the override. No MCP tool adds accounts or logs in.</p>
 <p>This release does not include usage tracking, cooling or statusline ingest, honouring
 <code>$CLAUDE_CONFIG_DIR</code> in single-account mode, sharing conversations across accounts, or moving
 sessions between accounts.</p>
+<h3 id="how-much-usage-each-account-has-left-ccs-usage">How much usage each account has left: <code>ccs usage</code></h3>
+<div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>usage<span class="w">                      </span><span class="c1"># every account: available, cooling until when, unknown or cannot tell</span>
+ccs<span class="w"> </span>usage<span class="w"> </span>--json
+ccs<span class="w"> </span>usage<span class="w"> </span>mark<span class="w"> </span>sub1<span class="w"> </span>--until<span class="w"> </span><span class="m">16</span>:00<span class="w">   </span><span class="c1"># you know sub1 is out until then (default: 5 hours from now)</span>
+ccs<span class="w"> </span>usage<span class="w"> </span>clear<span class="w"> </span>sub1<span class="w">           </span><span class="c1"># forget sub1's windows and its mark</span>
+</code></pre></div>
+<p>Two things feed it. A statusline can hand <code>ccs usage ingest</code> the JSON Claude gives it, and <code>ccs usage
+ingest</code> keeps only <code>rate_limits.five_hour</code> and <code>rate_limits.seven_day</code>: the percent used and the
+reset time of each, in <code>~/.local/state/cc/usage/&lt;account&gt;.json</code> (0600 in a 0700 folder). Nothing else
+of the input is stored, logged or shown, even when the input is bad. <code>ccs usage mark</code> records your
+own cooldown. With no <code>[accounts]</code> there is one account, <code>default</code>.</p>
+<ul>
+<li><strong>Which account.</strong> From the <code>CLAUDE_CONFIG_DIR</code> the statusline runs with: unset is the home
+  account, exactly an account's <code>config_dir</code> is that account. Any other folder (a trailing slash,
+  <code>~/.claude</code> spelt out, an empty value) is credited to nobody and changes nothing.</li>
+<li><strong>Merging.</strong> A window is replaced only by one that resets later, or resets at the same time and
+  is higher. Samples that arrive late, twice, in any order or together give the same file, and a
+  sample without a window never removes one. A window above 100 counts as 100.</li>
+<li><strong>Cooling.</strong> An account is cooling until the latest of: the reset of each window at or above
+  <code>limit_percent</code> (an <code>[accounts]</code> key, default 100) that has not reset yet, and your mark if it
+  has not ended. It is worked out from absolute times each time the file is read, so reading again
+  or restarting never makes it longer. A mark and a window can both apply: the later end counts.</li>
+<li><strong>Unknown is not available.</strong> No evidence, or only evidence that has expired, shows <code>unknown</code>.
+  <code>available</code> needs a live window below the limit. A file that cannot be read shows <code>cannot tell</code>
+  (<code>ccs usage clear NAME</code> removes it). What to do with each of the four is the caller's choice;
+  nothing chooses an account by this yet.</li>
+<li><strong><code>ccs usage clear NAME</code></strong> removes the windows and the mark. Windows come from the statusline,
+  so the next sample from a session on NAME brings one back.</li>
+</ul>
+<p><code>ccs usage ingest</code> is hidden because only a statusline calls it. It prints nothing and always
+exits 0, whatever arrives (nothing, half a JSON, an input over 1 MiB, odd types, a reset more than
+30 days away, a percent outside 0 to 1000). It waits at most a second for input and half a second
+for the account's lock, then gives up; a window that is not valid is skipped and the other one
+still counts. Claude runs a statusline on every update, so the call must be cheap: it skips ccs's
+housekeeping, but ccs still has to start, which costs about what <code>ccs --version</code> costs. Call it only
+when the numbers changed, and never wait for it. This one keeps a marker per session (<code>$TMPDIR/ccs-usage-&lt;session id&gt;</code>), so open sessions with different numbers never trigger each other, and it does nothing without <code>jq</code> or <code>ccs</code>:</p>
+<div class="highlight"><pre><span></span><code><span class="nv">input</span><span class="o">=</span><span class="k">$(</span>cat<span class="k">)</span><span class="p">;</span><span class="w"> </span><span class="nv">out</span><span class="o">=</span><span class="k">$(</span><span class="nb">printf</span><span class="w"> </span><span class="s1">'%s'</span><span class="w"> </span><span class="s2">"</span><span class="nv">$input</span><span class="s2">"</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>jq<span class="w"> </span>-r<span class="w"> </span><span class="s1">'[(.session_id // "" | gsub("[^A-Za-z0-9]"; "_")), ([.rate_limits[]? | [.used_percentage, .resets_at]] | tojson)] | join(" ")'</span><span class="w"> </span><span class="m">2</span>&gt;/dev/null<span class="k">)</span><span class="p">;</span><span class="w"> </span><span class="nv">sid</span><span class="o">=</span><span class="si">${</span><span class="nv">out</span><span class="p">% *</span><span class="si">}</span><span class="p">;</span><span class="w"> </span><span class="nv">sig</span><span class="o">=</span><span class="si">${</span><span class="nv">out</span><span class="p">#* </span><span class="si">}</span><span class="p">;</span><span class="w"> </span><span class="nv">f</span><span class="o">=</span><span class="s2">"</span><span class="si">${</span><span class="nv">TMPDIR</span><span class="k">:-</span><span class="p">/tmp</span><span class="si">}</span><span class="s2">/ccs-usage-</span><span class="nv">$sid</span><span class="s2">"</span><span class="p">;</span><span class="w"> </span><span class="k">if</span><span class="w"> </span><span class="o">[</span><span class="w"> </span>-n<span class="w"> </span><span class="s2">"</span><span class="nv">$sid</span><span class="s2">"</span><span class="w"> </span><span class="o">]</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="o">[</span><span class="w"> </span><span class="s2">"</span><span class="nv">$sig</span><span class="s2">"</span><span class="w"> </span>!<span class="o">=</span><span class="w"> </span><span class="s1">'[]'</span><span class="w"> </span><span class="o">]</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="o">[</span><span class="w"> </span><span class="s2">"</span><span class="nv">$sig</span><span class="s2">"</span><span class="w"> </span>!<span class="o">=</span><span class="w"> </span><span class="s2">"</span><span class="k">$(</span>cat<span class="w"> </span><span class="s2">"</span><span class="nv">$f</span><span class="s2">"</span><span class="w"> </span><span class="m">2</span>&gt;/dev/null<span class="k">)</span><span class="s2">"</span><span class="w"> </span><span class="o">]</span><span class="p">;</span><span class="w"> </span><span class="k">then</span><span class="w"> </span><span class="o">(</span><span class="w"> </span><span class="nb">printf</span><span class="w"> </span><span class="s1">'%s'</span><span class="w"> </span><span class="s2">"</span><span class="nv">$input</span><span class="s2">"</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>ccs<span class="w"> </span>usage<span class="w"> </span>ingest<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="nb">printf</span><span class="w"> </span><span class="s1">'%s'</span><span class="w"> </span><span class="s2">"</span><span class="nv">$sig</span><span class="s2">"</span><span class="w"> </span>&gt;<span class="w"> </span><span class="s2">"</span><span class="nv">$f</span><span class="s2">"</span><span class="w"> </span><span class="o">)</span><span class="w"> </span>&gt;/dev/null<span class="w"> </span><span class="m">2</span>&gt;<span class="p">&amp;</span><span class="m">1</span><span class="w"> </span><span class="p">&amp;</span><span class="w"> </span><span class="k">fi</span><span class="p">;</span><span class="w"> </span><span class="nb">printf</span><span class="w"> </span><span class="s1">'%s'</span><span class="w"> </span><span class="s2">"</span><span class="nv">$input</span><span class="s2">"</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>your-existing-statusline-command
+</code></pre></div>
+<p>A detached background session draws no statusline, so it reports nothing until someone attaches.</p>
 <h3 id="one-account-for-any-command-ccs-account-name">One account for any command: <code>ccs --account NAME</code></h3>
 <p><code>ccs --account NAME COMMAND</code> is COMMAND on one account. NAME must be a configured account. Every
 command does exactly one of three things with it:</p>
@@ -2623,6 +2685,10 @@ command does exactly one of three things with it:</p>
 <tr>
 <td><code>~/.local/state/cc/accounts.json</code></td>
 <td>Each account's pinned login fingerprint (a hash), mode 0600.</td>
+</tr>
+<tr>
+<td><code>~/.local/state/cc/usage/&lt;account&gt;.json</code></td>
+<td><code>ccs usage</code>: each account's two usage windows (percent, reset time) and your mark; nothing else. 0600 in a 0700 folder, with a <code>.lock</code> beside it.</td>
 </tr>
 <tr>
 <td><code>~/.cache/ccs/init.zsh</code></td>
