@@ -254,6 +254,11 @@ def parse_clients(text: str) -> dict[str, tuple[Client, ...]]:
     return {name: tuple(clients) for name, clients in found.items()}
 
 
+def _word(arg: str) -> str:
+    """`arg` as tmux takes it literally: a `;` that ends one would start another command."""
+    return f"{arg[:-1]}\\;" if arg.endswith(";") else arg
+
+
 @dataclass(frozen=True)
 class Server:
     """The agents server at `socket`: every command `tmux -S <socket> …`, with a timeout."""
@@ -413,7 +418,7 @@ class Server:
         # a cc session), that is the CALLER's pane, which then took the new uuid (issue #117).
         target = window_of(name)
         where = (
-            *("-c", str(directory), "-P", "-F", "#{pane_id}", "--", *argv),
+            *("-c", str(directory), "-P", "-F", "#{pane_id}", "--", *map(_word, argv)),
             *(";", "set-option", "-p", "-t", target, "remain-on-exit", "failed"),
             *(";", "set-option", "-p", "-t", target, UUID_OPTION, uuid),
         )

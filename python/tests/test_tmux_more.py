@@ -461,3 +461,17 @@ def test_stop_by_name_clears_a_crashed_pane(
         listed.unlink()
     core.stop_session(ctx, "t1", pacing=PACE)
     assert json.loads(path.read_text())["panes"] == []
+
+
+def test_an_argument_ending_in_a_semicolon_does_not_end_the_tmux_command(
+    ctx: core.Context, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ran: list[tuple[str, ...]] = []
+    server = core.agents_server(ctx)
+    monkeypatch.setattr(tmux.Server, "make_dir", lambda _self: None)
+    monkeypatch.setattr(tmux.Server, "has_session", lambda _self, _name: False)
+    monkeypatch.setattr(tmux.Server, "label", lambda _self, _pane: None)
+    monkeypatch.setattr(tmux.Server, "run", lambda _self, *args, **_: ran.append(args) or "%1")
+    server.start("agents-x", tmp_path, ["claude", "--name", "a;b;"], uuid=UUID)
+    at = ran[0].index("--")
+    assert ran[0][at + 1 : at + 5] == ("claude", "--name", "a;b\\;", ";")

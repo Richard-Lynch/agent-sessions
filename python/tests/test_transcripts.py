@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from agent_sessions.claude import transcripts
+from agent_sessions.errors import SourceUnreadableError
 from tests.conftest import FIXTURES
 
 SID = "00000000-0000-4000-8000-0000000000aa"
@@ -552,3 +553,22 @@ def test_the_conversation_reads_the_tail_and_further_back_only_when_needed(
     path.write_text("\n".join([prompt, noise, prompt, *[noise] * 2]) + "\n")
     assert [t.text for t in transcripts.conversation(path)] == ["an old prompt"] * 2
     assert transcripts.conversation(tmp_path / "missing.jsonl") == []
+
+
+def test_latest_title_is_found_far_from_both_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "t.jsonl"
+    filler = record(type="assistant", message={"content": "custom-title " + "x" * 500})
+    old, new = (record(type="custom-title", customTitle=t) for t in ("old", " new\x1b  name "))
+    path.write_text("\n".join([old, *[filler] * 20, new, *[filler] * 20, "{cut"]))
+    for size in (7, 100, 4096, 1024 * 1024):
+        monkeypatch.setattr(transcripts, "BACK_BYTES", size)
+        assert transcripts.latest_title(path) == "new name"
+    path.write_text(filler)
+    assert transcripts.latest_title(path) == ""
+
+
+def test_latest_title_of_a_file_that_cannot_be_read_is_not_none(tmp_path: Path) -> None:
+    with pytest.raises(SourceUnreadableError):
+        transcripts.latest_title(tmp_path / "missing.jsonl")

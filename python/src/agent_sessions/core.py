@@ -218,7 +218,10 @@ class Context:
             return None
         home = self.config.accounts.home.name if self.config.accounts else ""
         server = tmux.Server.named(self.config.tmux.socket, self.tmux_dir)
-        return follow.follow(self.paths, server, found, home)
+        return follow.follow(self.paths, server, found, home, self._title_of)
+
+    def _title_of(self, session: Session) -> str:
+        return _latest_name(self, session.session_id, session.cwd, self.account(session.account))
 
 
 # --- listing --------------------------------------------------------------------------------------
@@ -3986,6 +3989,44 @@ def _earlier_attempt(who: str, record: sessions.Record | None) -> StartUnknownEr
     )
 
 
+def _latest_name(
+    ctx: Context, uuid: str, directory: str, account: Account | None, *, search: bool = True
+) -> str:
+    """The name the conversation itself has, "" when it has none or cannot be read.
+
+    Newer than the record's when it was renamed in Claude and stopped before cc next looked.
+    """
+    projects = ctx.lister(account).projects_dir if account else ctx.paths.projects_dir
+    try:
+        path = transcripts.transcript_path(projects, uuid, directory, search=search)
+        return transcripts.latest_title(path) if path else ""
+    except SourceUnreadableError:
+        return ""
+
+
+def refresh_names(ctx: Context) -> None:
+    """Save the names stopped tmux sessions were last given in Claude.
+
+    Claude does not list those, so cc's record is the only name they are shown and found by. For
+    the supervisor's start: a crash can come between a rename and the next look at the session.
+    Only the folder's own project is looked in: every record is read, so it must stay cheap.
+    """
+    try:
+        records = sessions.read(ctx.paths)
+    except SourceUnreadableError:
+        return
+    for uuid, record in records.items():
+        if record.backend != sessions.TMUX or record.conflict:
+            continue
+        try:
+            account = ctx.account(record.owner(_home_name(ctx)))
+        except CcError:  # an account that is no longer configured
+            continue
+        name = _latest_name(ctx, uuid, record.dir, account, search=False)
+        if name and name != record.name:
+            follow.save_name(ctx.paths, uuid, name)
+
+
 def _resume_held(
     ctx: Context,
     target: Session,
@@ -4037,7 +4078,7 @@ def _resume_held(
     if record is not None and record.backend == sessions.TMUX:
         launch = Launch(
             work_dir=work_dir,
-            name=target.name or record.name,
+            name=_latest_name(ctx, uuid, record.dir, owner) or target.name or record.name,
             args=(),
             options=record.argv,
             pending=None,

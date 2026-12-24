@@ -187,6 +187,17 @@ def supervisor(ctx: core.Context) -> supervise.Supervisor:
     return supervise.Supervisor(ctx, online=lambda: True, pacing=FAST)
 
 
+def test_a_starting_supervisor_refreshes_the_saved_names(
+    home: Path, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = configured(home, fake_claude)
+    fake_claude.agents([], include_all=True)
+    seen: list[core.Context] = []
+    monkeypatch.setattr(core, "refresh_names", seen.append)
+    assert supervise.run(ctx, once=True, online=lambda: False) == 0
+    assert seen == [ctx]
+
+
 def test_crew_lock_permission_does_not_stop_tick(
     home: Path, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:
