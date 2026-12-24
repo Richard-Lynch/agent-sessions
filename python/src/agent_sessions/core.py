@@ -642,12 +642,33 @@ def _within_grace(began: float) -> bool:
 
 def _launch_noted(record: sessions.Record | None) -> bool:
     """Whether cc launched it moments ago and had not seen a process when it stopped waiting."""
-    if record is None or record.stopped_job or not record.starting_since:
+    # A stop clears the note, so a note beside `stopped_job` was written by a start after the stop.
+    if record is None or (record.stopped_job and not record.unconfirmed):
+        return False
+    if not record.starting_since:
         return False
     try:
         return _within_grace(datetime.fromisoformat(record.starting_since).timestamp())
     except ValueError:
         return False
+
+
+def _note_counts(record: sessions.Record | None, seen: Observed) -> bool:
+    """Whether cc's note of a launch still counts: a pane seen dead now ends it."""
+    return _launch_noted(record) and not (seen.pane is not None and seen.pane.dead)
+
+
+def _end_note(ctx: Context, uuid: str) -> None:
+    """A stop ends cc's note of a launch (`_launch_noted`): the conversation was seen to run.
+
+    A note that cannot be cleared only waits out its grace, so the stop itself is never failed.
+    """
+    with contextlib.suppress(CcError, OSError):
+        sessions.update(
+            ctx.paths,
+            uuid,
+            lambda r: None if r is None else replace(r, starting_since="", unconfirmed=""),
+        )
 
 
 launch_noted = _launch_noted  # the public name, for `ccs account rm`
@@ -2827,7 +2848,9 @@ def stop_held(
 
 def _mark_stopped(ctx: Context, uuid: str, job: Session, who: str) -> None:
     def mark(record: sessions.Record | None) -> sessions.Record | None:
-        return replace(record, stopped_job=job.id) if record is not None else None
+        if record is None:
+            return None
+        return replace(record, stopped_job=job.id, starting_since="", unconfirmed="")
 
     try:
         sessions.update(ctx.paths, uuid, mark)
@@ -2850,6 +2873,7 @@ def _stop_pane(
     server = agents_server(ctx)
     if pane is not None and any(p.id == pane.id for p in server.panes() or ()):
         server.kill_if_dead(pane.id)
+    _end_note(ctx, live.session_id)
     return f"stopped {who} (tmux {tmux.session_name(live.session_id)}): pid {pid} {ended}"
 
 
@@ -3975,11 +3999,11 @@ def _resume_held(
         return _already_running(ctx, target, seen, owner, detach=detach)
     # cc's note counts whatever claude lists: it can still show the job as it was before.
     failed = seen.job is not None and seen.job.state is State.FAILED
-    noted = _launch_noted(record) and not failed
+    counts = _note_counts(record, seen)
+    noted = counts and not failed
     # An unconfirmed attempt inside its grace wins over whatever a job that is not running shows
     # (absent, stopped, dead, failed, no process): only a running one changes that, above.
-    earlier = _launch_noted(record) and record is not None and bool(record.unconfirmed)
-    earlier = earlier and not (seen.pane is not None and seen.pane.dead)  # seen dead: it failed
+    earlier = counts and record is not None and bool(record.unconfirmed)
     listed = not earlier and (_is_starting(seen.job, record) or noted)  # no process yet
     look = Look.NO_PROCESS if listed else Look.ABSENT
     outcome = decide(printed_id=False, looks=[look], resume=True, earlier_attempt=earlier)

@@ -583,3 +583,88 @@ def test_n3_a_pane_seen_dead_at_the_last_observation_is_a_failure_with_its_scree
     with pytest.raises(CcError, match="exited 3 right after starting") as seen:
         launch()
     assert not isinstance(seen.value, StartUnknownError)
+
+
+def unknown_tmux_resume(
+    ctx: core.Context, fake: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> Callable[..., str]:
+    stopped_tmux_session(ctx, agents)
+    real_start = list_fails_after_the_pane_starts(fake, monkeypatch, once=False)
+    with pytest.raises(StartUnknownError):
+        core.resume_session(ctx, "t1", detach=True, pacing=TMUX_PACE)
+    return real_start
+
+
+def test_n4_a_note_ends_when_ccs_stops_the_session_it_saw_running(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cannot tell, then it runs (the list works again), then stop and resume at once: it starts."""
+    real_start = unknown_tmux_resume(ctx, fake_claude, agents, monkeypatch)
+    monkeypatch.setattr(tmux.Server, "start", real_start)
+    fake_claude.set("agents_cmd")
+    fake_claude.set("agents_all_cmd")
+    core.stop_session(ctx, "t1", pacing=TMUX_PACE)
+    assert not sessions.read(ctx.paths)[UUID].unconfirmed
+    core.resume_session(ctx, "t1", detach=True, pacing=TMUX_PACE)
+    assert claude_resumes(fake_claude) == 2
+
+
+def test_n4_a_dead_but_kept_pane_is_a_failure_not_still_starting(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_start = unknown_tmux_resume(ctx, fake_claude, agents, monkeypatch)
+    monkeypatch.setattr(tmux.Server, "start", real_start)
+    path = fake_claude.tools.root / "tmuxstate.json"
+    state = json.loads(path.read_text())
+    state["panes"][0].update({"dead": True, "status": 1})
+    path.write_text(json.dumps(state))
+    for registered in (fake_claude.root / "interactive").glob("*.json"):
+        registered.unlink()
+    fake_claude.set("agents_cmd")
+    fake_claude.set("agents_all_cmd")
+    result = core.resume_session(ctx, "t1", detach=True, pacing=TMUX_PACE)
+    assert result.outcome != core.STARTING
+    assert claude_resumes(fake_claude) == 2
+
+
+def test_n5_a_note_written_after_a_stop_counts_beside_the_old_stop_marker(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A background job stopped, then moved to tmux: the marker stays, the new note still holds."""
+    stopped_tmux_session(ctx, agents)
+    sessions.update(
+        ctx.paths,
+        UUID,
+        lambda r: None if r is None else sessions.replace(r, stopped_job="deadbeef"),
+    )
+    real_start = list_fails_after_the_pane_starts(fake_claude, monkeypatch, once=False)
+    with pytest.raises(StartUnknownError):
+        core.resume_session(ctx, "t1", detach=True, pacing=TMUX_PACE)
+    assert sessions.read(ctx.paths)[UUID].stopped_job == "deadbeef"
+    pane_and_record_gone(fake_claude)
+    monkeypatch.setattr(tmux.Server, "start", real_start)
+    with pytest.raises(StartUnknownError, match="earlier start"):
+        core.resume_session(ctx, "t1", detach=True, pacing=TMUX_PACE)
+    assert claude_resumes(fake_claude) == 1
+
+
+def test_a_tmux_note_that_cannot_be_saved_adds_one_line_and_keeps_the_outcome(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    list_fails_after_the_pane_starts(fake_claude, monkeypatch, once=False)
+    real = sessions.update
+
+    def update(paths: object, uuid: str, fn: Callable[..., object]) -> object:
+        probe = fn(sessions.Record(backend="tmux", dir="", name=""))
+        if getattr(probe, "unconfirmed", ""):
+            msg = "sessions.json is locked"
+            raise CcError(msg)
+        return real(paths, uuid, fn)  # pyrefly: ignore[bad-argument-type] passes through
+
+    monkeypatch.setattr(core.sessions, "update", update)
+    with pytest.raises(StartUnknownError) as seen:
+        start(ctx, agents)
+    assert (
+        str(seen.value).count("Also: cc could not record this attempt (sessions.json is locked)")
+        == 1
+    )
