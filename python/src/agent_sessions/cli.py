@@ -42,11 +42,17 @@ from agent_sessions.claude import process, tmux
 from agent_sessions.claude.screen import ansi
 from agent_sessions.config import PickerConfig, load_config
 from agent_sessions.crew import access, approvals, escalation, identity, mailbox, results, rooms
-from agent_sessions.errors import CcError, NotConfirmedError, SourceUnreadableError
+from agent_sessions.errors import (
+    CcError,
+    NotConfirmedError,
+    SourceUnreadableError,
+    StartUnknownError,
+)
 
 EXIT_ERROR = 1
 EXIT_UNREADABLE = 2
 EXIT_PROBLEMS = 3
+EXIT_START_UNKNOWN = 4  # not 2: `new` and `resume` already exit 2 when nothing was started
 
 
 def _looks_like_dir(word: str) -> bool:
@@ -89,6 +95,9 @@ def _reporting() -> Generator[None]:
     """Turn a core error into `error: …` on stderr and an exit status."""
     try:
         yield
+    except StartUnknownError as error:  # the message is headed START UNKNOWN
+        typer.echo(str(error), err=True)
+        raise typer.Exit(EXIT_START_UNKNOWN) from error
     except SourceUnreadableError as error:
         typer.echo(f"error: {error}", err=True)
         raise typer.Exit(EXIT_UNREADABLE) from error
@@ -555,6 +564,9 @@ def new(
     background daemon), or `--tmux`/`--bg` for this one.
 
     Raw `claude` arguments go after `--`; the ones cc sets itself are refused.
+
+    Exit 4 (`START UNKNOWN`) means claude printed an id but ccs cannot confirm the session: do not
+    start it again.
     """
     root = root_options.current()
     detach = detach or root.detach
@@ -695,7 +707,8 @@ def _resume(
     """Bring a stopped session back under the same id, then attach.
 
     A bare resume reuses the options claude saved; `--fork` passes new ones, which makes a copy.
-    The folder must be trusted or listed in trusted-dirs; `--trust` approves it.
+    The folder must be trusted or listed in trusted-dirs; `--trust` approves it. Exit 4
+    (`START UNKNOWN`) means ccs cannot confirm it started: do not start it again yet.
     """
     if not detach and not _has_tty():
         msg = "attaching needs a terminal; pass -d/--detach"

@@ -25,7 +25,9 @@ from agent_sessions.errors import (
     CcError,
     ClaudeFailedError,
     SourceUnreadableError,
+    StartUnknownError,
 )
+from agent_sessions.start_outcome import Look
 from tests.conftest import FakeClaude
 from tests.test_core_new import CONNECTED, FAST, ID, SID, arm, record, slow_start
 from tests.test_keepalive_flags import MISSING, PACE, Setup, keepalive_session
@@ -127,9 +129,9 @@ def around_find(
     monkeypatch: pytest.MonkeyPatch, *, before: Callable[[], None], after: Callable[[], None]
 ) -> None:
     """Stage the fake just before `_find_started` looks, and again once it has returned."""
-    find: Callable[..., core.Session] = core._find_started
+    find: Callable[..., core._Seen] = core._find_started
 
-    def wrapped(*args: object, **kwargs: object) -> core.Session:
+    def wrapped(*args: object, **kwargs: object) -> core._Seen:
         before()
         found = find(*args, **kwargs)
         after()
@@ -149,19 +151,22 @@ def test_new_that_cannot_list_after_claude_printed_its_id_says_it_cannot_tell(
 ) -> None:
     arm(fake_claude)
     daemon_down(fake_claude)  # a real non-zero `claude agents`, from the first look on
-    with pytest.raises(CcError) as seen:
+    with pytest.raises(StartUnknownError) as seen:
         core.new_session(ctx, request(work), FAST)
     message = str(seen.value)
-    assert f"printed {ID}, but cc cannot read claude's session list" in message
-    assert f"so it cannot tell whether {ID} started" in message
-    assert f"look for {ID} in `ccs ls` before starting it again" in message
+    assert message.startswith("START UNKNOWN:")
+    assert f"printed {ID}, but ccs cannot tell whether it started" in message
+    assert "cannot read claude's session list" in message
+    assert f"look for {ID} in `ccs ls`" in message
+    assert "do not start it again yet" in message
     assert "is running" not in message  # nothing is promised either way
 
 
 def test_started_and_not_started_have_their_own_exit_codes_and_mcp_shapes(
     fake_claude: FakeClaude, work: Path, fast: None
 ) -> None:
-    """Started: 0 and `started: true`. Not started, or cannot tell: exit 1 and a tool error."""
+    """Started: 0 and `started: true`. Not started: exit 1 and a tool error. Cannot tell: exit 4
+    and a result (`start_unknown`), never an error an agent would retry."""
     del fast
     arm(fake_claude)
     started = CliRunner().invoke(cli.app, [*NEW, str(work)])
@@ -179,10 +184,17 @@ def test_started_and_not_started_have_their_own_exit_codes_and_mcp_shapes(
     arm(fake_claude)
     daemon_down(fake_claude)
     cannot_tell = CliRunner().invoke(cli.app, [*NEW, str(work)])
-    assert cannot_tell.exit_code == 1
+    assert cannot_tell.exit_code == cli.EXIT_START_UNKNOWN == 4
+    assert cannot_tell.output.startswith("START UNKNOWN:")
     assert f"look for {ID} in `ccs ls`" in cannot_tell.output
-    with pytest.raises(ToolError, match=f"look for {ID} in `ccs ls`"):
-        call("new_session", directory=str(work), name="t1", trust=True)
+    unknown = call("new_session", directory=str(work), name="t1", trust=True)
+    assert isinstance(unknown, dict)
+    assert (unknown["started"], unknown["start_unknown"], unknown["do_not_start_again"]) == (
+        None,
+        True,
+        True,
+    )
+    assert f"look for {ID} in `ccs ls`" in str(unknown["message"])
 
 
 def test_a_failed_session_followed_by_an_unreadable_list_is_still_a_failure(
@@ -593,14 +605,13 @@ def test_a_job_first_seen_failed_at_the_last_look_is_a_failure_that_says_so(
 ) -> None:
     transcript_only(ctx, fake_claude, tmp_path)
 
-    def never_listed(*_args: object, **_kwargs: object) -> core.Session:
+    def never_listed(*_args: object, **_kwargs: object) -> core._Seen:
         # The wait found nothing; the final look then sees the job, failed.
         fake_claude.agents(
             [record("t1", sessionId=SID, cwd=str(tmp_path), state="failed", pid=None, status=None)],
             include_all=True,
         )
-        msg = "claude printed an id but nothing is listed"
-        raise core._NotListedError(msg)
+        return core._Seen(ID, [Look.ABSENT])
 
     monkeypatch.setattr(core, "_find_started", never_listed)
     out = CliRunner().invoke(cli.app, ["resume", "-d", SID])
@@ -624,9 +635,9 @@ def test_a_resume_failure_already_seen_survives_an_unreadable_last_look(
     failed = record("t1", sessionId=SID, cwd=str(tmp_path), state="failed", pid=None, status=None)
     fake_claude.agents([], include_all=True, before_start=True)
     fake_claude.agents([failed], include_all=True)
-    find: Callable[..., core.Session] = core._find_started
+    find: Callable[..., core._Seen] = core._find_started
 
-    def find_then_down(*args: object, **kwargs: object) -> core.Session:
+    def find_then_down(*args: object, **kwargs: object) -> core._Seen:
         try:
             return find(*args, **kwargs)
         finally:

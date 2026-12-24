@@ -173,11 +173,21 @@ is never undone by a later listing that cannot be read. So:
 | Outcome | CLI | MCP |
 | --- | --- | --- |
 | started (a note says what went wrong after) | exit 0 | `started: true`, `notes` |
-| did not start, or ccs cannot tell | exit 1 (or 3 or 4 as before) | a tool error |
+| did not start | exit 1 (or 3 as before) | a tool error |
+| cannot tell | exit 4, headed `START UNKNOWN` | a result: `started: null`, `start_unknown: true`, `do_not_start_again: true`, `message`, `next` |
 
-When claude printed the session's id but ccs cannot confirm it (`claude agents` fails or never
-lists it), that is an error whose message says so and to look for the id in `ccs ls` before
-starting it again; it promises nothing more. A job first seen listed as ended with no process at the
+**Cannot tell** is when claude printed the session's id but ccs cannot confirm it: `claude agents`
+fails, never lists it, or (for a resume) still lists the old stopped job unchanged. It is not a
+failure, and the session may be running, so never start it again: the message says what is known,
+to look for the id in `ccs ls`, and not to start it again yet. It is exit 4, not 2, because exit 2
+already means a source could not be read or a usage error, and `new` and `resume` use it when
+nothing was started; an agent told "cannot tell" over MCP gets a result, not a tool error, so it
+does not retry. A `resume` of the same session inside two minutes of an unconfirmed attempt starts
+nothing and says the same; after the two minutes it starts a new one. Where ccs's own supervisor
+meets it, it waits out the two minutes and binds nothing (the supervisor's wider handling is in
+https://github.com/Richard-Lynch/agent-sessions/issues/264). If the record of the attempt cannot be
+saved, the message gains one line saying so and the outcome is unchanged.
+A job first seen listed as ended with no process at the
 very last look is a failure that says what was seen. Nothing is promised for a job listed as ended
 that still has a process: as before, a listed process counts as started. One exception to "a later step is a note": a keepalive
 restart that could not apply the entry's flags (claude would not drop the saved job) stays an
