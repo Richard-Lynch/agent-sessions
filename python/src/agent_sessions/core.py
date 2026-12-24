@@ -1142,6 +1142,9 @@ class Chosen:
 
     session: Session
     still: Callable[[Session], bool] | None = None
+    by_ref: bool = (
+        False  # `stop` resolved it itself from a typed ref (an ended job is not an error)
+    )
 
 
 def _same_job(ctx: Context, picked: Chosen, found: list[Session]) -> Session:
@@ -1169,18 +1172,21 @@ def _same_job(ctx: Context, picked: Chosen, found: list[Session]) -> Session:
         f"not stopping {who}: that job has ended, moved to another account or been replaced "
         f"since it was chosen; `ccs ls` shows what runs now"
     )
+    if picked.by_ref and not any(
+        chosen.session_id and s.session_id == chosen.session_id for s in (*found, *starting)
+    ):
+        return chosen  # it ended meanwhile (or is a stopped pane): `stop_held` says so, as always
     raise CcError(msg)
 
 
-def _confirm_root(ctx: Context, target: Session, picked: Chosen | None) -> Session:
-    """Under the root's lock, before any descendant is stopped: a chosen job is still the job.
+def _confirm_root(ctx: Context, picked: Chosen) -> Session:
+    """Under the root's lock, before any descendant is stopped: the root is still the job resolved.
 
     It is found again in a fresh listing (and the caller's test asked again); its conversation
-    must be readable and on one account only, as `stop_held` will insist. A root the caller
-    resolved by `ref` is checked by `stop_held` alone, as before.
+    must be readable and on one account only, as `stop_held` will insist. The same for a root
+    `stop` resolved from a typed ref (`Chosen(..., by_ref=True)`), except that one that ended
+    meanwhile, or is a stopped pane, goes on to `stop_held` as it always did.
     """
-    if picked is None:
-        return target
     target = _same_job(ctx, picked, read_sessions(ctx, include_all=False))
     if target.session_id:
         observe(ctx, target.session_id, ctx.account(target.account)).refuse_unsure(
@@ -1209,6 +1215,7 @@ def _stop_session_locked(
                 target = _stopped_tmux(ctx, ref)
                 if target is None:
                     raise
+            resolved = Chosen(target, by_ref=True)
         root = target.session_id or target.id
         entry = keepalive_entry(ctx, target)
     if entry is not None and not force:
@@ -1227,7 +1234,7 @@ def _stop_session_locked(
         with audit_lifecycle_failure(ctx, "stop-failed", root, outcome.by):
             held.enter_context(keepalive.session_lock(ctx.paths, root))
             events.validate(ctx.paths)
-            target = _confirm_root(ctx, target, resolved)
+            target = _confirm_root(ctx, resolved)
             _cascade(ctx, target, found, outcome, pacing)
         try:
             _stop_one(
@@ -1236,7 +1243,7 @@ def _stop_session_locked(
                 force=force,
                 pacing=pacing,
                 held=True,
-                job=target.id if resolved is not None else "",
+                job=target.id,
             )
         except CcError as error:
             lifecycle_event(ctx, "stop-failed", root, outcome.by, root, str(error))

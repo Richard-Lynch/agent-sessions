@@ -7,6 +7,7 @@ Two accounts: `sub1` (the home account, `~/.claude`, CLAUDE_CONFIG_DIR unset) an
 import asyncio
 import contextlib
 import json
+import os
 from collections.abc import Callable, Generator
 from pathlib import Path
 
@@ -1443,4 +1444,104 @@ def test_a_stop_by_ref_with_children_still_works(
 ) -> None:
     crew_pair(multi, fake_claude)
     core.stop_session(multi, "t1", pacing=FAST)
+    assert stopped_jobs(fake_claude) == [CHILD_ID, ID]
+
+
+# --- the same, for a stop asked by name (`ccs stop NAME`) -----------------------------------------
+
+
+def moved_to_tmux(fake: FakeClaude, home: Path) -> None:
+    """`ccs move t1 --to tmux` while the stop waits: the bg job is gone, a pane runs the chat."""
+    agents_on(fake, [child_job()], include_all=False)
+    pane = home / "pane-root.json"
+    pane.write_text(
+        json.dumps(
+            {
+                "kind": "interactive",
+                "sessionId": SID,
+                "name": "t1",
+                "cwd": "/",
+                "pid": os.getpid(),  # a process that runs
+                "status": "idle",
+                "startedAt": 1_800_000_000_000,
+            }
+        )
+    )
+    folder = fake.root / "accounts" / SUB2_DIR / "interactive"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "pane-root.json").write_text(pane.read_text())
+
+
+def test_ccs_stop_by_name_refuses_a_root_moved_to_tmux_while_it_waited(
+    multi: core.Context, fake_claude: FakeClaude, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crew_pair(multi, fake_claude)
+    swap_when_root_is_locked(monkeypatch, lambda: moved_to_tmux(fake_claude, home))
+    result = runner.invoke(cli.app, ["stop", "t1"])
+    assert result.exit_code == 1, result.output
+    assert "not stopping t1" in result.output
+    assert stopped_jobs(fake_claude) == []  # the child is left running, the pane too
+
+
+def test_ccs_stop_by_name_refuses_a_root_now_on_two_accounts_before_its_children(
+    multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crew_pair(multi, fake_claude)
+    swap_when_root_is_locked(
+        monkeypatch, lambda: fake_claude.agents([record("t1", id="0f0f0f0f", pid=1005)])
+    )
+    result = runner.invoke(cli.app, ["stop", "t1"])
+    assert result.exit_code == 1, result.output
+    assert "also seen on sub1" in result.output
+    assert stopped_jobs(fake_claude) == []
+
+
+def test_ccs_stop_by_name_of_a_root_that_ended_meanwhile_is_not_an_error(
+    multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crew_pair(multi, fake_claude)
+    swap_when_root_is_locked(
+        monkeypatch, lambda: agents_on(fake_claude, [child_job()], include_all=False)
+    )
+    stopped = core.stop_session(multi, "t1", pacing=FAST)
+    assert stopped.session_id == SID  # as before: its children go, and the root "was not running"
+    assert stopped_jobs(fake_claude) == [CHILD_ID]
+
+
+def test_a_stop_by_name_with_an_unreadable_listing_under_the_lock_stops_nothing(
+    multi: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crew_pair(multi, fake_claude)
+
+    def unreadable() -> None:
+        folder = fake_claude.root / "accounts" / SUB2_DIR
+        (folder / "agents.json").write_text("not json")
+
+    swap_when_root_is_locked(monkeypatch, unreadable)
+    with pytest.raises(CcError, match="cannot read"):
+        core.stop_session(multi, "t1", pacing=FAST)
+    assert stopped_jobs(fake_claude) == []
+
+
+def test_a_job_that_gets_its_conversation_id_between_the_reads_is_still_the_job(
+    multi: core.Context, fake_claude: FakeClaude
+) -> None:
+    crew_pair(multi, fake_claude)
+    fresh = next(s for s in core.read_sessions(multi, include_all=False) if s.name == "t1")
+    chosen = core.replace(fresh, session_id="")  # the first read had no id for it yet
+    again = core._same_job(multi, core.Chosen(chosen, by_ref=True), [fresh])
+    assert again.session_id == SID
+
+
+def test_a_forced_stop_of_a_keepalive_session_still_stops_its_children_first(
+    multi: core.Context, fake_claude: FakeClaude, home: Path
+) -> None:
+    write_config(home, CONFIG + "[[keepalive]]\nkey = 'k'\nname = 't1'\npermission = 'plan'\n")
+    ctx = reload(multi)
+    mine = crew_pair(ctx, fake_claude)
+    keepalive.bind(ctx.paths, "k", mine)
+    with pytest.raises(CcError, match="keepalive session"):
+        core.stop_session(ctx, "t1", pacing=FAST)
+    assert stopped_jobs(fake_claude) == []
+    core.stop_session(ctx, "t1", force=True, pacing=FAST)
     assert stopped_jobs(fake_claude) == [CHILD_ID, ID]
