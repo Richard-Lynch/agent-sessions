@@ -118,20 +118,32 @@ def read_shim(path: Path) -> Written | None:
     `shim_text` gives for what it says, so a script that mentions the marker, or an edited copy of
     a shim, is never taken for one. The text an older ccs wrote (`_read_old`) counts too.
     """
+    return _look(path)[0]
+
+
+def _look(path: Path) -> tuple[Written | None, bool]:
+    """`read_shim`, and whether the file was gone when it was opened.
+
+    A file that is gone says nothing about what it was: another ccs run may have it set aside for
+    a moment (`_remove`) and be about to put it back. Only a file that was read and is not a shim
+    is one that is not.
+    """
     text = _small_text(path)
+    if text is None:
+        return None, True
     lines = text.split("\n")
     if lines[:1] != ["#!/bin/sh"] or lines[3:] != [""]:  # three lines, each ending in \n
-        return None
+        return None, False
     comment, command = _COMMENT.match(lines[1]), _EXEC.match(lines[2])
     if comment is None or command is None:
-        return _read_old(lines[1], lines[2])
+        return _read_old(lines[1], lines[2]), False
     try:
         executable, *arguments = shlex.split(command.group(1))
     except ValueError:
-        return None
+        return None, False
     if _text(arguments, Path(executable), comment.group(1)) != text:
-        return None
-    return Written(tuple(arguments), Path(executable), comment.group(1))
+        return None, False
+    return Written(tuple(arguments), Path(executable), comment.group(1)), False
 
 
 def _read_old(comment_line: str, exec_line: str) -> Written | None:
@@ -146,8 +158,11 @@ def _read_old(comment_line: str, exec_line: str) -> Written | None:
     return Written(arguments, Path(executable), comment.group(2))
 
 
-def _small_text(path: Path) -> str:
-    """The text of a regular file (links not followed) that starts as a shim does, else ""."""
+def _small_text(path: Path) -> str | None:
+    """The text of a regular file (links not followed) that starts as a shim does, else "".
+
+    `None` when there is no file by then.
+    """
     try:
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_SIZE:
@@ -155,6 +170,8 @@ def _small_text(path: Path) -> str:
         with path.open("rb") as file:  # every file beside ccs is asked: most are told by the head
             head = file.read(len(_HEAD))
             return (head + file.read()).decode("utf-8") if head == _HEAD.encode() else ""
+    except FileNotFoundError:
+        return None
     except (OSError, UnicodeDecodeError):
         return ""
 
@@ -253,6 +270,35 @@ def _put_back(aside: Path, path: Path) -> None:
         aside.unlink()
 
 
+@dataclass(frozen=True)
+class Look:
+    """What one look at a path found: `shim`, `foreign`, or `unknown` (look again)."""
+
+    answer: str
+    shim: Written | None = None
+    empty: bool = False  # nothing there before, during or after the look
+
+
+def _judge(path: Path) -> Look:
+    """One look at `path`: which file is there, what it says, and which file is there after.
+
+    A read counts only when a file was there before and the same file is there after. Then it is
+    `shim` (a valid shim) or `foreign` (anything else). Everything else is `unknown`, to be looked
+    at again: a missing file (another ccs run may have it set aside for a moment, `_remove`, and
+    puts back the same file), a file that became another one during the look, or none before and
+    one after. `empty` marks the look that found nothing at all.
+
+    The answer is true for the moment of the look. A file that changes after it is seen by the
+    next run; writing and removing have their own checks (`_write`, `_remove`).
+    """
+    before = _file_id(path)
+    shim, gone = _look(path)
+    after = _file_id(path)
+    if not gone and before is not None and before == after:
+        return Look("shim", shim) if shim is not None else Look("foreign")
+    return Look("unknown", empty=gone and before is None and after is None)
+
+
 _TRIES = 10  # looks at one path that other programs keep changing, before saying so
 
 
@@ -263,16 +309,16 @@ def _reconcile(path: Path, text: str, *, write: bool) -> str:
     such as while another ccs run does the same, it looks again.
     """
     for _ in range(_TRIES):
-        before = _file_id(path)
-        shim = read_shim(path)
-        if _current(path, text) and shim is not None:
-            return "ok"
-        if _file_id(path) != before:
-            continue
-        if before is not None and shim is None:
+        found = _judge(path)
+        if found.answer == "foreign":
             return "collision"
+        if found.answer == "unknown" and not found.empty:
+            continue  # set aside by another ccs run for a moment, or changed: look again
+        shim = found.shim
+        if shim is not None and _current(path, text):
+            return "ok"
         if not write:
-            return "outdated" if before else "missing"
+            return "outdated" if shim is not None else "missing"
         try:
             if _write(path, text, shim):
                 return "written"
@@ -313,6 +359,27 @@ def _in_use(path: Path) -> bool:
         return True
 
 
+def _clear(path: Path, seen: Written) -> str | None:
+    """Remove the stale shim `seen` at `path`: its status, or `None` for another run's doing.
+
+    `removed`, `collision` (`_judge`: a file that is not a shim, the same before and after the
+    read), or the error that it keeps changing, after as many looks as `_reconcile` takes. `None`
+    when a shim is there that another run wrote, or every look found nothing. A look that cannot
+    tell is never an answer: it is made again.
+    """
+    if _remove(path, seen):
+        return "removed"
+    nothing = True
+    for _ in range(_TRIES):
+        found = _judge(path)
+        if found.answer == "shim":
+            return None
+        if found.answer == "foreign":
+            return "collision"
+        nothing = nothing and found.empty
+    return None if nothing else "error: it keeps changing"
+
+
 def sync(config: Config, home: Path, executable: Path, *, write: bool = True) -> list[Shim]:
     """Reconcile the shims with the config; with `write=False`, only say what would change."""
     directory = shim_dir(config, home, executable)
@@ -323,18 +390,14 @@ def sync(config: Config, home: Path, executable: Path, *, write: bool = True) ->
         text = shim_text(arguments, executable, home)
         shims.append(Shim(alias, arguments, path, _reconcile(path, text, write=write)))
     for path, seen in _stale(directory, set(wanted), executable, home):
-        status = "stale"
+        status: str | None = "stale"
         if write:
             try:
-                if _remove(path, seen):
-                    status = "removed"
-                elif read_shim(path) is None:
-                    status = "collision"
-                else:  # another ccs run wrote this one just now
-                    continue
+                status = _clear(path, seen)
             except OSError as error:
                 status = f"error: {error.strerror or error}"
-        shims.append(Shim(path.name, (), path, status))
+        if status is not None:  # else another ccs run wrote a shim there just now, or it is gone
+            shims.append(Shim(path.name, (), path, status))
     return shims
 
 

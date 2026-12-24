@@ -1696,33 +1696,50 @@ def test_a_cancel_after_the_read_finished_and_before_its_write_still_writes_once
     monkeypatch: pytest.MonkeyPatch,
     workers: Workers,
 ) -> None:
+    """https://github.com/Richard-Lynch/agent-sessions/issues/249
+
+    Each step waits for the one before it, so the cancel is always made in this order: the wait is
+    parked on the read, the read finishes, and the cancel comes before the wait has seen that
+    (the loop is held while the read finishes), so before it could start the write itself.
+    """
     _, ids = setup_mail(ctx, fake_claude, monkeypatch)
     who = identity.Caller(ids[0], "session", "env")
-    finished = threading.Event()
+    entered, release = threading.Event(), threading.Event()
 
     def observe(*_: object) -> tuple[identity.Caller, dict[str, object]]:
-        finished.set()
+        entered.set()
+        assert release.wait(JOIN_LIMIT)
         return who, _mismatch(ids[0])
 
     monkeypatch.setattr(identity, "observe", observe)
+    asked = _spy_writes(monkeypatch)
     request = results.WaitRequest("session", ids[1], "idle", "any", 2)
     audit = ctx.paths.state_dir / "crew" / "events.jsonl"
 
     async def scenario() -> None:
-        # Cancelled in the same turn of the loop in which the finished read wakes the wait: the
-        # read is done, its write has not been started by the wait.
+        parked = asyncio.Event()
+
         async def tick() -> float:
-            if finished.is_set():
-                raise asyncio.CancelledError
-            await asyncio.sleep(0.001)
-            return 0.001
+            parked.set()  # nothing is awaited before the wait for the read: the task is parked
+            return 60.0
 
         run = results._Run(ctx, None, request, tick, lambda: 100.0)
+        task = asyncio.ensure_future(results._prepare(run))
+        await parked.wait()
+        assert await asyncio.to_thread(entered.wait, JOIN_LIMIT)
+        release.set()
+        # Blocking here keeps the loop from waking the wait: the read finishes, and that is all.
+        assert workers.finished[-1].wait(JOIN_LIMIT)
+        assert results.WRITES_KEY not in asked
+        assert results.WRITES_KEY not in results._in_flight
+        assert not audit.exists() or b"identity-mismatch" not in audit.read_bytes()
+        task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await results._prepare(run)
+            await task
 
     asyncio.run(scenario())
     for thread in list(workers.threads):
         thread.join(JOIN_LIMIT)
     assert results.drain_writes(JOIN_LIMIT)
     assert audit.read_bytes().count(b"identity-mismatch") == 1
+    assert results.WRITES_KEY not in asked  # the abandoned read's write, not one the wait made
