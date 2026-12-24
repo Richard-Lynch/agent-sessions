@@ -1125,18 +1125,29 @@ the tool that renders it (an edit to a rendered file is overwritten at its next 
 
 - It refuses, changing nothing, and lists why, while a running or starting session or the active
   default override (the account, or a pool holding it) uses the account, and when it cannot tell: an
-  unreadable session list, records or tmux server, or a recorded tmux session whose pane runs but
-  that Claude has not listed yet. It refuses the home account.
+  unreadable session list, records, tmux server or override file, or a recorded tmux session whose
+  pane runs but that Claude has not listed yet. It refuses the home account. The check only reads:
+  it labels, moves and renames nothing. It never prints Claude's own error text, which may name a
+  login, and shows names and paths with control characters removed.
 - It removes only a name in `accounts.share` whose link points at exactly `~/.claude/NAME`, the
   link `add` made. A plain file or folder, or a link elsewhere, is left and named. A link is moved
-  aside, read, and only then deleted, so a file that takes its place meanwhile is put back, never
-  deleted.
+  to a random dotted name beside it, read there, and deleted only if it is that link; anything else
+  is put back by a call that fails if the name is taken, and if that fails it is kept where it
+  is, named, and the run is not finished. Nothing is overwritten.
+- A dotted `.NAME.xxxx` file left by a run that was killed is named and never deleted: look at it,
+  then delete it or `mv` it back.
 - It never touches the account's folder (login, history, transcripts), the Keychain item, the
   pinned login in `accounts.json` or a transcript.
-- It is safe to run again: after a stop or an error on one link, the others are still handled and
-  the next run finishes (exit status 1 and "NOT FINISHED" while a link is not). A launch or
-  `ccs account use` at the same moment is not locked against; the worst result is a session that
-  starts without some shared settings (`ccs account relink`; `ccs doctor` says they are missing).
+- Each name is handled on its own. After an error on one, the others are still done, the summary
+  says "NOT FINISHED" and the exit status is 1; running it again handles what is left.
+- The entries it lists to take out are the account table and its colour key, a pool member (for a
+  pool of only this account: replace the member or remove the pool, and what names the pool), a
+  `[repos]` rule, a `[[keepalive]]` entry, an alias whose `--account` is this account (`--account X`
+  or `--account=X`) and `accounts.default`. A repo's own `.cc.toml` may name the account too; ccs
+  does not search for those.
+- Not locked against a launch or `ccs account use` at the same moment; the worst result is a
+  session that starts without some shared settings (`ccs account relink`; `ccs doctor` says they
+  are missing).
 
 Before every launch in multi-account mode cc runs `claude auth status --json` in the session's
 exact environment and folder. It refuses unless Claude is logged in with `authMethod` `claude.ai`,

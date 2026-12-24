@@ -110,7 +110,7 @@ def test_a_recorded_tmux_session_whose_pane_runs_but_is_not_listed_refuses(
     monkeypatch.setattr(tmux.Server, "panes", lambda _s: (pane(dead=False),))
     message = refusal(multi)
     assert "cannot tell whether session pane-one runs on it" in message
-    assert "runs but claude lists no record" in message
+    assert "a pane runs, claude lists none" in message
 
 
 def test_a_dead_pane_or_a_stopped_recorded_session_does_not_refuse(
@@ -125,7 +125,9 @@ def test_a_dead_pane_or_a_stopped_recorded_session_does_not_refuse(
 
 def test_an_unreadable_session_list_refuses(multi: core.Context, fake_claude: FakeClaude) -> None:
     (fake_claude.root / "accounts" / SUB2_DIR / "agents_all.json").write_text("not json")
-    assert "cannot tell whether a session uses it (its list:" in refusal(multi)
+    assert "cannot tell whether a session uses it (its session list could not be read)" in refusal(
+        multi
+    )
 
 
 def test_unreadable_records_refuse(multi: core.Context, fake_claude: FakeClaude) -> None:
@@ -145,7 +147,7 @@ def test_an_unreadable_tmux_server_refuses(
         raise SourceUnreadableError(msg)
 
     monkeypatch.setattr(tmux.Server, "panes", fail)
-    assert "tmux went away" in refusal(multi)
+    assert "cc's records or tmux could not be read" in refusal(multi)
 
 
 @pytest.mark.parametrize("target", ["sub2", "subs"])
@@ -315,24 +317,32 @@ def test_a_link_that_vanishes_at_the_worst_moment_is_fine(
     assert account_remove.account_rm(solo, "sub2").done
 
 
-def test_a_name_taken_after_the_move_keeps_what_was_moved_and_says_so(
-    solo: core.Context, home: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(("how", "call"), [("foreign-link", "symlink"), ("file", "link")])
+def test_a_name_taken_while_putting_back_keeps_both_and_says_so(
+    solo: core.Context, home: Path, monkeypatch: pytest.MonkeyPatch, how: str, call: str
 ) -> None:
+    """F21: put back only by a call that fails if the name is taken; never rename over it."""
     folder = folder_of(home)
     (folder / "settings.json").unlink()
-    swap_in(monkeypatch, folder / "skills", "foreign-link")
+    swap_in(monkeypatch, folder / "skills", how)
 
-    def taken(_old: Path, new: Path, **_: object) -> None:
-        new.write_text("newer still", encoding="utf-8")
-        raise FileExistsError
+    real = getattr(os, call)
 
-    monkeypatch.setattr(os, "link", taken)
+    def taken(*args: Path, **kwargs: bool) -> None:
+        if not isinstance(args[0], Path):  # pathlib's own call makes the test's foreign link
+            return real(*args, **kwargs)
+        Path(args[1]).write_text("newer still", encoding="utf-8")
+        raise FileExistsError(17, "File exists")
+
+    monkeypatch.setattr(os, call, taken)
     result = account_remove.account_rm(solo, "sub2")
     out = "\n".join(result.lines)
     assert not result.done
     assert "NOT FINISHED" in out
-    assert "another file took its place; what was there is kept as" in out
+    assert "could not be put back (File exists); what was there is " in out
     assert (folder / "skills").read_text(encoding="utf-8") == "newer still"
+    (aside,) = [p for p in folder.iterdir() if p.name.startswith(".skills.")]
+    assert aside.is_symlink() or aside.read_text(encoding="utf-8") == "the owner's settings"
 
 
 def test_an_error_on_one_link_is_reported_and_the_rest_are_handled(
@@ -360,36 +370,117 @@ def test_an_error_on_one_link_is_reported_and_the_rest_are_handled(
     assert kept(folder)
 
 
-def test_a_run_stopped_halfway_is_finished_by_the_next(
+def stop_at(monkeypatch: pytest.MonkeyPatch, owner: object, name: str, *, when: str) -> None:
+    """Raise KeyboardInterrupt at one step: after the move or the read, or putting back."""
+    real = getattr(owner, name)
+
+    def stops(*args: object, **kwargs: object) -> object:
+        first = str(args[0])
+        if when == "after-move" and name == "_target" and Path(first).name.startswith(".skills."):
+            raise KeyboardInterrupt
+        if when == "after-read" and name == "unlink" and Path(first).name.startswith(".skills."):
+            raise KeyboardInterrupt
+        if when == "putting-back" and isinstance(args[0], Path):  # the test's own link is a str
+            raise KeyboardInterrupt
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, stops)
+
+
+def aside_of(folder: Path) -> Path:
+    (aside,) = [p for p in folder.iterdir() if p.name.startswith(".skills.")]
+    return aside
+
+
+@pytest.mark.parametrize("when", ["before", "after-move", "after-read", "putting-back"])
+def test_a_run_stopped_inside_the_link_step_loses_nothing_and_the_next_run_says_so(
+    solo: core.Context, home: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    folder = folder_of(home)
+    (folder / "settings.json").unlink()
+    with monkeypatch.context() as patched:
+        if when == "before":
+            real = account_remove.take_link
+
+            def stops(path: Path, target: Path) -> str:
+                raise KeyboardInterrupt
+
+            patched.setattr(account_remove, "take_link", stops)
+            del real
+        elif when == "after-read":
+            stop_at(patched, Path, "unlink", when=when)
+        elif when == "after-move":
+            stop_at(patched, account_remove, "_target", when=when)
+        else:
+            swap_in(patched, folder / "skills", "foreign-link")
+            stop_at(patched, os, "symlink", when=when)
+        with pytest.raises(KeyboardInterrupt):
+            account_remove.account_rm(solo, "sub2")
+    again = account_remove.account_rm(solo, "sub2")
+    out = "\n".join(again.lines)
+    assert again.done
+    if when == "before":
+        assert not (folder / "skills").is_symlink()  # the second run finished it
+        return
+    assert not (folder / "skills").exists()  # moved aside; the next run never deletes the leftover
+    aside = aside_of(folder)
+    assert aside.is_symlink()
+    assert f"{aside.name} (set aside by an interrupted run; ccs does not delete it" in out
+    assert aside.readlink() == (
+        Path("/somewhere/else") if when == "putting-back" else home / ".claude" / "skills"
+    )
+
+
+def test_a_leftover_of_a_killed_run_is_named_and_never_deleted(
+    solo: core.Context, home: Path
+) -> None:
+    folder = folder_of(home)
+    (folder / ".skills.abc123").symlink_to(home / ".claude" / "skills")
+    (folder / ".settings.json.x1").write_text("someone's", encoding="utf-8")
+    out = "\n".join(account_remove.account_rm(solo, "sub2").lines)
+    assert (folder / ".skills.abc123").is_symlink()
+    assert (folder / ".settings.json.x1").read_text(encoding="utf-8") == "someone's"
+    assert ".skills.abc123 (set aside by an interrupted run" in out
+    assert ".settings.json.x1 (set aside by an interrupted run" in out
+
+
+def test_a_name_that_cannot_be_looked_at_does_not_stop_the_others(
+    solo: core.Context, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F22: the first look and the leftovers search are inside the name's own handling."""
+    folder = folder_of(home)
+    real = account_remove.Path.glob
+
+    def glob(self: Path, pattern: str) -> object:
+        if pattern.startswith(".settings.json."):
+            raise PermissionError(13, "Permission denied")
+        return real(self, pattern)
+
+    monkeypatch.setattr(account_remove.Path, "glob", glob)
+    result = account_remove.account_rm(solo, "sub2")
+    out = "\n".join(result.lines)
+    assert not result.done
+    assert "settings.json (not finished: Permission denied; run it again)" in out
+    assert "NOT FINISHED" in out
+    assert "links removed: skills" in out
+    assert "STILL CONFIGURED" in out
+    assert (folder / "settings.json").is_symlink()
+
+
+def test_a_link_gone_between_two_looks_is_gone_not_an_error(
     solo: core.Context, home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     folder = folder_of(home)
     real = account_remove.take_link
 
-    def stops_on_skills(path: Path, target: Path) -> str:
-        if path.name == "skills":
-            raise KeyboardInterrupt
+    def vanishes(path: Path, target: Path) -> str:
+        path.unlink()
         return real(path, target)
 
-    with monkeypatch.context() as patched:
-        patched.setattr(account_remove, "take_link", stops_on_skills)
-        with pytest.raises(KeyboardInterrupt):
-            account_remove.account_rm(solo, "sub2")
-    assert (folder / "skills").is_symlink()
-    assert account_remove.account_rm(solo, "sub2").done
-    assert not (folder / "skills").is_symlink()
-
-
-def test_a_link_left_aside_by_a_killed_run_is_cleared_and_another_file_is_named(
-    solo: core.Context, home: Path
-) -> None:
-    folder = folder_of(home)
-    (folder / "skills").rename(folder / ".skills.abc123")  # killed after the move
-    (folder / ".settings.json.x1").write_text("someone's", encoding="utf-8")
-    out = "\n".join(account_remove.account_rm(solo, "sub2").lines)
-    assert not (folder / ".skills.abc123").exists()
-    assert (folder / ".settings.json.x1").read_text(encoding="utf-8") == "someone's"
-    assert "link left: .settings.json.x1 (from an interrupted run; look at it)" in out
+    monkeypatch.setattr(account_remove, "take_link", vanishes)
+    result = account_remove.account_rm(solo, "sub2")
+    assert result.done
+    assert not (folder / "skills").exists()
 
 
 def test_running_it_again_has_nothing_left_to_do(solo: core.Context, home: Path) -> None:
@@ -438,3 +529,122 @@ def test_the_help_says_the_config_is_not_written() -> None:
     result = runner.invoke(cli.app, ["account", "rm", "--help"])
     assert "never writes config.toml" in " ".join(result.output.split())
     assert "NAME stays configured" in " ".join(result.output.split())
+
+
+# --- the instructions, the output, and a check that only reads ------------------------------------
+
+
+def with_config(multi: core.Context, home: Path, text: str) -> core.Context:
+    write_config(home, text)
+    return core.Context.load(home, tmux_dir=multi.tmux_dir)
+
+
+def test_aliases_are_matched_by_their_parsed_account_in_both_forms(
+    multi: core.Context, home: Path
+) -> None:
+    text = CLEAN + (
+        '[aliases]\ncc2 = ["--account=sub2"]\ncc3 = ["--account", "sub2"]\n'
+        'cc4 = ["new", "sub2"]\ncc5 = ["--account", "sub1"]\n'
+    )
+    out = "\n".join(account_remove.account_rm(with_config(multi, home, text), "sub2").lines)
+    assert "[aliases] cc2 passes it" in out
+    assert "[aliases] cc3 passes it" in out
+    assert "cc4" not in out
+    assert "cc5" not in out
+    assert "a repo's own .cc.toml may name it too; ccs does not search for those" in out
+
+
+def test_a_pool_of_only_this_account_says_replace_the_member_or_remove_the_pool(
+    multi: core.Context, home: Path
+) -> None:
+    text = (
+        CLEAN.replace("[accounts]\n", '[accounts]\ndefault = "solo"\n', 1)
+        + '[pools.solo]\naccounts = ["sub2"]\n[repos]\n"~/x/*" = "solo"\n'
+    )
+    out = "\n".join(account_remove.account_rm(with_config(multi, home, text), "sub2").lines)
+    assert "[pools.solo] has only sub2: replace the member, or remove the pool" in out
+    assert '(it is named by [repos] "~/x/*", [accounts] default)' in out
+    assert "take sub2 out of its accounts" not in out
+
+
+def test_listing_errors_and_hostile_names_never_reach_the_output(
+    multi: core.Context, fake_claude: FakeClaude, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F24: a login in claude's error text, controls in a name and in a link target."""
+    login = "alice" + chr(64) + "example.com"  # built, so no address sits in the source
+    message = f"authentication failed for {login}, organisation org-123"
+
+    def fails(*_: object, **__: object) -> tuple[list[object], dict[str, str]]:
+        return [], {"sub2": message}
+
+    with monkeypatch.context() as patched:
+        patched.setattr(core, "read_sessions_tolerant", fails)
+        text = refusal(multi)
+    assert "its session list could not be read" in text
+    assert "alice" not in text
+    assert "org-123" not in text
+    folder = folder_of(home)
+    (folder / "settings.json").unlink()
+    (folder / "settings.json").symlink_to("/x\x1b[31m\nforged line")
+    write_config(home, CLEAN)
+    ctx = core.Context.load(home, tmux_dir=multi.tmux_dir)
+    agents_on(fake_claude, [record("na\x1bme\nforged")], include_all=True)
+    agents_on(fake_claude, [record("na\x1bme\nforged")], include_all=False)
+    assert "session name forged is running" in refusal(ctx)
+    agents_on(fake_claude, [], include_all=True)
+    out = "\n".join(account_remove.account_rm(ctx, "sub2").lines)
+    assert "\x1b" not in out
+    assert "a link to /x[31m forged line, not ccs's" in out
+
+
+def state_of(ctx: core.Context, home: Path) -> bytes:
+    """Everything cc keeps about sessions: records, bindings and the like."""
+    root = ctx.paths.sessions_file.parent
+    return b"".join(p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file())
+
+
+@pytest.mark.parametrize("outcome", ["refused", "removed"])
+def test_the_check_only_reads(
+    multi: core.Context,
+    fake_claude: FakeClaude,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    """F25: no following, so no pane label, record rewrite, binding or tmux rename."""
+    followed: list[bool] = []
+    real = core.Context.follow
+
+    def watching(self: core.Context, found: list[core.Session]) -> object:
+        followed.append(self.following)
+        return real(self, found)
+
+    monkeypatch.setattr(core.Context, "follow", watching)
+    sent: list[tuple[str, ...]] = []
+    original = tmux.Server.run
+
+    def spy(self: tmux.Server, *args: str, **kwargs: object) -> str:
+        sent.append(args)
+        return original(self, *args, **kwargs)  # pyrefly: ignore[bad-argument-type] passed through
+
+    monkeypatch.setattr(tmux.Server, "run", spy)
+    if outcome == "refused":
+        account_ops.account_use(multi, "sub2", for_="2h")
+    else:
+        write_config(home, CLEAN)
+        multi = core.Context.load(home, tmux_dir=multi.tmux_dir)
+        folder_of(home)
+    agents_on(fake_claude, [record("other")], include_all=True, key="")
+    noted(multi, account="sub1")
+    before = state_of(multi, home)
+    sent.clear()
+    followed.clear()
+    try:
+        account_remove.account_rm(multi, "sub2")
+    except CcError:
+        assert outcome == "refused"
+    assert state_of(multi, home) == before
+    assert not any(followed)
+    assert not [
+        a for a in sent if a and a[0] not in {"list-panes", "display-message", "list-sessions"}
+    ]
