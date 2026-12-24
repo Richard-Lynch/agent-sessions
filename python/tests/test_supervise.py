@@ -1,6 +1,7 @@
 """The supervisor: the ported decision table, then whole ticks over the fake claude."""
 
 import json
+import os
 import threading
 import unittest.mock
 from dataclasses import replace
@@ -263,6 +264,26 @@ def test_one_entry_failing_does_not_end_the_tick(home: Path, fake_claude: FakeCl
     assert decisions["k1"][0] == "respawn"
     assert "FAILED: `claude respawn 0a0a0a0a` exited 1: daemon refused" in decisions["k1"][1]
     assert decisions["k2"][0] == "respawn"  # the second entry was still handled
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read any folder")
+def test_an_unreadable_transcript_folder_does_not_stop_the_tick(
+    home: Path, fake_claude: FakeClaude
+) -> None:
+    ctx = configured(home, fake_claude, K1, K2)
+    fake_claude.agents(LIVE_TWO)
+    fake_claude.agents(LIVE_TWO, include_all=True)
+    debug_log(ctx, ID, heartbeat_age=HEARTBEAT_STALE + 60)
+    debug_log(ctx, "0b0b0b0b", heartbeat_age=HEARTBEAT_STALE + 60)
+    projects = ctx.paths.projects_dir
+    projects.mkdir(parents=True)
+    projects.chmod(0)
+    try:
+        decisions = supervisor(ctx).tick()
+    finally:
+        projects.chmod(0o700)
+    assert decisions["k1"][0] == "respawn"
+    assert decisions["k2"][0] == "respawn"
 
 
 def test_a_renamed_keepalive_session_is_still_supervised_by_id(
