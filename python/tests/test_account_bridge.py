@@ -164,7 +164,8 @@ def test_the_list_makes_no_claude_call_for_the_warning(
     before = len(fake_claude.calls())
     assert WARNING in core.list_sessions(multi).notices
     argv = [c["argv"] for c in fake_claude.calls()[before:]]
-    assert sorted(" ".join(a[:2]) for a in argv) == [
+    assert all(isinstance(a, list) for a in argv)
+    assert sorted(" ".join(str(w) for w in a[:2]) for a in argv if isinstance(a, list)) == [
         "agents --json",
         "agents --json",
         "auth status",
@@ -209,14 +210,14 @@ def test_a_failing_listing_in_status_is_one_plain_line(
     multi: core.Context, home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def fails(*_: object, **__: object) -> list[object]:
-        message = "authentication failed for alice@example.com, organisation org-123"
+        message = "authentication failed for the-login-name, organisation org-123"
         raise ClaudeFailedError(message)
 
     monkeypatch.setattr(account_ops, "read_account_sessions", fails)
     result = runner.invoke(cli.app, ["account", "status", "sub2"])
     assert result.exit_code == 0, result.output
     assert "bridge owner: not checked (the account's session list: claude exited" in result.output
-    assert "alice" not in result.output
+    assert "the-login-name" not in result.output
     assert "org-123" not in result.output
     assert "!!" not in result.output
 
