@@ -971,10 +971,12 @@ async def _prepare(run: _Run) -> tuple[_Run, _Poller]:
             CALLER_KEY, lambda: identity.observe(reader, seen), found=mismatch_of
         )
         run = run.as_caller(who)
-        # The one listing of the wait's start finds the caller and follows what moved.
-        await run.follow(seen)
+        # What the finished read found is written first: nothing that can time out, be cancelled
+        # or fail (the follow below) stands between a read finishing and its record.
         if mismatch is not None:
             await run.record(lambda: identity.write_audit(ctx, mismatch))
+        # The one listing of the wait's start finds the caller and follows what moved.
+        await run.follow(seen)
     poller = _Poller(ctx, who, run.request)
     poller.key = await run.guarded(
         f"{CALLER_KEY}:{who.uuid or who.origin}", poller.validate, poller.audit_gaps

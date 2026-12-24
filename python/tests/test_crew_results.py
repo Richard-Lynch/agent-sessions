@@ -1623,3 +1623,68 @@ def test_a_wait_adds_no_listing_and_takes_no_write_slot_for_reads(
     assert asyncio.run(results.wait(ctx, who, request, _no_progress))["outcome"] == "satisfied"
     assert len(listed) == LISTINGS_PER_ONE_POLL_WAIT  # what origin/main does for the same wait
     assert "writes" not in asked  # nothing here writes: listings and reads take no write slot
+
+
+def _stalled_follow(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    workers: Workers,
+) -> tuple[list[str], threading.Event, Path]:
+    """The caller's listing found a mismatch and a session to follow; the follow then stalls."""
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = identity.Caller(ids[0], "session", "env")
+
+    def observe(
+        _: object = None, seen: list[core.Session] | None = None
+    ) -> tuple[identity.Caller, dict[str, object]]:
+        if seen is not None:
+            seen.extend(live)
+        return who, _mismatch(ids[0])
+
+    entered, release = threading.Event(), threading.Event()
+    workers.releases.append(release)
+
+    def stalled(self: core.Context, found: list[core.Session]) -> None:
+        entered.set()
+        release.wait(JOIN_LIMIT)
+
+    monkeypatch.setattr(identity, "observe", observe)
+    monkeypatch.setattr(core.Context, "follow", stalled)
+    return ids, entered, ctx.paths.state_dir / "crew" / "events.jsonl"
+
+
+def test_a_mismatch_is_written_before_a_follow_that_outlives_the_deadline(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    workers: Workers,
+) -> None:
+    ids, entered, audit = _stalled_follow(ctx, fake_claude, monkeypatch, workers)
+    _clock(monkeypatch, entered)
+    request = results.WaitRequest("session", ids[1], "idle", "any", 2)
+    answer = asyncio.run(results.wait_as_caller(ctx, request, _no_progress))
+    assert entered.is_set()
+    assert answer["outcome"] == "timeout"
+    assert b"identity-mismatch" in audit.read_bytes()
+
+
+def test_a_mismatch_is_written_when_the_wait_is_cancelled_during_the_follow(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    workers: Workers,
+) -> None:
+    ids, entered, audit = _stalled_follow(ctx, fake_claude, monkeypatch, workers)
+    _clock(monkeypatch, threading.Event())
+    request = results.WaitRequest("session", ids[1], "idle", "any", 2)
+
+    async def scenario() -> None:
+        task = asyncio.ensure_future(results.wait_as_caller(ctx, request, _no_progress))
+        assert await asyncio.to_thread(entered.wait, JOIN_LIMIT)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    assert b"identity-mismatch" in audit.read_bytes()
