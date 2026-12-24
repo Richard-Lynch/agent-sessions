@@ -376,9 +376,13 @@ def _jsonl_files(folder: Path) -> list[Path]:
 def find(projects_dir: Path, session_id: str) -> Path | None:
     """The transcript of `session_id` in any project folder, or None when there is none.
 
+    A folder that cannot be read does not hide one in a readable folder.
+
     Raises:
-        SourceUnreadableError: a folder could not be read, so "none" would be a guess.
+        SourceUnreadableError: nothing was found and a folder could not be read, so "none" would
+            be a guess.
     """
+    unreadable: SourceUnreadableError | None = None
     for folder in _project_dirs(projects_dir):
         path = folder / f"{session_id}.jsonl"
         try:
@@ -386,24 +390,39 @@ def find(projects_dir: Path, session_id: str) -> Path | None:
         except (FileNotFoundError, NotADirectoryError):
             continue
         except OSError as error:
-            raise _unreadable(error) from error
+            unreadable = unreadable or _unreadable(error)
+            continue
         return path
+    if unreadable is not None:
+        raise unreadable
     return None
 
 
-def scan(projects_dir: Path, cache: Path) -> tuple[list[Transcript], int]:
-    """Every transcript under `projects_dir`, mostly from the cache. Returns (transcripts, re-read).
+def scan(projects_dir: Path, cache: Path) -> tuple[list[Transcript], int, list[str]]:
+    """Every transcript under `projects_dir`, mostly from the cache.
 
-    A transcript that cannot be read is skipped, and counted among the re-reads. A missing
-    `projects_dir` holds none; one that cannot be listed raises `SourceUnreadableError`.
+    Returns (transcripts, re-read, what could not be read). A transcript that cannot be read is
+    skipped, and counted among the re-reads. A missing `projects_dir` holds none. A folder that
+    cannot be listed is reported in the third item and the others are still scanned: one
+    unreadable folder never hides the history in the rest.
     """
     cached = _load_cache(cache)
     found: list[Transcript] = []
     reread = 0
-    paths = sorted(path for folder in _project_dirs(projects_dir) for path in _jsonl_files(folder))
-    if not paths and not projects_dir.is_dir():
-        return found, reread
-    for path in paths:
+    problems: list[str] = []
+    try:
+        folders = _project_dirs(projects_dir)
+    except SourceUnreadableError as error:
+        return found, reread, [str(error)]
+    paths: list[Path] = []
+    for folder in folders:
+        try:
+            paths.extend(_jsonl_files(folder))
+        except SourceUnreadableError as error:
+            problems.append(str(error))
+    if not paths and not problems and not projects_dir.is_dir():
+        return found, reread, problems
+    for path in sorted(paths):
         if not UUID.match(path.stem):
             continue
         transcript, was_read = _cached_or_read(path, cached)
@@ -411,7 +430,7 @@ def scan(projects_dir: Path, cache: Path) -> tuple[list[Transcript], int]:
         if transcript is not None:
             found.append(transcript)
     _save_cache(cache, Cache({t.path: _entry(t) for t in found}, _recent(cached.missing)))
-    return found, reread
+    return found, reread, problems
 
 
 def transcript_path(

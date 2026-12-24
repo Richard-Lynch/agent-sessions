@@ -874,3 +874,37 @@ def test_a_listing_made_for_an_abandonable_read_does_not_follow(ctx, fake_claude
     assert followed == []
     core.read_sessions(ctx, include_all=True)  # every other command still does
     assert len(followed) == 1
+
+
+def test_a_mirror_that_cannot_be_written_refuses_the_wait_as_before(ctx, fake_claude, monkeypatch):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = _granted_with_missing_mirror(ctx, ids, ["wait"], monkeypatch)
+    reserve = results._reserve
+    monkeypatch.setattr(
+        results, "_reserve", lambda key: key != results.WRITES_KEY and reserve(key)
+    )  # nothing can be written
+
+    async def progress(current, total):
+        pass
+
+    request = results.WaitRequest("session", ids[1], "idle", "any", 1)
+    with pytest.raises(CcError, match="crew audit could not be written"):
+        asyncio.run(results.wait(ctx, who, request, progress))  # no data without the record
+
+
+def test_a_mirror_whose_write_fails_refuses_the_wait(ctx, fake_claude, monkeypatch):
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = _granted_with_missing_mirror(ctx, ids, ["wait"], monkeypatch)
+
+    def refuse(ctx, event):
+        msg = "audit unavailable"
+        raise CcError(msg)
+
+    monkeypatch.setattr(identity, "append_audit_locked", refuse)
+
+    async def progress(current, total):
+        pass
+
+    request = results.WaitRequest("session", ids[1], "idle", "any", 1)
+    with pytest.raises(CcError, match="audit unavailable"):
+        asyncio.run(results.wait(ctx, who, request, progress))

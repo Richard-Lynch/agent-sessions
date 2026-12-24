@@ -1613,3 +1613,25 @@ def test_a_failed_refusal_status_keeps_the_reservation(ctx, fake_claude, monkeyp
         mailbox.send(ctx, who, ids[2], "hello")
     with pytest.raises(CcError, match="duplicate"):
         mailbox.send(ctx, who, ids[2], "hello")
+
+
+def test_a_mismatch_is_audited_for_every_tool_and_a_failed_audit_refuses_the_call(
+    ctx, fake_claude, monkeypatch
+):
+    live, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    live[0] = replace(live[0], kind="interactive", status="idle", pid=os.getppid())
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", ids[2])  # the environment names another session
+    monkeypatch.setattr(core.Context, "load", lambda *args, **kwargs: ctx)
+    audit = ctx.paths.state_dir / "crew" / "events.jsonl"
+    found = identity.caller()  # no context, as the MCP guard calls it
+    assert found.uuid == ids[0]
+    assert b"identity-mismatch" in audit.read_bytes()
+    original = identity.append_audit_locked
+
+    def refuse(ctx, event):
+        msg = "audit unavailable"
+        raise CcError(msg)
+
+    monkeypatch.setattr(identity, "append_audit_locked", refuse)
+    assert "audit unavailable" in refused("crew_inbox")  # the call is refused, as it was
+    monkeypatch.setattr(identity, "append_audit_locked", original)

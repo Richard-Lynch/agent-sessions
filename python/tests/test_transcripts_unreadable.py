@@ -17,12 +17,15 @@ from agent_sessions.claude import transcripts
 from agent_sessions.claude.jobs import JobState
 from agent_sessions.errors import CcError, SourceUnreadableError
 from tests.conftest import FakeClaude, fixture_json
+from tests.test_accounts_core import multi
 from tests.test_picker import SID as PICKER_SID
 from tests.test_picker import conversation_card, put_transcript
 from tests.test_tmux_backend import agents, start
 from tests.test_transcripts import SID, write_transcript
 
-__all__ = ["agents"]  # the fixture, shared with test_tmux_backend
+OTHER = "00000000-0000-4000-8000-0000000000bb"
+
+__all__ = ["agents", "multi"]  # fixtures shared with test_tmux_backend and test_accounts_core
 
 pytestmark = pytest.mark.skipif(os.geteuid() == 0, reason="root can read any folder")
 
@@ -40,7 +43,7 @@ def unreadable(*folders: Path) -> Generator[None]:
 
 def test_a_missing_projects_folder_is_empty(tmp_path: Path) -> None:
     projects = tmp_path / "nowhere"
-    assert transcripts.scan(projects, tmp_path / "cache.json") == ([], 0)
+    assert transcripts.scan(projects, tmp_path / "cache.json") == ([], 0, [])
     assert transcripts.find(projects, SID) is None
     assert transcripts.transcript_path(projects, SID, "/x") is None
     assert transcripts.transcript_path(projects, SID, "") is None
@@ -48,18 +51,34 @@ def test_a_missing_projects_folder_is_empty(tmp_path: Path) -> None:
 
 def test_an_empty_projects_folder_is_empty(tmp_path: Path) -> None:
     (tmp_path / "projects").mkdir()
-    assert transcripts.scan(tmp_path / "projects", tmp_path / "cache.json") == ([], 0)
+    assert transcripts.scan(tmp_path / "projects", tmp_path / "cache.json") == ([], 0, [])
     assert transcripts.find(tmp_path / "projects", SID) is None
 
 
-@pytest.mark.parametrize("which", ["projects", "project"])
-def test_scan_reports_a_folder_it_may_not_read(tmp_path: Path, which: str) -> None:
+def test_scan_reports_a_folder_it_may_not_read_and_still_lists_the_rest(tmp_path: Path) -> None:
     projects = tmp_path / "projects"
-    path = write_transcript(projects)
-    broken = projects if which == "projects" else path.parent
-    with unreadable(broken), pytest.raises(SourceUnreadableError, match="cannot read transcripts"):
-        transcripts.scan(projects, tmp_path / "cache.json")
-    assert [t.session_id for t in transcripts.scan(projects, tmp_path / "cache.json")[0]] == [SID]
+    healthy = write_transcript(projects)
+    sibling = projects / "-aaa-broken"
+    sibling.mkdir()
+    (sibling / f"{OTHER}.jsonl").write_text("{}\n")
+    cache = tmp_path / "cache.json"
+    with unreadable(sibling):
+        found, _, problems = transcripts.scan(projects, cache)
+    assert [t.path for t in found] == [str(healthy)]  # the healthy sibling's history stays
+    assert len(problems) == 1
+    assert "cannot read transcripts" in problems[0]
+    assert transcripts.scan(projects, cache)[2] == []
+
+
+def test_scan_of_an_unreadable_projects_folder_is_an_error_not_an_empty_list(
+    tmp_path: Path,
+) -> None:
+    projects = tmp_path / "projects"
+    write_transcript(projects)
+    with unreadable(projects):
+        found, _, problems = transcripts.scan(projects, tmp_path / "cache.json")
+    assert found == []
+    assert len(problems) == 1
 
 
 @pytest.mark.parametrize("which", ["projects", "project", "other"])
@@ -72,8 +91,8 @@ def test_transcript_path_reports_a_folder_it_may_not_read(
     other = projects / "-aaa-other"  # listed before the project, so searched first
     other.mkdir()
     broken = {"projects": projects, "project": path.parent, "other": other}[which]
-    # A guessed folder that holds the transcript is found even if a different one is unreadable.
-    findable = which == "other" and bool(cwd)
+    # A folder that holds the transcript is found even if a different one cannot be read.
+    findable = which == "other"
     with unreadable(broken):
         if findable:
             assert transcripts.transcript_path(projects, SID, cwd) == path
@@ -190,3 +209,35 @@ def test_the_drift_health_line_says_what_it_could_not_check(
         with pytest.raises(CcError, match="cannot read transcripts"):
             core._flags_replaceable(ctx, session, job)  # `ccs restart` refuses, naming the folder
     assert line.startswith("cannot tell whether `ccs restart keep`")
+
+
+def test_a_healthy_sibling_project_is_still_listed_and_resumable(
+    ctx: core.Context, fake_claude: FakeClaude
+) -> None:
+    fake_claude.agents(fixture_json("agents_live.json"))
+    fake_claude.agents(fixture_json("agents_all.json"), include_all=True)
+    write_transcript(ctx.paths.projects_dir)
+    broken = ctx.paths.projects_dir / "-aaa-broken"
+    broken.mkdir()
+    with unreadable(broken):
+        reg = ctx.read(include_all=True)
+        found = core.resolve_resumable(SID, reg)  # what `ccs resume` does with the listing
+    assert found.session_id == SID
+    assert [s.session_id for s in reg.sessions if s.kind == "transcript"] == [SID]
+    assert reg.sources["transcripts"].startswith("cannot read: cannot read transcripts")
+
+
+def test_another_accounts_unreadable_folder_does_not_matter_to_this_one(
+    multi: core.Context,
+) -> None:
+    sub1 = core.accounts.get(multi.config, "sub1")
+    sub2 = core.accounts.get(multi.config, "sub2")
+    broken = multi.lister(sub2).projects_dir / "-x"
+    broken.mkdir(parents=True)
+    multi.lister(sub1).projects_dir.mkdir(parents=True, exist_ok=True)
+    with unreadable(broken):
+        assert not core._has_transcript(multi, OTHER, sub1)  # a fresh launch on sub1
+        with pytest.raises(SourceUnreadableError):
+            core._has_transcript(multi, OTHER, sub2)  # its own folder: refused
+        session = multi.read(include_all=True).sessions
+        assert session is not None  # listing every account still works

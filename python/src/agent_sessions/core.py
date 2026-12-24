@@ -2984,7 +2984,7 @@ def _launch_tmux(
         raise CcError(msg)
     resuming = bool(launch.uuid)
     uuid = launch.uuid or mint_uuid()
-    if not resuming and _has_transcript(ctx, uuid):
+    if not resuming and _has_transcript(ctx, uuid, launch.account):
         msg = f"conversation {uuid} already has a transcript; cc will not reuse its id"
         raise CcError(msg)
     server = agents_server(ctx)
@@ -3156,9 +3156,16 @@ def mint_uuid() -> str:
     return str(uuids.uuid4())
 
 
-def _has_transcript(ctx: Context, uuid: str) -> bool:
-    """Does any account's projects folder already hold `<uuid>.jsonl`?"""
-    listers = ctx.listers() or (registry.Lister("", ctx.claude, ctx.paths.projects_dir, Path()),)
+def _has_transcript(ctx: Context, uuid: str, account: Account | None = None) -> bool:
+    """Does the projects folder of `account` already hold `<uuid>.jsonl`?
+
+    A conversation's transcript is in the folder of the account it runs on, so only that account's
+    folder counts (with no account: every one's). One that cannot be read, where none that can be
+    holds it, raises `SourceUnreadableError`: "no" would be a guess. Another account's unreadable
+    folder never matters to this one.
+    """
+    default = registry.Lister("", ctx.claude, ctx.paths.projects_dir, Path())
+    listers = (ctx.lister(account),) if account else ctx.listers() or (default,)
     unreadable: SourceUnreadableError | None = None
     for lister in listers:
         try:
@@ -3166,7 +3173,7 @@ def _has_transcript(ctx: Context, uuid: str) -> bool:
                 return True
         except SourceUnreadableError as error:
             unreadable = unreadable or error
-    if unreadable is not None:  # nowhere it could be read has it, so "no" would be a guess
+    if unreadable is not None:
         raise unreadable
     return False
 
@@ -5441,7 +5448,10 @@ def _flags_replaceable(ctx: Context, session: Session, job: jobs.JobState) -> bo
 
     Not when claude would delete its worktree with it, nor with no transcript to resume from.
     """
-    return not job.in_worktree and _has_transcript(ctx, session.session_id)
+    # The transcript is in the folder of the account the session runs on, and no other's.
+    return not job.in_worktree and _has_transcript(
+        ctx, session.session_id, ctx.account(session.account)
+    )
 
 
 def _entry_applies(ctx: Context, entry: Keepalive, session: Session, job: jobs.JobState) -> bool:

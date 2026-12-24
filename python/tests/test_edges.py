@@ -92,7 +92,7 @@ def test_transcript_edges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     projects = tmp_path / "projects"
     path = write_transcript(projects)
     path.chmod(0)
-    found, reread = transcripts.scan(projects, tmp_path / "cache.json")
+    found, reread, _ = transcripts.scan(projects, tmp_path / "cache.json")
     assert (found, reread) == ([], 1)  # unreadable: skipped and counted
     path.chmod(0o600)
     original = Path.stat
@@ -104,7 +104,7 @@ def test_transcript_edges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
         return original(self, follow_symlinks=follow_symlinks)
 
     monkeypatch.setattr(Path, "stat", flaky)
-    assert transcripts.scan(projects, tmp_path / "cache.json") == ([], 0)
+    assert transcripts.scan(projects, tmp_path / "cache.json") == ([], 0, [])
 
 
 def test_registry_reports_a_transcript_scan_failure(

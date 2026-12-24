@@ -68,9 +68,9 @@ def write_audit(ctx: core.Context, event: dict[str, object]) -> None:
 
 
 def caller(ctx: core.Context | None = None) -> Caller:
-    found, mismatch = observe(ctx)
-    if mismatch is not None and ctx is not None:
-        write_audit(ctx, mismatch)
+    found, mismatch, used = _observe(ctx)
+    if mismatch is not None and used is not None:
+        write_audit(used, mismatch)
     return found
 
 
@@ -79,6 +79,13 @@ def observe(ctx: core.Context | None = None) -> tuple[Caller, dict[str, object] 
 
     Writes nothing, so it can run where it may be abandoned; `caller` writes the record.
     """
+    found, mismatch, _ = _observe(ctx)
+    return found, mismatch
+
+
+def _observe(
+    ctx: core.Context | None,
+) -> tuple[Caller, dict[str, object] | None, core.Context | None]:
     env = ambient_env().get("CLAUDE_CODE_SESSION_ID")
     if env is not None:
         try:
@@ -115,8 +122,8 @@ def observe(ctx: core.Context | None = None) -> tuple[Caller, dict[str, object] 
             "at": datetime.now(tz=UTC).isoformat(),
         }
     if found:
-        return Caller(found, "session", "ppid", observed), mismatch
-    return Caller(env, "session" if env else "unknown", "env"), mismatch
+        return Caller(found, "session", "ppid", observed), mismatch, ctx
+    return Caller(env, "session" if env else "unknown", "env"), mismatch, ctx
 
 
 def _transcripts(projects: Path, uuid: str) -> list[Path]:

@@ -263,11 +263,13 @@ def _transcripts(
         sources[source] = "not present"
         return []
     try:
-        found, reread = transcripts.scan(lister.projects_dir, lister.transcript_cache)
-    except (OSError, SourceUnreadableError) as error:
+        found, reread, problems = transcripts.scan(lister.projects_dir, lister.transcript_cache)
+    except OSError as error:
         sources[source] = f"cannot read: {error}"
         return []
-    sources[source] = "ok"
+    # What was readable is listed either way: a folder that cannot be read is a source error,
+    # never "no transcripts", and never hides the history in the others.
+    sources[source] = f"cannot read: {'; '.join(problems)}" if problems else "ok"
     # `reread` is a cost, not a health: it never joins the source statuses, which `list` exits 2 on.
     del reread
     return [t for t in found if t.session_id not in known]

@@ -98,15 +98,15 @@ def test_scan_uses_the_cache_until_the_file_changes(tmp_path: Path) -> None:
     cache = tmp_path / "cache" / "transcripts.json"
     write_transcript(projects)
     (projects / "-home-user-project" / "notes.jsonl").write_text("{}\n")  # not a uuid: ignored
-    found, reread = transcripts.scan(projects, cache)
+    found, reread, _ = transcripts.scan(projects, cache)
     assert [t.session_id for t in found] == [SID]
     assert reread == 1
     assert cache.exists()
-    found, reread = transcripts.scan(projects, cache)
+    found, reread, _ = transcripts.scan(projects, cache)
     assert reread == 0
     assert found[0].name == "fix the gallery grid"
     path = write_transcript(projects, filler=3)  # size changes
-    found, reread = transcripts.scan(projects, cache)
+    found, reread, _ = transcripts.scan(projects, cache)
     assert reread == 1
     assert found[0].size == path.stat().st_size
 
@@ -114,7 +114,7 @@ def test_scan_uses_the_cache_until_the_file_changes(tmp_path: Path) -> None:
 def test_scan_tolerates_a_bad_cache_and_a_missing_directory(tmp_path: Path) -> None:
     projects = tmp_path / "projects"
     cache = tmp_path / "transcripts.json"
-    assert transcripts.scan(projects, cache) == ([], 0)
+    assert transcripts.scan(projects, cache) == ([], 0, [])
     write_transcript(projects)
     cache.write_text("not json")
     assert transcripts.scan(projects, cache)[1] == 1
@@ -237,9 +237,9 @@ def test_the_times_round_trip_through_the_cache(tmp_path: Path) -> None:
     path = write_transcript(projects)
     with path.open("a") as out:
         out.write(agent(1, "text") + "\n" + user(2, promptSource="queued") + "\n")
-    first, reread = transcripts.scan(projects, cache)
+    first, reread, _ = transcripts.scan(projects, cache)
     assert reread == 1
-    again, reread = transcripts.scan(projects, cache)
+    again, reread, _ = transcripts.scan(projects, cache)
     assert reread == 0
     assert again == first
     assert (again[0].last_agent_at, again[0].last_user_at) == (stamp(1), stamp(2))

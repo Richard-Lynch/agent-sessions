@@ -269,6 +269,7 @@ def test_mcp_results_and_wait(
     live[1] = replace(live[1], kind="interactive", status="idle")
     who = identity.Caller(ids[0], "session", "env")
     monkeypatch.setattr(core.Context, "load", lambda *args: ctx)
+    monkeypatch.setattr(identity, "caller", lambda *args: who)
     monkeypatch.setattr(identity, "observe", lambda *args: (who, None))
     assert call("crew_replies", session=ids[1]) == {"replies": []}
     assert call("crew_events") == {"events": [], "cursor": "0"}
@@ -1186,7 +1187,7 @@ def test_wait_refusal_says_nothing_about_the_session_it_names(
     assert f'"to": "session:{ref}"' in audit
 
 
-def test_wait_refusal_respects_the_deadline_and_cannot_hold_up_shutdown(
+def test_a_busy_refusal_whose_audit_cannot_be_written_in_time_is_an_error(
     ctx: core.Context,
     fake_claude: FakeClaude,
     monkeypatch: pytest.MonkeyPatch,
@@ -1210,17 +1211,30 @@ def test_wait_refusal_respects_the_deadline_and_cannot_hold_up_shutdown(
     async def progress(current: float, total: float) -> None:
         notices.append(current)
 
-    async def scenario() -> dict[str, object]:
+    async def scenario() -> None:
         try:
-            return await asyncio.wait_for(results.wait(ctx, who, request, progress), JOIN_LIMIT)
+            await asyncio.wait_for(results.wait(ctx, who, request, progress), JOIN_LIMIT)
         finally:
             release.set()
 
-    response = asyncio.run(scenario())
+    # The wait answers at its deadline, with an error: it never answers without the record.
+    with pytest.raises(CcError, match="crew audit could not be written"):
+        asyncio.run(scenario())
     assert entered.is_set()
-    assert response["outcome"] == "timeout"  # the wait answered at its deadline
-    assert notices  # and kept reporting progress while the audit write was stalled
-    assert all(thread.daemon for thread in workers.threads)  # no thread holds an exit up
+    assert notices  # progress kept coming while the write was stalled
+    assert all(thread.daemon for thread in workers.threads)
+
+
+def test_a_full_write_lane_fails_the_wait_instead_of_dropping_the_record(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    who, request = _blocked_wait(ctx, fake_claude, monkeypatch, "busy")
+    monkeypatch.setattr(results, "_in_flight", {})
+    monkeypatch.setattr(results, "MAX_WRITES", 0)
+    audit = ctx.paths.state_dir / "crew" / "events.jsonl"
+    with pytest.raises(CcError, match="crew audit could not be written"):
+        asyncio.run(results.wait(ctx, who, request, _no_progress))
+    assert not audit.exists() or b"failure" not in audit.read_bytes()
 
 
 def test_exit_waits_for_a_started_write_but_not_for_ever(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1402,3 +1416,96 @@ def test_an_identity_mismatch_is_audited_by_the_wait_and_not_by_the_read(
     assert [e["event"] for e in events if e.get("event") == "identity-mismatch"] == [
         "identity-mismatch"
     ]
+
+
+def _writes_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The writes lane has no room: a record that must be written cannot be."""
+    reserve = results._reserve
+    monkeypatch.setattr(results, "_reserve", lambda key: key != results.WRITES_KEY and reserve(key))
+
+
+def _mismatch(caller_uuid: str) -> dict[str, object]:
+    return {
+        "event": "identity-mismatch",
+        "ppid": caller_uuid,
+        "env": "other",
+        "at": "2026-01-01T00:00:00+00:00",
+    }
+
+
+def test_a_mismatch_that_cannot_be_recorded_fails_the_wait_without_data(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = identity.Caller(ids[0], "session", "env")
+    monkeypatch.setattr(identity, "observe", lambda *args: (who, _mismatch(ids[0])))
+    _writes_refused(monkeypatch)
+    request = results.WaitRequest("session", ids[1], "idle", "any", 2)
+    with pytest.raises(CcError, match="crew audit could not be written"):
+        asyncio.run(results.wait_as_caller(ctx, request, _no_progress))
+
+
+def test_a_busy_refusal_that_cannot_be_audited_is_an_error_not_a_log_line(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    who, request = _blocked_wait(ctx, fake_claude, monkeypatch, "busy")
+    monkeypatch.setattr(results, "_reserve", lambda key: False)
+    with pytest.raises(CcError, match="crew audit could not be written"):
+        asyncio.run(results.wait(ctx, who, request, _no_progress))
+
+
+def test_an_abandoned_caller_read_still_records_the_mismatch_it_found(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    workers: Workers,
+) -> None:
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = identity.Caller(ids[0], "session", "env")
+    entered, release = threading.Event(), threading.Event()
+    workers.releases.append(release)
+
+    def slow(*_: object) -> tuple[identity.Caller, dict[str, object]]:
+        entered.set()
+        assert release.wait(JOIN_LIMIT)
+        return who, _mismatch(ids[0])
+
+    monkeypatch.setattr(identity, "observe", slow)
+    _clock(monkeypatch, entered)
+    request = results.WaitRequest("session", ids[1], "idle", "any", 2)
+    answer = asyncio.run(results.wait_as_caller(ctx, request, _no_progress))
+    assert answer["outcome"] == "timeout"  # the wait gave up on the listing ...
+    audit = ctx.paths.state_dir / "crew" / "events.jsonl"
+    assert not audit.exists() or b"identity-mismatch" not in audit.read_bytes()
+    release.set()  # ... which finished after all: its record is still written
+    for thread in list(workers.threads):
+        thread.join(JOIN_LIMIT)
+    assert results.drain_writes(JOIN_LIMIT)
+    assert b"identity-mismatch" in audit.read_bytes()
+
+
+def test_a_busy_refusal_after_the_caller_is_found_names_the_caller(
+    ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, ids = setup_mail(ctx, fake_claude, monkeypatch)
+    who = identity.Caller(ids[0], "session", "env")
+    monkeypatch.setattr(identity, "observe", lambda *args: (who, None))
+    reserve = results._reserve
+    # The caller's own reads fit; the target's do not: the refusal comes after the caller is known.
+    monkeypatch.setattr(
+        results,
+        "_reserve",
+        lambda key: (
+            (key == results.WRITES_KEY or key.startswith(results.CALLER_KEY)) and reserve(key)
+        ),
+    )
+    request = results.WaitRequest("session", "", "idle", "any", 2)  # "" waits on the caller itself
+    with pytest.raises(CcError, match="too many crew reads"):
+        asyncio.run(results.wait_as_caller(ctx, request, _no_progress))
+    rows = [
+        json.loads(line)
+        for line in (ctx.paths.state_dir / "crew" / "events.jsonl").read_text().splitlines()
+    ]
+    (refusal,) = [r for r in rows if r.get("record_kind") == "failure"]
+    assert ids[0] in str(refusal["from"])
+    assert refusal["to"] == f"session:{ids[0]}"

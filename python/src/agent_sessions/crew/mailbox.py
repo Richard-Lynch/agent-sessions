@@ -224,6 +224,10 @@ def resolve(ctx: core.Context, records: dict[str, sessions.Record], ref: str) ->
     Another account's is named in the refusal only once nothing on this one matches `ref`.
     """
     named = [key for key, record in records.items() if ref in (key, record.name)]
+    # A session that moved to another conversation (`/clear`) keeps its name on both records: the
+    # name means the later one, as everywhere else.
+    later = [key for key in named if records[key].continued not in records or ref == key]
+    named = later or named
     home = ctx.config.accounts.home.name if ctx.config.accounts else ""
     matches = [key for key in named if not ctx.only or records[key].owner(home) == ctx.only]
     if len(matches) == 1 and not records[matches[0]].conflict:
