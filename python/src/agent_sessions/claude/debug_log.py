@@ -49,23 +49,77 @@ def _epoch(ts: str) -> float:
 
 def parse_bridge(text: str, since: float = 0.0) -> Bridge:
     """Read the bridge lines newer than `since` (epoch seconds)."""
+    return _fold(text.splitlines(), since)
+
+
+def _fold(lines: list[str], since: float) -> Bridge:
+    """The bridge a run of lines describes.
+
+    A line whose timestamp is not a real time (the pattern is looser than the calendar) is skipped
+    as an unreadable one: it never fails the caller.
+    """
     state: str | None = None
     heartbeat: float | None = None
     connected = False
-    lines = 0
-    for line in text.splitlines():
-        match = _HEARTBEAT_RE.match(line) or _STATE_RE.match(line) or _TEARDOWN_RE.match(line)
-        if match is None or _epoch(match["ts"]) < since:
+    seen = 0
+    for line in lines:
+        match = next((m for pattern in _PATTERNS if (m := pattern.match(line))), None)
+        if match is None:
             continue
-        lines += 1
-        if "Heartbeat sent" in line:
-            heartbeat = _epoch(match["ts"])
-        elif "handleStateChange" in line:
+        try:
+            at = _epoch(match["ts"])
+        except ValueError:
+            continue
+        if at < since:
+            continue
+        seen += 1
+        if match.re is _HEARTBEAT_RE:
+            heartbeat = at
+        elif match.re is _STATE_RE:  # a COMPLETE state line wins, even with a teardown before it
             state = match["state"]
             connected = connected or state == CONNECTED
-        else:
+        else:  # a teardown, also one with only part of a state line run onto it
             state = TORN_DOWN
-    return Bridge(state=state, heartbeat=heartbeat, connected=connected, lines=lines)
+    return Bridge(state=state, heartbeat=heartbeat, connected=connected, lines=seen)
+
+
+# One table, so a pattern and the literals that can only be in its lines never drift apart: a line
+# can only say anything about the bridge if it holds one of the markers. Searching bytes for them
+# is far cheaper than matching every line of a log that is mostly something else, and the lines it
+# finds are then read exactly as the whole file's are. In `_fold`'s order of precedence.
+_TABLE: tuple[tuple[re.Pattern[str], tuple[bytes, ...]], ...] = (
+    (_HEARTBEAT_RE, (b"Heartbeat sent",)),
+    (_STATE_RE, (b"handleStateChange state=",)),
+    (_TEARDOWN_RE, (b"Torn down", b"Hook cleanup")),
+)
+_PATTERNS = tuple(pattern for pattern, _ in _TABLE)
+_MARKERS = tuple(marker for _, markers in _TABLE for marker in markers)
+
+
+def bridge_segments(data: bytes) -> list[bytes]:
+    """The newline-delimited pieces of `data` that hold a marker, in file order, each once."""
+    found: dict[int, int] = {}
+    for marker in _MARKERS:
+        at = data.find(marker)
+        while at >= 0:
+            start = data.rfind(b"\n", 0, at) + 1
+            end = data.find(b"\n", at)
+            end = len(data) if end < 0 else end
+            found[start] = end
+            at = data.find(marker, end)
+    return [data[start : found[start]] for start in sorted(found)]
+
+
+def parse_bridge_bytes(data: bytes, since: float = 0.0) -> Bridge:
+    """`parse_bridge` of all of `data` as `read_text` decodes it, from the marker lines only.
+
+    The answer is the same for every input, including odd line breaks and bytes that are not
+    UTF-8 (a newline never falls inside a character).
+    """
+    lines: list[str] = []
+    for segment in bridge_segments(data):
+        lines.extend(segment.decode("utf-8", errors="replace").splitlines())
+    return _fold(lines, since)
 
 
 def follow_rotation(log_dir: Path) -> list[str]:
@@ -122,10 +176,10 @@ def _relink(log_dir: Path, link: Path) -> str | None:
 def read_bridge(path: Path, since: float = 0.0) -> Bridge | None:
     """The bridge evidence in `path`, `None` when there is no file yet."""
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        data = path.read_bytes()
     except FileNotFoundError:
         return None
     except OSError as error:
         msg = f"cannot read: {path}: {error}"
         raise SourceUnreadableError(msg) from error
-    return parse_bridge(text, since)
+    return parse_bridge_bytes(data, since)

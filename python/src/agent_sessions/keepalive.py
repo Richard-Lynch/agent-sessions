@@ -22,6 +22,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
+from agent_sessions import tab
 from agent_sessions.claude.state import Session
 from agent_sessions.config import Keepalive, Paths
 from agent_sessions.errors import CcError
@@ -249,8 +250,11 @@ def _flock(path: Path, *, wait: float, what: str) -> Generator[None]:
 def session_lock(paths: Paths, session_id: str, *, wait: float = LOCK_WAIT) -> Generator[None]:
     """The lifecycle lock of one conversation, by its uuid (issue #13 §4). Not re-entrant."""
     name = session_id or "unknown"
-    with _flock(paths.state_dir / "locks" / f"{name}.lock", wait=wait, what=f"session {name}"):
-        yield
+    try:
+        with _flock(paths.state_dir / "locks" / f"{name}.lock", wait=wait, what=f"session {name}"):
+            yield
+    finally:
+        tab.invalidate(paths.home)  # whatever it did (stop, resume, send...), the next Tab lists
 
 
 @contextmanager
@@ -265,8 +269,11 @@ def crew_lifecycle_lock(paths: Paths, *, wait: float = CREATION_WAIT) -> Generat
 @contextmanager
 def creation_lock(paths: Paths, *, wait: float = CREATION_WAIT) -> Generator[None]:
     """Held while a new session's name is picked and it starts, so two get different names."""
-    with _flock(paths.state_dir / "locks" / "create.lock", wait=wait, what="session creation"):
-        yield
+    try:
+        with _flock(paths.state_dir / "locks" / "create.lock", wait=wait, what="session creation"):
+            yield
+    finally:
+        tab.invalidate(paths.home)  # a new session: the next Tab lists
 
 
 @contextmanager

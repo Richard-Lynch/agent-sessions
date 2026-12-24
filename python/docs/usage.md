@@ -1473,7 +1473,12 @@ TEXT may come from stdin, and `ccs crew inbox SESSION` inspects mail without mar
 
 Stopped recipients default to refusal after storage. Choose `on_stopped="resume"` to resume an
 allowed descendant, or `on_stopped="queue"` to wait for its next start. Gate refusals remain
-pending; the supervisor retries them and expires them after 24 hours. A message counts as delivered
+pending; the supervisor retries them and expires them after 24 hours. When the gate refuses a
+message the same way again, the supervisor spaces its tries out so the mailbox and audit log do
+not fill: a refusal that needs someone to act (a keepalive session, text in the input box) waits
+up to five minutes, any other up to one minute. When the refusal is an attached terminal the
+supervisor does not wait by the clock: it looks once a pass, without writing, whether one still
+is, and tries at once when none is. A message counts as delivered
 only once its notice is in the recipient's transcript, never from what the screen shows. A pasted
 notice that is not there within a few seconds stays pending: the supervisor keeps checking the
 transcript and does not paste it again.
@@ -1707,6 +1712,7 @@ default = "sub1"             # optional; defaults to the home account
 config_dir = ""              # home: your existing ~/.claude login
 label = "Max, personal"
 cli_alias = "cc1"            # optional; short for `cc1 = ["--account", "sub1"]` in [aliases]
+# weight = 1                 # optional; a plan twice the size is 2 (only for a pool that chooses by quota)
 
 [accounts.sub2]
 config_dir = "~/.claude-sub2"
@@ -1715,6 +1721,7 @@ cli_alias = "cc2"
 
 [pools.subs]
 accounts = ["sub1", "sub2"]
+# choose = "quota"           # optional; "order" (default): the first usable account; see below
 
 [repos]
 "~/code/myrepo" = "sub2"
@@ -1844,6 +1851,68 @@ it keeps choosing a pool's first account that passes the identity check, with no
 account is cooling it says so on stderr and names `--account`; its notes also go to stderr, so
 what claude prints is unchanged. `chosen_by` keeps its form
 (`pool:<name>+<rule>`); the skipped accounts are in the `new` notes and `--explain`.
+
+#### Choosing by quota: `choose = "quota"`
+
+By default a pool takes its first usable account, so `sub1` is used up before `sub2` is touched. With
+`choose = "quota"` on a pool (`"order"`, the default, is exactly what is described above) a new
+session takes the account whose usage is best spent now: the one with the most weekly allowance left
+per day until its weekly reset. Allowance that is about to reset gets used instead of lost, and no
+account runs out early while another sits idle. It is one rule, worked out from each account's stored
+numbers (see `ccs usage`), its `weight`, the pool's order and the time:
+
+1. Accounts that are cooling, signed out or unreadable are left out, and the identity check is made,
+   exactly as above. If the rule cannot decide for any reason, the pool's order is used with a
+   note: choosing never stops a start that would have worked.
+2. An account whose five-hour window is nearly used (under 15% left, unless it resets within 30
+   minutes), or whose weekly window is (under 5% left, unless it resets within 30 minutes), goes to
+   the back, the one with most left first; it is used only when no better account can be, and the
+   start says so ("chose sub1: no better account could be used; its weekly window nearly used
+   (3% left, resets in 2 days)"). Without this, 3% left resetting in an hour would beat 60% left in
+   6 days and a new session would stop almost at once. A five-hour window that is not known
+   (Claude Code reports only the weekly window today) neither rules an account out nor counts as
+   free; the reason says "5-hour not known".
+3. The rest are ranked by weekly allowance per day: percent left, times `weight`, divided by the
+   days until the weekly reset. The days left never count as fewer than a quarter of a day (6
+   hours), so a reset minutes away cannot make the figure huge; the reason says "counted as 6 h".
+   A weekly window whose reset has passed counts as unused: 100% over a fresh week. An account with
+   no weekly numbers is not assumed to be free: it comes after every account that has them, in pool
+   order.
+4. Accounts within 10% of the best allowance per day (of those still to place) count as equal, and
+   the earliest of them in the pool's order goes first, so the choice does not jump about. "Close" is
+   measured against the best one, never account against account, so it does not depend on the
+   order they are compared in.
+
+| Account | Weekly left | Resets in | Left per day | Chosen |
+| ------- | ----------- | --------- | ------------ | ------ |
+| `sub1`  | 60%         | 6 days    | 10%          |        |
+| `sub2`  | 30%         | 1 day     | 30%          | yes    |
+
+`weight` (an `[accounts.NAME]` key, a number above 0, default 1) is for plans of different sizes:
+a percentage of a plan twice the size is worth twice as much, so it is `weight = 2`. It only scales
+the weekly allowance. A wrong `choose` or `weight` is a config error that names the key.
+
+The start says why, in one line: `ccs new --explain` ends with
+`launches on: sub2 (30% left, resets in 1 day; 5-hour not known)`, preceded by a `quota order:`
+line with every account's reason, and `ccs new` prints `pool subs: chose sub2 by quota (...)`.
+`ccs usage` adds, for each pool that chooses by quota, the order a new session would use with a
+reason per account (and the accounts a start would leave out); `ccs usage --json` gains a `quota`
+list on each account (`pool`, `rank`, `reason`, `per_day`) and changes nothing else.
+
+Things to know:
+
+- **Several sessions started in a row all go to the same account** until the numbers change. The
+  numbers only change while a session on that account is open and its statusline reports them, so
+  ten `ccs new` in a minute land on one account. This is accepted; name `--account` to spread them.
+- Only new conversations (`ccs new`, `--explain`, and a crew spawn) use the rule. `--account` always
+  wins; resume, move, restart, heal and the supervisor keep a session's account; `ccs claude` keeps
+  taking the pool's first account that passes the identity check.
+- `ccs usage` reads local files only and makes no identity check, so an account that is signed out
+  can show as first while a start skips it (the start's notes say so).
+- When every account is cooling, `ccs usage` says "a start would use X (cooling until …)", the one
+  whose cooling ends first.
+- Numbers can be old. A window past its reset counts as unused, but a window that has not reset is
+  taken as stored, though a session elsewhere may have used more since.
 
 `ccs list` and `ccs account ls` add a line for each account that is cooling, only while it is, with
 the time, the reason and another account to try (`ccs new --account OTHER`, or

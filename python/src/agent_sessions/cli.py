@@ -13,7 +13,7 @@ import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -32,9 +32,11 @@ from agent_sessions import (
     picker,
     picker_keys,
     recovery,
+    registry,
     root_options,
     sessions,
     shell_init,
+    tab,
     title,
     usage,
 )
@@ -356,41 +358,48 @@ def _completing_on(ctx: typer.Context) -> str:
 
 
 def _complete_live(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
-    return core.completion_candidates(
-        core.CompletionKind.LIVE, incomplete, account=_completing_on(ctx)
+    return tab.safe(
+        core.completion_candidates(
+            core.CompletionKind.LIVE, incomplete, account=_completing_on(ctx)
+        )
     )
 
 
 def _complete_stopped(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
-    return core.completion_candidates(
-        core.CompletionKind.RESUMABLE, incomplete, account=_completing_on(ctx)
+    return tab.safe(
+        core.completion_candidates(
+            core.CompletionKind.RESUMABLE, incomplete, account=_completing_on(ctx)
+        )
     )
 
 
 def _complete_adoptable(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
-    return core.completion_candidates(
-        core.CompletionKind.ADOPTABLE, incomplete, account=_completing_on(ctx)
+    return tab.safe(
+        core.completion_candidates(
+            core.CompletionKind.ADOPTABLE, incomplete, account=_completing_on(ctx)
+        )
     )
 
 
 def _complete_account(incomplete: str) -> list[tuple[str, str]]:
-    return core.account_candidates(incomplete, pools=False)
+    return tab.safe(core.account_candidates(incomplete, pools=False))
 
 
 def _complete_target(incomplete: str) -> list[tuple[str, str]]:
-    return core.account_candidates(incomplete, pools=True)
+    return tab.safe(core.account_candidates(incomplete, pools=True))
 
 
 def _complete_pool(incomplete: str) -> list[tuple[str, str]]:
-    return [c for c in core.account_candidates(incomplete, pools=True) if c[1].startswith("pool")]
+    found = core.account_candidates(incomplete, pools=True)
+    return tab.safe([c for c in found if c[1].startswith("pool")])
 
 
 def _complete_keepalive(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
-    return core.keepalive_candidates(incomplete, only=_completing_on(ctx))
+    return tab.safe(core.keepalive_candidates(incomplete, only=_completing_on(ctx)))
 
 
 def _complete_dir(incomplete: str) -> list[tuple[str, str]]:
-    return core.dir_candidates(incomplete)
+    return tab.safe(core.dir_candidates(incomplete))
 
 
 SessionRef = Annotated[
@@ -1375,9 +1384,12 @@ def _list(
     account = account or root_options.current().account
     with _reporting():
         context = core.Context.load()  # not limited: the picker's 1, 2… show other accounts
-        caller = identity.caller(context)
+        reads = registry.Reading(
+            include_all=include_all
+        )  # this command's one reading of `claude agents`
+        caller = identity.caller(context, reads)
         listing = core.list_sessions(
-            context, include_all=include_all, account=account, caller=caller
+            context, include_all=include_all, account=account, caller=caller, reads=reads
         )
         busy = heavy.dashboard_line(context.paths.home)
         if busy:
@@ -2181,16 +2193,31 @@ def usage_command(
     Evidence is the two usage windows (5-hour, 7-day: percent used and reset time) that a
     statusline passes to `ccs usage ingest`, and the cooldowns you mark. No evidence is
     "unknown", never "available". `[accounts] limit_percent` is the percent at which a window
-    counts as cooling. Pools skip a cooling account; `ccs list` names it.
+    counts as cooling. Pools skip a cooling account; `ccs list` names it. For a pool with
+    `choose = "quota"` it also shows the order a new session would use, and why (from local
+    files only, with no login check: a signed-out account can show first while a start skips it).
     """
     if ctx.invoked_subcommand is not None:
         return
     with _reporting():
-        rows = usage.report(*usage.load(Path.home()))
+        config, state_dir = usage.load(Path.home())
+        now = datetime.now(UTC)
+        rows = usage.report(config, state_dir, now)
+        orders = accounts.quota_orders(config, state_dir, now)
     if as_json:
-        typer.echo(json.dumps([row.as_dict() for row in rows], indent=2))
+        typer.echo(
+            json.dumps(
+                [
+                    {**row.as_dict(), "quota": accounts.quota_fields(orders, row.account)}
+                    for row in rows
+                ],
+                indent=2,
+            )
+        )
     else:
         typer.echo(usage.format_rows(rows))
+        if orders:
+            typer.echo("\n" + accounts.format_orders(orders))
 
 
 @usage_app.command("ingest", hidden=True)

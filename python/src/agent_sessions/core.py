@@ -34,12 +34,15 @@ from agent_sessions import (
     claims,
     follow,
     keepalive,
+    quota,
     registry,
     sessions,
     shared_box,
+    tab,
     usage,
     worktrees,
 )
+from agent_sessions.ages import age, age_seconds, format_age
 from agent_sessions.claude import (
     attach_pty,
     jobs,
@@ -189,6 +192,7 @@ class Context:
         include_all: bool = False,
         with_transcripts: bool | None = None,
         with_subagents: bool = True,
+        reads: registry.Reading | None = None,
     ) -> registry.Registry:
         """Every source read once (spec §6).
 
@@ -210,7 +214,8 @@ class Context:
             records=records,
             home_account=self.config.accounts.home.name if self.config.accounts else "",
             with_subagents=with_subagents,
-            follow=self.follow,
+            follow=self.follow if reads is None or reads.claim_follow() else None,
+            reads=reads,
         )
 
     def follow(self, found: list[Session]) -> dict[str, sessions.Record] | None:
@@ -366,11 +371,14 @@ def session_result(row: Row, sources: dict[str, str]) -> dict[str, object]:
     return {**copies, "session": data, "sources": unread}
 
 
-def age_seconds(started_at_ms: int, now: float) -> int:
-    return max(0, int(now - started_at_ms / 1000))
-
-
 NOBODY = "-"  # the ATTACHED cell of a session no terminal is attached to
+
+# Phrases of the send gate's refusals that the crew mail retry sorts them by (how long to wait
+# before asking again). The sentences are built from them, so rewording one moves both.
+GATE_ATTACHED = "terminal is attached to"
+GATE_KEEPALIVE = "is the keepalive session"
+GATE_INPUT_TEXT = "input box holds text"
+GATE_COPIED = "copied by hand"
 
 
 def attached_cell(clients: tuple[registry.Client, ...] | None) -> str:
@@ -411,16 +419,6 @@ def seconds_since(iso: str, now: float) -> int | None:
 def ago(seconds: int | None) -> str:
     """A time column's cell: `format_age`, or `-` when the time is not known."""
     return "-" if seconds is None else format_age(seconds)
-
-
-def format_age(seconds: int | None) -> str:
-    """`42s`, `5m`, `3h`, `9d`, or `?`."""
-    if seconds is None:
-        return "?"
-    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
-        if seconds >= size:
-            return f"{seconds // size}{unit}"
-    return f"{seconds}s"
 
 
 @dataclass(frozen=True)
@@ -486,17 +484,36 @@ class Listing:
         return data
 
 
-def read_sessions(ctx: Context, *, include_all: bool) -> list[Session]:
+def read_sessions(
+    ctx: Context,
+    *,
+    include_all: bool,
+    reads: registry.Reading | None = None,
+    live_only: bool = False,
+) -> list[Session]:
     """Every record `claude agents --json [--all]` returns, parsed (every account's).
 
     In multi-account mode an account whose listing cannot be read makes this unreadable too: a
     session there could be the one asked for, and "not found" would be a guess.
+
+    With `reads`, the records come from its one list. `live_only` asks for the live ones alone
+    (who a caller is): that is the same in either mode, so it is taken from whichever list the
+    reading holds.
     """
     if not ctx.multi:
-        found = parse_agents(ctx.claude.agents_json(include_all=include_all))
-        ctx.follow(found)
-        return found
-    sessions, unreadable = read_sessions_tolerant(ctx, include_all=include_all)
+        if reads is None:
+            found = parse_agents(ctx.claude.agents_json(include_all=include_all))
+        else:
+            found = reads.agents(
+                registry.Lister("", ctx.claude, Path(), Path()),
+                include_all=reads.include_all if live_only else include_all,
+            )
+        if reads is None or reads.claim_follow():
+            ctx.follow(found)
+        return [s for s in found if s.live] if live_only else found
+    sessions, unreadable = read_sessions_tolerant(
+        ctx, include_all=include_all, reads=reads, live_only=live_only
+    )
     if unreadable:
         reasons = "; ".join(f"{name}: {why}" for name, why in unreadable.items())
         msg = f"cannot read every account's sessions ({reasons})"
@@ -505,19 +522,25 @@ def read_sessions(ctx: Context, *, include_all: bool) -> list[Session]:
 
 
 def read_sessions_tolerant(
-    ctx: Context, *, include_all: bool
+    ctx: Context,
+    *,
+    include_all: bool,
+    reads: registry.Reading | None = None,
+    live_only: bool = False,
 ) -> tuple[list[Session], dict[str, str]]:
     """Every readable account's records, and why each unreadable account could not be read."""
     listers = ctx.listers() or (registry.Lister("", ctx.claude, Path(), Path()),)
     sources: dict[str, str] = {}
-    found = registry._agents(listers, include_all=include_all, sources=sources)  # ruff: ignore[private-member-access] the registry's own reader
+    mode = reads.include_all if reads is not None and live_only else include_all
+    found = registry._agents(listers, include_all=mode, sources=sources, reads=reads)  # ruff: ignore[private-member-access] the registry's own reader
     unreadable = {
         lister.account: sources[lister.source(AGENTS_SOURCE)]
         for lister in listers
         if sources[lister.source(AGENTS_SOURCE)] != "ok"
     }
-    ctx.follow(found)
-    return found, unreadable
+    if reads is None or reads.claim_follow():
+        ctx.follow(found)
+    return ([s for s in found if s.live] if live_only else found), unreadable
 
 
 def read_account_sessions(
@@ -822,6 +845,7 @@ def _approvals(
     records: dict[str, sessions.Record] | None,
     sources: dict[str, str],
     caller: Caller | None,
+    reads: registry.Reading | None = None,
 ) -> dict[str, str]:
     if caller is not None and caller.origin == "unknown":
         return {}
@@ -829,7 +853,7 @@ def _approvals(
         try:
             return {
                 str(item["session"]): str(item["request"])
-                for item in escalation.pending(ctx, caller)
+                for item in escalation.pending(ctx, caller, reads)
             }
         except CcError as error:
             sources["crew escalations"] = str(error)
@@ -842,7 +866,7 @@ def _recent_enough(session: Session, now: float, days: int) -> bool:
     return now - session.started_at_ms / 1000 <= days * 86400
 
 
-def list_sessions(
+def list_sessions(  # ruff: ignore[too-many-arguments] one keyword per input of a listing
     ctx: Context,
     *,
     include_all: bool = False,
@@ -850,6 +874,7 @@ def list_sessions(
     account: str = "",
     every_age: bool = False,
     caller: Caller | None = None,
+    reads: registry.Reading | None = None,
 ) -> Listing:
     """Spec §4.5: every session, sorted waiting → busy → idle → failed → stopped, then by recency.
 
@@ -858,18 +883,22 @@ def list_sessions(
     active default override and every account that cannot launch are reported too; `account`
     shows one account's sessions only. `every_age` keeps stopped sessions older than
     `[list] show_stopped_days` (the `resume` picker offers everything `resume` takes).
+
+    `reads` is what the caller already read for this one command; without it the listing makes its
+    own, so its parts share one reading of `claude agents` and `ps` and no more.
     """
     now = time.time() if now is None else now
+    reads = reads or registry.Reading(include_all=include_all)
     if account:
         accounts.get(ctx.config, account)
     notices: list[str] = []
     if ctx.multi:
         with ThreadPoolExecutor(max_workers=1) as pool:
             pending = pool.submit(_account_notices, ctx)
-            reg = ctx.read(include_all=include_all)
+            reg = ctx.read(include_all=include_all, reads=reads)
             notices = [*pending.result(), *bridge_problems(ctx, reg.running_jobs)]
     else:
-        reg = ctx.read(include_all=include_all)
+        reg = ctx.read(include_all=include_all, reads=reads)
     follow_rotation(ctx.paths.log_dir)
     days = ctx.config.list.show_stopped_days
     records = _records_tolerant(ctx, reg.sources)
@@ -879,7 +908,7 @@ def list_sessions(
         if (every_age or _recent_enough(s, now, days)) and (not account or s.account == account)
     ]
     reg = _with_message_times(ctx, reg, shown)
-    approvals = _approvals(ctx, records, reg.sources, caller)
+    approvals = _approvals(ctx, records, reg.sources, caller, reads)
     rows = tuple(
         sorted(
             (
@@ -906,11 +935,6 @@ def list_sessions(
 def row_sort_key(row: Row) -> tuple[int, int]:
     """`sort_key` on the STATE a row shows: busy with subagents sorts among the busy."""
     return (SORT_ORDER[row.state], -(row.session.started_at_ms or 0))
-
-
-def age(started_at_ms: int | None, now: float) -> str:
-    """`42s`, `5m`, `3h`, `9d`, or `?`."""
-    return format_age(None if started_at_ms is None else age_seconds(started_at_ms, now))
 
 
 def aged(listing: Listing, now: float | None) -> Listing:
@@ -1630,32 +1654,8 @@ class CompletionKind(StrEnum):
 
 
 # (value, description): zsh shows `value -- description`.
-Candidate = tuple[str, str]
-RESUMABLE_STATES = frozenset({State.STOPPED, State.FAILED, State.DEAD})
-
-
-def _completes(
-    kind: CompletionKind, session: Session, managed: frozenset[str] = frozenset()
-) -> bool:
-    """Whether an argument of `kind` can name `session`; `managed`: the uuids cc manages."""
-    ours = session.session_id in managed
-    if kind is CompletionKind.LIVE:
-        return session.live and (session.background or (session.kind == "interactive" and ours))
-    if kind is CompletionKind.RESUMABLE:
-        stopped = session.state in RESUMABLE_STATES
-        return stopped and (session.background or session.kind == RECORD_KIND)
-    return session.kind == "interactive" and session.live and not ours
-
-
-def _session_detail(session: Session, *, multi: bool, now: float) -> str:
-    """`idle · sub2 · hv-scratch-1 · 5m`: the account only in multi-account mode."""
-    parts = [
-        session.state.value,
-        *((session.account,) if multi else ()),
-        worktrees.repo_label(session.cwd),
-        age(session.started_at_ms, now),
-    ]
-    return " · ".join(parts)
+Candidate = tab.Candidate
+RESUMABLE_STATES = tab.RESUMABLE_STATES
 
 
 def completion_candidates(
@@ -1672,35 +1672,50 @@ def completion_candidates(
     or when `incomplete` already starts it. Live listings only (spec §4.5: never transcripts);
     completion cannot report an error, so an unreadable account just contributes nothing.
     `account` offers that account's sessions only (`ccs --account NAME`).
+
+    A list saved by an earlier Tab a few seconds ago answers without listing (`tab`); only
+    completion ever reads it. A listing that read every account is saved for the next Tab.
     """
     now = time.time() if now is None else now
+    began = time.time()  # the listing begins here: a change made after this is not in it
     try:
         ctx = load()
-        found, _ = read_sessions_tolerant(ctx, include_all=kind is CompletionKind.RESUMABLE)
+        every = kind is CompletionKind.RESUMABLE
+        saved = tab.load(ctx.paths.home, scope="all" if every else tab.LIVE, now=now)
+        if saved is not None:
+            return tab.candidates(
+                kind, incomplete, saved.entries, multi=saved.multi, now=now, account=account
+            )
+        found, unreadable = read_sessions_tolerant(ctx, include_all=every)
     except CcError:
         return []
     records = _records_or_none(ctx.paths)
-    if kind is CompletionKind.RESUMABLE:
+    if every:
         found = [*found, *registry.record_sessions(records, found, _home_name(ctx))]
-    if account:
-        found = [s for s in found if s.account == account]
-    managed = frozenset(records)
-    sessions = sorted((s for s in found if _completes(kind, s, managed)), key=sort_key)
-    names = Counter(s.name for s in sessions if s.name)
-    use_id = "use the pid" if kind is CompletionKind.ADOPTABLE else "use the id"
-    candidates: dict[str, str] = {}
-    for s in sessions:
-        detail = _session_detail(s, multi=ctx.multi, now=now)
-        shared = names[s.name] > 1
-        if s.name:
-            candidates.setdefault(
-                s.name, f"{names[s.name]} sessions, {use_id}" if shared else detail
-            )
-        alias = str(s.pid) if kind is CompletionKind.ADOPTABLE else s.id
-        typed = bool(incomplete) and alias.startswith(incomplete)
-        if alias and (not s.name or shared or typed):
-            candidates.setdefault(alias, f"{s.name or '(unnamed)'} · {detail}")
-    return [(value, help_) for value, help_ in candidates.items() if value.startswith(incomplete)]
+    entries = _tab_entries(found, frozenset(records))
+    if not unreadable:  # an account that could not be read is never saved as having no sessions
+        scope = "all" if every else tab.LIVE
+        tab.save(ctx.paths.home, entries, multi=ctx.multi, scope=scope, started=began)
+    return tab.candidates(kind, incomplete, entries, multi=ctx.multi, now=now, account=account)
+
+
+def _tab_entries(found: list[Session], managed: frozenset[str]) -> list[tab.Entry]:
+    """What completion keeps of each session (`tab.Entry`)."""
+    return [
+        tab.Entry(
+            s.kind,
+            s.live,
+            s.state.value,
+            s.name,
+            s.id,
+            s.pid,
+            s.account,
+            worktrees.repo_label(s.cwd),
+            s.started_at_ms,
+            s.session_id in managed,
+        )
+        for s in found
+    ]
 
 
 def _home_config() -> Config:
@@ -1981,6 +1996,43 @@ class _Seen:
             self.ended = job
 
 
+SKIP_CAP = 3  # passes a wait skips between two listings at most, while nothing says it changed
+
+
+@dataclass
+class _Gate:
+    """When a wait asks claude for its session list: a `claude agents` call is a whole process.
+
+    A wait's passes are cheap reads of files and ps; the list is asked for on the first pass, again
+    on the next, then every second, then at most every fourth pass, and at once whenever a `Wake`
+    sign moved since the last listing. Counted in passes, never seconds, so a slow machine is
+    asked no more often than a quick one. The listing alone still decides what a start was.
+    """
+
+    wake: process_file.Wake
+    skip: int = 0  # passes still to skip after the last listing
+    step: int = 0  # passes to skip after the next one
+    waited: int = 0
+    mark: tuple[int, ...] | None = None  # the wake's signature at the last listing
+
+    def due(self) -> bool:
+        """Whether this pass should ask; counts it as asked when it says yes."""
+        sign = self.wake.signature()
+        woken = self.mark is not None and sign != self.mark
+        if self.mark is not None and not woken and self.waited < self.skip:
+            self.waited += 1
+            return False
+        if woken:
+            self.step = 0
+        self.skip, self.step = self.step, min(2 * self.step + 1, SKIP_CAP)
+        self.waited, self.mark = 0, sign
+        return True
+
+    def soon(self) -> None:
+        """The listing asked for failed: ask again on the next pass."""
+        self.skip = self.step = self.waited = 0
+
+
 def _look_at(
     matched: list[Session], expected: _Expected, seen: _Seen, unread: CcError | None
 ) -> tuple[Look, Session | None]:
@@ -2018,13 +2070,22 @@ def _find_started(
     short_id = match["id"] if match else None
     seen = _Seen(short_id)
     began = time.monotonic()
+    gate = _Gate(process_file.Wake(_account_dir(ctx, account), short_id or ""))
+    found: list[Session] = []
     while True:
-        found, unread = _listing(ctx, account, started=bool(short_id))
-        seen.unread = unread or seen.unread
-        matched = [s for s in found if expected.matches(s, short_id)]
-        seen.add(*_look_at(matched, expected, seen, unread))
-        if seen.live:
-            return seen
+        slow = short_id and Look.ENDED not in seen.looks
+        last = time.monotonic() + pacing.poll >= began + pacing.find_wait * (
+            SLOW_START if slow else 1
+        )
+        if gate.due() or last:  # the pass that may end the wait always looks
+            found, unread = _listing(ctx, account, started=bool(short_id))
+            if unread is not None:
+                gate.soon()
+            seen.unread = unread or seen.unread
+            matched = [s for s in found if expected.matches(s, short_id)]
+            seen.add(*_look_at(matched, expected, seen, unread))
+            if seen.live:
+                return seen
         slow = short_id and Look.ENDED not in seen.looks
         if time.monotonic() >= began + pacing.find_wait * (SLOW_START if slow else 1):
             copies = [s for s in found if expected.is_copy(s, short_id)]
@@ -2060,7 +2121,11 @@ def phone_link(ctx: Context, session: Session) -> str | None:
 
 def _claude_dir(ctx: Context, session: Session) -> Path:
     """The claude directory of the session's account: `~/.claude`, or the account's own."""
-    account = ctx.account(session.account)
+    return _account_dir(ctx, ctx.account(session.account))
+
+
+def _account_dir(ctx: Context, account: Account | None) -> Path:
+    """`account`'s claude directory (`~/.claude` with no `[accounts]`)."""
     if account is None:
         return ctx.paths.home / ".claude"
     return accounts.claude_paths(ctx.config, account, ctx.paths.home).jobs.parent
@@ -2072,10 +2137,31 @@ def _listed_again(ctx: Context, session: Session, account: Account | None) -> Se
     return next((s for s in listed if s.background and s.id == session.id), session)
 
 
+@dataclass
+class _LastLook:
+    """What `_wait_for_rc` last knew of the session, for `_finish` not to ask claude again."""
+
+    session: Session | None = None
+    fresh: bool = False  # the final pass listed it, and the listing could be read
+
+
+def _listed_with_end(
+    ctx: Context, session: Session, account: Account | None
+) -> tuple[Session, Session | None]:
+    """The session as listed now, and it again if the listing says it is gone (else None)."""
+    session = _listed_again(ctx, session, account)
+    gone = not session.live and session.state is not State.DEAD
+    return session, session if gone else None
+
+
 def _wait_for_rc(
-    ctx: Context, started: Started, pacing: Pacing
+    ctx: Context, started: Started, pacing: Pacing, last: _LastLook | None = None
 ) -> tuple[str, str | None, list[str]]:
-    """Spec §4.3: `RC connected` needs this launch's `state=connected` line AND its phone link."""
+    """Spec §4.3: `RC connected` needs this launch's `state=connected` line AND its phone link.
+
+    Each pass reads the debug log and the process file; claude's session list is read only while
+    the session has no process, and then by the `_Gate`'s schedule, not on every pass.
+    """
     session = started.session
     wait = ctx.config.new.rc_wait if pacing.rc_wait is None else pacing.rc_wait
     deadline = time.monotonic() + wait
@@ -2083,22 +2169,28 @@ def _wait_for_rc(
     link: str | None = None
     unread = ""
     ended: Session | None = None  # what the last readable listing said, if the session is gone
+    gate = _Gate(process_file.Wake(_account_dir(ctx, started.launch.account), session.id))
     # Each pass makes one listing (with its own timeout) at most, and none starts after the
     # deadline: the wait takes `rc_wait` plus one listing's timeout, never more.
     while True:
+        listed = False
         # The session has started: a source that cannot be read now is waited on, then reported
         # as a note, never as a failed launch (a caller told that starts it a second time).
         try:
             if not session.live:  # it has no process yet: the link comes with one
-                session = _listed_again(ctx, session, started.launch.account)
-                # Evidence that it ended is kept: a listing that fails later says nothing.
-                gone = not session.live and session.state is not State.DEAD
-                ended = session if gone else None
+                final = deadline - time.monotonic() <= pacing.poll  # the last pass always looks
+                if gate.due() or final:
+                    session, ended = _listed_with_end(ctx, session, started.launch.account)
+                    listed = True
             bridge = read_bridge(started.debug_log, started.since)
             link = phone_link(ctx, session)
             unread = ""
         except (CcError, OSError) as error:
             unread = str(error)
+            if not listed:
+                gate.soon()
+        last = last or _LastLook()  # (a caller that does not want it gets one nobody reads)
+        last.session, last.fresh = session, listed and not unread
         if not unread and bridge is not None and bridge.state == CONNECTED and link:
             return "RC connected", link, []
         left = deadline - time.monotonic()
@@ -2109,6 +2201,13 @@ def _wait_for_rc(
             break
     if ended is not None:
         raise _ended_at_once(ctx.claude_for(started.launch.account), ended, started.launch.name)
+    return _rc_pending(session, bridge, link, unread)
+
+
+def _rc_pending(
+    session: Session, bridge: Bridge | None, link: str | None, unread: str
+) -> tuple[str, str | None, list[str]]:
+    """The result of a wait that ended with Remote Control not connected, and why."""
     if unread:
         who = session.name or session.ref
         note = (
@@ -2173,6 +2272,26 @@ def _gate(ctx: Context, account: Account) -> accounts.Gate:
     return accounts.Gate(ctx.config, ctx.paths, ctx.claude_for(account))
 
 
+def _quota_notes(pool: str, chosen: str, ranking: quota.Ranking) -> list[str]:
+    """What the start says about a pool that chooses by quota: the note, and the reason."""
+    lines = [f"pool {pool}: {ranking.note}"] if ranking.note and ranking.order else []
+    if not (ranking.decided and (why := ranking.reason_of(chosen))):
+        return lines
+    if ranking.is_passed_over(chosen):
+        used = why.removesuffix(", passed over")
+        lines.append(f"pool {pool}: chose {chosen}: no better account could be used; its {used}")
+    else:
+        lines.append(f"pool {pool}: chose {chosen} by quota ({why})")
+    return lines
+
+
+def _quota_order(ranking: quota.Ranking | None) -> list[str]:
+    """The `--explain` line with every account's reason, in the order a start would try them."""
+    if ranking is None or not ranking.reasons:
+        return []
+    return ["quota order: " + "; ".join(f"{r.account} ({r.text})" for r in ranking.reasons)]
+
+
 def choose_account(
     ctx: Context, request: NewRequest, work_dir: Path, *, by_usage: bool = True
 ) -> AccountChoice:
@@ -2193,12 +2312,33 @@ def choose_account(
     choice = selection.choice
     limit = accounts.table(ctx.config).limit_percent
     unused = usage.Status(usage.Kind.UNKNOWN)  # `ccs claude` allocates as it always did
+
+    def usage_of(name: str) -> usage.Status:
+        return usage.status(ctx.paths.state_dir, name, limit=limit) if by_usage else unused
+
+    ranking = (
+        accounts.quota_ranking(
+            ctx.config,
+            choice.target,
+            usage_of,
+            lambda name: usage.evidence_of(ctx.paths.state_dir, name),
+            datetime.now(UTC),
+        )
+        if by_usage
+        else None
+    )
     account, notes = accounts.allocate(
         ctx.config,
         choice.target,
         lambda a: accounts.check_launch(_gate(ctx, a), a, work_dir),
-        lambda name: usage.status(ctx.paths.state_dir, name, limit=limit) if by_usage else unused,
+        usage_of,
+        ranking,
     )
+    why = ranking.reason_of(account.name) if ranking else ""
+    if ranking is not None and ranking.is_passed_over(account.name):
+        why = f"no better account could be used; its {why.removesuffix(', passed over')}"
+    if ranking is not None:
+        notes = [*notes, *_quota_notes(choice.target, account.name, ranking)]
     pool = accounts.table(ctx.config).pool(choice.target) is not None
     chosen_by = f"pool:{choice.target}+{choice.chosen_by}" if pool else choice.chosen_by
     outranked = [c.describe() for c in selection.outranked if c.chosen_by != "default"]
@@ -2208,7 +2348,12 @@ def choose_account(
         account,
         chosen_by,
         (*notes, line),
-        (*selection.explain(), *notes, f"launches on: {account.name}"),
+        (
+            *selection.explain(),
+            *notes,
+            *_quota_order(ranking),
+            f"launches on: {account.name}" + (f" ({why})" if why else ""),
+        ),
     )
 
 
@@ -2646,6 +2791,7 @@ class Observed:
     why: str = ""  # cannot tell: the source that did not answer
     problem: str = ""  # two live processes, or seen on another account: every lifecycle refuses
     pane: tmux.Pane | None = None  # its cc pane on the agents server, live or dead
+    started: str | None = None  # when `live`'s process started, as `ps` read it just now
 
     @property
     def running(self) -> bool:
@@ -2698,7 +2844,10 @@ def observe(ctx: Context, uuid: str, account: Account | None = None) -> Observed
     )
     job = jobs_[0] if jobs_ else None
     try:
-        live = [s for s in records if s.pid is not None and process_tree.running(s.pid)]
+        # One `ps` per pid: its start time is the proof it still runs, and what a stop later
+        # waits on, so the stop does not read it a second time.
+        starts = {s.pid: process_tree.started_at(s.pid) for s in records if s.pid is not None}
+        live = [s for s in records if s.pid is not None and starts[s.pid] is not None]
         panes = agents_server(ctx).panes() or ()
     except SourceUnreadableError as error:
         return Observed(uuid, Where.UNKNOWN, job=job, why=str(error))
@@ -2729,7 +2878,8 @@ def observe(ctx: Context, uuid: str, account: Account | None = None) -> Observed
         where = Where.TMUX
     else:
         where = Where.EXTERNAL
-    return Observed(uuid, where, live=first, job=job, problem=problem, pane=pane)
+    started = starts[first.pid] if first.pid is not None else None
+    return Observed(uuid, where, live=first, job=job, problem=problem, pane=pane, started=started)
 
 
 def agents_server(ctx: Context) -> tmux.Server:
@@ -2765,9 +2915,21 @@ def _wait_job_stopped(
         pacing.sleep(pacing.poll)
 
 
-def _stop_job(ctx: Context, account: Account | None, job: Session, pacing: Pacing) -> None:
-    """`claude stop <id>` on the account's claude, then wait until it is verifiably gone."""
-    started = process_tree.started_at(job.pid) if job.pid is not None else None
+def _stop_job(
+    ctx: Context,
+    account: Account | None,
+    job: Session,
+    pacing: Pacing,
+    seen: str | None = None,
+) -> None:
+    """`claude stop <id>` on the account's claude, then wait until it is verifiably gone.
+
+    `seen` is the process's start time as a read a moment ago (`Observed.started`) gave it: the
+    same proof, not read again.
+    """
+    started = seen
+    if started is None and job.pid is not None:
+        started = process_tree.started_at(job.pid)
     ctx.claude_for(account).stop(job.id)
     _wait_job_stopped(ctx, account, job, started, pacing)
 
@@ -2862,7 +3024,7 @@ def stop_held(
         raise CcError(msg)
     if seen.where is Where.TMUX:
         return _stop_pane(ctx, live, seen.pane, who, pacing)
-    _stop_job(ctx, account, live, pacing)
+    _stop_job(ctx, account, live, pacing, seen.started)
     _mark_stopped(ctx, uuid, live, who)
     return f"stopped {who} ({live.id}): pid {live.pid} is gone"
 
@@ -3476,11 +3638,18 @@ def _registered(
     deadline = time.monotonic() + pacing.find_wait
     looks: list[Look] = []
     why = ""
+    gate = _Gate(process_file.Wake(_account_dir(ctx, account)))
     while True:
-        look, mine, said = _tmux_look(ctx, server, pane, account)
+        # The pane is checked on every pass (it is what says a start failed); claude's list is
+        # asked for by the gate's schedule, and on the pass that may end the wait.
+        ask = gate.due() or time.monotonic() + pacing.poll >= deadline
+        look, mine, said = _tmux_look(ctx, server, pane, account, ask=ask)
         if mine is not None:
             return mine
-        looks.append(look)
+        if look is not None:
+            looks.append(look)
+            if look is Look.UNREADABLE:
+                gate.soon()
         why = said or why
         if time.monotonic() >= deadline:
             break
@@ -3509,9 +3678,11 @@ def _registered(
 
 
 def _tmux_look(
-    ctx: Context, server: tmux.Server, pane: str, account: Account | None
-) -> tuple[Look, Session | None, str]:
+    ctx: Context, server: tmux.Server, pane: str, account: Account | None, *, ask: bool = True
+) -> tuple[Look | None, Session | None, str]:
     """One look at a started pane: its claude's record, or why the look could not be read.
+
+    With `ask` false only the pane is checked, and the look is `None`: nothing new was seen.
 
     Raises:
         _DiedError: the pane is gone or dead (a failure for sure). tmux or `claude agents` not
@@ -3523,6 +3694,8 @@ def _tmux_look(
         return Look.UNREADABLE, None, str(error)
     if found is None or found.dead:
         raise _pane_gone(server, pane, found)
+    if not ask:
+        return None, None, ""
     try:
         listed = read_account_sessions(ctx, account, include_all=False)
     except CcError as error:
@@ -3553,7 +3726,8 @@ def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
     """The RC evidence for what `_launch` started, and what `new`/`resume`/`adopt` report."""
     launch, session = started.launch, started.session
     claude = ctx.claude_for(launch.account)
-    outcome, link, rc_notes = _wait_for_rc(ctx, started, pacing)
+    seen = _LastLook()
+    outcome, link, rc_notes = _wait_for_rc(ctx, started, pacing, seen)
     if launch.account is not None and ctx.multi:
         note = started_bridge_note(ctx, launch.account, session.id)  # a note only: it has started
         rc_notes.extend([note] if note else [])
@@ -3575,9 +3749,12 @@ def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
         _records_or_none(ctx.paths).get(session.session_id)
     )
     again = "cc manages it; do not start it again" if recorded else "Do not start it again"
-    if not session.live:  # it was still starting: look once more
+    if not session.live:  # it was still starting: look once more, unless the wait just did
         try:
-            session = _listed_again(ctx, session, launch.account)
+            if seen.fresh and seen.session is not None:  # that last pass's listing is the look
+                session = seen.session
+            else:
+                session = _listed_again(ctx, session, launch.account)
         except (CcError, OSError) as error:
             unlisted = str(error)
         else:
@@ -3965,7 +4142,7 @@ def session_account(ctx: Context, session: Session, wanted: str | None = None) -
     if recorded and found.name not in recorded:
         msg = (
             f"{who} was started on {', '.join(sorted(recorded))} but is seen on {found.name} "
-            f"(a transcript copied by hand?); cc refuses to act on it"
+            f"(a transcript {GATE_COPIED}?); cc refuses to act on it"
         )
         raise CcError(msg)
     return found
@@ -3976,7 +4153,7 @@ def _record_of(ctx: Context, uuid: str, who: str) -> sessions.Record | None:
     record = sessions.get(ctx.paths, uuid)
     if record is not None and record.conflict:
         msg = (
-            f"{who} was recorded on {', '.join(record.conflict)} (a transcript copied by hand?); "
+            f"{who} was recorded on {', '.join(record.conflict)} (a transcript {GATE_COPIED}?); "
             f"cc refuses to act on it"
         )
         raise CcError(msg)
@@ -5410,7 +5587,7 @@ def send_message(
     entry = keepalive_entry(ctx, session)
     if entry is not None and not request.force:
         who = session.name or session.ref
-        msg = f"{who} is the keepalive session {entry.key!r}; --force sends anyway"
+        msg = f"{who} {GATE_KEEPALIVE} {entry.key!r}; --force sends anyway"
         raise CcError(msg)
     if request.wait_idle:  # before the lock: a stop must not wait on someone's turn
         session = _wait_idle(ctx, session, request.wait_idle, pacing)
@@ -5450,7 +5627,7 @@ def send_message_held(
             return _send_shared(ctx, _Shared(session, request, where), box, pacing, expect)
     if others:
         msg = (
-            f"another terminal is attached to {session.name or session.ref} "
+            f"another {GATE_ATTACHED} {session.name or session.ref} "
             f"({describe_clients(ctx, others)}); the text would land in its view. {ATTACHED_HINT}"
         )
         raise CcError(msg)
@@ -5467,7 +5644,7 @@ def send_message_held(
             msg = f"not sending: the session shows a {before.kind}"
             raise CcError(msg)
         if not before.input_empty:
-            msg = f"not sending: the input box holds text ({before.input_text!r}); never cleared"
+            msg = f"not sending: the {GATE_INPUT_TEXT} ({before.input_text!r}); never cleared"
             raise CcError(msg)
         with _typing_may_have_started():
             attachment.paste(text)
@@ -5681,7 +5858,7 @@ def _send_pane(
                 box = _PaneBox(ctx, pane)
                 return _send_shared(ctx, _Shared(session, request, where), box, pacing, expect)
         msg = (
-            f"a terminal is attached to {who} in tmux ({where}); the text would land in its view."
+            f"a {GATE_ATTACHED} {who} in tmux ({where}); the text would land in its view."
             f" {ATTACHED_HINT}"
         )
         raise CcError(msg)
@@ -5725,7 +5902,7 @@ def _ready_view(before: view.View, who: str) -> view.View:
         msg = f"not sending: the session shows a {before.kind}"
         raise CcError(msg)
     if not before.input_empty:
-        msg = f"not sending: the input box holds text ({before.input_text!r}); never cleared"
+        msg = f"not sending: the {GATE_INPUT_TEXT} ({before.input_text!r}); never cleared"
         raise CcError(msg)
     return before
 

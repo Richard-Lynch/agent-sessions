@@ -1,15 +1,20 @@
 """Remote Control evidence from a session's debug file."""
 
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
+from agent_sessions.claude import debug_log
 from agent_sessions.claude.debug_log import (
+    CONNECTED,
     HEARTBEAT_STALE,
+    TORN_DOWN,
     Bridge,
     follow_rotation,
     parse_bridge,
+    parse_bridge_bytes,
     read_bridge,
 )
 from agent_sessions.errors import SourceUnreadableError
@@ -87,3 +92,40 @@ def test_follow_rotation_in_an_unwritable_dir_does_nothing(tmp_path: Path) -> No
         assert follow_rotation(tmp_path) == []
     finally:
         tmp_path.chmod(0o700)
+
+
+def test_every_pattern_has_a_marker_and_every_marker_belongs_to_a_pattern() -> None:
+    """A pattern with no marker would never be read from a log; the table keeps them together."""
+    patterns = {pattern for pattern, _ in debug_log._TABLE}
+    assert patterns == {debug_log._HEARTBEAT_RE, debug_log._STATE_RE, debug_log._TEARDOWN_RE}
+    for pattern, markers in debug_log._TABLE:
+        assert markers
+        for marker in markers:
+            literal = re.escape(marker.decode()).replace("\\ ", " ")
+            assert literal in pattern.pattern or marker.decode() in pattern.pattern
+
+
+def test_a_complete_state_line_wins_over_a_teardown_before_it() -> None:
+    complete = (
+        "2026-01-02T10:00:01.000Z [remote-bridge] Torn down "
+        "2026-01-02T10:00:01.000Z [bridge:repl] handleStateChange state=connected"
+    )
+    assert parse_bridge(complete).state == "connected"
+
+
+def test_a_teardown_with_only_part_of_a_state_line_is_torn_down() -> None:
+    partial = (
+        "2026-01-02T10:00:01.000Z [remote-bridge] Torn down [bridge:repl] handleStateChange state="
+    )
+    assert parse_bridge(partial).state == TORN_DOWN
+
+
+def test_a_line_with_an_impossible_time_is_skipped_not_raised() -> None:
+    text = (
+        "2026-99-99T99:99:99.000Z [DEBUG] CCRClient: Heartbeat sent\n"
+        "2026-01-02T10:00:01Z [bridge:repl] handleStateChange state=connected\n"
+        "2026-01-02T10:00:02.000Z [bridge:repl] handleStateChange state=connected\n"
+    )
+    bridge = parse_bridge(text)
+    assert (bridge.state, bridge.heartbeat, bridge.lines) == (CONNECTED, None, 1)
+    assert parse_bridge_bytes(text.encode()) == bridge

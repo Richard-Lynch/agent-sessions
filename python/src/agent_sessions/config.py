@@ -13,6 +13,7 @@ refused. Only their structure is checked here; `agent_sessions.accounts` does ev
 """
 
 import ipaddress
+import math
 import re
 import shlex
 import tomllib
@@ -52,6 +53,8 @@ WEBHOOK_INTERVAL = (5, 86400)  # seconds between listings
 WEBHOOK_TIMEOUT = (1, 30)  # seconds one attempt may take to connect, and again to be answered
 WEBHOOK_SCHEMES = frozenset({"http", "https"})
 ENV_NAME = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+MAX_WEIGHT = 1000
+CHOOSE_MODES = ("order", "quota")
 ACCOUNT_NAME = re.compile(r"\A[a-z0-9][a-z0-9_-]*\Z")
 RESERVED_NAMES = frozenset(
     {"default", "share", "shim_dir", "limit_percent"}
@@ -329,6 +332,7 @@ class Account:
     label: str = ""
     repo_selectable: bool = True
     cli_alias: str = ""  # short for `[aliases] X = ["--account", NAME]` (new fields last)
+    weight: float = 1.0  # how big this plan is, for a pool that chooses by quota (issue #287)
 
     @property
     def home(self) -> bool:
@@ -346,6 +350,7 @@ class Accounts:
     repos: tuple[tuple[str, str], ...] = ()  # (glob, account or pool), in file order
     shim_dir: str = ""  # where the alias shims go; "" = beside the running ccs
     limit_percent: float = 100.0  # a usage window at or above this is "cooling" (`ccs usage`)
+    quota_pools: tuple[str, ...] = ()  # pools with `choose = "quota"`; any other is `"order"`
 
     @property
     def home(self) -> Account:
@@ -356,6 +361,9 @@ class Accounts:
 
     def pool(self, name: str) -> tuple[str, ...] | None:
         return next((members for pool, members in self.pools if pool == name), None)
+
+    def chooses_by_quota(self, pool: str) -> bool:
+        return pool in self.quota_pools
 
     def names(self) -> tuple[str, ...]:
         return (*(a.name for a in self.accounts), *(p for p, _ in self.pools))
@@ -522,7 +530,7 @@ def _account(name: str, raw: object) -> Account:
     where = f"accounts.{name}"
     _check_name(name, "account")
     table = _table(raw, where)
-    known = {"config_dir", "label", "repo_selectable", "cli_alias"}
+    known = {"config_dir", "label", "repo_selectable", "cli_alias", "weight"}
     unknown = sorted(set(table) - known)
     if unknown:
         msg = f"config: unknown key {where}.{unknown[0]} (known: {', '.join(sorted(known))})"
@@ -543,7 +551,20 @@ def _account(name: str, raw: object) -> Account:
         label=_str_value(table.get("label", ""), f"{where}.label"),
         repo_selectable=selectable,
         cli_alias=_cli_alias(table.get("cli_alias", ""), f"{where}.cli_alias"),
+        weight=_weight(table.get("weight", 1), f"{where}.weight"),
     )
+
+
+def _weight(raw: object, where: str) -> float:
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, int | float)
+        or not math.isfinite(raw)
+        or not 0 < raw <= MAX_WEIGHT
+    ):
+        msg = f"config: {where} must be a number above 0 and at most {MAX_WEIGHT} (got {raw!r})"
+        raise ConfigError(msg)
+    return float(raw)
 
 
 def _cli_alias(raw: object, where: str) -> str:
@@ -635,9 +656,20 @@ def _limit_percent(raw: object) -> float:
     return float(raw)
 
 
-def _pools(raw: object, accounts: tuple[Account, ...]) -> tuple[tuple[str, tuple[str, ...]], ...]:
+def _choose(raw: object, where: str) -> str:
+    if not isinstance(raw, str) or raw not in CHOOSE_MODES:
+        msg = f'config: {where}.choose must be "order" or "quota" (got {raw!r})'
+        raise ConfigError(msg)
+    return raw
+
+
+def _pools(
+    raw: object, accounts: tuple[Account, ...]
+) -> tuple[tuple[tuple[str, tuple[str, ...]], ...], tuple[str, ...]]:
+    """The pools with their members, and the names of those that choose by quota."""
     names = {a.name for a in accounts}
     pools: list[tuple[str, tuple[str, ...]]] = []
+    by_quota: list[str] = []
     for name, table in _table(raw, "pools").items():
         where = f"pools.{name}"
         _check_name(name, "pool")
@@ -645,9 +677,11 @@ def _pools(raw: object, accounts: tuple[Account, ...]) -> tuple[tuple[str, tuple
             msg = f"config: {where}: accounts and pools share one namespace; {name!r} is an account"
             raise ConfigError(msg)
         body = _table(table, where)
-        if set(body) != {"accounts"}:
-            msg = f"config: {where} takes exactly one key, accounts"
+        if "accounts" not in body or set(body) - {"accounts", "choose"}:
+            msg = f"config: {where} takes the keys accounts and choose (accounts is required)"
             raise ConfigError(msg)
+        if _choose(body.get("choose", "order"), where) == "quota":
+            by_quota.append(name)
         members = body["accounts"]
         if not isinstance(members, list) or not members:
             msg = f"config: {where}.accounts must be a non-empty list of account names"
@@ -660,7 +694,7 @@ def _pools(raw: object, accounts: tuple[Account, ...]) -> tuple[tuple[str, tuple
             msg = f"config: {where} lists an account twice"
             raise ConfigError(msg)
         pools.append((name, tuple(members)))
-    return tuple(pools)
+    return tuple(pools), tuple(by_quota)
 
 
 def _accounts(data: dict[str, object]) -> Accounts | None:
@@ -693,7 +727,7 @@ def _accounts(data: dict[str, object]) -> Accounts | None:
         )
         raise ConfigError(msg)
     _check_aliases(accounts)
-    pools = _pools(data.get("pools", {}), tuple(accounts))
+    pools, quota_pools = _pools(data.get("pools", {}), tuple(accounts))
     names = {a.name for a in accounts} | {p for p, _ in pools}
     default = _str_value(raw.get("default", homes[0]), "accounts.default")
     if default not in names:
@@ -707,6 +741,7 @@ def _accounts(data: dict[str, object]) -> Accounts | None:
         repos=_repos(data.get("repos", {}), names),
         shim_dir=_shim_dir(raw.get("shim_dir", "")),
         limit_percent=_limit_percent(raw.get("limit_percent", 100)),
+        quota_pools=quota_pools,
     )
 
 

@@ -7,6 +7,49 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.45.0] - 2026-12-24
+
+### Added
+
+- A pool can choose its account by remaining quota: set `choose = "quota"` on `[pools.NAME]` (default `"order"`, as before) and a new session takes the account with the most weekly allowance left per day until its reset, so allowance about to reset gets used. An optional `weight` per `[accounts.NAME]` counts a bigger plan for more. `ccs new --explain`, the start's notes and `ccs usage` (text and `--json`, which only gains a `quota` field) say which account and why. (#300)
+
+### Fixed
+
+- Tab completion is sturdier: a saved list with an absurd number or nesting is treated as damaged (the next Tab lists as usual), a session whose name has doubled, leading or trailing spaces is offered by its id because zsh would fold them into another name, and a Tab whose listing began before a `ccs stop`, `new` or `resume` finished no longer saves its out-of-date list. (#301)
+
+## [0.44.2] - 2026-12-24
+
+### Fixed
+
+- Crew mail: with [send] while_attached on, a message refused because a terminal was attached is tried on the next pass instead of waiting; a message is no longer held after the clock is set back; the send gate's wait phrases are shared with the retry. (#297)
+- The Remote Control patterns and the words used to find their lines in a debug log now come from one table, so a pattern added without its words can no longer go unread; and a bridge line with a time that is not a real one (such as month 99) is skipped as an unreadable line instead of stopping `ccs list`, start or resume with an error. (#298)
+- Start, resume and stop wait with less work. While a started session has no process yet, the wait asks claude for its session list on the first two passes and then every few passes, and at once when the account's process folder or the job's own file changes, instead of on every pass (about 60 listings on a loaded Mac before); the last pass still looks, and what a start was is still decided from the listing alone. The finish step does not list again right after the wait did. A stop reads the process's start time once, and looks at a process that is going away at growing gaps (0.2 s up to 0.5 s) instead of every 0.2 s. (#298)
+- Tab completion of session names answers from a small list saved by the previous Tab a few seconds ago (`~/.cache/cc/completion.json`, mode 0600, written atomically), so a Tab no longer starts a full listing of every account each time; `ccs attach`, `stop`, `peek`, `resume` and the like answer without loading the rest of ccs when that list is fresh. Only completion reads the list. It is dropped whenever ccs starts, stops, resumes or renames a session, and a missing, old, damaged, linked or foreign file just means listing as before. An account that could not be read is never saved as empty. (#299)
+
+### Security
+
+- Tab completion no longer hands the shell a session name, folder, account label or saved entry that could be read as a command. Only letters and digits of any language, spaces and ordinary punctuation reach a completion; a session whose name has anything else is offered by its id instead, and in descriptions such characters show as `?`. This applies to every list ccs completes (sessions, accounts, pools, keepalive entries, folders). (#299)
+
+## [0.44.1] - 2026-12-24
+
+### Fixed
+
+- `ccs ls` (and the sessions view) reads each account's `claude agents` list once for the whole command, not once for the listing and again for the caller's identity and the crew approvals, so it is faster and the listing and the caller see the same reading. Commands that change a session still read the real state. (#290)
+- `ccs list`, start, resume, heal and the supervisor read only the Remote Control lines of a session's debug log instead of decoding and matching every line (about four times less processor time on logs near the 10 MB rotation size), with the same answer. A torn-down line with a state line run onto it no longer stops the listing with an error. (#294)
+- A supervisor pass reads the crew audit log once instead of once per managed conversation and skips conversations with no mail. A message the send gate keeps refusing no longer adds two lines on every pass: one that clears by itself waits at most a minute, one that needs someone to act at most five, and one refused because a terminal is attached is tried on the first pass after the terminal leaves. (#295)
+
+## [0.44.0] - 2026-12-24
+
+### Added
+
+- A pool now takes the first account that passes the identity check and is not cooling (usage unknown counts as usable, unreadable evidence does not), says which accounts it skipped and why, uses the one that stops cooling first when all are cooling, and `ccs list` / `ccs account ls` name a cooling account, until when, and a command to use another. (#280)
+- `ccs restore` lists the sessions a restart or a crash took and resumes the ones you pick (`--all`, by name, or at a prompt), and a Mac notification says when some were lost. (#288)
+
+### Fixed
+
+- `ccs usage ingest` keeps resets that differ by less than a second in order, refuses a reset further ahead than its window is long, and never reads or writes evidence through a link; `--exit-status` lets a statusline learn, silently, whether a sample was kept. (#280)
+- The listing hint for a cooling account says "has usage left" only for an account whose usage is known; one with no evidence is named as "usage is not known, it can be tried", after any known one. (#289)
+
 ## [0.43.0] - 2026-12-24
 
 ### Added

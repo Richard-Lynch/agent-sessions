@@ -1,1 +1,0 @@
-`ccs usage ingest` keeps resets that differ by less than a second in order, refuses a reset further ahead than its window is long, and never reads or writes evidence through a link; `--exit-status` lets a statusline learn, silently, whether a sample was kept.
