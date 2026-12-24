@@ -564,6 +564,8 @@ keep_days = 14                   # read and validated; nothing prunes the logs y
 tick = 15                     # seconds between supervisor passes
 waiting_alert = 5             # minutes a non-keepalive session may wait at a prompt before one
                               # macOS notification (see "Waiting alert"); 0 turns it off
+waiting_repeat = [5, 30, 60]  # minutes between repeats of an unanswered alert; the last gap
+                              # repeats until the session moves on; [] turns repeats off
 
 # One table per always-on session (see "Keepalive sessions"). `key` and `permission` are required.
 [aliases]                     # commands of your own: ccs with arguments in front (see Aliases)
@@ -606,12 +608,21 @@ health from the session's own debug log and climbs a ladder, one step per pass:
 
 **Waiting alert.** Each pass also looks at every other session: one that has sat at a prompt
 (state `waiting`, such as a permission prompt in `auto` mode) for longer than `[supervise]
-waiting_alert` minutes (default 5; 0 turns it off) gets one macOS notification, naming the session
-and the prompt's first line from `peek`. A stall is the session plus the pass that first saw it
-waiting, recorded in `supervise-state.json`, so it is told once, even across a supervisor restart;
-once the session moves on, its next stall is told again. Keepalive sessions, `idle` or `busy`
-ones, and crew children (their parent gets the escalation) are never told; a child detached from
-its crew is told like any top-level session. There is no phone push yet.
+waiting_alert` minutes (default 5; 0 turns it off) gets a macOS notification, naming the session,
+the prompt's first line from `peek` and how long it has waited (`Bash command: rm -rf build (5
+min)`). While nobody answers it repeats: `[supervise] waiting_repeat` lists the minutes between
+alerts, 5, then 30, then every 60 by default (the last gap repeats); `waiting_repeat = []` turns
+repeats off, and `waiting_alert = 0` still turns every alert off. A stall is the session plus the
+pass that first saw it waiting; its alert count and the time of the last one are recorded in
+`supervise-state.json`, so a supervisor restart carries on the series instead of starting it
+again. A pass sends at most one alert per session, so a Mac that slept through several repeats
+gets one on waking, and the next comes a full gap later. An alert that could not be shown (`osascript` missing or failing) uses up no step: it is retried
+about a minute later, with one log line for the run of failures. macOS itself can still drop a
+shown one (notifications off for `osascript`, a Focus mode), and ccs cannot tell. A long prompt is
+shortened, never the wait. Once the session moves on the series
+stops, and its next stall starts a new one. Keepalive sessions, `idle` or `busy` ones, and crew
+children (their parent gets the escalation) are never told; a child detached from its crew is told
+like any top-level session. There is no phone push.
 
 **tmux server watch.** Every pass also records the agents tmux server's pid and start time (and
 its sessions) under the `tmux` key of `supervise-state.json`. When the server is gone or replaced

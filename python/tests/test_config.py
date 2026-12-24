@@ -40,6 +40,7 @@ def test_full_example_round_trips(home: Path) -> None:
     assert config.logs.keep_days == 3
     assert config.supervise.tick == 20
     assert config.supervise.waiting_alert == 7
+    assert config.supervise.waiting_repeat == [3, 10]
     assert config.keepalive[0] == Keepalive(
         key="launcher",
         permission="settings",

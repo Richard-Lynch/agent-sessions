@@ -19,7 +19,8 @@ Every tick it also records the ccs tmux server's pid and start time (`supervise-
 pid and start, and which sessions were lost, even with no keepalive entry affected (https://github.com/Richard-Lynch/agent-sessions/issues/214).
 
 Every tick it also watches the OTHER sessions (#72): one that has sat at a prompt (`waiting`) for
-longer than `[supervise] waiting_alert` minutes gets one macOS notification per stall.
+longer than `[supervise] waiting_alert` minutes gets a macOS notification, repeated on a backoff
+(`waiting_repeat`) while it stays unanswered.
 """
 
 import json
@@ -70,6 +71,7 @@ PAUSED_MEANWHILE = "paused while waiting for the lock; nothing done"
 NOTIFY_TITLE_MAX = 60
 NOTIFY_TEXT_MAX = 120
 NOTIFY_TIMEOUT = 10.0
+NOTIFY_RETRY = 60.0  # seconds before an alert that could not be shown is tried again
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 # The text travels as the run handler's arguments, never spliced into the script's source.
 _NOTIFY_SCRIPT = (
@@ -164,11 +166,19 @@ def _decide_unhealthy(obs: Observation, mem: Memory, problem: str) -> tuple[str,
 
 @dataclass
 class Stall:
-    """A session seen at a prompt: since when (the first tick that saw it) and whether told."""
+    """A session seen at a prompt: since when (the first tick that saw it) and how often told.
+
+    `alerts` counts alerts that were shown, and `last_alert` is when the last one was. `last_alert`
+    is 0 when unknown (a state file from before repeats): the repeat clock then starts at the next
+    tick, so an upgrade neither repeats at once nor forgets the stall. `retry_at` holds back a
+    new attempt after one that failed.
+    """
 
     since: float
     account: str = ""
-    alerted: bool = False
+    alerts: int = 0
+    last_alert: float = 0.0
+    retry_at: float = 0.0
 
 
 def clean(text: str, limit: int) -> str:
@@ -204,24 +214,64 @@ def prompt_summary(rows: tuple[str, ...], kind: str) -> str:
     return ": ".join([line for line in lines if line][:2])
 
 
+STATE_TIME_MAX = 1e15  # seconds: far beyond any real clock, short of arithmetic trouble
+STATE_ALERTS_MAX = 10**9
+
+
+def _time(value: object, *, positive: bool = False) -> float | None:
+    """A time from the state file as a float; None unless it is a sane number (never raises)."""
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value)  # a huge int raises OverflowError here
+    except OverflowError:
+        return None
+    if not (seconds > 0 if positive else seconds >= 0) or seconds > STATE_TIME_MAX:
+        return None  # also rejects NaN and infinity
+    return seconds
+
+
+def waited_text(seconds: float) -> str:
+    """`5 min`, `1 h 05 min`: how long a session has been waiting."""
+    hours, minutes = divmod(int(seconds // 60), 60)
+    return f"{hours} h {minutes:02d} min" if hours else f"{minutes} min"
+
+
 def read_stalls(path: Path) -> dict[str, Stall]:
-    """The stalls a previous supervisor recorded in its state file; none when it is unreadable."""
+    """The stalls a previous supervisor recorded in its state file.
+
+    Nothing in the file may stop the supervisor starting: an unreadable file has no stalls, and an
+    entry that is not sane (a wrong type, a time that is not a plausible number) is dropped alone.
+    """
     try:
         data: object = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # deep nesting, or over-long digit strings
         return {}
     raw = data.get("waiting") if isinstance(data, dict) else None
     if not isinstance(raw, dict):
         return {}
     stalls: dict[str, Stall] = {}
     for key, item in raw.items():
-        if not isinstance(key, str) or not isinstance(item, dict):
-            continue
-        since, account, alerted = item.get("since"), item.get("account", ""), item.get("alerted")
-        typed = isinstance(account, str) and isinstance(alerted, bool)
-        if typed and isinstance(since, int | float) and not isinstance(since, bool):
-            stalls[key] = Stall(float(since), str(account), alerted is True)
+        if isinstance(key, str) and isinstance(item, dict):
+            stall = _read_stall(item)
+            if stall is not None:
+                stalls[key] = stall
     return stalls
+
+
+def _read_stall(item: dict[str, object]) -> Stall | None:
+    account, alerts = item.get("account", ""), item.get("alerts")
+    if alerts is None and isinstance(item.get("alerted"), bool):
+        alerts = 1 if item["alerted"] else 0  # written before repeats
+    since = _time(item.get("since"), positive=True)
+    last, retry = _time(item.get("last_alert", 0)), _time(item.get("retry_at", 0))
+    if not isinstance(account, str) or not isinstance(alerts, int) or isinstance(alerts, bool):
+        return None
+    if not 0 <= alerts <= STATE_ALERTS_MAX:
+        return None
+    if since is None or last is None or retry is None:
+        return None
+    return Stall(since, account, alerts, last, retry)
 
 
 @dataclass
@@ -311,7 +361,8 @@ class Supervisor:
             "at": now,
             "decisions": {k: {"action": a, "reason": r} for k, (a, r) in decisions.items()},
             "memory": {k: asdict(m) for k, m in self.memories.items()},
-            "waiting": {k: asdict(s) for k, s in self.stalls.items()},
+            # `alerted` stays so a supervisor from before repeats still reads (and suppresses) them
+            "waiting": {k: {**asdict(s), "alerted": s.alerts > 0} for k, s in self.stalls.items()},
             "tmux": asdict(self.tmux_seen) if self.tmux_seen else None,
         }
         tmp = path.with_suffix(".tmp")
@@ -683,11 +734,15 @@ class Supervisor:
     def watch_waiting(
         self, sessions: list[Session], now: float, unreadable: dict[str, str] | None = None
     ) -> None:
-        """One notification per stall: a non-keepalive session `waiting` past the threshold.
+        """Notify a non-keepalive session `waiting` past the threshold, then repeat on a backoff.
+
+        The first alert comes at `waiting_alert` minutes; each next one after the next gap of
+        `waiting_repeat` (the last gap repeats), counted from the previous alert. One alert per
+        session per pass, so a Mac that slept gets one on waking and then the schedule restarts.
 
         Crew children (a record with a `crew.parent`) are skipped: their parent handles them (#129).
         A stall is the session plus the tick that first saw it waiting; it ends when the session
-        leaves `waiting`, so the next stall is told again. Stalls on an account whose listing
+        leaves `waiting`, so the next stall starts a new series. Stalls on an account whose listing
         could not be read are kept as they were.
         """
         minutes = self.ctx.config.supervise.waiting_alert
@@ -706,12 +761,43 @@ class Supervisor:
                 continue  # a crew child: its parent is already escalated (#129)
             stall = self.stalls.get(key) or Stall(since=now, account=session.account)
             stalls[key] = stall
-            if not stall.alerted and now - stall.since >= minutes * 60:
-                stall.alerted = True
-                self._alert(session, now - stall.since)
+            try:
+                self._watch_stall(session, stall, now, minutes)
+            except (CcError, ArithmeticError, ValueError) as error:  # never stops the others
+                self.log(f"waiting alert: {session.name or session.ref}: {error}")
         self.stalls = stalls
 
-    def _alert(self, session: Session, waited: float) -> None:
+    def _watch_stall(self, session: Session, stall: Stall, now: float, minutes: int) -> None:
+        # A clock moved back must not make a wait negative: the stall starts again from now.
+        stall.since = min(stall.since, now)
+        stall.last_alert = min(stall.last_alert, now)
+        stall.retry_at = min(stall.retry_at, now + NOTIFY_RETRY)  # never further ahead than a retry
+        if not self._alert_due(stall, now, minutes):
+            return
+        if self._alert(session, now - stall.since, first_failure=stall.retry_at == 0):
+            stall.alerts += 1
+            stall.last_alert = now
+            stall.retry_at = 0.0
+        else:
+            stall.retry_at = now + NOTIFY_RETRY
+
+    def _alert_due(self, stall: Stall, now: float, minutes: int) -> bool:
+        if now < stall.retry_at:
+            return False
+        if stall.alerts == 0:
+            return now - stall.since >= minutes * 60
+        if stall.last_alert <= 0:  # unknown (written before repeats): start the repeat clock now
+            stall.last_alert = now
+            return False
+        gaps = self.ctx.config.supervise.waiting_repeat
+        return bool(gaps) and now - stall.last_alert >= gaps[min(stall.alerts, len(gaps)) - 1] * 60
+
+    def _alert(self, session: Session, waited: float, *, first_failure: bool) -> bool:
+        """Show one alert; False when it could not be shown (osascript failed or was missing).
+
+        macOS itself may still drop a shown one (notifications off for osascript, a Focus mode):
+        osascript exits 0 then, and ccs cannot tell.
+        """
         label = session.name or session.ref
         try:
             peeked = core.peek(self.ctx, session.session_id or session.id)
@@ -719,14 +805,18 @@ class Supervisor:
         except CcError as error:
             prompt = ""
             self.log(f"waiting alert: cannot peek {label}: {error}")
-        message = f"{prompt or 'waiting at a prompt'} ({waited / 60:.0f} min)"
+        suffix = f" ({waited_text(waited)})"  # always kept: only the prompt is shortened
+        text = clean(prompt or "waiting at a prompt", NOTIFY_TEXT_MAX - len(suffix))
+        message = text + suffix
         send = self.notifier or notify_macos
         try:
             send(f"{label} is waiting", message)
         except (OSError, subprocess.SubprocessError) as error:
-            self.log(f"waiting alert: could not notify for {label}: {error}")
-            return
+            if first_failure:  # one line per run of failures, not one per retry
+                self.log(f"waiting alert: could not notify for {label}: {error}; retrying")
+            return False
         self.log(f"waiting alert: {label} ({session.ref}) has waited {waited:.0f}s: {message}")
+        return True
 
     def _record(self, key: str, action: str, reason: str) -> tuple[str, str]:
         line = f"{key}: {action}: {reason}"
