@@ -2540,9 +2540,10 @@ account is cooling it says so on stderr and names <code>--account</code>; its no
 what claude prints is unchanged. <code>chosen_by</code> keeps its form
 (<code>pool:&lt;name&gt;+&lt;rule&gt;</code>); the skipped accounts are in the <code>new</code> notes and <code>--explain</code>.</p>
 <p><code>ccs list</code> and <code>ccs account ls</code> add a line for each account that is cooling, only while it is, with
-the time, the reason and another account that has usage left (<code>ccs new --account OTHER</code>, or
-<code>ccs account use OTHER --for 5h</code>; the listing does not check logins, so it says "has usage left",
-not that it can launch), and one for an evidence file that cannot be read. They read
+the time, the reason and another account to try (<code>ccs new --account OTHER</code>, or
+<code>ccs account use OTHER --for 5h</code>): one with usage left comes first ("OTHER has usage left"); an
+account with no evidence is named as "usage is not known, it can be tried". The listing does not
+check logins, so it never says an account can launch), and one for an evidence file that cannot be read. They read
 local files only and never fail the listing. The lines are in <code>notices</code> of <code>--json</code> and of MCP
 <code>list_sessions</code>.
 <code>ccs new --explain</code> prints the winning rule and what it outranked, and starts nothing. <code>ccs new</code>
