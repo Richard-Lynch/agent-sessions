@@ -1748,7 +1748,10 @@ the <code>session_id</code> that Claude passes on stdin. Claude redraws an idle 
 <span class="w">  </span><span class="nb">printf</span><span class="w"> </span><span class="s1">'\e[1;97;41m %s \e[0m'</span><span class="w"> </span><span class="s2">"</span><span class="nv">$what</span><span class="s2">"</span>
 <span class="k">fi</span>
 </code></pre></div>
-<p><code>rename</code> types <code>/rename NEW</code> through the same gate and is refused for keepalive sessions.</p>
+<p><code>rename</code> types <code>/rename NEW</code> through the same gate and is refused for keepalive sessions.
+A session keeps its latest name when it stops and is resumed, however it was renamed: ccs saves a
+<code>/rename</code> typed in Claude or on the phone the next time it reads the sessions (the supervisor does
+every 15 s), and reads it from the conversation file if it stopped before that.</p>
 <h2 id="stop-resume-and-adopt">Stop, resume and adopt</h2>
 <div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>stop<span class="w"> </span>SESSION<span class="w">                    </span><span class="c1"># claude stop, then waits until it is gone; conversation kept</span>
 ccs<span class="w"> </span>stop<span class="w"> </span>SESSION<span class="w"> </span>--force<span class="w">            </span><span class="c1"># a keepalive session too: pauses its supervision first</span>
