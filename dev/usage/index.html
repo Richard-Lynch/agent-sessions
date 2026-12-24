@@ -551,6 +551,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#claudes-folder-with-no-accounts" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Claude's folder with no accounts
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#accounts" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -919,6 +930,17 @@
     <span class="md-ellipsis">
       <span class="md-typeset">
         Shell completion: the cached zsh init file
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#claudes-folder-with-no-accounts" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Claude's folder with no accounts
       </span>
     </span>
   </a>
@@ -2494,6 +2516,64 @@ arguments name. <code>ccs shell-init</code> prints the same text, for
 <code>eval "$(ccs shell-init)"</code> or a file of your own. The file is not written under <code>python -m</code>, while
 completing, or for a ccs that PATH does not reach (set <code>[accounts] shim_dir</code>), the same rules the
 aliases follow; run any <code>ccs</code> command (<code>ccs --version</code> will do) to write it.</p>
+<h2 id="claudes-folder-with-no-accounts">Claude's folder with no accounts</h2>
+<p>With no <code>[accounts]</code> table, <code>ccs</code> reads and writes the folder <code>claude</code> itself would use: the one
+<code>CLAUDE_CONFIG_DIR</code> names, else <code>~/.claude</code>. That covers the transcripts (<code>projects/</code>), the
+background jobs (<code>jobs/</code>), the Remote Control link files and the global config file where folder
+trust is recorded: <code>&lt;folder&gt;/.config.json</code> when that file exists, else <code>&lt;folder&gt;/.claude.json</code>. With
+the variable unset (or set but not used, below) nothing differs from before, and <code>~/.claude.json</code>
+stays the file. <code>ccs</code> never writes <code>~/.claude.json</code> when the variable names another folder.</p>
+<p>What <code>ccs</code> does with an odd value, since it cannot ask <code>claude</code>:</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>What <code>ccs</code> does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Empty</td>
+<td>Treated as unset: <code>~/.claude</code>.</td>
+</tr>
+<tr>
+<td>Relative, or starting with <code>~</code></td>
+<td>Not used: <code>claude</code> would resolve it against each session's own folder, and nothing expands <code>~</code>. <code>~/.claude</code>, reported.</td>
+</tr>
+<tr>
+<td>A trailing slash</td>
+<td>The same folder.</td>
+</tr>
+<tr>
+<td>A folder that does not exist</td>
+<td>Read as holding nothing. <code>ccs</code> never creates it; recording trust refuses and says so.</td>
+</tr>
+<tr>
+<td>A link</td>
+<td>Followed, never replaced.</td>
+</tr>
+</tbody>
+</table>
+<p><code>ccs doctor</code> prints <code>claude folder: &lt;path&gt; (&lt;why&gt;)</code> and the global config file in use, and a <code>!!</code>
+line for a value it does not use.</p>
+<p><strong>Only a caller that has the variable sees that folder.</strong> The variable belongs to the process that
+has it. A <code>ccs</code> started from your shell with it set uses the folder; the supervisor started by
+launchd, a hook, or an MCP server another program started has no such variable unless its own
+environment sets it, and then reads <code>~/.claude</code>, which is a different folder from the one your
+shell sees. <code>ccs</code> does not copy the variable between callers. If everything must use one folder,
+give that process the variable (a launchd plist's <code>EnvironmentVariables</code>, say), or configure
+<code>[accounts]</code>, where each account names its folder and a caller's variable is dropped. <code>ccs doctor</code>
+run in each place shows which folder that caller uses.</p>
+<p><strong>Permission checks never follow the variable.</strong> The crew permission ceiling and a parent's
+approvals read <code>~/.claude/settings.json</code>, and a crew session's transcripts are read from
+<code>~/.claude/projects</code>, because a session could otherwise point the variable at a folder of its own
+(looser settings, none, forged files). With the variable set (whichever folder it names, <code>~/.claude</code> spelt out too), those commands
+refuse and say why; run them without it, or configure <code>[accounts]</code>. The trust check does not accept
+the variable's folder's own "trusted" mark in place of the <code>trusted-dirs</code> list (<code>--trust</code> or <code>[trust]
+auto</code> still approve and record it there). Tying these checks to the folder a session was launched
+with would lift the refusal; it is not built.</p>
+<p>With <code>[accounts]</code>, none of this applies: an account's folder is its <code>config_dir</code> and the caller's
+<code>CLAUDE_CONFIG_DIR</code> is never passed on.</p>
 <h2 id="accounts">Accounts</h2>
 <p>An account is a Claude Code config directory someone logged in to. Accounts are fully isolated:
 conversations, transcripts and memory are never shared. By default only configuration is linked
@@ -2778,9 +2858,8 @@ never passed on in multi-account mode.</p>
 account, and <code>list_sessions</code> rows carry <code>account</code>. <code>accounts_status</code>,
 <code>set_default_override(target, for_minutes=None, until=None)</code> and <code>clear_default_override</code> expose
 account status and the override. No MCP tool adds accounts or logs in.</p>
-<p>This release does not include usage tracking, cooling or statusline ingest, honouring
-<code>$CLAUDE_CONFIG_DIR</code> in single-account mode, sharing conversations across accounts, or moving
-sessions between accounts.</p>
+<p>This release does not include usage tracking, cooling or statusline ingest, sharing conversations
+across accounts, or moving sessions between accounts.</p>
 <h3 id="how-much-usage-each-account-has-left-ccs-usage">How much usage each account has left: <code>ccs usage</code></h3>
 <div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>usage<span class="w">                      </span><span class="c1"># every account: available, cooling until when, unknown or cannot tell</span>
 ccs<span class="w"> </span>usage<span class="w"> </span>--json
@@ -2795,7 +2874,9 @@ own cooldown. With no <code>[accounts]</code> there is one account, <code>defaul
 <ul>
 <li><strong>Which account.</strong> From the <code>CLAUDE_CONFIG_DIR</code> the statusline runs with: unset is the home
   account, exactly an account's <code>config_dir</code> is that account. Any other folder (a trailing slash,
-  <code>~/.claude</code> spelt out, an empty value) is credited to nobody and changes nothing.</li>
+  <code>~/.claude</code> spelt out, an empty value) is credited to nobody and changes nothing. With no
+  <code>[accounts]</code> the statusline counts when it names the same Claude folder as <code>ccs</code> does (see
+  "Claude's folder with no accounts"); another folder is another login and is not credited.</li>
 <li><strong>Merging.</strong> A window is replaced only by one that resets later, or resets at the same time and
   is higher. Samples that arrive late, twice, in any order or together give the same file, and a
   sample without a window never removes one. A window above 100 counts as 100.</li>
