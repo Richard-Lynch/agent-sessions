@@ -836,8 +836,9 @@ with Ctrl+Z, or the laptop slept) is skipped until it wakes and then keeps its p
 **Nesting.** A wrapped command that wraps another (make calling make, a script calling
 `subprocess.run`) does not wait for itself: the inner `ccs heavy` sees that one of its ancestor
 processes holds a slot and runs at once. There is nothing to inherit, so a process that has left the
-job (a server it started, a session started from inside it) is no longer inside it and queues like
-any other.
+job queues like any other, but only once it has detached from it (reparented, as a daemon or a
+server that forked away is): until then a server or session started inside a job counts as part of it
+and runs at once.
 
 **If the queue itself is broken** (no state folder, a folder that is a link or not yours, an
 unreadable config file, no lock support, the queue lock stuck, an unreadable start time or process
