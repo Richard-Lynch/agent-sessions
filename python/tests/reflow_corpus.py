@@ -13,6 +13,11 @@ WIDTHS = (80, 100, 120, 160)
 
 PARAGRAPHS = (
     (
+        "The loader calls fetch_all(client, urls) first, then parse(text, strict=True) on every "
+        "page, and merge(left, right, key) once both are done; at the end save(path, data, mode) "
+        "writes the result, so none of the four calls needs the others to finish first."
+    ),
+    (
         "To see what the tool would do, pass --dry-run and --verbose together; it then prints "
         "every step without touching anything, and --quiet hides the rest unless something "
         "fails with a non-zero exit code."

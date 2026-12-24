@@ -437,7 +437,8 @@ _KEYWORD_RE = re.compile(
     r"|yield|lambda|print|sudo|npm|pip|git|SELECT|INSERT|CREATE|UPDATE|DELETE|package|use|pub)\b"
 )
 _KEY_RE = re.compile(r"^(?:[\w-]+|\"[\w-]+\"):(?:\s|$)")  # `key: value` (YAML, JSON), weak
-# `name(` with its arguments still open (a call that runs on): prose closes its parentheses.
+# `name(` still open where the row ends (a call that runs on); prose closes its parentheses.
+_CALLISH_RE = re.compile(r"\w\(")  # `name(`: with an assignment before it, a statement
 _OPEN_CALL_RE = re.compile(r"\w\([^)]*$")
 _HANGUL_RE = re.compile("[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]")
 _CODE_STARTS = ("}", "{", "$ ", "//", "#!")
@@ -474,7 +475,8 @@ def _is_code_row(text: str) -> bool:
         body.endswith(_CODE_ENDS)
         or body.startswith(_CODE_STARTS)
         or _CALL_RE.match(body) is not None
-        or any(_OPEN_CALL_RE.search(t) for t in tokens)
+        or _OPEN_CALL_RE.search(body) is not None
+        or (_ASSIGN_RE.match(body) is not None and _CALLISH_RE.search(body) is not None)
         or (
             not sentence
             and (
