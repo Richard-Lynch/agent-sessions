@@ -14,7 +14,9 @@ from agent_sessions.claude import process_tree
 from agent_sessions.crew import identity
 from agent_sessions.errors import SourceUnreadableError
 from tests.conftest import FakeClaude, fixture_json
-from tests.test_accounts_core import agents_on, calls_of
+from tests.test_accounts_core import agents_on, calls_of, multi
+
+__all__ = ["multi"]  # a fixture from test_accounts_core
 
 AGENTS = ["agents", "--json"]
 
