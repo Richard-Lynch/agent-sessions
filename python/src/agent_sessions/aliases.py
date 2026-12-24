@@ -264,47 +264,41 @@ def _unused_beside(path: Path) -> Path:
 def _write_without_links(path: Path, text: str, seen: Written | None) -> bool:
     """`_write` where there are no hard links: an exclusive create, which never replaces a file.
 
-    The old shim is kept aside until the new one, or else the old one again, is in place. False
-    when another file has the name by then: it is left alone.
+    The old shim stays aside (`_take`) until the new one is in place, and if it never is, `_stale`
+    removes it once it is old. False when another file has the name: it is left alone.
     """
     old: Path | None = None
     if seen is not None:
         taken, old = _take(path, seen)
         if not taken:
             return False
-    try:
-        placed = _create(path, text)
-    except OSError:
-        if old is None:
-            raise
-        if not _create(path, old.read_text(encoding="utf-8")):  # its own text
-            return False  # another file has the name: a collision; the copy stays for `_stale`
-        old.unlink(missing_ok=True)
-        raise
+    placed = _create(path, text)
     if placed and old is not None:
-        old.unlink(missing_ok=True)
+        old.unlink(missing_ok=True)  # the new shim is in place
     return placed
 
 
 def _create(path: Path, text: str) -> bool:
     """Create `path` with `text` and the shim's mode, exclusively; False if anything is there.
 
-    A write that fails (a full disk) removes the half file again, if it is still the one made here.
+    Nothing is removed or restored if the write fails: another program may have the name by then.
+    The unfinished file is left, and the error says so.
     """
     try:
         fd = os.open(path, _OPEN_NEW, 0o700)
     except FileExistsError:
         return False
-    made = os.fstat(fd)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as out:
             out.write(text)
             out.flush()
             os.fchmod(out.fileno(), SHIM_MODE)
-    except OSError:
-        if _file_id(path) == (made.st_dev, made.st_ino):
-            path.unlink(missing_ok=True)
-        raise
+    except OSError as error:
+        msg = (
+            f"{path} is unfinished ({error.strerror or error}); delete it and run ccs again, "
+            "which makes the shim again from the config"
+        )
+        raise OSError(error.errno, msg) from error
     return True
 
 
@@ -321,13 +315,22 @@ def _take(path: Path, seen: Written) -> tuple[bool, Path | None]:
 
     No system call removes a file only if it is still the one that was read. So whatever is there
     is first renamed to a name only this run knows, then read: the shim stays aside, anything else
-    goes back and the answer is (False, None).
+    goes back and the answer is (False, None). The name is a file already, made so that a
+    directory cannot be moved onto it, and it holds the shim's own text, so that a run killed here
+    leaves a whole shim (which `_stale` removes), never an empty file.
     """
-    aside = _unused_beside(path)
+    fd, aside = _temp_beside(path)
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        out.write(_text(seen.arguments, seen.executable, seen.config))
     try:
         path.replace(aside)
-    except FileNotFoundError:  # another ccs run was first
-        return True, None
+    except OSError as error:
+        aside.unlink()
+        if isinstance(error, FileNotFoundError):  # another ccs run was first
+            return True, None
+        if isinstance(error, NotADirectoryError):  # a directory is there now: it did not move
+            return False, None
+        raise
     if read_shim(aside) == seen:
         return True, aside
     _put_back(aside, path)

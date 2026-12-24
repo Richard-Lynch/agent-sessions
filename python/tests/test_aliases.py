@@ -1189,7 +1189,7 @@ from agent_sessions.config import load_config
 
 home, ccs = Path(sys.argv[1]), Path(sys.argv[2])
 owner = {"os": os, "aliases": aliases}[sys.argv[3]]
-name, when, only, nth, nolinks = sys.argv[4:9]
+name, when, only, nth, nolinks, dirswap = sys.argv[4:10]
 
 
 def refuse(*args, **kwargs):
@@ -1209,23 +1209,38 @@ def wrapper(*args, **kwargs):
     if calls < int(nth):
         return real(*args, **kwargs)
     if when == "after":
-        real(*args, **kwargs)
+        try:
+            real(*args, **kwargs)
+        except OSError:
+            pass  # a step that fails is still a step ccs was killed straight after
     os._exit(77)
 
 
+if dirswap == "1":  # a folder takes the name after ccs read the shim, before it moves it aside
+    take = aliases._take
+
+    def swapped(path, seen):
+        path.unlink()
+        path.mkdir()
+        (path / "x").write_text("x")
+        return take(path, seen)
+
+    aliases._take = swapped
 setattr(owner, name, wrapper)
 aliases.sync(load_config(home), home, ccs)
 os._exit(5)  # the step was never reached
 """
 
 
-def die_at(home: Path, ccs: Path, where: str, *, nolinks: bool = False) -> None:
+def die_at(
+    home: Path, ccs: Path, where: str, *, nolinks: bool = False, dirswap: bool = False
+) -> None:
     """Sync in a process killed at `where`: `owner.name[:only[:nth]] before|after`."""
     call, when = where.split(" ")
     owner, rest = call.split(".", 1)
     name, _, tail = rest.partition(":")
     only, _, nth = tail.partition(":")
-    args = [owner, name, when, only, nth or "1", "1" if nolinks else "0"]
+    args = [owner, name, when, only, nth or "1", "1" if nolinks else "0", "1" if dirswap else "0"]
     done = subprocess.run(
         [sys.executable, "-c", DIES, str(home), str(ccs), *args], check=False, timeout=60
     )
@@ -1332,70 +1347,65 @@ def full_disk(monkeypatch: pytest.MonkeyPatch, failures: int) -> list[int]:
     return calls
 
 
-def test_without_hard_links_a_new_shim_that_cannot_be_written_leaves_nothing(
-    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("old", [False, True], ids=["new", "rewrite"])
+def test_without_hard_links_a_failed_write_leaves_the_file_and_says_so(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, old: bool
 ) -> None:
-    prepare(home, ccs, ONE, old=False)
+    """Nothing is removed or restored: another program may have the name by then."""
+    prepare(home, ccs, ONE, old=old)
+    path = ccs.parent / "cc1"
+    before = path.read_text() if old else ""
     no_links(monkeypatch)
     full_disk(monkeypatch, 1)
     [shim] = aliases.sync(config(ONE), home, ccs)
     assert shim.status.startswith("error:")
-    assert listing(ccs.parent) == []  # no half-written file looking like a shim or a collision
+    assert f"{path} is unfinished" in shim.status
+    assert "delete it and run ccs again" in shim.status
+    assert path.exists()  # left, for the owner to delete
+    if old:  # the old shim is beside, whole, for `_stale`
+        [aside] = [p for p in ccs.parent.iterdir() if p.name.startswith(".cc1.")]
+        assert aside.read_text() == before
+    monkeypatch.undo()
+    path.unlink()
+    assert [s.status for s in aliases.sync(config(ONE), home, ccs)] == ["written"]  # run again
 
 
-def test_without_hard_links_an_old_shim_that_cannot_be_replaced_is_made_again(
-    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("kind", ["new", "old"])
+def test_the_set_aside_copy_is_a_whole_shim_that_reads_back_as_the_one_seen(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
-    prepare(home, ccs, ONE, old=True)
+    """In the new format and the old: so `_stale` takes it if ccs is killed there."""
     path = ccs.parent / "cc1"
-    before = path.read_text()
-    no_links(monkeypatch)
-    full_disk(monkeypatch, 1)  # the new one fails; the old one is made again from its own text
-    [shim] = aliases.sync(config(ONE), home, ccs)
-    assert shim.status.startswith("error:")
-    assert path.read_text() == before
-    assert path.stat().st_mode & 0o777 == 0o755
-    assert listing(ccs.parent) == ["cc1"]
+    text = (
+        aliases.shim_text(ON["sub1"], ccs, home) if kind == "new" else old_shim("sub1", ccs, home)
+    )
+    path.write_text(text, encoding="utf-8")
+    seen = aliases.read_shim(path)
+    assert seen is not None
+    before: list[aliases.Written | None] = []
+    original = Path.replace
+
+    def watch(self: Path, target: Path) -> Path:
+        before.append(aliases.read_shim(Path(target)))  # the placeholder, before the rename
+        return original(self, target)
+
+    monkeypatch.setattr(Path, "replace", watch)
+    taken, aside = aliases._take(path, seen)
+    assert taken
+    assert before == [seen]
+    assert aside is not None
+    assert aliases.read_shim(aside) == seen
 
 
-def test_without_hard_links_an_old_shim_that_cannot_be_made_again_stays_beside(
-    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_folder_is_never_moved_even_if_ccs_is_killed_there(home: Path, ccs: Path) -> None:
     prepare(home, ccs, ONE, old=True)
+    die_at(home, ccs, "os.replace:cc1 after", dirswap=True)
     path = ccs.parent / "cc1"
-    before = path.read_text()
-    no_links(monkeypatch)
-    full_disk(monkeypatch, 2)  # both creates fail
-    [shim] = aliases.sync(config(ONE), home, ccs)
-    assert shim.status.startswith("error:")
-    [kept] = [p for p in ccs.parent.iterdir() if p.name.startswith(".cc1.")]
-    assert kept.read_text() == before
-    assert not path.exists()
-
-
-def test_without_hard_links_another_file_taking_the_name_is_a_collision_not_overwritten(
-    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The new create fails, and by the time the old shim is made again someone has the name."""
-    prepare(home, ccs, ONE, old=True)
-    path = ccs.parent / "cc1"
-    no_links(monkeypatch)
-    full_disk(monkeypatch, 1)
-    original = aliases._create
-    calls = 0
-
-    def create(target: Path, text: str) -> bool:
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            target.write_text("theirs\n", encoding="utf-8")
-        return original(target, text)
-
-    monkeypatch.setattr(aliases, "_create", create)
-    assert [s.status for s in aliases.sync(config(ONE), home, ccs)] == ["collision"]
-    assert path.read_text() == "theirs\n"
-    [kept] = [p for p in ccs.parent.iterdir() if p.name.startswith(".cc1.")]
-    assert kept.read_text().startswith("#!/bin/sh")  # ccs's own copy, left to the stale sweep
+    assert path.is_dir()  # at its own name, not hidden
+    assert (path / "x").read_text() == "x"
+    leftover = [p for p in ccs.parent.iterdir() if p.name.startswith(".cc1.")]
+    assert leftover
+    assert all(aliases.read_shim(p) is not None for p in leftover)  # whole shims, never empty
 
 
 @dataclass(frozen=True)
@@ -1511,5 +1521,5 @@ def test_writing_with_links_adds_only_the_probe(
     seen.clear()
     changed = parse_config('[aliases]\ncc1 = ["--account", "sub2"]\n')
     assert [s.status for s in aliases.sync(changed, home, ccs)] == ["written"]
-    # main: open, replace, unlink (the old one), link, unlink. Now also the probe's link and unlink.
-    assert seen == ["open", "link", "unlink", "replace", "unlink", "link", "unlink"]
+    # main: open, open (the placeholder), replace, unlink, link, unlink. Now also the probe.
+    assert seen == ["open", "link", "unlink", "open", "replace", "unlink", "link", "unlink"]

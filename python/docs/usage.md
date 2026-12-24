@@ -156,8 +156,11 @@ would end as RC pending. `ccs doctor` says so, as a problem, when every running 
 started with Remote Control that it can judge has no such field at all. A field that is there but
 null means Remote Control was turned off, and that session is not counted. It says nothing when any
 session has a link, or when any cannot be judged: an unreadable session list, saved flags or process
-file, no start time in it, or a process under two minutes old (taken from the process's own
-`procStart`, not the job's `startedAt`, which a resumed job keeps).
+file, no start time in it, or a process under two minutes old. Age counts only if both the process
+file's `procStart` (a local-time string, so a change of time zone moves it) and its own `startedAt`
+(milliseconds since the epoch) are older than that; a missing or future one means it says nothing.
+The job's `startedAt`, which a resumed job keeps, is not used. A clock corrected within two minutes
+of a start is an accepted limit.
 
 Once a session has started, a step that fails after it (reading claude's session list, the debug
 file or the phone link, recording the session, writing the audit event, binding a keepalive entry)
@@ -968,16 +971,19 @@ A shim is written to a temp file and hard-linked into place, which never replace
 anything is moved, ccs checks that the file system has hard links by linking the temp file to a
 second name and removing that. Where it has none (exFAT: "not permitted" or "not supported"), the
 shim is created at its name with an exclusive create, which never replaces a file either; the old
-shim is kept aside until the new one is in place, and made again from its own text if the new one
-cannot be written (a full disk). If another file has the name by then, it is a collision and is left
-alone. Any other error is reported and nothing is touched.
+shim is kept aside until the new one is in place. If another file has the name by then, it is a
+collision and is left alone. Any other error is reported and nothing is touched. A file ccs sets
+aside is first made a placeholder holding the shim's own text, so a directory cannot be moved and a
+killed run leaves a whole shim, which is removed once a minute old.
 
 Two limits are accepted. A ccs killed in the instant between creating a temp file and writing it
 leaves an empty hidden file (`.NAME.xxxx`) beside the shims; ccs never deletes an empty file, since
-it cannot show it made it. And without hard links, a ccs killed while writing an alias leaves an
-unfinished file at its name, which is reported as a collision and has to be deleted by hand; the
-next run then writes the shim. Whole leftovers (a temp file or moved-aside shim that holds a shim of
-this ccs and config) are removed once a minute old, as before.
+it cannot show it made it. And without hard links, an alias file whose write fails (a full disk) or
+is cut short (ccs killed) is left unfinished at its name: ccs removes and restores nothing there,
+since another program may have the name by then. The error names the file and says to delete it and
+run ccs again, which makes the shim again from the config; until then it is reported as a collision.
+Whole leftovers (a temp file or moved-aside shim that holds a shim of this ccs and config) are
+removed once a minute old, as before.
 
 Two things follow from this. Changing `shim_dir` leaves the shims in the old folder: ccs writes
 the new ones but never sweeps the old folder, so delete the old shims by hand. And an exact,

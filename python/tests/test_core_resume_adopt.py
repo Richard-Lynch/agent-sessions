@@ -5,7 +5,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -745,12 +745,22 @@ def _stamp(seconds_ago: float) -> str:
 
 
 def _process(
-    bridge: object = ABSENT, *, age: float | None = 3600, sid: str | None = None
+    bridge: object = ABSENT,
+    *,
+    age: float | None = 3600,
+    sid: str | None = None,
+    millis: float | str | None = "same",
 ) -> dict[str, object]:
-    """A process file: `age` seconds since the process started (None: no start time)."""
-    data: dict[str, object] = {"pid": 0, "sessionId": sid or "", "startedAt": 1_700_000_000_000}
+    """A process file: `age` seconds since it started (None: no `procStart`), `millis` its own
+    `startedAt` in ms (default: the same moment; None: missing).
+    """
+    data: dict[str, object] = {"pid": 0, "sessionId": sid or ""}
     if age is not None:
         data["procStart"] = _stamp(age)
+    if millis == "same":
+        millis = (time.time() - (age or 0)) * 1000
+    if isinstance(millis, float):
+        data["startedAt"] = int(millis)
     if bridge is not ABSENT:
         data["bridgeSessionId"] = bridge
     return data
@@ -835,6 +845,17 @@ def test_doctor_says_nothing_when_there_are_no_remote_control_sessions(running: 
         ("damaged process file", "{not json", RC),
         ("no process file", None, RC),
         ("no start time", lambda: _process("session_abc", age=None), RC),
+        ("no startedAt in the file", lambda: _process("session_abc", millis=None), RC),
+        (
+            "startedAt in the future",
+            lambda: _process("session_abc", millis=(time.time() + 3600) * 1000),
+            RC,
+        ),
+        (
+            "procStart in the future",
+            lambda: _process("session_abc", age=-3600),
+            RC,
+        ),
         ("a link that is not one", lambda: _process("nonsense"), RC),
         ("another session's file (a reused pid)", lambda: _process("session_abc", sid="other"), RC),
         ("too young, though its job started long ago", lambda: _process(age=5), RC),
@@ -856,3 +877,40 @@ def test_doctor_says_nothing_when_a_session_cannot_be_judged(
 def test_doctor_says_nothing_when_the_session_list_cannot_be_read(running: Running) -> None:
     running.add(1, _process())
     assert running.lines(list_ok=False) == []
+
+
+@pytest.fixture
+def zone(monkeypatch: pytest.MonkeyPatch) -> Generator[Callable[[str], None]]:
+    def switch(name: str) -> None:
+        monkeypatch.setenv("TZ", name)
+        time.tzset()
+
+    yield switch
+    monkeypatch.undo()
+    time.tzset()
+
+
+@pytest.mark.parametrize("later", ["Etc/GMT-1", "Etc/GMT+1"], ids=["east", "west"])
+def test_doctor_is_not_fooled_by_a_change_of_time_zone(
+    running: Running, zone: Callable[[str], None], later: str
+) -> None:
+    """A process started 5 seconds ago, then the zone changes by an hour either way: still young.
+
+    `procStart` has no zone, so the new zone puts it an hour back or forward; the file's own
+    `startedAt` does not move, and a process counts as old only if both say so.
+    """
+    zone("UTC")
+    running.add(1, _process())  # old in either zone
+    running.add(2, _process(age=5))  # young: only its `startedAt` still says so after the change
+    zone(later)
+    assert running.lines() == []
+
+
+@pytest.mark.parametrize("later", ["Etc/GMT-1", "Etc/GMT+1"], ids=["east", "west"])
+def test_doctor_still_reports_an_old_process_after_a_change_of_zone(
+    running: Running, zone: Callable[[str], None], later: str
+) -> None:
+    zone("UTC")
+    running.add(1, _process(age=7 * 3600))
+    zone(later)
+    assert len(running.lines()) == 1

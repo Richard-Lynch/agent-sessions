@@ -44,13 +44,15 @@ class Recorded:
     """What a process file says about Remote Control, and when that process started."""
 
     bridge: str  # "link" | "off" (the field is null) | "absent" (the field is missing)
-    started: float  # when the process started (`procStart`), as seconds since the epoch
+    started: float  # the later of the two start times in the file, seconds since the epoch
 
 
 def _process_start(value: object) -> float | None:
     """`procStart` (the process's own start, as `ps` prints it in local time), or None.
 
-    `startedAt` is not used: a resumed job keeps the one of its first start.
+    `startedAt` of the job is not used: a resumed job keeps the one of its first start. The text
+    carries no zone, so it is read in the zone of the moment, which a change of zone or clock
+    moves: `recorded` pairs it with the file's own `startedAt`, which does not move.
     """
     if not isinstance(value, str):
         return None
@@ -58,6 +60,20 @@ def _process_start(value: object) -> float | None:
         return time.mktime(time.strptime(value, "%a %b %d %H:%M:%S %Y"))
     except (ValueError, OverflowError):
         return None
+
+
+def _started(data: dict[str, object]) -> float | None:
+    """The later of `procStart` and the file's own `startedAt` (milliseconds since the epoch).
+
+    A caller counts the process old enough only if that is older than its grace, so a process with
+    either missing, or either in the future, is never old enough. A clock corrected within the
+    grace of a start can still pass for old: accepted.
+    """
+    local = _process_start(data.get("procStart"))
+    millis = data.get("startedAt")
+    if local is None or isinstance(millis, bool) or not isinstance(millis, int):
+        return None
+    return max(local, millis / 1000)
 
 
 def recorded(folder: Path, pid: int, session_id: str) -> Recorded | None:
@@ -72,7 +88,7 @@ def recorded(folder: Path, pid: int, session_id: str) -> Recorded | None:
         return None
     if not isinstance(data, dict) or data.get("sessionId") != session_id:
         return None
-    started = _process_start(data.get("procStart"))
+    started = _started(data)
     if started is None:
         return None
     if "bridgeSessionId" not in data:
