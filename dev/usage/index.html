@@ -990,6 +990,28 @@ the phone); its <code>backend</code> argument takes <code>"tmux"</code>. Keepali
   never the tmux server's) and becomes claude. If claude exits with an error the pane stays, showing
   its last screen (<code>remain-on-exit failed</code>); <code>ccs peek</code> shows it, and <code>ccs stop</code> or a resume clears
   it. A clean <code>/exit</code> closes the pane. Panes and windows you add are yours: cc never touches them.</li>
+<li><strong>The tab shows the session's name.</strong> cc's window is named from the pane title Claude keeps
+  (its name, less Claude's own status glyph: <code>✳ ✢ ✶ ✻ ✽ ⠂ ⠐</code>; any other leading word is left, as
+  part of the name), so it follows <code>/rename</code> from any route, and the terminal tab shows it while
+  attached (<code>set-titles</code> on that session only). A session with no name yet shows its folder. The
+  tmux session (<code>agents-&lt;id&gt;</code>) is never renamed; it is the key. A name is never run as a tmux
+  format. tmux itself shows <code>#(</code> in a title as <code>_(</code>, as a safety measure; the rest, such as
+  <code>#[fg=red]</code> or <code>#{...}</code>, shows as typed in the status bar and the tab (the window's stored name
+  has each <code>#</code> doubled so that <code>#W</code> in your status format cannot take it as styling). cc sets
+  these on its own windows and sessions only, never globally; your tmux.conf's styling is
+  untouched, and tmux 3.0 or later is needed. Sessions already running are labelled by the next
+  <code>ccs</code> read, without a restart.</li>
+<li><strong>Leaving a session gives the tab its title back.</strong> tmux writes the name to the tab but never
+  puts the old title back. When ccs runs the attach (the default, with the agents view) it saves
+  the title first and restores it afterwards (xterm's push and pop, which iTerm2 supports; a
+  terminal without them ignores both), whatever way the client ended, and only on a terminal.
+  Known limit: where ccs <em>becomes</em> the attach command (<code>[attach] view = false</code>, or no fzf) it is
+  gone when you leave, so the title is not restored there and your shell's next prompt title
+  replaces the name. Known limit: a raw <code>tmux attach</code> that ccs did not run is not restored either.</li>
+<li><strong>A window's stored name has each <code>#</code> doubled.</strong> Known limit: <code>tmux list-windows -F
+  '#{window_name}'</code> (and any format of yours that reads <code>window_name</code>) shows <code>##</code> for each <code>#</code> of
+  a name, because that is what keeps <code>#W</code> in your status bar from taking <code>#[...]</code> as styling; the
+  status bar and the tab show the name as typed.</li>
 <li><strong>peek</strong> reads the pane's screen (<code>tmux capture-pane</code>); <strong>send</strong> pastes into it (bracketed, so a
   newline never submits early) and refuses while a client is attached unless <code>--force</code>.</li>
 <li><strong>heal</strong> is bg-only: <code>ccs restart SESSION</code> restarts a tmux session (a stop, then a resume in a
