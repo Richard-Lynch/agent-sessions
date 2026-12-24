@@ -6,7 +6,6 @@ looks at a process that is going away a handful of times. What each wait decides
 """
 
 import os
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,6 +20,8 @@ from tests.test_core_new import FAST, ID, SID, arm, record, slow_start
 pytestmark = pytest.mark.usefixtures("trusted_tmp")
 
 LISTING = ["agents", "--json", "--all"]
+UNREADABLE_LIST = StartUnknownError("the list cannot be read")
+UNREADABLE_LOG = OSError("debug log unreadable")
 
 
 @pytest.fixture
@@ -147,17 +148,21 @@ def test_a_sign_that_the_process_started_asks_at_once(
     clock = Clock()
     clock.patch(monkeypatch)
     monkeypatch.setattr(core, "SLOW_START", 1)
-    slow_start(fake_claude, 2)  # the first two listings show no process, the third one does
+    slow_start(fake_claude, 3)  # the first three listings show no process, the fourth one does
 
     def sleep(seconds: float) -> None:
         clock.sleep(seconds)
-        if len(clock.sleeps) == 2:  # claude starts the process: its file appears
+        # The schedule asks on passes 0, 1 and 3, not on 4: claude starts the process before
+        # pass 4, and only the moved sign makes that pass ask.
+        if len(clock.sleeps) == 4:
             (sessions_dir / "1001.json").write_text("{}")
+            os.utime(sessions_dir, ns=(5, 5))  # the folder's time moves, whatever the fs tick
 
-    pacing = core.Pacing(rc_wait=30.0, find_wait=30.0, poll=1.0, sleep=sleep)
+    pacing = core.Pacing(rc_wait=0, find_wait=30.0, poll=1.0, sleep=sleep)
     result = core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), pacing)
     assert result.session.live
-    assert listings(fake_claude) == 3  # on the pass after the file appeared, not the one after
+    assert listings(fake_claude) == 4
+    assert len(clock.sleeps) == 4  # found on the pass after the file appeared: not the one at 7
 
 
 def test_a_session_that_ended_at_once_is_still_reported_as_ended(
@@ -183,14 +188,130 @@ def test_an_unreadable_list_is_asked_again_on_the_next_pass_and_never_read_as_no
     (home / ".claude" / "sessions").mkdir(parents=True, exist_ok=True)
     clock = Clock()
     clock.patch(monkeypatch)
+    monkeypatch.setattr(core, "SLOW_START", 1)  # ten seconds, not sixty
     arm(fake_claude)
     fake_claude.set("agents_all_cmd", rc=1, stderr="daemon gone")  # every listing fails
     pacing = core.Pacing(rc_wait=0, find_wait=10.0, poll=1.0, sleep=clock.sleep)
     request = core.NewRequest(dir=str(work), name="t1", detach=True)
     with pytest.raises(StartUnknownError, match="START UNKNOWN"):
-        core.new_session(ctx, request, replace(pacing, find_wait=10.0))
-    # every pass of the find wait asked again: 10 s at one pass a second, plus the final look
-    assert listings(fake_claude) >= 10
+        core.new_session(ctx, request, pacing)
+    # a failed listing is never skipped past: every pass asked, and the last one too
+    assert listings(fake_claude) == len(clock.sleeps) + 1
+
+
+def test_the_last_pass_of_the_find_wait_always_asks(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    work: Path,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (home / ".claude" / "sessions").mkdir(parents=True, exist_ok=True)
+    clock = Clock()
+    clock.patch(monkeypatch)
+    monkeypatch.setattr(core, "SLOW_START", 1)
+    slow_start(fake_claude, 4)  # no process in four listings; the fifth shows it
+    # Six seconds a pass apart: the schedule asks on passes 0, 1 and 3; passes 5 and 6 are the
+    # wait's last, and both ask, so the process that came up late is found, not missed.
+    found: list[tuple[int, bool]] = []  # (listings, live) as the find wait ended
+    find = core._find_started
+
+    def find_started(
+        ctx: core.Context,
+        output: core.Output,
+        expected: core._Expected,
+        pacing: core.Pacing,
+        account: core.Account | None = None,
+    ) -> core._Seen:
+        seen = find(ctx, output, expected, pacing, account)
+        found.append((listings(fake_claude), seen.live is not None))
+        return seen
+
+    monkeypatch.setattr(core, "_find_started", find_started)
+    pacing = core.Pacing(rc_wait=30.0, find_wait=6.0, poll=1.0, sleep=clock.sleep)
+    result = core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), pacing)
+    assert result.session.live
+    assert found == [(5, True)]  # the find wait itself found it, on its last pass
+
+
+def rc_wait_listings(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    work: Path,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fail_at: float | None = None,
+) -> list[float]:
+    """When a start with no process asked for the session again, in seconds from the first ask.
+
+    `fail_at` makes the ask at that second fail (the list cannot be read).
+    """
+    (home / ".claude" / "sessions").mkdir(parents=True, exist_ok=True)
+    clock = Clock()
+    clock.patch(monkeypatch)
+    monkeypatch.setattr(core, "SLOW_START", 1)
+    slow_start(fake_claude, None)  # listed for good, with no process
+    asked: list[float] = []
+    again = core._listed_again
+
+    def listed_again(
+        ctx: core.Context, session: core.Session, account: core.Account | None
+    ) -> core.Session:
+        asked.append(clock.now)
+        if fail_at is not None and clock.now - asked[0] == fail_at:
+            raise UNREADABLE_LIST
+        return again(ctx, session, account)
+
+    monkeypatch.setattr(core, "_listed_again", listed_again)
+    pacing = core.Pacing(rc_wait=6.0, find_wait=0.001, poll=1.0, sleep=clock.sleep)
+    result = core.new_session(ctx, core.NewRequest(dir=str(work), name="t1", detach=True), pacing)
+    assert result.outcome == core.STARTING
+    return [at - asked[0] for at in asked]
+
+
+def test_the_last_pass_of_the_rc_wait_always_asks_and_finish_trusts_it(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    work: Path,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # passes 0, 1 and 3 by the schedule, pass 5 because it is the last: and `_finish` does not
+    # ask again, since that last pass's listing could be read
+    assert rc_wait_listings(ctx, fake_claude, work, home, monkeypatch) == [0, 1, 3, 5]
+
+
+def test_finish_asks_again_when_the_last_pass_of_the_wait_could_not_read_the_list(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    work: Path,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked = rc_wait_listings(ctx, fake_claude, work, home, monkeypatch, fail_at=5)
+    assert asked == [0, 1, 3, 5, 6]  # the last pass failed: `_finish` looks once more, itself
+
+
+def test_finish_asks_again_when_the_last_pass_listed_but_could_not_read_something_else(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    work: Path,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock_reads: list[int] = []
+    real = core.read_bridge
+
+    def read_bridge(path: Path, since: float = 0.0) -> core.Bridge | None:
+        clock_reads.append(len(clock_reads))
+        if len(clock_reads) == 6:  # the sixth pass of the RC wait, the last one
+            raise UNREADABLE_LOG
+        return real(path, since)
+
+    monkeypatch.setattr(core, "read_bridge", read_bridge)
+    asked = rc_wait_listings(ctx, fake_claude, work, home, monkeypatch)
+    assert asked == [0, 1, 3, 5, 6]  # it listed, but the pass failed: `_finish` asks once more
 
 
 # --- stop -----------------------------------------------------------------------------------------
