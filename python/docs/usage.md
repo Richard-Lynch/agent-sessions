@@ -1281,9 +1281,10 @@ what claude prints is unchanged. `chosen_by` keeps its form
 (`pool:<name>+<rule>`); the skipped accounts are in the `new` notes and `--explain`.
 
 `ccs list` and `ccs account ls` add a line for each account that is cooling, only while it is, with
-the time, the reason and another account that has usage left (`ccs new --account OTHER`, or
-`ccs account use OTHER --for 5h`; the listing does not check logins, so it says "has usage left",
-not that it can launch), and one for an evidence file that cannot be read. They read
+the time, the reason and another account to try (`ccs new --account OTHER`, or
+`ccs account use OTHER --for 5h`): one with usage left comes first ("OTHER has usage left"); an
+account with no evidence is named as "usage is not known, it can be tried". The listing does not
+check logins, so it never says an account can launch), and one for an evidence file that cannot be read. They read
 local files only and never fail the listing. The lines are in `notices` of `--json` and of MCP
 `list_sessions`.
 `ccs new --explain` prints the winning rule and what it outranked, and starts nothing. `ccs new`

@@ -1822,13 +1822,15 @@ def test_i5_ls_names_the_cooling_account_the_time_and_where_else_to_go(
     notices = core.list_sessions(multi).notices
     line = next(n for n in notices if n.startswith("sub1: cooling until"))
     assert "(5-hour 100%)" in line
-    assert (
-        "sub2 has usage left: `ccs new --account sub2`" in line
-    )  # no login check: no "goes there"
+    assert "sub2's usage is not known, it can be tried: `ccs new --account sub2`" in line
+    assert "has usage left" not in line  # unknown is not available; no login check either
     assert "ccs account use sub2 --for 5h" in line
     assert line in core.format_plain(core.list_sessions(multi))
     assert line in list(core.list_sessions(multi).notices)
     assert line in json.loads(json.dumps(core.list_sessions(multi).as_dict()))["notices"]
+    evidence(multi, "sub2", 10.0, FUTURE + timedelta(hours=1))
+    line = next(n for n in core.list_sessions(multi).notices if n.startswith("sub1: cooling"))
+    assert "sub2 has usage left: `ccs new --account sub2`" in line
     evidence(multi, "sub2", 100.0, FUTURE + timedelta(hours=1))
     assert "no other account is free" in next(
         n for n in core.list_sessions(multi).notices if n.startswith("sub1: cooling")
