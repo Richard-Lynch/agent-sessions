@@ -2522,7 +2522,8 @@ aliases follow; run any <code>ccs</code> command (<code>ccs --version</code> wil
 background jobs (<code>jobs/</code>), the Remote Control link files and the global config file where folder
 trust is recorded: <code>&lt;folder&gt;/.config.json</code> when that file exists, else <code>&lt;folder&gt;/.claude.json</code>. With
 the variable unset (or set but not used, below) nothing differs from before, and <code>~/.claude.json</code>
-stays the file. <code>ccs</code> never writes <code>~/.claude.json</code> when the variable names another folder.</p>
+stays the file. A global config file that is a link is written through to its target (atomically),
+not replaced; if the target cannot be written, trust is not recorded and <code>ccs</code> says why. <code>ccs</code> never writes <code>~/.claude.json</code> when the variable names another folder.</p>
 <p>What <code>ccs</code> does with an odd value, since it cannot ask <code>claude</code>:</p>
 <table>
 <thead>
@@ -2570,7 +2571,7 @@ approvals read <code>~/.claude/settings.json</code>, and a crew session's transc
 (looser settings, none, forged files). With the variable set (whichever folder it names, <code>~/.claude</code> spelt out too), those commands
 refuse and say why; run them without it, or configure <code>[accounts]</code>. The trust check does not accept
 the variable's folder's own "trusted" mark in place of the <code>trusted-dirs</code> list (<code>--trust</code> or <code>[trust]
-auto</code> still approve and record it there). Tying these checks to the folder a session was launched
+auto</code> still approve and record it there; a folder already trusted there and listed is left alone). Tying these checks to the folder a session was launched
 with would lift the refusal; it is not built.</p>
 <p>With <code>[accounts]</code>, none of this applies: an account's folder is its <code>config_dir</code> and the caller's
 <code>CLAUDE_CONFIG_DIR</code> is never passed on.</p>
@@ -2875,8 +2876,9 @@ own cooldown. With no <code>[accounts]</code> there is one account, <code>defaul
 <li><strong>Which account.</strong> From the <code>CLAUDE_CONFIG_DIR</code> the statusline runs with: unset is the home
   account, exactly an account's <code>config_dir</code> is that account. Any other folder (a trailing slash,
   <code>~/.claude</code> spelt out, an empty value) is credited to nobody and changes nothing. With no
-  <code>[accounts]</code> the statusline counts when it names the same Claude folder as <code>ccs</code> does (see
-  "Claude's folder with no accounts"); another folder is another login and is not credited.</li>
+  <code>[accounts]</code> there is one account, <code>default</code>, and only a statusline with the variable unset is
+  credited to it: a statusline that has <code>CLAUDE_CONFIG_DIR</code> set records nothing (ccs cannot check
+  it against anything but itself), even though the other commands follow the variable.</li>
 <li><strong>Merging.</strong> A window is replaced only by one that resets later, or resets at the same time and
   is higher. Samples that arrive late, twice, in any order or together give the same file, and a
   sample without a window never removes one. A window above 100 counts as 100.</li>
