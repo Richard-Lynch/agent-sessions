@@ -11,6 +11,7 @@ from agent_sessions.errors import CcError, NotTypedError
 from tests.conftest import FakeClaude
 
 ID = "0a0a0a0a"
+LOOSE_READS = 1_000_000  # only guards against a loop that never ends
 
 
 def open_attach(fake: FakeClaude) -> attach_pty.Attachment:
@@ -39,17 +40,38 @@ def test_type_submit_and_detach(fake_claude: FakeClaude) -> None:
     assert not att.alive
 
 
-def test_drain_stops_at_its_deadline_when_the_client_never_pauses(fake_claude: FakeClaude) -> None:
+def test_drain_stops_at_its_deadline_when_the_client_never_pauses(
+    fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A client that redraws without pause cannot keep the caller attached past its deadline.
+
+    The deadline is judged by the code, not by how long a loaded machine took to run it: the test
+    gives a deadline that is already past and counts the reads, so no real-time limit is involved.
+    """
     (fake_claude.bin_dir / "claude").write_text("#!/bin/sh\nwhile :; do echo busy; done\n")
     att = open_attach(fake_claude)
+    reads, limit = 0, 1_000
+    pump = attach_pty.Attachment.pump
+
+    def counting(self: attach_pty.Attachment, timeout: float) -> bool:
+        nonlocal reads
+        reads += 1
+        assert reads < limit, "drain kept reading past its deadline"
+        return pump(self, timeout)
+
     try:
         started = time.monotonic()
-        att.drain(quiet=0.5, deadline=time.monotonic() + 0.6)
-        assert time.monotonic() - started < 2.0
-        started = time.monotonic()
-        assert att.wait_for(lambda rows: "never" in rows, 0.6) is False
-        assert time.monotonic() - started < 3.0
+        while not att.received:  # the client has started drawing, however slowly
+            att.pump(0.1)
+            assert time.monotonic() - started < 60, "the client never drew anything"
+        monkeypatch.setattr(attach_pty.Attachment, "pump", counting)
+        att.drain(quiet=30.0, deadline=time.monotonic() - 1.0)
+        assert reads == 1  # the first read that brought data was the last
+        reads, limit = 0, LOOSE_READS  # the last drain of a timed-out wait ends by the clock
+        assert att.wait_for(lambda rows: "never" in rows, 0.0) is False
+        assert 0 < reads < LOOSE_READS
     finally:
+        monkeypatch.undo()
         att.detach(timeout=0.5)
 
 

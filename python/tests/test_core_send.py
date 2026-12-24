@@ -21,7 +21,11 @@ from tests.test_core_new import ID, SID, record
 
 LIVE = fixture_json("agents_live.json")
 FAST = core.Pacing(poll=0.01, sleep=lambda _: None, attach_wait=5.0, confirm_wait=3.0)
-QUICK = core.Pacing(poll=0.01, sleep=lambda _: None, attach_wait=0.5, confirm_wait=0.5)
+# A slow process start must not read as "no prompt": the attach waits long for a prompt that does
+# appear, and only the waits on something that never happens (confirmation) are short.
+QUICK = core.Pacing(poll=0.01, sleep=lambda _: None, attach_wait=30.0, confirm_wait=0.5)
+# For a client that never draws a prompt: waiting for it is the whole test.
+NO_PROMPT = core.Pacing(poll=0.01, sleep=lambda _: None, attach_wait=0.5, confirm_wait=0.5)
 
 
 def idle_then_busy(fake: FakeClaude, name: str = "demo") -> None:
@@ -343,7 +347,7 @@ def test_an_unrecognised_view_is_refused(ctx: core.Context, fake_claude: FakeCla
     fake_claude.agents([record("demo")])
     fake_claude.screen(ID, "garbage")
     with pytest.raises(CcError, match=r"no prompt the parser recognises within 0\.5 s"):
-        core.send_message(ctx, "demo", core.SendRequest(text="x"), QUICK)
+        core.send_message(ctx, "demo", core.SendRequest(text="x"), NO_PROMPT)
 
 
 def test_not_confirmed_when_nothing_changes_after_enter(
@@ -368,7 +372,7 @@ def test_client_that_exits_at_once_is_an_error(ctx: core.Context, fake_claude: F
         )
     )
     with pytest.raises(CcError, match="no prompt the parser recognises"):
-        core.send_message(ctx, "demo", core.SendRequest(text="x"), QUICK)
+        core.send_message(ctx, "demo", core.SendRequest(text="x"), NO_PROMPT)
 
 
 # --- rename ---------------------------------------------------------------------------------------
