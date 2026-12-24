@@ -938,7 +938,9 @@ TEXT may come from stdin, and `ccs crew inbox SESSION` inspects mail without mar
 
 Stopped recipients default to refusal after storage. Choose `on_stopped="resume"` to resume an
 allowed descendant, or `on_stopped="queue"` to wait for its next start. Gate refusals remain
-pending; the supervisor retries them and expires them after 24 hours. A message counts as delivered
+pending; the supervisor retries them and expires them after 24 hours. When the gate refuses a
+message the same way again, the supervisor waits twice as long before the next try (up to five
+minutes), so a terminal left attached does not fill the mailbox and audit log. A message counts as delivered
 only once its notice is in the recipient's transcript, never from what the screen shows. A pasted
 notice that is not there within a few seconds stays pending: the supervisor keeps checking the
 transcript and does not paste it again.

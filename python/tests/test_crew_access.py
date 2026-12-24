@@ -467,14 +467,14 @@ def test_event_scan_reports_open_errors(ctx, fake_claude, monkeypatch, missing):
 def test_access_reconcile_handles_missing_and_unreadable_audit(ctx, monkeypatch):
     path = ctx.paths.state_dir / "crew" / "events.jsonl"
     access._reconcile_audit(ctx, [])
-    original = Path.read_bytes
+    original = os.open
 
-    def read_bytes(candidate):
-        if candidate == path:
+    def opening(candidate, *args, **kwargs):
+        if Path(candidate) == path:
             raise PermissionError
-        return original(candidate)
+        return original(candidate, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(os, "open", opening)
     with pytest.raises(CcError, match="cannot read crew audit"):
         access._reconcile_audit(ctx, [])
 

@@ -1,0 +1,1 @@
+A supervisor pass reads the crew audit log once instead of once per managed conversation, skips conversations with no mail, and a message the send gate keeps refusing is tried at growing intervals (up to five minutes) instead of adding two lines on every pass.

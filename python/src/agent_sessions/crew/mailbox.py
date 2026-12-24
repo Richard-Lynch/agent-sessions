@@ -20,7 +20,7 @@ from uuid import UUID, uuid4
 
 from agent_sessions import core, keepalive, registry, sessions
 from agent_sessions.claude.state import State
-from agent_sessions.crew import access, identity, lineage, rooms
+from agent_sessions.crew import access, auditlog, identity, lineage, rooms
 from agent_sessions.errors import (
     CcError,
     NotConfirmedError,
@@ -31,6 +31,11 @@ from agent_sessions.errors import (
 NOTICE_LIMIT = 700
 EXPIRY_SECONDS = 86400
 RETRY_LIMIT = 5
+# After the same gate refusal again, wait twice as long before the next try, up to this many
+# seconds: each try writes two lines to the mailbox and the audit log.
+REFUSAL_BACKOFF_BASE = 15
+REFUSAL_BACKOFF_MAX = 300
+REFUSAL_FREE_TRIES = 2  # the first refusal is tried again at the next pass
 
 
 def _now() -> str:
@@ -72,47 +77,44 @@ def _audit_record(record: dict[str, object]) -> dict[str, object]:
 
 
 def _audit(ctx: core.Context, record: dict[str, object]) -> None:
-    identity.append_audit_locked(ctx, _audit_record(record))
+    auditlog.append(ctx, _audit_record(record))
 
 
 def _reconcile(ctx: core.Context, uuid: str) -> None:
     """Validate both destinations and mirror any interrupted mailbox writes under the lock."""
-    records = _read(ctx, uuid)
-    path = ctx.paths.state_dir / "crew" / "events.jsonl"
+    _reconcile_records(ctx, uuid, _read(ctx, uuid))
+
+
+def _reconcile_records(ctx: core.Context, uuid: str, records: list[dict[str, object]]) -> None:
+    """`_reconcile` for the mailbox records already read (the caller holds the events lock).
+
+    Each record needs one audit line, in the current form (with `session`) or the legacy one;
+    equal records need as many lines. The lines come from the audit view: a full read, or only
+    what was appended since the last look inside a supervisor pass.
+    """
     try:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path.parent.chmod(0o700)
-        fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(os.dup(fd), "rb") as stream:
-                content = stream.read()
-            identity.validate_audit(content, str(path))
-            events = Counter(
-                json.dumps(json.loads(line), sort_keys=True) for line in content.splitlines()
-            )
-            missing = []
-            for record in records:
-                event = _audit_record({**record, "session": uuid})
-                encoded = json.dumps(event, sort_keys=True)
-                if events[encoded]:
-                    events[encoded] -= 1
-                else:
-                    legacy = json.dumps(_audit_record(record), sort_keys=True)
-                    if events[legacy]:
-                        events[legacy] -= 1
-                    else:
-                        missing.append(event)
-            # Open the mailbox before any mutation, including reconciliation.
-            mail = _path(ctx, uuid)
-            mail.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            mail.parent.chmod(0o700)
-            mail_fd = os.open(mail, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
-            os.close(mail_fd)
-            for event in missing:
-                identity.append_audit_locked(ctx, event)
-        finally:
-            os.close(fd)
+        log = auditlog.view(ctx)
+        taken: Counter[str] = Counter()
+        missing = []
+        for record in records:
+            event = _audit_record({**record, "session": uuid})
+            encoded = auditlog.canonical(event)
+            if log.mail[encoded] > taken[encoded]:
+                taken[encoded] += 1
+                continue
+            legacy = auditlog.canonical(_audit_record(record))
+            if log.mail[legacy] > taken[legacy]:
+                taken[legacy] += 1
+            else:
+                missing.append(event)
+        # Open the mailbox before any mutation, including reconciliation.
+        mail = _path(ctx, uuid)
+        mail.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        mail.parent.chmod(0o700)
+        mail_fd = os.open(mail, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+        os.close(mail_fd)
+        for event in missing:
+            auditlog.append(ctx, event)
     except OSError as error:
         msg = f"cannot write crew mailbox or audit: {error}; repair permissions and retry"
         raise CcError(msg) from error
@@ -180,8 +182,13 @@ NOT_TYPED = "resume refused: "
 
 
 def _messages(ctx: core.Context, uuid: str, *, snapshot: bool = False) -> list[dict[str, object]]:
+    return _fold(_read(ctx, uuid, snapshot=snapshot))
+
+
+def _fold(records: list[dict[str, object]]) -> list[dict[str, object]]:
+    """The messages a mailbox's records describe, each with its latest status."""
     messages: dict[str, dict[str, object]] = {}
-    for record in _read(ctx, uuid, snapshot=snapshot):
+    for record in records:
         key = str(record["id"])
         if record["kind"] == "message":
             messages[key] = dict(record)
@@ -477,16 +484,7 @@ def _reconcile_rooms(ctx: core.Context, only: str | None = None) -> None:
     A send reconciles just its own room, so an unrelated room's unreadable log cannot block it; the
     retry loop reconciles them all and reports each one that is unreadable.
     """
-    audit_path = ctx.paths.state_dir / "crew" / "events.jsonl"
-    try:
-        content = audit_path.read_bytes()
-    except FileNotFoundError:
-        content = b""
-    except OSError as error:
-        msg = f"cannot read crew audit: {error}"
-        raise SourceUnreadableError(msg) from error
-    identity.validate_audit(content, str(audit_path))
-    events = [json.loads(line) for line in content.splitlines()]
+    log = auditlog.view(ctx, create=False)
     errors: list[str] = []
     reconciled: set[str] = set()
     failed: dict[str, str] = {}
@@ -499,7 +497,7 @@ def _reconcile_rooms(ctx: core.Context, only: str | None = None) -> None:
             errors.append(f"room {file.stem}: {error}")
     for file in _room_files(ctx, ".jsonl", only):
         try:
-            errors.extend(_reconcile_history(ctx, file, events, reconciled, failed))
+            errors.extend(_reconcile_history(ctx, file, log, reconciled, failed))
         except (CcError, OSError) as error:
             errors.append(f"room {file.stem}: {error}")
     if errors:
@@ -509,7 +507,7 @@ def _reconcile_rooms(ctx: core.Context, only: str | None = None) -> None:
 def _reconcile_history(
     ctx: core.Context,
     file: Path,
-    events: list[object],
+    log: auditlog.AuditLog,
     reconciled: set[str],
     failed: dict[str, str],
 ) -> list[str]:
@@ -519,7 +517,7 @@ def _reconcile_history(
         if history["id"] in completed:
             continue
         try:
-            plan_errors = _reconcile_plan(ctx, history, events, reconciled, failed)
+            plan_errors = _reconcile_plan(ctx, history, log, reconciled, failed)
             if plan_errors:
                 errors.extend(f"room {file.stem} plan {history['id']}: {e}" for e in plan_errors)
             else:
@@ -551,7 +549,7 @@ def _completed_plans(path: Path) -> set[str]:
 def _reconcile_plan(
     ctx: core.Context,
     history: dict[str, object],
-    events: list[object],
+    log: auditlog.AuditLog,
     reconciled: set[str],
     failed: dict[str, str],
 ) -> list[str]:
@@ -564,9 +562,9 @@ def _reconcile_plan(
         msg = "invalid room fan-out plan; repair history"
         raise SourceUnreadableError(msg)
     event = _audit_record({**history, "session": history["from"]})
-    if event not in events:
-        identity.append_audit_locked(ctx, event)
-        events.append(event)
+    if event not in log.events:
+        auditlog.append(ctx, event)
+        log.refresh()
     errors = []
     for target, message_id in plan.items():
         if target in failed:
@@ -1124,6 +1122,7 @@ def _finish_delivery(
 ) -> tuple[str, str]:
     key = str(message["id"])
     refused = stopped and on_stopped == "refuse"
+    typed = False  # `_deliver` writes its own intent line: its outcome is always written
     if refused:
         status, detail = "failed", "recipient stopped"
     elif stopped and on_stopped == "queue":
@@ -1137,8 +1136,16 @@ def _finish_delivery(
             status, detail = "pending", f"{NOT_TYPED}{error}"
         else:
             status, detail = _deliver(ctx, uuid, message)
+            typed = True
     else:
         status, detail = _deliver(ctx, uuid, message)
+        typed = True
+    if (
+        not typed
+        and not refused
+        and (status, detail) == (message.get("delivery_status"), message.get("detail"))
+    ):
+        return status, detail  # nothing new to say: the mailbox already ends with it
     try:
         with keepalive.crew_events_lock(ctx.paths):
             if refused:
@@ -1438,6 +1445,25 @@ def inbox(
 
 
 def retry(ctx: core.Context, now: float) -> None:
+    """One pass over every conversation's mail; the audit log is read once (see `auditlog`)."""
+    with auditlog.scope(ctx):
+        _retry(ctx, now)
+
+
+def _has_mail(ctx: core.Context, uuid: str) -> bool:
+    """Whether the conversation has any mail; one without has nothing to check or deliver.
+
+    An unreadable listing or a bad uuid counts as mail, so the full check reports it.
+    """
+    try:
+        return _path(ctx, uuid).stat().st_size > 0
+    except FileNotFoundError:
+        return False
+    except (OSError, CcError):
+        return True
+
+
+def _retry(ctx: core.Context, now: float) -> None:
     records = sessions.read(ctx.paths)
     errors: list[str] = []
     try:
@@ -1452,21 +1478,59 @@ def retry(ctx: core.Context, now: float) -> None:
     rows, _, _ = registry.by_conversation(core.read_sessions(ctx, include_all=True))
     current = {s.session_id: s for s in rows if s.session_id}
     for uuid in records:
+        if not _has_mail(ctx, uuid):
+            continue
         try:
             with keepalive.crew_delivery_lock(ctx.paths, uuid, wait=0):
                 with keepalive.crew_events_lock(ctx.paths):
-                    _reconcile(ctx, uuid)
+                    mail = _read(ctx, uuid)
+                    _reconcile_records(ctx, uuid, mail)
                     pending = [
                         m
-                        for m in _messages(ctx, uuid)
+                        for m in _fold(mail)
                         if not m.get("read")
                         and m.get("delivery_status") in (None, "stored", "pending")
                     ]
-                _retry_recipient(ctx, uuid, pending, current, now)
+                _retry_recipient(ctx, uuid, pending, current, now, _refusals(mail))
         except CcError as error:
             errors.append(f"{uuid}: {error}")
     if errors:
         raise SourceUnreadableError("; ".join(errors))
+
+
+def _refusals(records: list[dict[str, object]]) -> dict[str, tuple[int, str]]:
+    """Per message still being refused: how many times in a row the gate gave the same refusal.
+
+    The count and the time of the last one; any other status for the message ends the run (the
+    intent line before each try does not).
+    """
+    runs: dict[str, tuple[str, int, str]] = {}
+    for record in records:
+        key = str(record["id"])
+        if record["kind"] != "status":
+            continue
+        detail = str(record.get("detail") or "")
+        if detail.startswith("gate refused: "):
+            seen = runs.get(key)
+            count = seen[1] + 1 if seen and seen[0] == detail else 1
+            runs[key] = (detail, count, str(record["at"]))
+        elif detail != "delivery attempt started":
+            runs.pop(key, None)
+    return {key: (count, at) for key, (_, count, at) in runs.items()}
+
+
+def _backing_off(refusal: tuple[int, str] | None, now: float) -> bool:
+    """Whether the gate refused a message the same way recently enough to wait before asking."""
+    if refusal is None:
+        return False
+    count, at = refusal
+    try:
+        refused = datetime.fromisoformat(at).timestamp()
+    except ValueError:
+        return False
+    if count < REFUSAL_FREE_TRIES:
+        return False
+    return now < refused + min(REFUSAL_BACKOFF_BASE * 2 ** (count - 1), REFUSAL_BACKOFF_MAX)
 
 
 def _retry_needed(ctx: core.Context, uuid: str, message: dict[str, object]) -> bool:
@@ -1493,7 +1557,9 @@ def _retry_recipient(
     pending: list[dict[str, object]],
     current: dict[str, core.Session],
     now: float,
+    refusals: dict[str, tuple[int, str]] | None = None,
 ) -> None:
+    refusals = refusals or {}
     count = 0
     for message in pending:
         try:
@@ -1517,7 +1583,12 @@ def _retry_recipient(
             with keepalive.crew_events_lock(ctx.paths):
                 _status(ctx, uuid, str(message["id"]), "stored")
         target = current.get(uuid)
-        if target and target.state in (State.IDLE, State.BUSY) and count < RETRY_LIMIT:
+        if (
+            target
+            and target.state in (State.IDLE, State.BUSY)
+            and count < RETRY_LIMIT
+            and not _backing_off(refusals.get(str(message["id"])), now)
+        ):
             # No wait: the next pass looks again, and one slow recipient must not hold up the rest.
             status, detail = _deliver(ctx, uuid, message, wait=0)
             count += 1

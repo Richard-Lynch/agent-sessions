@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from agent_sessions import keepalive, sessions
 from agent_sessions.claude.state import Session, State
-from agent_sessions.crew import identity, mailbox
+from agent_sessions.crew import auditlog, identity, mailbox
 from agent_sessions.errors import CcError, SourceUnreadableError
 
 if TYPE_CHECKING:
@@ -120,19 +120,11 @@ def reconcile(ctx: core.Context, name: str, data: dict[str, object]) -> None:
     if not isinstance(pending, list) or any(not isinstance(e, dict) for e in pending):
         msg = "invalid pending room events; repair room file"
         raise SourceUnreadableError(msg)
-    audit = ctx.paths.state_dir / "crew" / "events.jsonl"
-    try:
-        content = audit.read_bytes()
-    except FileNotFoundError:
-        content = b""
-    except OSError as error:
-        msg = f"cannot read crew audit: {error}"
-        raise SourceUnreadableError(msg) from error
-    identity.validate_audit(content, str(audit))
-    existing = [json.loads(line) for line in content.splitlines()]
+    log = auditlog.view(ctx, create=False)
+    existing = list(log.events) if pending else []  # a repeated pending event is written twice
     for event in pending:
         if event not in existing:
-            identity.append_audit_locked(ctx, event)
+            auditlog.append(ctx, event)
     if pending:
         data.pop("pending_events", None)
         _save(ctx, name, data)
