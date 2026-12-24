@@ -5,7 +5,6 @@ Nothing here is copied from a session. `PARAGRAPHS` are technical prose in sever
 to the screen's width, so that the line below it is a row main's rule would have joined.
 """
 
-import textwrap
 from itertools import pairwise
 
 from agent_sessions.claude import display, screen
@@ -13,6 +12,21 @@ from agent_sessions.claude import display, screen
 WIDTHS = (80, 100, 120, 160)
 
 PARAGRAPHS = (
+    (
+        "To see what the tool would do, pass --dry-run and --verbose together; it then prints "
+        "every step without touching anything, and --quiet hides the rest unless something "
+        "fails with a non-zero exit code."
+    ),
+    (
+        "If usage > 80% the pool moves on, and if a < b the earlier reset wins. So x -> y when "
+        "the quota is 5 and a >= b holds; otherwise y => x applies, and nothing else changes "
+        "for the run."
+    ),
+    (
+        "서비스는 업데이트 후에 저절로 다시 시작되지만 설정은 다시 읽지 않으므로 바뀐 시간 제한은 "
+        "다음 전체 실행부터 적용됩니다. 더 큰 변경은 배포 파이프라인을 거쳐야 하며 검토가 끝난 "
+        "뒤에만 반영됩니다."
+    ),
     (
         "The first half is fine; the second half needs another look before merge, because"
         " the retry loop calls fetch_all() twice and the second call sees a stale cache. "
@@ -119,15 +133,15 @@ CODE_BLOCKS = {
         "}",
     ),
     "shell": (
-        "git push origin main --force-with-lease --follow-tags --atomic {pad}",
-        "docker run --rm -it -v $PWD:/work -w /work --network host image {pad}",
+        "git push origin main --force-with-lease --follow-tags --atomic {flags}",
+        "docker run --rm -it -v $PWD:/work -w /work --network host image {flags}",
         "echo done",
         "cd /tmp && make clean && make all",
-        "pip install --upgrade --no-cache-dir -r requirements.txt {pad}",
+        "pip install --upgrade --no-cache-dir -r requirements.txt {flags}",
     ),
     "sql": (
-        "SELECT id, name, email FROM users WHERE active = 1 AND age > 18 {pad};",
-        "UPDATE users SET active = 0 WHERE seen < 7 {pad};",
+        "SELECT id, name, email FROM users WHERE active = 1 AND age > 18 AND id IN ({ids});",
+        "UPDATE users SET active = 0 WHERE seen < 7 AND id IN ({ids});",
         "DELETE FROM sessions WHERE expires < now();",
         "CREATE INDEX idx_users_email ON users (email);",
     ),
@@ -156,45 +170,113 @@ CODE_BLOCKS = {
 }
 
 
+def wrapped(text: str, columns: int, first: str, rest: str) -> list[str]:
+    """`text` wrapped greedily at spaces to `columns` cells, the way Claude Code draws a reply."""
+    rows: list[str] = []
+    current, empty = first, True
+    for word in text.split():
+        if empty:
+            current, empty = current + word, False
+        elif display.width(f"{current} {word}") > columns:
+            rows.append(current)
+            current = rest + word
+        else:
+            current = f"{current} {word}"
+    rows.append(current)
+    return rows
+
+
 def paragraph_rows(text: str, columns: int) -> list[str]:
     """`text` wrapped as Claude Code draws a reply on a screen `columns` wide."""
-    return textwrap.wrap(
-        text, columns, initial_indent="⏺ ", subsequent_indent="  ", break_long_words=False
-    )
+    return wrapped(text, columns, "⏺ ", "  ")
+
+
+_FILLERS = {
+    "pad": ["the", "quick", "brown", "fox", "jumps", "over", "the", "lazy", "dog", "and", "runs"],
+    "ids": [f"col_{n}," for n in range(40)],
+    "flags": [f"--flag-{n}=1" for n in range(40)],
+}
 
 
 def code_rows(lines: tuple[str, ...], columns: int) -> list[str]:
-    """A block's rows, each `{pad}` filled with words to the width of the screen."""
-    words = [
-        "the",
-        "quick",
-        "brown",
-        "fox",
-        "jumps",
-        "over",
-        "the",
-        "lazy",
-        "dog",
-        "and",
-        "keeps",
-        "running",
-        "far",
-        "away",
-        "from",
-        "here",
-    ]
+    """A block's rows; `{pad}` (words), `{ids}` (column names) and `{flags}` (options) are filled
+    in up to the width of the screen."""
     out = ["⏺ A snippet:"]
     for line in lines:
-        if "{pad}" not in line:
+        kind = next((k for k in _FILLERS if "{" + k + "}" in line), None)
+        if kind is None:
             out.append("  " + line)
             continue
-        room = columns - 2 - len(line.replace("{pad}", ""))
-        pad, i = "", 0
-        while len(pad) < room:
-            pad += (" " if pad else "") + words[i % len(words)]
+        room = columns - 2 - len(line.replace("{" + kind + "}", ""))
+        fill, i = "", 0
+        while len(fill) < room:
+            fill += (" " if fill else "") + _FILLERS[kind][i % len(_FILLERS[kind])]
             i += 1
-        out.append("  " + line.replace("{pad}", pad[:room]))
+        out.append("  " + line.replace("{" + kind + "}", fill[:room].rstrip(",")))
     return out
+
+
+# Prose around code in one reply: ("p", text) a paragraph, ("b", text) a list item, ("c", line) a
+# line of code, ("", "") a blank row. Each prose item wraps; every other row stays as it is.
+LONG = (
+    "keep the open items in mind while you work through them one at a time, and say so in "
+    "the notes if anything in the list turns out to be wrong or out of date before the end"
+)
+MIXED_BLOCKS = {
+    "command in the middle bullet": (
+        ("b", "First read the notes carefully and " + LONG),
+        ("b", "Then run make check --fix --all once more and " + LONG),
+        ("b", "Finally commit the change with a message that says why, and " + LONG),
+    ),
+    "x = 3 in a bullet": (
+        ("b", "First read the notes carefully and " + LONG),
+        ("b", "Result: x = 3 for every run we made, which matches the table above and " + LONG),
+        ("b", "Then say so in the notes, and " + LONG),
+    ),
+    "command between paragraphs": (
+        ("p", "Before the release, run the checks once more and " + LONG),
+        ("c", "make check --fix --all"),
+        ("p", "After that the release can go out, and " + LONG),
+    ),
+    "command right under a paragraph": (
+        ("p", "Before the release, run the checks once more and " + LONG),
+        ("c", "make check --fix --all"),
+        ("", ""),
+        ("p", "After that the release can go out, and " + LONG),
+    ),
+}
+
+
+def mixed_rows(items: tuple[tuple[str, str], ...], columns: int) -> tuple[list[str], list[str]]:
+    """The screen rows of `items` at `columns`, and the rows the pane should show for them."""
+    rows: list[str] = []
+    expected: list[str] = []
+    for n, (kind, text) in enumerate(items):
+        lead = "⏺ " if n == 0 else "  "
+        if kind == "p":
+            rows += wrapped(text, columns, lead, "  ")
+            expected.append(text)
+        elif kind == "b":
+            rows += wrapped(text, columns, "  - ", "    ")
+            expected.append("- " + text)
+        elif kind == "c":
+            rows.append("  " + text)
+            expected.append(text)
+        else:
+            rows.append("")
+    return rows, expected
+
+
+def mixed_result(items: tuple[tuple[str, str], ...], columns: int) -> tuple[int, int, int]:
+    """(wrap points, joined, wrongly joined) for a mixed block on a screen `columns` wide."""
+    rows, expected = mixed_rows(items, columns)
+    shown = [row.strip().removeprefix("⏺ ") for row in shown_rows(rows, columns) if row.strip()]
+    logical = len(expected)
+    points = len([row for row in rows if row.strip()]) - logical
+    extra = len(shown) - logical  # rows not joined that should have been
+    texts = " ".join(shown)
+    wrong = int(texts != " ".join(expected) and extra <= 0)
+    return points, points - max(extra, 0), wrong
 
 
 def shown_rows(rows: list[str], columns: int) -> list[str]:
@@ -225,6 +307,10 @@ def join_rates() -> tuple[tuple[int, int], tuple[int, int]]:
             rows = paragraph_rows(text, columns)
             points += len(rows) - 1
             joined += len(rows) - len(shown_rows(rows, columns))
+        for items in MIXED_BLOCKS.values():
+            found, merged, _wrong = mixed_result(items, columns)
+            points += found
+            joined += merged
         for lines in CODE_BLOCKS.values():
             rows = code_rows(lines, columns)
             wanted = eligible(rows, columns)

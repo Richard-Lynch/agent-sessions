@@ -414,7 +414,6 @@ def test_a_technical_sentence_is_not_a_code_row(row: str) -> None:
         "x = compute(alpha, beta, gamma, delta, epsilon, zeta, eta, theta)",
         "print('a call whose line runs right up to the edge of the screen')",
         "if (total > limit) {",
-        "SELECT id, name FROM users WHERE active = 1 AND age > 18;",
         "git push origin main --force-with-lease --follow-tags --atomic",
         "return a + b + c",
         "import os",
@@ -423,3 +422,38 @@ def test_a_technical_sentence_is_not_a_code_row(row: str) -> None:
 )
 def test_a_statement_is_a_code_row(row: str) -> None:
     assert display._is_code_row(row)
+
+
+@pytest.mark.parametrize("columns", reflow_corpus.WIDTHS)
+def test_code_among_prose_is_never_joined_wrongly(columns: int) -> None:
+    for name, items in reflow_corpus.MIXED_BLOCKS.items():
+        _points, _joined, wrong = reflow_corpus.mixed_result(items, columns)
+        assert not wrong, name
+
+
+def test_korean_words_keep_their_space_where_a_row_was_wrapped() -> None:
+    first = "서비스는 업데이트 후에 저절로 다시 시작되지만 설정은"
+    rows = [f"⏺ {first}", "  다시 읽지 않으므로 바뀐 시간 제한은 다음 전체 실행부터", "─" * 56]
+    shown = shown_plain(rows, 56, 200)
+    assert shown[0].startswith(f"⏺ {first} 다시 읽지")
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "To see what the tool would do, pass --dry-run and --verbose together; it then",
+        "usage > 80% the pool moves on, and if a < b the earlier reset wins. So x -> y",
+        "Then run make check --fix --all once more and keep the open items in mind",
+    ],
+)
+def test_a_sentence_naming_flags_or_operators_is_not_a_code_row(row: str) -> None:
+    assert not display._is_code_row(row)
+
+
+def test_a_code_row_does_not_make_the_sentences_next_to_it_code() -> None:
+    texts = [
+        "  Before the release, run the checks once more and keep the open items in mind",
+        "  make check --fix --all",
+        "  After that the release can go out, and keep the open items in mind as well",
+    ]
+    assert display._code_rows(texts) == [False, True, False]

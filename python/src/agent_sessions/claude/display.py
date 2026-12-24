@@ -437,6 +437,9 @@ _KEYWORD_RE = re.compile(
     r"|yield|lambda|print|sudo|npm|pip|git|SELECT|INSERT|CREATE|UPDATE|DELETE|package|use|pub)\b"
 )
 _KEY_RE = re.compile(r"^(?:[\w-]+|\"[\w-]+\"):(?:\s|$)")  # `key: value` (YAML, JSON), weak
+# `name(` with its arguments still open (a call that runs on): prose closes its parentheses.
+_OPEN_CALL_RE = re.compile(r"\w\([^)]*$")
+_HANGUL_RE = re.compile("[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]")
 _CODE_STARTS = ("}", "{", "$ ", "//", "#!")
 _CODE_ENDS = ("{", "\\", "(")
 # How far from a row its neighbours' signs count, and how many weak signs make a block.
@@ -447,45 +450,78 @@ _SENTENCE_WORDS = 0.85
 _WEAK_ROWS = 2
 
 
+def _is_sentence(tokens: list[str]) -> bool:
+    """Do these tokens have the shape of a sentence: mostly plain words, flags and operators aside?
+
+    A sentence may name `--dry-run` or write `a < b` and still be a sentence, so flags and
+    operators count neither for nor against the share of plain words.
+    """
+    core = [t for t in tokens if t not in _OPERATORS and _FLAG_RE.match(t) is None]
+    words = sum(_WORD_RE.match(t) is not None for t in core)
+    return len(core) >= _SENTENCE_TOKENS and words >= len(core) * _SENTENCE_WORDS
+
+
 def _is_code_row(text: str) -> bool:
     """Does this one row (its indent and mark cut) carry a strong sign of being code?"""
     body = text.strip()
     tokens = body.split()
     if not tokens:
         return False
-    words = sum(_WORD_RE.match(t) is not None for t in tokens)
-    sentence = len(tokens) >= _SENTENCE_TOKENS and words >= len(tokens) * _SENTENCE_WORDS
+    sentence = _is_sentence(tokens)
     operators = sum(t in _OPERATORS for t in tokens)
+    flags = sum(_FLAG_RE.match(t) is not None for t in tokens)
     return (
         body.endswith(_CODE_ENDS)
-        or (body.endswith(";") and not sentence)
         or body.startswith(_CODE_STARTS)
         or _CALL_RE.match(body) is not None
-        or (_ASSIGN_RE.match(body) is not None and not sentence)
-        or operators >= _WEAK_ROWS + 1
-        or (operators >= 1 and not sentence)
-        or sum(_FLAG_RE.match(t) is not None for t in tokens) >= _WEAK_ROWS
-        or (_KEYWORD_RE.match(body) is not None and not sentence)
+        or any(_OPEN_CALL_RE.search(t) for t in tokens)
+        or (
+            not sentence
+            and (
+                body.endswith(";")
+                or _ASSIGN_RE.match(body) is not None
+                or operators >= 1
+                or flags >= _WEAK_ROWS
+                or _KEYWORD_RE.match(body) is not None
+            )
+        )
     )
 
 
 def _code_rows(texts: list[str]) -> list[bool]:
-    """Which rows are code: a strong sign, or a run of `key: value` rows, in a row or near it.
+    """Which rows are code: a strong sign in the row or just beside it, or a run of `key: value`.
 
-    A row is code when it, or a row within `_NEIGHBOURS` of it, has a strong sign: a statement
-    or call, a line ending in an opening bracket or a backslash, flags, operators with no
-    sentence around them (a keyword at the start counts only without the shape of a sentence).
-    A sentence that merely
-    names `fetch_all()` or ends in `;` is prose, and its neighbours stay prose.
+    A strong sign is a statement or call, a line ending in an opening bracket or a backslash,
+    and, in a row that is not shaped like a sentence, flags, operators, a trailing `;` or a
+    keyword at the start. A sentence that merely names `fetch_all()` or `--dry-run`, or writes
+    `a < b`, is prose. The sign reaches the `_NEIGHBOURS` rows around it, but stops at a blank
+    row, at a new list item and at a row shaped like a sentence (which is prose, whatever is
+    next to it).
     """
     bodies = [t[_text_indent(t) :] for t in texts]
     strong = [_is_code_row(b) for b in bodies]
     weak = [_KEY_RE.match(b.strip()) is not None for b in bodies]
+    stops = [
+        not b.strip() or _NEW_ITEM_RE.match(t.lstrip(" ")) is not None or _is_sentence(b.split())
+        for t, b in zip(texts, bodies, strict=True)
+    ]
     out: list[bool] = []
     for i in range(len(texts)):
+        spread = False
+        if not stops[i]:
+            for step in (-1, 1):
+                for j in range(i + step, i + step * (_NEIGHBOURS + 1), step):
+                    if not 0 <= j < len(texts) or stops[j]:
+                        break
+                    spread = spread or strong[j]
         near = range(max(i - _NEIGHBOURS, 0), min(i + _NEIGHBOURS, len(texts) - 1) + 1)
-        out.append(any(strong[j] for j in near) or sum(weak[j] for j in near) >= _WEAK_ROWS)
+        out.append(strong[i] or spread or sum(weak[j] for j in near) >= _WEAK_ROWS)
     return out
+
+
+def _unspaced(char: str) -> bool:
+    """Is `char` a wide character of a script written without spaces (Hangul has them)?"""
+    return cell_width(char) == WIDE and not _HANGUL_RE.match(char)
 
 
 def _text_indent(text: str) -> int:
@@ -527,7 +563,7 @@ def _reflowed(cells: list[Cells], edge: int) -> list[Cells]:
             and row[start].style.fg == out[-1][-1].style.fg
         )
         if continues:
-            wide = cell_width(above[-1]) == WIDE and cell_width(stripped[0]) == WIDE
+            wide = _unspaced(above[-1]) and _unspaced(stripped[0])
             gap = () if wide else (screen.Cell(" ", screen.DEFAULT_STYLE),)
             out[-1] = (*out[-1], *gap, *row[start:])
         else:
