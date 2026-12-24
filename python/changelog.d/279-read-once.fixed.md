@@ -1,0 +1,1 @@
+`ccs ls` (and the sessions view) reads each account's `claude agents` list once for the whole command, not once for the listing and again for the caller's identity and the crew approvals, so it is faster and the listing and the caller see the same reading. Commands that change a session still read the real state.

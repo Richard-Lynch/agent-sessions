@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
-from agent_sessions import core, keepalive, sessions
+from agent_sessions import core, keepalive, registry, sessions
 from agent_sessions.claude.process import ambient_env
 from agent_sessions.claude.state import Session
 from agent_sessions.errors import CcError, SourceUnreadableError
@@ -67,8 +67,8 @@ def write_audit(ctx: core.Context, event: dict[str, object]) -> None:
         append_audit_locked(ctx, event)
 
 
-def caller(ctx: core.Context | None = None) -> Caller:
-    found, mismatch, used = _observe(ctx)
+def caller(ctx: core.Context | None = None, reads: registry.Reading | None = None) -> Caller:
+    found, mismatch, used = _observe(ctx, reads=reads)
     if mismatch is not None and used is not None:
         write_audit(used, mismatch)
     return found
@@ -87,7 +87,9 @@ def observe(
 
 
 def _observe(
-    ctx: core.Context | None, seen: list[Session] | None = None
+    ctx: core.Context | None,
+    seen: list[Session] | None = None,
+    reads: registry.Reading | None = None,
 ) -> tuple[Caller, dict[str, object] | None, core.Context | None]:
     env = ambient_env().get("CLAUDE_CODE_SESSION_ID")
     if env is not None:
@@ -98,7 +100,7 @@ def _observe(
             raise CcError(msg) from error
     try:
         ctx = ctx or core.Context.load()
-        listing = core.read_sessions(ctx, include_all=False)
+        listing = core.read_sessions(ctx, include_all=False, reads=reads)
         if seen is not None:
             seen.extend(listing)
         matches = [s for s in listing if s.pid == os.getppid() and s.live]

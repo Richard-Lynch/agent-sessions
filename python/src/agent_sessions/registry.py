@@ -8,6 +8,7 @@ does not answer is reported as `cannot read`, and the others are still used; not
 shown as an empty set because a read failed.
 """
 
+import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -100,38 +101,106 @@ class Lister:
         return f"{base} [{self.account}]" if self.account else base
 
 
+@dataclass
+class _Slot[T]:
+    """One read's outcome, taken at most once: its value, or the failure to report again."""
+
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    value: list[T] = field(default_factory=list)  # one item once read
+    failure: SourceUnreadableError | ClaudeFailedError | None = None
+
+    def get(self, read: Callable[[], T]) -> T:
+        with self.lock:
+            if not self.value and self.failure is None:
+                try:
+                    self.value.append(read())
+                except (SourceUnreadableError, ClaudeFailedError) as error:
+                    self.failure = error  # a failed read is shared as that failure, never as empty
+        if self.failure is not None:
+            raise self.failure
+        return self.value[0]
+
+
+class Reading:
+    """What ONE read-only command read of `claude agents` and `ps`, shared by its parts.
+
+    A command makes one and passes it, explicitly, to every part that would read the same source
+    (`list_sessions`, the caller's identity, the crew approvals); each source is then read once.
+    Pass none and the part reads for itself, so nothing shares by accident.
+
+    Never keep one past its command, never store it on a long-lived object (the MCP server, the
+    supervisor) and never use it where a command acts: after a start, stop, resume, send, move,
+    heal or remove, and inside a waiting loop, read the real state again. It saves nothing to disk.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._agents: dict[tuple[str, bool], _Slot[list[Session]]] = {}
+        self._table: _Slot[process_tree.ProcessTable] = _Slot()
+        self._lines: _Slot[dict[int, str]] = _Slot()
+
+    def agents(self, lister: "Lister", *, include_all: bool) -> list[Session]:
+        """`lister`'s account's records, read at most once for this `include_all`."""
+        with self._lock:
+            slot = self._agents.setdefault((lister.account, include_all), _Slot())
+        return list(
+            slot.get(
+                lambda: read_agents(lister.claude, include_all=include_all, account=lister.account)
+            )
+        )
+
+    def process_table(self) -> process_tree.ProcessTable:
+        return self._table.get(process_tree.read_process_table)
+
+    def command_lines(self) -> dict[int, str]:
+        return dict(self._lines.get(process_tree.command_lines))
+
+
 def read_agents(claude: Claude, *, include_all: bool, account: str = "") -> list[Session]:
     """Every record of `claude agents --json [--all]`, parsed and tagged with `account`."""
     return parse_agents(claude.agents_json(include_all=include_all), account)
 
 
-def _agents_of(lister: Lister, *, include_all: bool) -> tuple[list[Session], str]:
+def _agents_of(
+    lister: Lister, *, include_all: bool, reads: Reading | None = None
+) -> tuple[list[Session], str]:
     try:
-        sessions = read_agents(lister.claude, include_all=include_all, account=lister.account)
+        if reads is None:
+            sessions = read_agents(lister.claude, include_all=include_all, account=lister.account)
+        else:
+            sessions = reads.agents(lister, include_all=include_all)
     except (SourceUnreadableError, ClaudeFailedError) as error:
         return [], f"cannot read: {error}"
     return sessions, "ok"
 
 
 def _agents(
-    listers: tuple[Lister, ...], *, include_all: bool, sources: dict[str, str]
+    listers: tuple[Lister, ...],
+    *,
+    include_all: bool,
+    sources: dict[str, str],
+    reads: Reading | None = None,
 ) -> list[Session]:
     """Every account's listing, read in parallel (one `claude` call each)."""
     if len(listers) == 1:
-        reads = [_agents_of(listers[0], include_all=include_all)]
+        reads_of = [_agents_of(listers[0], include_all=include_all, reads=reads)]
     else:
         with ThreadPoolExecutor(max_workers=len(listers)) as pool:
-            reads = list(pool.map(lambda x: _agents_of(x, include_all=include_all), listers))
+            reads_of = list(
+                pool.map(lambda x: _agents_of(x, include_all=include_all, reads=reads), listers)
+            )
     sessions: list[Session] = []
-    for lister, (found, status) in zip(listers, reads, strict=True):
+    for lister, (found, status) in zip(listers, reads_of, strict=True):
         sources[lister.source(AGENTS_SOURCE)] = status
         sessions.extend(found)
     return sessions
 
 
-def _table(sources: dict[str, str]) -> process_tree.ProcessTable | None:
+def _table(
+    sources: dict[str, str], reads: Reading | None = None
+) -> process_tree.ProcessTable | None:
     try:
-        table = process_tree.read_process_table()
+        table = reads.process_table() if reads else process_tree.read_process_table()
     except SourceUnreadableError as error:
         sources[PROCESS_SOURCE] = str(error)
         return None
@@ -140,7 +209,10 @@ def _table(sources: dict[str, str]) -> process_tree.ProcessTable | None:
 
 
 def _clients(
-    sessions: list[Session], table: process_tree.ProcessTable | None, sources: dict[str, str]
+    sessions: list[Session],
+    table: process_tree.ProcessTable | None,
+    sources: dict[str, str],
+    reads: Reading | None = None,
 ) -> dict[str, list[int]] | None:
     """`claude attach` clients by target, from one `ps -o args=` per listing (never per session).
 
@@ -151,7 +223,7 @@ def _clients(
     if table is None:  # the process table's own failure is already in `sources`
         return None
     try:
-        lines = process_tree.command_lines()
+        lines = reads.command_lines() if reads else process_tree.command_lines()
     except SourceUnreadableError as error:
         sources[CLIENTS_SOURCE] = str(error)
         return None
@@ -488,6 +560,7 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
     home_account: str = "",
     with_subagents: bool = True,
     follow: Callable[[list[Session]], dict[str, records_.Record] | None] | None = None,
+    reads: Reading | None = None,
 ) -> Registry:
     """Read every source once. Transcripts are read only with `--all` (or when asked for).
 
@@ -504,15 +577,15 @@ def read_registry(  # ruff: ignore[too-many-arguments] one keyword per source
     sources: dict[str, str] = {}
     if listers is None:
         listers = (Lister("", claude, paths.projects_dir, paths.transcript_cache),)
-    every = _agents(listers, include_all=include_all, sources=sources)
+    every = _agents(listers, include_all=include_all, sources=sources, reads=reads)
     running = running_jobs(every)
     sessions, aliases, bg_ids = by_conversation(every)
     if follow is not None:
         records = follow(sessions)
-    table = _table(sources)
+    table = _table(sources, reads)
     tmux = _tmux(sources, tmux_dir, frozenset({agents.name}) if agents else frozenset())
     panes = legacy_tmux.pane_pids(tmux)
-    clients = _clients(sessions, table, sources)
+    clients = _clients(sessions, table, sources, reads)
     agents_pids = _agents_panes(agents, sources)
     # Where a client runs: a pane of a legacy server, or of cc's own (read just above, so no extra
     # tmux call). `panes` alone stays what places sessions. An unreadable agents server adds none.
