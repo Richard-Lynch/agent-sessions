@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from agent_sessions import accounts, core, sessions, usage
-from agent_sessions.claude import folder, jobs, trust
+from agent_sessions.claude import folder, jobs, transcripts, trust
 from agent_sessions.claude.state import Session
 from agent_sessions.config import Paths, load_config
 from agent_sessions.crew import approvals, identity
@@ -15,6 +15,8 @@ from agent_sessions.errors import CcError, UntrustedError
 from tests.conftest import FakeClaude
 from tests.test_accounts_core import write_config
 from tests.test_crew_mailbox import setup_mail
+from tests.test_transcripts import SID as TRANSCRIPT_SID
+from tests.test_transcripts import write_transcript
 
 ELSEWHERE = "elsewhere"
 JOB = "0a0a0a0a"
@@ -104,6 +106,10 @@ def test_transcripts_are_read_from_the_folder(
     ctx = core.Context.load(home, tmux_dir=fake_claude.tools.tmux_dir)
     assert ctx.paths.projects_dir == elsewhere / "projects"
     assert accounts.claude_paths(ctx.config, None, home).projects == elsewhere / "projects"
+    path = write_transcript(elsewhere / "projects")
+    assert transcripts.find(ctx.paths.projects_dir, TRANSCRIPT_SID) == path
+    assert core._has_transcript(ctx, TRANSCRIPT_SID)
+    assert not (home / ".claude").exists()
 
 
 def test_trust_is_written_to_the_folders_config_only(home: Path, elsewhere: Path) -> None:
@@ -186,15 +192,17 @@ def test_doctor_flags_an_ignored_value(
     assert any("is not an absolute path" in problem for problem in report.problems)
 
 
-def test_a_statusline_under_the_same_folder_is_credited(home: Path, elsewhere: Path) -> None:
+def test_with_no_accounts_only_an_unset_statusline_is_credited(home: Path) -> None:
+    """Unchanged by the folder rule: ccs cannot check a statusline's folder against anything."""
     config = load_config(home)
-    assert usage.account_here(config, home, str(elsewhere)) == usage.DEFAULT_ACCOUNT
-    assert usage.account_here(config, home, None) is None  # another folder: another login
+    assert usage.account_here(config, home, None) == usage.DEFAULT_ACCOUNT
+    for named in ("", "relative/dir", "/anywhere"):
+        assert usage.account_here(config, home, named) is None
 
 
 # --- security: a caller's variable never decides a permission check -----------------------------
 
-REFUSED = "CLAUDE_CONFIG_DIR names"
+REFUSED = "CLAUDE_CONFIG_DIR is set"
 
 
 def with_folder(ctx: core.Context, home: Path) -> core.Context:
@@ -345,3 +353,84 @@ def test_the_variable_naming_the_default_folder_is_still_the_callers(
         approvals.parent_decide(
             inside, identity.Caller(ids[0], "session", "env"), str(request["id"]), "approved"
         )
+
+
+# --- follow-ups -----------------------------------------------------------------------------------
+
+
+def trusted_file(path: Path, work: Path) -> bytes:
+    text = json.dumps({"projects": {str(work.resolve()): {"hasTrustDialogAccepted": True}}})
+    path.write_text(text)
+    return text.encode()
+
+
+def test_trusted_and_approved_in_the_variables_folder_is_left_alone(
+    home: Path, elsewhere: Path, tmp_path: Path
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    before = trusted_file(elsewhere / ".claude.json", work)
+    paths = build(home)
+    trust.approve(work.resolve(), paths)
+    assert trust.ensure_trusted(work, paths, approve_now=False) is None
+    assert (elsewhere / ".claude.json").read_bytes() == before  # not rewritten
+
+
+def test_trusted_there_but_not_approved_says_what_is_needed(
+    home: Path, elsewhere: Path, tmp_path: Path
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    trusted_file(elsewhere / ".claude.json", work)
+    with pytest.raises(UntrustedError, match="--trust") as error:
+        trust.ensure_trusted(work, build(home), approve_now=False)
+    assert "claude --bg" not in str(error.value)
+    assert "CLAUDE_CONFIG_DIR is set" in str(error.value)
+
+
+def test_the_refusal_says_the_variable_is_set_and_how_to_fix_it(
+    ctx: core.Context, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (home / ".claude").mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / ".claude"))
+    with pytest.raises(CcError) as error:
+        core.fixed_claude_dir(with_folder(ctx, home), None, "the check")
+    text = str(error.value)
+    assert "is set" in text
+    assert "not " + str(home / ".claude") not in text
+    assert "MCP server" in text
+
+
+@pytest.mark.parametrize("in_folder", [False, True])
+def test_a_linked_global_config_is_written_through(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_folder: bool
+) -> None:
+    real = tmp_path / "dotfiles"
+    real.mkdir()
+    target = real / "claude.json"
+    target.write_text(json.dumps({"keep": 1}))
+    if in_folder:
+        folder_ = home / "cfg"
+        folder_.mkdir()
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(folder_))
+        link = folder_ / ".claude.json"
+    else:
+        link = home / ".claude.json"
+    link.symlink_to(target)
+    work = tmp_path / "work"
+    work.mkdir()
+    trust.grant(work, build(home))
+    assert link.is_symlink()
+    data = json.loads(target.read_text())
+    assert data["keep"] == 1
+    assert data["projects"][str(work)]["hasTrustDialogAccepted"] is True
+
+
+def test_a_global_config_link_that_cannot_be_written_is_refused(home: Path, tmp_path: Path) -> None:
+    link = home / ".claude.json"
+    link.symlink_to(tmp_path / "no-such-folder" / "claude.json")
+    work = tmp_path / "work"
+    work.mkdir()
+    with pytest.raises(CcError, match="not touching it"):
+        trust.grant(work, build(home))
+    assert link.is_symlink()

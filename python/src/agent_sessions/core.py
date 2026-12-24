@@ -2506,9 +2506,11 @@ def fixed_claude_dir(ctx: Context, account: Account | None, what: str) -> Path:
     fixed = ctx.paths.home / ".claude"
     if ctx.paths.claude_from_env:  # even when it names `~/.claude` itself, spelt any way
         msg = (
-            f"CLAUDE_CONFIG_DIR names {ctx.paths.claude_folder}, not {fixed}; {what} cannot be "
-            f"tied to the folder this session was launched with, so it is refused. Run it "
-            f"without CLAUDE_CONFIG_DIR, or configure [accounts]"
+            f"CLAUDE_CONFIG_DIR is set (to {ctx.paths.claude_folder}), and {what} is refused "
+            f"whenever it is set, even when it names {fixed}: it cannot be tied to the folder "
+            f"this session was launched with. Unset CLAUDE_CONFIG_DIR for the ccs or MCP server "
+            f"that runs this (a server reads the variable from the environment it was started "
+            f"in), or configure [accounts]"
         )
         raise CcError(msg)
     return fixed
