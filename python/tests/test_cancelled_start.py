@@ -51,6 +51,9 @@ def alive(pid: int) -> bool:
             os.kill(pid, 0)
         except ProcessLookupError:
             return False
+        stat = Path(f"/proc/{pid}/stat")
+        if stat.exists() and ") Z " in stat.read_text():  # Linux: a zombie is gone
+            return False
         time.sleep(0.05)
     return True
 

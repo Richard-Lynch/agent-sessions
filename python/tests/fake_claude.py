@@ -262,7 +262,7 @@ def _worktree(argv: list[str], spec: dict[str, object]) -> None:
     subprocess.run(git, check=True, capture_output=True, cwd=Path.cwd())
     extra = spec.get("worktree_file")
     if isinstance(extra, str):
-        (path / extra).write_text("left by claude\n")
+        publish(path / extra, "left by claude\n")
 
 
 def _interactive(root: Path, data_root: Path, argv: list[str]) -> None:
