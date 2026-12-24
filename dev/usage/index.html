@@ -468,6 +468,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#heavy-jobs-ccs-heavy" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Heavy jobs: <code>ccs heavy</code>
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#crew" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -780,6 +791,17 @@
     <span class="md-ellipsis">
       <span class="md-typeset">
         Keepalive sessions and the supervisor
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#heavy-jobs-ccs-heavy" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Heavy jobs: <code>ccs heavy</code>
       </span>
     </span>
   </a>
@@ -1834,6 +1856,9 @@ does not know, or a value of the wrong type, is an error rather than silently ig
 <span class="n">waiting_repeat</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="mi">5</span><span class="p">,</span><span class="w"> </span><span class="mi">30</span><span class="p">,</span><span class="w"> </span><span class="mi">60</span><span class="p">]</span><span class="w">  </span><span class="c1"># minutes between repeats of an unanswered alert; the last gap</span>
 <span class="w">                              </span><span class="c1"># repeats until the session moves on; [] turns repeats off</span>
 
+<span class="k">[heavy]</span>
+<span class="n">slots</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">1</span><span class="w">                     </span><span class="c1"># how many `ccs heavy` commands run at once on this Mac (see "Heavy jobs")</span>
+
 <span class="c1"># One table per always-on session (see "Keepalive sessions"). `key` and `permission` are required.</span>
 <span class="k">[aliases]</span><span class="w">                     </span><span class="c1"># commands of your own: ccs with arguments in front (see Aliases)</span>
 <span class="n">agents</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[]</span><span class="w">                   </span><span class="c1"># `agents ARGS` is `ccs ARGS`</span>
@@ -1939,6 +1964,86 @@ NAME on</code> hands it back to the supervisor.</p>
 <p><strong>After upgrading <code>ccs</code></strong>, a supervisor or MCP server that is already running keeps the old code
 until it restarts: restart the LaunchAgent (<code>launchctl kickstart -k gui/$(id -u)/&lt;label&gt;</code>) and any
 keepalive session whose MCP server you want on the new version (<code>ccs restart SESSION</code>).</p>
+<h2 id="heavy-jobs-ccs-heavy">Heavy jobs: <code>ccs heavy</code></h2>
+<p>Test matrices, devcontainer builds and <code>make check</code> from many sessions at once can saturate the
+Docker VM. <code>ccs heavy -- COMMAND</code> runs COMMAND once one of the machine's slots is free, across
+accounts, repos and terminals. Nothing calls it for you: a hook, a wrapper or a line in a Makefile
+does, and a command nobody wraps is never limited.</p>
+<div class="highlight"><pre><span></span><code>ccs<span class="w"> </span>heavy<span class="w"> </span>--<span class="w"> </span>make<span class="w"> </span>check<span class="w">               </span><span class="c1"># waits its turn, then runs make check</span>
+ccs<span class="w"> </span>heavy<span class="w"> </span>--max-wait<span class="w"> </span><span class="m">120</span><span class="w"> </span>--<span class="w"> </span>make<span class="w"> </span>e2e<span class="w">  </span><span class="c1"># gives up after 2 minutes: exit 75, make not started</span>
+ccs<span class="w"> </span>heavy<span class="w">                             </span><span class="c1"># who holds the slots and who waits (add --json for scripts)</span>
+</code></pre></div>
+<p>COMMAND is a program and its arguments, not a shell line (<code>ccs heavy -- sh -c '…'</code> for one).
+<code>[heavy] slots</code> in the config file is how many run at once (default 1); changing it applies to jobs
+already waiting, and lowering it never stops a running job: new jobs wait until fewer than the new
+number run.</p>
+<p><strong>It behaves as if ccs were not there.</strong> Once a slot is free ccs <em>becomes</em> COMMAND: the same
+process, so the same exit status, signals, Ctrl+C, terminal, input, output, working directory and
+signal mask, and nothing of ccs left running. It leaves no environment variable and no open file
+behind. One limit: Python starts with SIGPIPE and SIGXFSZ ignored, so ccs puts those two back to
+the default before it runs COMMAND; a caller that had deliberately ignored them loses that. ccs's
+own lines go to stderr only, and never delay COMMAND (a closed or full stderr is skipped): while a
+job waits it says once, then every two minutes, who holds the slot (session, repo, command, since
+when) and how many are ahead; a job that starts at once prints nothing.</p>
+<p><strong>What it stores and shows.</strong> Only the program's name and, for <code>make</code>, its target names, and only
+when every option on the line is one ccs can read exactly (<code>-j 4</code>, <code>-C dir</code>, <code>--no-print-directory</code>
+and the like; <code>NAME=value</code> words are skipped); any other <code>make</code> line shows just <code>make</code>. A first word
+holding <code>=</code> shows as <code>command</code>. Arguments can hold secrets, so the command line never reaches a
+file or a message, and a record read back is cleaned (control characters, line breaks, length)
+before it is shown. State is under <code>~/.local/state/cc/heavy/</code>, files 0600 in a folder 0700 that
+must belong to you and not be a link; otherwise it is a queue fault.</p>
+<p><strong>The slot is a process.</strong> A slot is a small record: the process id of the job and that process's
+start time, as text exactly as the system reports it (never converted, so a different <code>TZ</code> does not
+matter). The slot is taken while that exact process lives and free otherwise, so it is freed the
+moment COMMAND ends however it ends (<code>kill -9</code>, the terminal closing, a crash), with no daemon,
+timeout or clean-up run, and a recycled process id is not mistaken for the job. A start time that
+cannot be read is a queue fault. What this gives up, stated plainly:</p>
+<ul>
+<li>Children that outlive COMMAND (a server it started, the children of a <code>make</code> that was killed) do
+  not hold the slot: they may still be using the machine while the next job starts.</li>
+<li>The limit is not exact if someone deletes or edits the state files: a missing or damaged record
+  counts as a free slot, so new jobs may start while the old ones run.</li>
+</ul>
+<p><strong>Order.</strong> Waiting jobs are let in by arrival order, and nobody is passed: a job takes a slot only
+when fewer live jobs are ahead of it than there are free slots. With several free slots two waiting
+jobs may start in either order. A waiting job that has stopped answering for ten seconds (suspended
+with Ctrl+Z, or the laptop slept) is skipped until it wakes and then keeps its place.</p>
+<p><strong>Nesting.</strong> A wrapped command that wraps another (make calling make, a script calling
+<code>subprocess.run</code>) does not wait for itself: the inner <code>ccs heavy</code> sees that one of its ancestor
+processes holds a slot and runs at once. There is nothing to inherit, so a process that has left the
+job (a server it started, a session started from inside it) is no longer inside it and queues like
+any other.</p>
+<p><strong>If the queue itself is broken</strong> (no state folder, a folder that is a link or not yours, an
+unreadable config file, no lock support, the queue lock stuck, an unreadable start time or process
+table) <code>ccs heavy</code> says so once and runs COMMAND anyway. It never needs the network or a running
+ccs service. <code>ccs list</code> shows one line, <code>heavy jobs: …</code>, only while something holds a slot or
+waits, and whatever the state holds cannot break it.</p>
+<table>
+<thead>
+<tr>
+<th>Exit status</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>COMMAND's own</td>
+<td>the command ran (a signal ends <code>ccs heavy</code> as it would end COMMAND)</td>
+</tr>
+<tr>
+<td>75</td>
+<td><code>--max-wait</code> ran out; COMMAND did not start</td>
+</tr>
+<tr>
+<td>126, 127</td>
+<td>COMMAND is not executable, or was not found</td>
+</tr>
+<tr>
+<td>2</td>
+<td>wrong options</td>
+</tr>
+</tbody>
+</table>
 <h2 id="crew">Crew</h2>
 <p>Use <code>crew_request_access(team, scopes, reason, ttl_minutes=240)</code> to request access to a
 team outside your lineage. Scopes are <code>send</code>, <code>wait</code>, <code>replies</code>, and <code>events</code>; the TTL is
@@ -2501,6 +2606,10 @@ command does exactly one of three things with it:</p>
 <tr>
 <td><code>~/.local/state/cc/paused/&lt;key&gt;</code></td>
 <td>A keepalive entry's pause flag.</td>
+</tr>
+<tr>
+<td><code>~/.local/state/cc/heavy/</code></td>
+<td><code>ccs heavy</code>: one record per slot, one ticket per waiting job, and <code>queue.lock</code>. Deleting them frees the slots at once: running jobs no longer count (see "Heavy jobs").</td>
 </tr>
 <tr>
 <td><code>~/.local/state/cc/locks/</code></td>
