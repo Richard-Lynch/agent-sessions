@@ -643,6 +643,71 @@ def test_a_stale_shim_another_run_has_set_aside_is_not_a_collision(
     assert aliases.read_shim(path) is not None
 
 
+def stale_foreign(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, before_read: Callable[[int, Path], None]
+) -> tuple[Path, list[aliases.Shim]]:
+    """Stale clean-up of `cc1`, where a file that is not a shim is. `before_read(n, path)` runs
+    before the n-th read of that file (from 1), so what happens between two looks is forced."""
+    path = ccs.parent / "cc1"
+    put_text(path)
+    monkeypatch.setattr(aliases, "_stale", lambda *_args: [(path, SEEN)])
+    read = aliases._small_text
+    reads: list[Path] = []
+
+    def change_then_read(asked: Path) -> str | None:
+        if asked == path:
+            reads.append(asked)
+            before_read(len(reads), asked)
+        return read(asked)
+
+    monkeypatch.setattr(aliases, "_small_text", change_then_read)
+    return path, aliases.sync(parse_config(""), home, ccs)
+
+
+def swap_for_another_foreign_file(home: Path, path: Path) -> None:
+    """Another file that is not a shim takes the name. The old one is kept (linked) so that the
+    new one cannot be given its file id again, as a file system does with a freed one."""
+    kept = len(list(home.glob("kept*")))
+    os.link(path, home / f"kept{kept}")
+    (home / "other").write_text("theirs\n", encoding="utf-8")
+    (home / "other").replace(path)
+
+
+def test_a_foreign_file_replaced_by_another_foreign_file_is_a_collision(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def replace_before_the_second_read(n: int, path: Path) -> None:
+        if n == 2:
+            swap_for_another_foreign_file(home, path)
+
+    path, shims = stale_foreign(home, ccs, monkeypatch, replace_before_the_second_read)
+    assert [(s.alias, s.status) for s in shims] == [("cc1", "collision")]
+    assert path.read_text(encoding="utf-8") in {"mine\n", "theirs\n"}  # left as it was found
+
+
+def test_a_file_that_keeps_changing_is_reported_after_the_same_number_of_looks(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def replace_every_time(n: int, path: Path) -> None:
+        if n >= 2:
+            swap_for_another_foreign_file(home, path)
+
+    _, shims = stale_foreign(home, ccs, monkeypatch, replace_every_time)
+    assert [(s.alias, s.status) for s in shims] == [("cc1", "error: it keeps changing")]
+
+
+def test_a_stale_file_that_is_gone_for_good_ends_the_clean_up_quietly(
+    home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def remove_before_the_second_read(n: int, path: Path) -> None:
+        if n == 2:
+            path.unlink()
+
+    path, shims = stale_foreign(home, ccs, monkeypatch, remove_before_the_second_read)
+    assert shims == []
+    assert not path.exists()
+
+
 def test_a_file_that_is_not_a_shim_is_still_a_collision_when_read_twice(
     home: Path, ccs: Path
 ) -> None:

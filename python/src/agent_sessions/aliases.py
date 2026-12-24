@@ -270,17 +270,24 @@ def _put_back(aside: Path, path: Path) -> None:
         aside.unlink()
 
 
-def _foreign(path: Path, seen: tuple[int, int] | None) -> bool:
-    """Whether the file `seen` at `path` is there, was read, and is not a shim ccs wrote.
+def _second_look(path: Path, seen: tuple[int, int] | None) -> str:
+    """What the file `seen` at `path` turns out to be, on a second read: shim | foreign | changed.
 
     One look is not enough to call a file foreign: a missing one may be a shim another ccs run has
-    set aside for a moment (`_remove`) and puts back as the same file. So the file is read again,
-    and a file that is gone, or changed, or is a shim after all, is not foreign.
+    set aside for a moment (`_remove`) and puts back as the same file. So it is read again, and
+    only a file that is there, the same, and not a shim is `foreign`. A file that is gone, or is
+    another one by now, is `changed`: not known yet, and to be looked at again.
     """
     if seen is None:
-        return False
+        return "changed"
     shim, gone = _look(path)
-    return shim is None and not gone and _file_id(path) == seen
+    if shim is not None:
+        return "shim"
+    return "changed" if gone or _file_id(path) != seen else "foreign"
+
+
+def _foreign(path: Path, seen: tuple[int, int] | None) -> bool:
+    return _second_look(path, seen) == "foreign"
 
 
 _TRIES = 10  # looks at one path that other programs keep changing, before saying so
@@ -345,6 +352,27 @@ def _in_use(path: Path) -> bool:
         return True
 
 
+def _clear(path: Path, seen: Written) -> str | None:
+    """Remove the stale shim `seen` at `path`: its status, or `None` for another run's doing.
+
+    `removed`, `collision` (a file that is not a shim is there, read twice and the same), or the
+    error that it keeps changing, after as many looks as `_reconcile` takes. `None` when a shim is
+    there that another run wrote, or nothing is there any more. Looking again is never skipped.
+    """
+    if _remove(path, seen):
+        return "removed"
+    for _ in range(_TRIES):
+        before = _file_id(path)
+        if read_shim(path) is not None or before is None:
+            return None
+        outcome = _second_look(path, before)
+        if outcome == "shim":
+            return None
+        if outcome == "foreign":
+            return "collision"
+    return "error: it keeps changing"
+
+
 def sync(config: Config, home: Path, executable: Path, *, write: bool = True) -> list[Shim]:
     """Reconcile the shims with the config; with `write=False`, only say what would change."""
     directory = shim_dir(config, home, executable)
@@ -355,18 +383,14 @@ def sync(config: Config, home: Path, executable: Path, *, write: bool = True) ->
         text = shim_text(arguments, executable, home)
         shims.append(Shim(alias, arguments, path, _reconcile(path, text, write=write)))
     for path, seen in _stale(directory, set(wanted), executable, home):
-        status = "stale"
+        status: str | None = "stale"
         if write:
             try:
-                if _remove(path, seen):
-                    status = "removed"
-                elif read_shim(path) is None and _foreign(path, _file_id(path)):
-                    status = "collision"
-                else:  # another ccs run wrote this one just now, or has it set aside
-                    continue
+                status = _clear(path, seen)
             except OSError as error:
                 status = f"error: {error.strerror or error}"
-        shims.append(Shim(path.name, (), path, status))
+        if status is not None:  # else another ccs run wrote a shim there just now, or it is gone
+            shims.append(Shim(path.name, (), path, status))
     return shims
 
 
