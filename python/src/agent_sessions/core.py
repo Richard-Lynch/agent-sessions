@@ -2014,6 +2014,43 @@ class _Seen:
             self.ended = job
 
 
+SKIP_CAP = 3  # passes a wait skips between two listings at most, while nothing says it changed
+
+
+@dataclass
+class _Gate:
+    """When a wait asks claude for its session list: a `claude agents` call is a whole process.
+
+    A wait's passes are cheap reads of files and ps; the list is asked for on the first pass, again
+    on the next, then every second, then at most every fourth pass, and at once whenever a `Wake`
+    sign moved since the last listing. Counted in passes, never seconds, so a slow machine is
+    asked no more often than a quick one. The listing alone still decides what a start was.
+    """
+
+    wake: process_file.Wake
+    skip: int = 0  # passes still to skip after the last listing
+    step: int = 0  # passes to skip after the next one
+    waited: int = 0
+    mark: tuple[int, ...] | None = None  # the wake's signature at the last listing
+
+    def due(self) -> bool:
+        """Whether this pass should ask; counts it as asked when it says yes."""
+        sign = self.wake.signature()
+        woken = self.mark is not None and sign != self.mark
+        if self.mark is not None and not woken and self.waited < self.skip:
+            self.waited += 1
+            return False
+        if woken:
+            self.step = 0
+        self.skip, self.step = self.step, min(2 * self.step + 1, SKIP_CAP)
+        self.waited, self.mark = 0, sign
+        return True
+
+    def soon(self) -> None:
+        """The listing asked for failed: ask again on the next pass."""
+        self.skip = self.step = self.waited = 0
+
+
 def _look_at(
     matched: list[Session], expected: _Expected, seen: _Seen, unread: CcError | None
 ) -> tuple[Look, Session | None]:
@@ -2051,13 +2088,22 @@ def _find_started(
     short_id = match["id"] if match else None
     seen = _Seen(short_id)
     began = time.monotonic()
+    gate = _Gate(process_file.Wake(_account_dir(ctx, account), short_id or ""))
+    found: list[Session] = []
     while True:
-        found, unread = _listing(ctx, account, started=bool(short_id))
-        seen.unread = unread or seen.unread
-        matched = [s for s in found if expected.matches(s, short_id)]
-        seen.add(*_look_at(matched, expected, seen, unread))
-        if seen.live:
-            return seen
+        slow = short_id and Look.ENDED not in seen.looks
+        last = time.monotonic() + pacing.poll >= began + pacing.find_wait * (
+            SLOW_START if slow else 1
+        )
+        if gate.due() or last:  # the pass that may end the wait always looks
+            found, unread = _listing(ctx, account, started=bool(short_id))
+            if unread is not None:
+                gate.soon()
+            seen.unread = unread or seen.unread
+            matched = [s for s in found if expected.matches(s, short_id)]
+            seen.add(*_look_at(matched, expected, seen, unread))
+            if seen.live:
+                return seen
         slow = short_id and Look.ENDED not in seen.looks
         if time.monotonic() >= began + pacing.find_wait * (SLOW_START if slow else 1):
             copies = [s for s in found if expected.is_copy(s, short_id)]
@@ -2093,7 +2139,11 @@ def phone_link(ctx: Context, session: Session) -> str | None:
 
 def _claude_dir(ctx: Context, session: Session) -> Path:
     """The claude directory of the session's account: `~/.claude`, or the account's own."""
-    account = ctx.account(session.account)
+    return _account_dir(ctx, ctx.account(session.account))
+
+
+def _account_dir(ctx: Context, account: Account | None) -> Path:
+    """`account`'s claude directory (`~/.claude` with no `[accounts]`)."""
     if account is None:
         return ctx.paths.home / ".claude"
     return accounts.claude_paths(ctx.config, account, ctx.paths.home).jobs.parent
@@ -2105,10 +2155,31 @@ def _listed_again(ctx: Context, session: Session, account: Account | None) -> Se
     return next((s for s in listed if s.background and s.id == session.id), session)
 
 
+@dataclass
+class _LastLook:
+    """What `_wait_for_rc` last knew of the session, for `_finish` not to ask claude again."""
+
+    session: Session | None = None
+    fresh: bool = False  # the final pass listed it, and the listing could be read
+
+
+def _listed_with_end(
+    ctx: Context, session: Session, account: Account | None
+) -> tuple[Session, Session | None]:
+    """The session as listed now, and it again if the listing says it is gone (else None)."""
+    session = _listed_again(ctx, session, account)
+    gone = not session.live and session.state is not State.DEAD
+    return session, session if gone else None
+
+
 def _wait_for_rc(
-    ctx: Context, started: Started, pacing: Pacing
+    ctx: Context, started: Started, pacing: Pacing, last: _LastLook | None = None
 ) -> tuple[str, str | None, list[str]]:
-    """Spec §4.3: `RC connected` needs this launch's `state=connected` line AND its phone link."""
+    """Spec §4.3: `RC connected` needs this launch's `state=connected` line AND its phone link.
+
+    Each pass reads the debug log and the process file; claude's session list is read only while
+    the session has no process, and then by the `_Gate`'s schedule, not on every pass.
+    """
     session = started.session
     wait = ctx.config.new.rc_wait if pacing.rc_wait is None else pacing.rc_wait
     deadline = time.monotonic() + wait
@@ -2116,22 +2187,28 @@ def _wait_for_rc(
     link: str | None = None
     unread = ""
     ended: Session | None = None  # what the last readable listing said, if the session is gone
+    gate = _Gate(process_file.Wake(_account_dir(ctx, started.launch.account), session.id))
     # Each pass makes one listing (with its own timeout) at most, and none starts after the
     # deadline: the wait takes `rc_wait` plus one listing's timeout, never more.
     while True:
+        listed = False
         # The session has started: a source that cannot be read now is waited on, then reported
         # as a note, never as a failed launch (a caller told that starts it a second time).
         try:
             if not session.live:  # it has no process yet: the link comes with one
-                session = _listed_again(ctx, session, started.launch.account)
-                # Evidence that it ended is kept: a listing that fails later says nothing.
-                gone = not session.live and session.state is not State.DEAD
-                ended = session if gone else None
+                final = deadline - time.monotonic() <= pacing.poll  # the last pass always looks
+                if gate.due() or final:
+                    session, ended = _listed_with_end(ctx, session, started.launch.account)
+                    listed = True
             bridge = read_bridge(started.debug_log, started.since)
             link = phone_link(ctx, session)
             unread = ""
         except (CcError, OSError) as error:
             unread = str(error)
+            if not listed:
+                gate.soon()
+        last = last or _LastLook()  # (a caller that does not want it gets one nobody reads)
+        last.session, last.fresh = session, listed and not unread
         if not unread and bridge is not None and bridge.state == CONNECTED and link:
             return "RC connected", link, []
         left = deadline - time.monotonic()
@@ -2142,6 +2219,13 @@ def _wait_for_rc(
             break
     if ended is not None:
         raise _ended_at_once(ctx.claude_for(started.launch.account), ended, started.launch.name)
+    return _rc_pending(session, bridge, link, unread)
+
+
+def _rc_pending(
+    session: Session, bridge: Bridge | None, link: str | None, unread: str
+) -> tuple[str, str | None, list[str]]:
+    """The result of a wait that ended with Remote Control not connected, and why."""
     if unread:
         who = session.name or session.ref
         note = (
@@ -2679,6 +2763,7 @@ class Observed:
     why: str = ""  # cannot tell: the source that did not answer
     problem: str = ""  # two live processes, or seen on another account: every lifecycle refuses
     pane: tmux.Pane | None = None  # its cc pane on the agents server, live or dead
+    started: str | None = None  # when `live`'s process started, as `ps` read it just now
 
     @property
     def running(self) -> bool:
@@ -2731,7 +2816,10 @@ def observe(ctx: Context, uuid: str, account: Account | None = None) -> Observed
     )
     job = jobs_[0] if jobs_ else None
     try:
-        live = [s for s in records if s.pid is not None and process_tree.running(s.pid)]
+        # One `ps` per pid: its start time is the proof it still runs, and what a stop later
+        # waits on, so the stop does not read it a second time.
+        starts = {s.pid: process_tree.started_at(s.pid) for s in records if s.pid is not None}
+        live = [s for s in records if s.pid is not None and starts[s.pid] is not None]
         panes = agents_server(ctx).panes() or ()
     except SourceUnreadableError as error:
         return Observed(uuid, Where.UNKNOWN, job=job, why=str(error))
@@ -2762,7 +2850,8 @@ def observe(ctx: Context, uuid: str, account: Account | None = None) -> Observed
         where = Where.TMUX
     else:
         where = Where.EXTERNAL
-    return Observed(uuid, where, live=first, job=job, problem=problem, pane=pane)
+    started = starts[first.pid] if first.pid is not None else None
+    return Observed(uuid, where, live=first, job=job, problem=problem, pane=pane, started=started)
 
 
 def agents_server(ctx: Context) -> tmux.Server:
@@ -2798,9 +2887,21 @@ def _wait_job_stopped(
         pacing.sleep(pacing.poll)
 
 
-def _stop_job(ctx: Context, account: Account | None, job: Session, pacing: Pacing) -> None:
-    """`claude stop <id>` on the account's claude, then wait until it is verifiably gone."""
-    started = process_tree.started_at(job.pid) if job.pid is not None else None
+def _stop_job(
+    ctx: Context,
+    account: Account | None,
+    job: Session,
+    pacing: Pacing,
+    seen: str | None = None,
+) -> None:
+    """`claude stop <id>` on the account's claude, then wait until it is verifiably gone.
+
+    `seen` is the process's start time as a read a moment ago (`Observed.started`) gave it: the
+    same proof, not read again.
+    """
+    started = seen
+    if started is None and job.pid is not None:
+        started = process_tree.started_at(job.pid)
     ctx.claude_for(account).stop(job.id)
     _wait_job_stopped(ctx, account, job, started, pacing)
 
@@ -2895,7 +2996,7 @@ def stop_held(
         raise CcError(msg)
     if seen.where is Where.TMUX:
         return _stop_pane(ctx, live, seen.pane, who, pacing)
-    _stop_job(ctx, account, live, pacing)
+    _stop_job(ctx, account, live, pacing, seen.started)
     _mark_stopped(ctx, uuid, live, who)
     return f"stopped {who} ({live.id}): pid {live.pid} is gone"
 
@@ -3509,11 +3610,18 @@ def _registered(
     deadline = time.monotonic() + pacing.find_wait
     looks: list[Look] = []
     why = ""
+    gate = _Gate(process_file.Wake(_account_dir(ctx, account)))
     while True:
-        look, mine, said = _tmux_look(ctx, server, pane, account)
+        # The pane is checked on every pass (it is what says a start failed); claude's list is
+        # asked for by the gate's schedule, and on the pass that may end the wait.
+        ask = gate.due() or time.monotonic() + pacing.poll >= deadline
+        look, mine, said = _tmux_look(ctx, server, pane, account, ask=ask)
         if mine is not None:
             return mine
-        looks.append(look)
+        if look is not None:
+            looks.append(look)
+            if look is Look.UNREADABLE:
+                gate.soon()
         why = said or why
         if time.monotonic() >= deadline:
             break
@@ -3542,9 +3650,11 @@ def _registered(
 
 
 def _tmux_look(
-    ctx: Context, server: tmux.Server, pane: str, account: Account | None
-) -> tuple[Look, Session | None, str]:
+    ctx: Context, server: tmux.Server, pane: str, account: Account | None, *, ask: bool = True
+) -> tuple[Look | None, Session | None, str]:
     """One look at a started pane: its claude's record, or why the look could not be read.
+
+    With `ask` false only the pane is checked, and the look is `None`: nothing new was seen.
 
     Raises:
         _DiedError: the pane is gone or dead (a failure for sure). tmux or `claude agents` not
@@ -3556,6 +3666,8 @@ def _tmux_look(
         return Look.UNREADABLE, None, str(error)
     if found is None or found.dead:
         raise _pane_gone(server, pane, found)
+    if not ask:
+        return None, None, ""
     try:
         listed = read_account_sessions(ctx, account, include_all=False)
     except CcError as error:
@@ -3586,7 +3698,8 @@ def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
     """The RC evidence for what `_launch` started, and what `new`/`resume`/`adopt` report."""
     launch, session = started.launch, started.session
     claude = ctx.claude_for(launch.account)
-    outcome, link, rc_notes = _wait_for_rc(ctx, started, pacing)
+    seen = _LastLook()
+    outcome, link, rc_notes = _wait_for_rc(ctx, started, pacing, seen)
     if launch.account is not None and ctx.multi:
         note = started_bridge_note(ctx, launch.account, session.id)  # a note only: it has started
         rc_notes.extend([note] if note else [])
@@ -3608,9 +3721,12 @@ def _finish(ctx: Context, started: Started, pacing: Pacing) -> NewResult:
         _records_or_none(ctx.paths).get(session.session_id)
     )
     again = "cc manages it; do not start it again" if recorded else "Do not start it again"
-    if not session.live:  # it was still starting: look once more
+    if not session.live:  # it was still starting: look once more, unless the wait just did
         try:
-            session = _listed_again(ctx, session, launch.account)
+            if seen.fresh and seen.session is not None:  # that last pass's listing is the look
+                session = seen.session
+            else:
+                session = _listed_again(ctx, session, launch.account)
         except (CcError, OSError) as error:
             unlisted = str(error)
         else:

@@ -154,15 +154,27 @@ def state(pid: int) -> str:
         return ""
 
 
+POLL_FIRST = 0.2  # seconds before the second look at a process that is going away
+POLL_GROWTH = 1.5
+POLL_CAP = 0.5
+
+
 def wait_gone(
     pid: int, started: str | None, *, wait: float, sleep: Callable[[float], None] = time.sleep
 ) -> bool:
-    """Poll until `pid` (started at `started`) no longer runs; False when `wait` ran out first."""
+    """Poll until `pid` (started at `started`) no longer runs; False when `wait` ran out first.
+
+    Each look is a `ps`. The gap between looks grows from `POLL_FIRST` to `POLL_CAP`, so a process
+    that takes seconds to exit is looked at a handful of times, and one that exits at once is
+    seen to have gone within the first gap.
+    """
     deadline = time.monotonic() + wait
+    gap = POLL_FIRST
     while running(pid, started):
         if time.monotonic() >= deadline:
             return False
-        sleep(0.2)
+        sleep(gap)
+        gap = min(gap * POLL_GROWTH, POLL_CAP)
     return True
 
 
