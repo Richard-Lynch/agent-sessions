@@ -4369,6 +4369,7 @@ def doctor(ctx: Context) -> Report:
     findings = (
         *_keepalive_lines(ctx, reg, read),
         *_sessions_lines(ctx, reg),
+        *_phone_link_lines(ctx, reg),
         *_tmux_lines(ctx, reg),
         *_version_lines(ctx, reg),
     )
@@ -4394,6 +4395,51 @@ def doctor(ctx: Context) -> Report:
         line, bad = _mcp_finding("", ctx.paths.claude_json)
         add(line, problem=bad)
     return Report(lines=tuple(lines), problems=tuple(problems))
+
+
+PHONE_LINK_GRACE = (
+    120.0  # seconds a process may take to record its link; younger ones are not judged
+)
+
+
+def _phone_link_lines(ctx: Context, reg: registry.Registry) -> list[tuple[str, bool]]:
+    """One line when Remote Control is on for running sessions and Claude records no link field.
+
+    Judged from each running background session's process file: a link, a null field (Remote
+    Control turned off: not counted) or no field at all (no link recorded). It says nothing when
+    any session has a link, and nothing when any cannot be judged (the session list, the saved
+    flags or the process file unreadable, no start time, or a process under the grace), so that it
+    never claims a fault it cannot see.
+    """
+    if any(
+        status != "ok" for name, status in reg.sources.items() if name.startswith(AGENTS_SOURCE)
+    ):
+        return []
+    reads: dict[str, jobs.JobsRead] = {}
+    now = time.time()
+    missing = 0
+    for s in reg.sessions:
+        if not (s.background and s.live):
+            continue
+        read = reads.setdefault(s.account, _jobs_of(ctx, ctx.account(s.account)))
+        job = read.jobs.get(s.id)
+        if job is None or not job.respawn_flags_valid:
+            return []
+        if not any(flag.split("=", 1)[0] == "--remote-control" for flag in job.respawn_flags):
+            continue
+        found = process_file.recorded(_claude_dir(ctx, s), s.pid or 0, s.session_id)
+        if found is None or now - found.started < PHONE_LINK_GRACE or found.bridge == "link":
+            return []
+        missing += found.bridge == "absent"
+    if not missing:
+        return []
+    message = (
+        f"phone links: Remote Control is on for {missing} running session(s) but Claude records "
+        "no phone link for any of them (no `bridgeSessionId` in their process files), so the phone "
+        "app cannot reach them (Claude may have changed its process files); `ccs new` ends as RC "
+        "pending"
+    )
+    return [(message, True)]
 
 
 def _room_doctor_lines(ctx: Context) -> list[tuple[str, bool]]:
