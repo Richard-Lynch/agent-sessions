@@ -3,7 +3,7 @@
 # (enforcement, conditions and rules; bypass actors are admin-only) and every required check reported
 # on main's newest commit (a job renamed without its ruleset). Read-only: it reports drift, and
 # `make repo-apply` on the host fixes it.
-name: drift
+name: template-drift
 on:
   schedule:
     - cron: "17 6 * * 1"
@@ -12,7 +12,7 @@ permissions:
   contents: read
 jobs:
   template:
-    uses: code-is-magic/workflows-python/.github/workflows/drift.yml@v4.0.1
+    uses: code-is-magic/workflows-python/.github/workflows/drift.yml@v4.0.2
     permissions:
       contents: read
       packages: read

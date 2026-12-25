@@ -26,8 +26,8 @@ urls: ## host: where the dev servers' Docker-assigned ports are
 	@python3 tools/dev.py urls
 repo-check: ## host: compare GitHub settings with .github/ (needs admin gh)
 	@python3 tools/dev.py dk repo check
-repo-apply: ## host: apply .github/ rulesets, settings, environments, Pages (needs admin gh)
-	@python3 tools/dev.py dk repo apply
+repo-apply: ## host: apply .github/ rulesets, settings, environments, Pages; it stops at a ruleset no file declares (ARGS="--delete-ruleset <name>" deletes it) (needs admin gh)
+	@python3 tools/dev.py dk repo apply $(ARGS)
 friction: ## host: report a template problem on template-core from a draft (deduped): FILE=logs/friction-x.md [ARGS=--dry-run]
 	$(if $(FILE),,$(error FILE is required: a draft, e.g. make friction FILE=logs/friction-x.md))
 	@python3 tools/dev.py dk friction $(FILE) $(ARGS)

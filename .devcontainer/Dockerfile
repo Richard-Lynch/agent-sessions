@@ -5,6 +5,9 @@
 FROM ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f AS uv
 FROM hadolint/hadolint:v2.15.1-debian@sha256:9a3944b7fddcb947d1ffd90829ac1a6e5c30479223358f249d8b96c7d0019e27 AS hadolint
 FROM ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f AS gitleaks
+# For actionlint (the workflows' `run:` scripts) and the ansible stack's `ansible-test sanity`: both
+# skip that check without a word that fails anything when there is no shellcheck.
+FROM koalaman/shellcheck:v0.12.0@sha256:58f379f5dc85dd049c9795f66706745f7cf9c8638f5149f4a5b87c0d42de4149 AS shellcheck
 # Node (an LTS line) for the node stacks; web/services.yaml runs their dev server on this stage.
 FROM node:26.14.0-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS node
 
@@ -20,6 +23,7 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python \
 COPY --from=uv /uv /uvx /usr/local/bin/
 COPY --from=hadolint /bin/hadolint /usr/local/bin/hadolint
 COPY --from=gitleaks /usr/bin/gitleaks /usr/local/bin/gitleaks
+COPY --from=shellcheck /bin/shellcheck /usr/local/bin/shellcheck
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 # --default opted in explicitly: uv marks it a preview feature
@@ -49,7 +53,7 @@ RUN uv tool install "prek==${PREK_VERSION}" \
     && uv tool install --with json5 "check-jsonschema==${CHECK_JSONSCHEMA_VERSION}" \
     && prek --version && copier --version && make --version && hadolint --version \
     && gitleaks version && typos --version && zizmor --version && actionlint --version \
-    && check-jsonschema --version
+    && shellcheck --version && check-jsonschema --version
 # The node stacks' package manager, one version for every repo (the stacks' lockfiles name it).
 # renovate: datasource=npm depName=pnpm
 ARG PNPM_VERSION=12.23.0
