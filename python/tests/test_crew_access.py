@@ -736,7 +736,7 @@ def test_access_request_reserves_its_throttle_slot_before_it_is_durable(
 
 
 def test_request_naming_a_member_resolves_to_the_team_root(ctx, fake_claude, monkeypatch):
-    """https://github.com/Richard-Lynch/agent-sessions/issues/141"""
+    """https://github.com/code-is-magic/agent-sessions/issues/141"""
     _, ids = setup_mail(ctx, fake_claude, monkeypatch)
     root, child, outsider = ids
     sessions.update(ctx.paths, outsider, lambda _: replace(record(), name="outsider", crew=None))

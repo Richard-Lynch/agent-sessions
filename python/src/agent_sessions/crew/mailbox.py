@@ -274,7 +274,7 @@ LANDING_WAIT = 3.0
 LANDING_POLL = 0.25
 
 # The structured reason on a status record for a send refused because the recipient is stopped;
-# `crew_wait` matches it (not the prose detail): https://github.com/Richard-Lynch/agent-sessions/issues/112
+# `crew_wait` matches it (not the prose detail): https://github.com/code-is-magic/agent-sessions/issues/112
 REASON_RECIPIENT_STOPPED = "recipient_stopped"
 
 
@@ -332,8 +332,8 @@ def _deliver(
     # The send gate judges by the screen, where a draft, a quote or echoed output can look like
     # the notice: it says the paste went in, never that it was delivered. Only the exact notice in
     # the transcript does. Never paste again either way: `retry` looks for it later.
-    # https://github.com/Richard-Lynch/agent-sessions/issues/122
-    # https://github.com/Richard-Lynch/agent-sessions/issues/169
+    # https://github.com/code-is-magic/agent-sessions/issues/122
+    # https://github.com/code-is-magic/agent-sessions/issues/169
     if unconfirmed:  # the gate has already waited
         wait = 0
     elif wait is None:
@@ -1108,7 +1108,7 @@ def _check_resume_scope(records: dict[str, sessions.Record], sender: str, uuid: 
 def _resume(ctx: core.Context, uuid: str, sender: str) -> None:
     # The scope is re-checked under the crew lifecycle lock, in the same hold as the launch, so
     # the crew cannot change between them:
-    # https://github.com/Richard-Lynch/agent-sessions/issues/133
+    # https://github.com/code-is-magic/agent-sessions/issues/133
     def authorize() -> None:
         _check_resume_scope(sessions.read(ctx.paths), sender, uuid)
 

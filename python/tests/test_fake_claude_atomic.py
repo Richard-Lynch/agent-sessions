@@ -1,6 +1,6 @@
 """The fakes never show a reader (or a second writer) a half-written file.
 
-The flake: https://github.com/Richard-Lynch/agent-sessions/issues/161
+The flake: https://github.com/code-is-magic/agent-sessions/issues/161
 
 A tmux pane's fake claude writes `interactive/<pid>.json` as it starts, while ccs polls
 `claude agents --json`. A write that truncates first leaves a window in which the fake's listing

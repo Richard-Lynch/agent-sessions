@@ -1,4 +1,4 @@
-"""Account colours (https://github.com/Richard-Lynch/agent-sessions/issues/145).
+"""Account colours (https://github.com/code-is-magic/agent-sessions/issues/145).
 
 `[picker.account_colors]` is parsed and checked; each account's ACCOUNT cell in the picker and
 `ccs list --plain`, and its card's `account` line, are drawn in its colour.

@@ -22,7 +22,7 @@ from tests.test_worktrees import GIT, make_repo
 def test_spawn_waits_for_remote_control_without_the_crew_locks(
     ctx, fake_claude, tmp_path: Path, monkeypatch
 ):
-    """https://github.com/Richard-Lynch/agent-sessions/issues/182"""
+    """https://github.com/code-is-magic/agent-sessions/issues/182"""
     arm(fake_claude)
     monkeypatch.setattr(core, "ensure_trusted", lambda *args, **kwargs: None)
     free: list[bool] = []

@@ -1,6 +1,6 @@
 """One supervisor pass reads the crew audit log once, and repairs exactly what it used to.
 
-https://github.com/Richard-Lynch/agent-sessions/issues/293
+https://github.com/code-is-magic/agent-sessions/issues/293
 """
 
 import itertools

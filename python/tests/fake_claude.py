@@ -39,7 +39,7 @@ def publish(path: Path, content: str | bytes) -> None:
     no `*.json` glob matches and is renamed over the target, which is atomic on one filesystem.
     A symlink is written through, as `write_text` does: ccs links the debug file claude saved to
     the one it keeps, and the rename must not replace that link.
-    The flake: https://github.com/Richard-Lynch/agent-sessions/issues/161
+    The flake: https://github.com/code-is-magic/agent-sessions/issues/161
     """
     target = Path(os.path.realpath(path))
     temp = target.with_name(f".{target.name}.{os.getpid()}.tmp")

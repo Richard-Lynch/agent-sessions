@@ -1,4 +1,4 @@
-"""https://github.com/Richard-Lynch/agent-sessions/issues/204: a failure after the start is a note.
+"""https://github.com/code-is-magic/agent-sessions/issues/204: a failure after the start is a note.
 
 Once ccs knows a session started, a step that fails afterwards (reading claude's list, the debug
 file or the phone link, recording it, the audit event, the keepalive binding) never turns the
@@ -570,7 +570,7 @@ def test_a_fresh_restart_that_cannot_save_its_binding_says_what_to_do(
         assert "may start a second session or stop this one" in note
         assert "Leave the entry off: `ccs keep k off`" in note
         assert "keeps running unsupervised" in note
-        assert "https://github.com/Richard-Lynch/agent-sessions/issues/264" in note
+        assert "https://github.com/code-is-magic/agent-sessions/issues/264" in note
         assert "remove" not in note  # no repair step that could adopt a duplicate
         # The command it names works in that state: the pause is a flag, not a binding.
         assert not core.keep(ctx, "k", on=False).supervised

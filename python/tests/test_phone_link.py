@@ -1,4 +1,4 @@
-"""https://github.com/Richard-Lynch/agent-sessions/issues/192: a session's own phone link, only."""
+"""https://github.com/code-is-magic/agent-sessions/issues/192: a session's own phone link, only."""
 
 from pathlib import Path
 

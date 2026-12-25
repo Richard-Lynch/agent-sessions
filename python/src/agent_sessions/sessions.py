@@ -63,7 +63,7 @@ class Record:
     # When cc launched it, if it still had no process when cc stopped waiting for it.
     starting_since: str = ""
     # Set with `starting_since` when claude printed a job id that cc never saw listed: a retry
-    # inside the grace is "cannot tell", not "starting" (https://github.com/Richard-Lynch/agent-sessions/issues/204).
+    # inside the grace is "cannot tell", not "starting" (https://github.com/code-is-magic/agent-sessions/issues/204).
     unconfirmed: str = ""
     # The conversation its process went on to (`/clear`, `/resume`): that one is the session now,
     # this one is history. Cleared when this one is started again. Only `move` writes it, and only

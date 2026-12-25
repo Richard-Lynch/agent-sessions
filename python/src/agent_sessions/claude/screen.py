@@ -80,7 +80,7 @@ class _TolerantStream(pyte.ByteStream):
     """A pyte stream that skips a sequence pyte cannot handle, as a terminal does.
 
     pyte 0.8.2 raises on valid output such as `ESC[?6n`, which would lose the rest of the read:
-    https://github.com/Richard-Lynch/agent-sessions/issues/170, and upstream
+    https://github.com/code-is-magic/agent-sessions/issues/170, and upstream
     https://github.com/selectel/pyte/issues/209.
     """
 
