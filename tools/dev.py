@@ -2,7 +2,7 @@
 
 managed by template-core.
 
-    python3 tools/dev.py env               write .env; recreate a stale dev container (initialize)
+    python3 tools/dev.py env               check the dk pin; write .env; recreate a stale container
     python3 tools/dev.py run <command...>  run a command in the devcontainer (started if needed)
     python3 tools/dev.py up                build/start this checkout's devcontainer
     python3 tools/dev.py down              stop and remove its containers (volumes are kept)
@@ -22,14 +22,17 @@ Each checkout, git worktrees included, is its own compose project (compose.yaml)
 container is built from; the running container carries it as a label, and when it differs (a
 template update, an added stack) `env` takes the project down so the next `devcontainer up`
 rebuilds it. The devcontainer CLI runs `env` first (initializeCommand) from the CLI, the editor and
-CI alike. Stdlib only; needs docker (with compose) and the devcontainer CLI (or npx) on the host.
+CI alike, so it is also where the image's devkit-core pin is proven before a build. Stdlib only;
+needs docker (with compose), git and the devcontainer CLI (or npx) on the host.
 """
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -54,9 +57,24 @@ SHARED_VOLUMES = ("uv-cache", "pnpm-store")
 # `dev.py mcp`: the app's dev server, started in the devcontainer if it is not answering.
 APP_URL = "http://127.0.0.1:8000"
 # `dk` on the host (`make repo-check|apply`: an admin gh token never enters the container, OD-9),
-# at the commit the dev image installs: the pin has one home, .devcontainer/Dockerfile.
+# at the commit the dev image installs: the pin has one home, .devcontainer/Dockerfile, with its
+# release tag in the renovate comment on the line above.
 DEVKIT_CORE = "https://github.com/Richard-Lynch/devkit-core"
-DEVKIT_PIN = re.compile(r"^ARG DEVKIT_CORE_REF=([0-9a-f]{40})$", re.MULTILINE)
+DEVKIT_PIN = re.compile(
+    r"^# +renovate: .*\bversion=(\S+)\nARG DEVKIT_CORE_REF=([0-9a-f]{40})$", re.MULTILINE
+)
+DEVKIT_INSTALL = "git+" + DEVKIT_CORE + "@${DEVKIT_CORE_REF}"
+DEVKIT_USES = 2  # of that variable's name, the pin and the install: another could change either
+# The pins proven so far, in the home directory: shared by every checkout and worktree, never part
+# of a repo's content, and not mounted in the devcontainer (the git dir is).
+DEVKIT_VERIFIED = Path(".cache", "template-core", "devkit-verified")
+DEVKIT_TIMEOUT_S = 20
+# `dk repo apply` deletes every ruleset that no file declares. These alone it may delete without
+# being told: the template's own, of a stack that was removed.
+OWN_RULESETS = {"ci-ansible", "ci-python", "ci-web"}
+DELETE_RULESET = "--delete-ruleset"
+# Git may ask nobody for a login: no terminal, no askpass program (an editor sets one), no ssh one.
+GIT_NO_PROMPT = {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "SSH_ASKPASS_REQUIRE": "never"}
 # Claude Code waits 30 s for an MCP server (MCP_TIMEOUT); leave room for the bridge itself.
 MCP_START_TIMEOUT_S = 25
 # `bootstrap`: how long the first CI run may take to appear after the push.
@@ -190,14 +208,20 @@ def env() -> None:
 
 
 def container_id() -> str | None:
-    """This checkout's running devcontainer, if any."""
-    label = f"label=devcontainer.local_folder={ROOT}"
-    ids = capture("docker", "ps", "--quiet", "--filter", label)
+    """This checkout's running devcontainer, if any.
+
+    By both labels the devcontainer CLI looks it up by: a second devcontainer of this folder
+    (`.devcontainer/<name>/`) has the same folder and another config file.
+    """
+    folder = f"label=devcontainer.local_folder={ROOT}"
+    config = f"label=devcontainer.config_file={ROOT / '.devcontainer' / 'devcontainer.json'}"
+    ids = capture("docker", "ps", "--quiet", "--filter", folder, "--filter", config)
     return ids.splitlines()[0] if ids else None
 
 
 def up() -> None:
     """Start the devcontainer if it is not running. Progress goes to stderr: stdout stays clean."""
+    devkit_ref()  # before any docker call
     env()
     if container_id():
         return
@@ -321,12 +345,138 @@ def mcp() -> None:
 
 
 def devkit_ref() -> str:
-    """The devkit-core commit the dev image installs."""
-    found = DEVKIT_PIN.search((ROOT / ".devcontainer" / "Dockerfile").read_text())
-    if found is None:
-        msg = ".devcontainer/Dockerfile has no `ARG DEVKIT_CORE_REF=<sha>`"
+    """The devkit-core commit the dev image installs, proven to be its release tag's.
+
+    GitHub serves a fork's commits through the upstream URL, so a commit alone proves nothing; a
+    tag is devkit-core's own. Everything that runs devkit-core calls this first. It fails closed:
+    a pin is trusted only once devkit-core has confirmed it, which is then remembered.
+    """
+    text = (ROOT / ".devcontainer" / "Dockerfile").read_text()
+    found = DEVKIT_PIN.search(text)
+    code = re.sub(r"^\s*#.*", "", text, flags=re.MULTILINE)
+    # Counted in the letters alone, as Docker joins a name split by `\` or quotes.
+    uses = re.sub(r"\W", "", code).count("DEVKIT_CORE_REF")
+    if found is None or DEVKIT_INSTALL not in code or uses != DEVKIT_USES:
+        msg = (
+            ".devcontainer/Dockerfile must have DEVKIT_CORE_REF in two places only:"
+            " `ARG DEVKIT_CORE_REF=<commit>`, right below its renovate comment with"
+            f" `version=<tag>`, and the install line's `{DEVKIT_INSTALL}`: undo the change to it"
+        )
         raise DevError(msg)
-    return found.group(1)
+    tag, sha = found.groups()
+    entry, cache = f"{DEVKIT_CORE} {tag} {sha}", devkit_cache()
+    with contextlib.suppress(OSError):  # no cache yet, or unreadable: ask
+        if cache and entry in cache.read_text(errors="replace").splitlines():
+            return sha
+    actual = devkit_tag(tag)
+    if actual != sha:
+        msg = (
+            f".devcontainer/Dockerfile pins devkit-core {tag} at {sha}, but {DEVKIT_CORE} has"
+            f" {f'that tag at {actual}' if actual else 'no such tag'}: undo the change to the pin"
+        )
+        raise DevError(msg)
+    with contextlib.suppress(OSError):  # can't be remembered: asked again next time
+        if cache:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            with cache.open("a") as file:
+                file.write(f"{entry}\n")
+    return sha
+
+
+def devkit_cache() -> Path | None:
+    """Where proven pins are remembered; None if that, or the home, is in the checkout."""
+    with contextlib.suppress(RuntimeError):
+        path = Path.home().absolute() / DEVKIT_VERIFIED
+        inside = any(p.is_relative_to(ROOT.resolve()) for p in (path, path.resolve()))
+        return None if inside else path
+    return None
+
+
+def devkit_tag(tag: str) -> str | None:
+    """The commit ``tag`` points to in devkit-core itself, or None if it has no such tag.
+
+    Run outside the checkout, whose own git config could send the URL elsewhere.
+    """
+    ref = f"refs/tags/{tag}"
+    peeled = ref + "^{}"  # an annotated tag's commit; a lightweight tag is one itself
+    print(f"dev.py: checking devkit-core {tag} at {DEVKIT_CORE} (once per pin)", file=sys.stderr)
+    env = {k: v for k, v in os.environ.items() if k not in GIT_ENV} | GIT_NO_PROMPT
+    if devkit_cache() is None:  # the home is the checkout's, and so is its .gitconfig
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+    try:
+        with subprocess.Popen(
+            ["git", "-c", "credential.helper=", "ls-remote", DEVKIT_CORE, ref, peeled],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            cwd=ROOT.anchor,
+            env=env,
+            start_new_session=True,  # no terminal for ssh to ask on
+        ) as process:
+            try:
+                stdout, stderr = process.communicate(timeout=DEVKIT_TIMEOUT_S)
+            except BaseException:  # a timeout or Ctrl-C: git's http helper would outlive git
+                os.killpg(process.pid, signal.SIGKILL)
+                raise
+        why = f"git exited {process.returncode}: {' '.join(stderr.split())}"
+        if process.returncode == 0:
+            answer = [re.fullmatch(r"([0-9a-f]{40})\t(\S+)", s) for s in stdout.splitlines()]
+            commits = {found[2]: found[1] for found in answer if found}
+            if len(commits) == len(answer):  # every line is a ref, each named once
+                return commits.get(peeled) or commits.get(ref)
+            why = "its answer is not a list of refs"
+    except subprocess.TimeoutExpired:
+        why = f"no answer in {DEVKIT_TIMEOUT_S}s"
+    except OSError as error:
+        why = str(error)
+    msg = f"cannot verify devkit-core {tag} at {DEVKIT_CORE}: {why}; run once online"
+    raise DevError(msg)
+
+
+def undeclared_rulesets() -> dict[str, str]:
+    """The repo's own live rulesets that no file in .github/rulesets/ declares: name -> API path."""
+    folder = ROOT / ".github" / "rulesets"
+    if not folder.is_dir():
+        return {}  # `dk` deletes none then
+    declared = {json.loads(path.read_text())["name"] for path in folder.glob("*.json")}
+    repo = capture("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner")
+    path = f"repos/{repo}/rulesets"
+    live = json.loads(capture("gh", "api", f"{path}?includes_parents=false&per_page=100"))
+    return {one["name"]: f"{path}/{one['id']}" for one in live if one["name"] not in declared}
+
+
+def keep_rulesets(args: list[str]) -> list[str]:
+    """``args`` for `dk repo apply`, once each ruleset it would delete is one it was told to.
+
+    A repo may have rules that the template knows nothing of, such as who creates its release tags,
+    and GitHub keeps no copy of a deleted one. So an apply that would delete one stops before it
+    changes anything, unless `--delete-ruleset <name>` names it; then its JSON is printed first.
+    """
+    told, options = args[3::2], args[2::2]
+    if args[:2] != ["repo", "apply"] or any(option != DELETE_RULESET for option in options):
+        msg = f"`dk repo apply` takes only {DELETE_RULESET} <name> here, not: {' '.join(args)}"
+        raise DevError(msg)
+    if len(told) != len(options):
+        msg = f"{DELETE_RULESET} needs a name"
+        raise DevError(msg)
+    undeclared = undeclared_rulesets()
+    if wrong := [name for name in told if name not in undeclared]:
+        msg = f"{DELETE_RULESET}: no undeclared ruleset {', '.join(map(repr, wrong))} on GitHub"
+        raise DevError(msg)
+    if unasked := sorted(undeclared.keys() - OWN_RULESETS - set(told)):
+        msg = (
+            "nothing applied: GitHub has rulesets that no file in .github/rulesets/ declares, and"
+            f" this would delete them: {', '.join(map(repr, unasked))}. Declare each in a file"
+            " there, with its bypass_actors, or name it to delete it:"
+            f" ARGS=\"{DELETE_RULESET} '<name>'\""
+        )
+        raise DevError(msg)
+    for name in sorted(undeclared):
+        was = capture("gh", "api", undeclared[name])
+        print(f"deleting the ruleset {name!r}, which was: {was}", file=sys.stderr)
+    return args[:2]
 
 
 def host_dk(args: list[str]) -> None:
@@ -335,6 +485,8 @@ def host_dk(args: list[str]) -> None:
         msg = "needs uv (uvx) on the host"
         raise DevError(msg)
     source = f"git+{DEVKIT_CORE}@{devkit_ref()}#subdirectory=python"
+    if {"repo", "apply"} <= set(args):
+        args = keep_rulesets(args)
     os.execvp("uvx", ["uvx", "--from", source, "--python", "3.14", "dk", *args])
 
 
@@ -411,6 +563,7 @@ def bootstrap(args: list[str]) -> None:
 def main(argv: list[str]) -> int:
     match argv:
         case ["env"]:
+            devkit_ref()  # the devcontainer CLI, the editor and CI build the image next
             env()
         case ["run", *command]:
             return run(command)

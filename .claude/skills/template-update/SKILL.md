@@ -32,7 +32,8 @@ Renovate opens a PR for every template-core tag; its CI decides. To do it locall
 5. If the diff touches `.github/rulesets/` (a major release renames or adds required checks), the
    PR cannot merge while GitHub still requires the old checks: from the PR's branch, run
    `make repo-apply` (on the host, as a repo admin; ask the user first: it changes GitHub), then
-   `make repo-check`. `make docs-index` refreshes REPO.md's required-checks table to match. Until
+   `make repo-check`. When the release notes say a new check's workflow has to be on main first
+   (`disclosure gate`), apply after the merge instead. `make docs-index` refreshes REPO.md's required-checks table to match. Until
    GitHub matches, the weekly drift workflow's `rulesets` job fails and names the ruleset and field
    (or a required check that never reported on main); it only reports, and `make repo-apply` fixes it.
 

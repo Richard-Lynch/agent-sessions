@@ -46,8 +46,11 @@ test: $(STACK_TEST) ## every stack's tests; extra arguments: ARGS="-k hello -x"
 audit: $(STACK_AUDIT) ## known vulnerabilities in every stack's locked dependencies
 	@:
 
+# A recipe that runs the gate (or setup) clears ARGS: a command-line variable reaches every sub-make,
+# so `make update ARGS="-d reseed=[python]"`'s copier arguments would become pytest's
+# (https://github.com/Richard-Lynch/template-core/issues/189).
 upgrade: $(STACK_UPGRADE) ## upgrade every stack's dependencies inside the cooldown, then run the gate
-	$(MAKE) check
+	$(MAKE) check ARGS=
 
 drift: ## fail if a newer template-core version exists (`make update` takes it)
 	@copier check-update --quiet || { status=$$?; copier check-update; \
@@ -55,16 +58,16 @@ drift: ## fail if a newer template-core version exists (`make update` takes it)
 
 update: ## take a template-core version, refresh REPO.md's index, then the gate: [VERSION=v2.0.0] [ARGS="-d reseed=[python]"]
 	copier update --defaults $(if $(VERSION),--vcs-ref $(VERSION)) $(ARGS)
-	$(MAKE) setup
+	$(MAKE) setup ARGS=
 	dk docs index
-	$(MAKE) check
+	$(MAKE) check ARGS=
 
 regenerate: ## re-apply the template with the stored answers: owned files are the template's again, seeds and your code stay (clean tree only): [VERSION=v2.0.0]
 	@git diff --quiet HEAD || { echo "regenerate: commit or stash your changes first" >&2; exit 1; }
 	copier recopy --defaults --overwrite $(if $(VERSION),--vcs-ref $(VERSION))
-	$(MAKE) setup
+	$(MAKE) setup ARGS=
 	dk docs index
-	$(MAKE) check
+	$(MAKE) check ARGS=
 
 template-why: ## is this path the template's? its owner (owned, seeded, example, project), layer, template version, local edits: FILE=Makefile
 	$(if $(FILE),,$(error FILE is required, e.g. make template-why FILE=Makefile))
