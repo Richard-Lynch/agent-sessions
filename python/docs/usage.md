@@ -185,7 +185,7 @@ nothing was started; an agent told "cannot tell" over MCP gets a result, not a t
 does not retry. A `resume` of the same session inside two minutes of an unconfirmed attempt starts
 nothing and says the same; after the two minutes it starts a new one. Where ccs's own supervisor
 meets it, it waits out the two minutes and binds nothing (the supervisor's wider handling is in
-https://github.com/Richard-Lynch/agent-sessions/issues/264). If the record of the attempt cannot be
+https://github.com/code-is-magic/agent-sessions/issues/264). If the record of the attempt cannot be
 saved, the message gains one line saying so and the outcome is unchanged.
 A job first seen listed as ended with no process at the
 very last look is a failure that says what was seen. Nothing is promised for a job listed as ended

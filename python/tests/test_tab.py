@@ -1,4 +1,4 @@
-"""https://github.com/Richard-Lynch/agent-sessions/issues/279: a Tab can use a list saved just now.
+"""https://github.com/code-is-magic/agent-sessions/issues/279: a Tab can use a list saved just now.
 
 Only completion reads the saved file; a wrong, damaged, foreign, linked, unwritable or old file
 means listing as always; nothing that shows or acts on state ever consults it.

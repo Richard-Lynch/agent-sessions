@@ -488,7 +488,7 @@ def swap_before_the_write(monkeypatch: pytest.MonkeyPatch, swap: Swap) -> None:
 def test_a_file_swapped_in_before_the_write_is_left_alone(
     home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch, put: Put, there: bool
 ) -> None:
-    """https://github.com/Richard-Lynch/agent-sessions/issues/175"""
+    """https://github.com/code-is-magic/agent-sessions/issues/175"""
     path = ccs.parent / "cc1"
     if there:
         path.write_text(old_shim("sub1", ccs, home), encoding="utf-8")
@@ -620,7 +620,7 @@ class Beside:
 def test_a_shim_another_run_has_set_aside_for_a_moment_is_not_a_collision(
     home: Path, ccs: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """https://github.com/Richard-Lynch/agent-sessions/issues/249"""
+    """https://github.com/code-is-magic/agent-sessions/issues/249"""
     aliases.sync(config(), home, ccs)
     path = ccs.parent / "cc1"
     before = path.stat().st_ino
@@ -1172,7 +1172,7 @@ def test_account_rows_carry_the_alias() -> None:
     assert replace(row, cli_alias="").as_dict()["cli_alias"] is None
 
 
-# --- no hard links, and what a killed run leaves (https://github.com/Richard-Lynch/agent-sessions/issues/204)
+# --- no hard links, and what a killed run leaves (https://github.com/code-is-magic/agent-sessions/issues/204)
 #
 # Each row is a step of a write, a rewrite or a removal where ccs is killed (a process of its own,
 # ended with `os._exit`, so no clean-up runs) or another program acts; what is on disk then and what

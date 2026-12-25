@@ -540,7 +540,7 @@ def test_a_recipient_still_starting_is_neither_refused_nor_resumed(
     fake_claude: FakeClaude,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """https://github.com/Richard-Lynch/agent-sessions/issues/182"""
+    """https://github.com/code-is-magic/agent-sessions/issues/182"""
     live, ids = setup_mail(ctx, fake_claude, monkeypatch)
     now_ms = int(time.time() * 1000)
     idle = live[1]
@@ -1148,7 +1148,7 @@ def _stopped_child(
 
 
 def test_crew_send_resume_rechecks_scope_under_the_lifecycle_lock(ctx, fake_claude, monkeypatch):
-    """https://github.com/Richard-Lynch/agent-sessions/issues/133: the target leaves the
+    """https://github.com/code-is-magic/agent-sessions/issues/133: the target leaves the
     caller's crew while the send waits for the lock: the resume is refused, the mail kept."""
     _, ids, resumed = _stopped_child(ctx, fake_claude, monkeypatch)
     waiting = threading.Event()
@@ -1233,7 +1233,7 @@ def test_crew_send_refuse_to_a_stopped_target_is_unchanged(ctx, fake_claude, mon
 
 
 def test_corrupt_third_party_mailbox_does_not_block_a_send(ctx, fake_claude, monkeypatch):
-    """https://github.com/Richard-Lynch/agent-sessions/issues/107"""
+    """https://github.com/code-is-magic/agent-sessions/issues/107"""
     _, ids = setup_mail(ctx, fake_claude, monkeypatch)
     mailbox._path(ctx, ids[2]).parent.mkdir(parents=True, exist_ok=True)
     mailbox._path(ctx, ids[2]).write_text("not json\n")
@@ -1288,7 +1288,7 @@ def _queue_screen(text: str) -> list[str]:
 def test_unconfirmed_notice_shown_only_on_the_screen_stays_pending_with_one_paste(
     ctx, fake_claude, monkeypatch
 ):
-    """https://github.com/Richard-Lynch/agent-sessions/issues/122
+    """https://github.com/code-is-magic/agent-sessions/issues/122
 
     The screen is never delivery evidence: a draft, a quote or echoed output can look queued.
     """
@@ -1397,7 +1397,7 @@ def test_a_send_confirmed_by_the_screen_alone_stays_pending(
 ) -> None:
     """Output that echoes the notice and "queued" passes the send gate; it proves no delivery.
 
-    https://github.com/Richard-Lynch/agent-sessions/issues/169
+    https://github.com/code-is-magic/agent-sessions/issues/169
     """
     uuid = "00000000-0000-4000-8000-00000000000b"
     row = live_record("busy-one", id="0b0b0b0b", sessionId=uuid, status="busy", state="working")

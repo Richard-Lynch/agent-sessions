@@ -842,7 +842,7 @@ def test_wait_respects_since_for_activity_arriving_during_wait(
 def test_refused_send_to_a_stopped_child_does_not_move_the_wait_baseline(
     ctx: core.Context, fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """https://github.com/Richard-Lynch/agent-sessions/issues/112"""
+    """https://github.com/code-is-magic/agent-sessions/issues/112"""
     live, ids = setup_mail(ctx, fake_claude, monkeypatch)
     parent = identity.Caller(ids[0], "session", "env")
     child = identity.Caller(ids[2], "session", "env")
@@ -1696,7 +1696,7 @@ def test_a_cancel_after_the_read_finished_and_before_its_write_still_writes_once
     monkeypatch: pytest.MonkeyPatch,
     workers: Workers,
 ) -> None:
-    """https://github.com/Richard-Lynch/agent-sessions/issues/249
+    """https://github.com/code-is-magic/agent-sessions/issues/249
 
     Each step waits for the one before it, so the cancel is always made in this order: the wait is
     parked on the read, the read finishes, and the cancel comes before the wait has seen that

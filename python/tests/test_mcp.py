@@ -82,7 +82,7 @@ def fast(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_a_session_still_starting_is_never_reported_dead(
     fake_claude: FakeClaude, ctx: core.Context, tmp_path: Path, fast: None
 ) -> None:
-    """https://github.com/Richard-Lynch/agent-sessions/issues/157"""
+    """https://github.com/code-is-magic/agent-sessions/issues/157"""
     del ctx, fast
     stdout = f"backgrounded · {ID} · t1 (idle — send a prompt to start)\n"
     fake_claude.set("bg", stdout=stdout, debug_lines=CONNECTED)
@@ -717,7 +717,7 @@ def test_crew_send_identity_failure_audited(ctx, monkeypatch, failure):
 
 
 def test_crew_approve_identity_failure_audited_once(ctx, monkeypatch):
-    """https://github.com/Richard-Lynch/agent-sessions/issues/137"""
+    """https://github.com/code-is-magic/agent-sessions/issues/137"""
     monkeypatch.setattr(core.Context, "load", lambda: ctx)
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "invalid")
     approve = refused("crew_approve", request_id="abc")

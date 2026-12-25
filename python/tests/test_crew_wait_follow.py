@@ -1,7 +1,7 @@
 """A `crew_wait` after the caller used `/clear`: the same answers as before reads were write-free.
 
 The fake claude lists a background job under a new conversation while its id stays, as Claude Code
-does: https://github.com/Richard-Lynch/agent-sessions/issues/195. The caller is that job, so the
+does: https://github.com/code-is-magic/agent-sessions/issues/195. The caller is that job, so the
 wait's one listing (the one that finds the caller) is what follows the move. A target that moves
 to another conversation during a wait is not followed, as before.
 """

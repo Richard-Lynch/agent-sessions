@@ -1,4 +1,4 @@
-"""https://github.com/Richard-Lynch/agent-sessions/issues/279: start, resume and stop wait cheaply.
+"""https://github.com/code-is-magic/agent-sessions/issues/279: start, resume and stop wait cheaply.
 
 The waits count calls and passes, never seconds: a wait asks claude for its session list on a
 schedule (and when a cheap sign moves), not on every pass; a stop reads a process's start once and

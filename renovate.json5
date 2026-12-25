@@ -1,7 +1,7 @@
 // managed by template-core
 {
   $schema: "https://docs.renovatebot.com/renovate-schema.json",
-  extends: ["github>Richard-Lynch/config-renovate:project.json5"],
+  extends: ["github>code-is-magic/config-renovate:project.json5"],
   minimumReleaseAge: "7 days", // equals python/pyproject.toml [tool.uv] exclude-newer (D2)
   // Renovate writes no changelog fragment, so its PRs carry the label the fragments check
   // (`make check-core`) skips: a dependency bump is not a release note.

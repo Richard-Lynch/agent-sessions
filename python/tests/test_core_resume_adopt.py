@@ -209,7 +209,7 @@ def test_bare_resume_keeps_the_id_and_passes_no_flags(
 def test_a_slow_resume_is_starting_and_is_not_resumed_twice(
     ctx: core.Context, fake_claude: FakeClaude, tmp_path: Path
 ) -> None:
-    """https://github.com/Richard-Lynch/agent-sessions/issues/182"""
+    """https://github.com/code-is-magic/agent-sessions/issues/182"""
     stopped = bg_record("t1", state="stopped", pid=None, status=None, cwd=str(tmp_path))
     fake_claude.agents([])
     fake_claude.agents([stopped], include_all=True, before_start=True)
@@ -488,7 +488,7 @@ def test_an_adopted_session_that_is_slow_to_start_is_never_lost(
     *,
     listed: bool,
 ) -> None:
-    """Its original process is gone by then: https://github.com/Richard-Lynch/agent-sessions/issues/182"""
+    """Its original process is gone by then: https://github.com/code-is-magic/agent-sessions/issues/182"""
     arm_adopt(fake_claude, victim.pid, tmp_path)
     uuid = "00000000-0000-4000-8000-000000000201"
     coming = bg_record("ext", sessionId=uuid, cwd=str(tmp_path), pid=None, status=None)
@@ -734,7 +734,7 @@ def test_doctor_without_claude_or_ps(fake_claude: FakeClaude, home: Path) -> Non
     assert len(report.problems) >= 2
 
 
-# --- doctor: phone links (https://github.com/Richard-Lynch/agent-sessions/issues/204) -------------
+# --- doctor: phone links (https://github.com/code-is-magic/agent-sessions/issues/204) -------------
 
 RC = ("--remote-control", "demo")
 ABSENT = object()  # no `bridgeSessionId` field in the process file

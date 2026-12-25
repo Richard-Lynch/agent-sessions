@@ -118,7 +118,7 @@ AGENTS_SOURCE = registry.AGENTS_SOURCE
 BACKGROUNDED_RE = re.compile(r"^backgrounded · (?P<id>[0-9a-f]{8}) ·", re.MULTILINE)
 FIND_WAIT = 5.0  # seconds for the new record to appear in `claude agents --json`
 # A new bg session can be listed long before its process is: 18 and 22 s on a Mac short of memory
-# (https://github.com/Richard-Lynch/agent-sessions/issues/157). While claude has printed its id and
+# (https://github.com/code-is-magic/agent-sessions/issues/157). While claude has printed its id and
 # not said it ended, the wait is this many times longer.
 SLOW_START = 6
 # How long after its start a background session with no process is taken to be starting, not dead.
@@ -647,7 +647,7 @@ def effective_state(session: Session, record: sessions.Record | None) -> Session
 
     The one place that tells stopped, starting and dead apart: stopped when cc verifiably stopped
     this job, starting when it was started moments ago (claude lists a session before its process:
-    https://github.com/Richard-Lynch/agent-sessions/issues/182), else dead.
+    https://github.com/code-is-magic/agent-sessions/issues/182), else dead.
     """
     if session.state is not State.DEAD:
         return session
@@ -1186,7 +1186,7 @@ def raise_audited(error: CcError, write: Callable[[], object]) -> NoReturn:
     """Write the audit line for a failure, then raise `error` itself.
 
     A write that fails adds a line to the message; it never changes the error's type or exit code
-    (a "cannot tell" start must stay one: https://github.com/Richard-Lynch/agent-sessions/issues/204).
+    (a "cannot tell" start must stay one: https://github.com/code-is-magic/agent-sessions/issues/204).
     """
     try:
         write()
@@ -1603,7 +1603,7 @@ def crew_send_resume(ctx: Context, uuid: str, by: str, authorize: Callable[[], N
 
     `authorize` re-checks the sender's scope while the crew cannot change, and the launch runs in
     the same hold; the slow finish runs after the lock is released, as in `crew_resume`
-    (https://github.com/Richard-Lynch/agent-sessions/issues/133).
+    (https://github.com/code-is-magic/agent-sessions/issues/133).
     """
     with contextlib.ExitStack() as stack, audit_lifecycle_failure(ctx, "resume", uuid, by):
         stack.enter_context(keepalive.crew_lifecycle_lock(ctx.paths))
@@ -5615,7 +5615,7 @@ def _typing_may_have_started() -> Generator[None]:
     """Distinguish a safe gate refusal from an error during or after typing.
 
     Any error, not only ccs's own: the text may have landed, and a caller that takes a crash for
-    "not sent" sends it twice (https://github.com/Richard-Lynch/agent-sessions/issues/170).
+    "not sent" sends it twice (https://github.com/code-is-magic/agent-sessions/issues/170).
     `NotTypedError` is the exception: nothing was typed, so it stays a plain refusal.
     """
     try:
@@ -6346,7 +6346,7 @@ def _bound_fresh(ctx: Context, entry: Keepalive, result: NewResult) -> NewResult
             f"old, stopped conversation, so `ccs supervise` may start a second session or stop "
             f"this one. Leave the entry off: `ccs keep {key} off`. The new session keeps running "
             f"unsupervised until the binding is fixed (tracked in "
-            f"https://github.com/Richard-Lynch/agent-sessions/issues/264). Do not restart it again"
+            f"https://github.com/code-is-magic/agent-sessions/issues/264). Do not restart it again"
         )
         return replace(result, notes=(*result.notes, note))
     return result

@@ -4,7 +4,7 @@
 what to show. A status line command reads it with the `session_id` claude gives it on stdin, so
 the person at the terminal sees why their box changes and can stop typing. It is a notice, never a
 lock: nothing waits on it, and a claim left behind by a crash simply expires.
-https://github.com/Richard-Lynch/agent-sessions/issues/179
+https://github.com/code-is-magic/agent-sessions/issues/179
 """
 
 import contextlib

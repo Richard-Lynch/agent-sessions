@@ -248,7 +248,7 @@ def slow_start(fake: FakeClaude, calls: int | None) -> None:
 def test_a_slow_start_is_waited_for(
     ctx: core.Context, fake_claude: FakeClaude, work: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """https://github.com/Richard-Lynch/agent-sessions/issues/157"""
+    """https://github.com/code-is-magic/agent-sessions/issues/157"""
     slow_start(fake_claude, 3)
     monkeypatch.setattr(core, "SLOW_START", 60_000)  # a minute, where a plain find has 1 ms
     request = core.NewRequest(dir=str(work), name="t1", detach=True)

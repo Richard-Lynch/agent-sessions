@@ -1,7 +1,7 @@
 """Sending into a session someone has open: their draft is put aside, and comes back.
 
 Every terminal attached to a session shares its one input box. What claude does with it, measured
-with claude 2.1.345 (https://github.com/Richard-Lynch/agent-sessions/issues/179):
+with claude 2.1.345 (https://github.com/code-is-magic/agent-sessions/issues/179):
 
 - Ctrl+S puts the box's text in a stash and empties the box; on an empty box it brings it back.
   There is ONE stash: a second one replaces the first, so a draft is never stashed over another.

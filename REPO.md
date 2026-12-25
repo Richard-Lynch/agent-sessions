@@ -2,7 +2,7 @@
 # Seeded by template-core: yours. Validated frontmatter (a flat YAML subset, one key per line).
 name: agent-sessions
 summary: "Run, list, attach to and supervise Claude Code sessions"
-owner: "@Richard-Lynch"
+owner: "@code-is-magic/maintainers"
 stacks: [python]
 entrypoints: [make]
 ---

@@ -1,4 +1,4 @@
-"""https://github.com/Richard-Lynch/agent-sessions/issues/204: "cannot tell" is not a failure.
+"""https://github.com/code-is-magic/agent-sessions/issues/204: "cannot tell" is not a failure.
 
 When claude printed a job id but ccs cannot confirm the session, the outcome is its own: exit 4
 with `START UNKNOWN`, a result over MCP, no retry from ccs's own callers, and no second start
@@ -44,7 +44,7 @@ ABSENT, ENDED = [L.ABSENT], [L.ENDED]
 
 @dataclass(frozen=True)
 class Case:
-    """The facts of one row of the table (https://github.com/Richard-Lynch/agent-sessions/issues/204)."""
+    """The facts of one row of the table (https://github.com/code-is-magic/agent-sessions/issues/204)."""
 
     row: int
     looks: list[Look]

@@ -1,4 +1,4 @@
-"""Owner repair of a damaged send limit file: https://github.com/Richard-Lynch/agent-sessions/issues/155"""
+"""Owner repair of a damaged send limit file: https://github.com/code-is-magic/agent-sessions/issues/155"""
 
 import json
 import os

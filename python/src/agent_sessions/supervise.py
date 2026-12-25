@@ -16,7 +16,7 @@ restart backoff. The supervisor never keeps the Mac awake.
 
 Every tick it also records the ccs tmux server's pid and start time (`supervise-state.json`, key
 `tmux`): when the server is gone or replaced, one line in `supervise.log` says when, the old and new
-pid and start, and which sessions were lost, even with no keepalive entry affected (https://github.com/Richard-Lynch/agent-sessions/issues/214).
+pid and start, and which sessions were lost, even with no keepalive entry affected (https://github.com/code-is-magic/agent-sessions/issues/214).
 
 Every tick it also watches the OTHER sessions (#72): one that has sat at a prompt (`waiting`) for
 longer than `[supervise] waiting_alert` minutes gets a macOS notification, repeated on a backoff
@@ -669,7 +669,7 @@ class Supervisor:
         return decisions
 
     def watch_tmux(self, sessions: list[Session]) -> None:
-        """Log the agents server gone, or replaced by another process, and the sessions lost (https://github.com/Richard-Lynch/agent-sessions/issues/214).
+        """Log the agents server gone, or replaced by another process, and the sessions lost (https://github.com/code-is-magic/agent-sessions/issues/214).
 
         Runs every tick whatever the keepalive entries are. An unreadable server (it did not
         answer) is not "gone": it is told once and the last sighting is kept.

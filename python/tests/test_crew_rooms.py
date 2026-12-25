@@ -392,7 +392,7 @@ def test_empty_room_with_invalid_timestamp_is_unreadable(ctx, fake_claude, monke
 
 def test_room_send_reports_unreadable_throttle_timestamp(ctx, fake_claude, monkeypatch):
     """The sender's own throttle file replaced the all-mailboxes scan:
-    https://github.com/Richard-Lynch/agent-sessions/issues/107"""
+    https://github.com/code-is-magic/agent-sessions/issues/107"""
     _, ids = setup_mail(ctx, fake_claude, monkeypatch)
     who = identity.Caller(ids[0], "session", "env")
     rooms.join(ctx, who, "review")
@@ -670,7 +670,7 @@ def test_room_send_after_retry_does_not_duplicate(ctx, fake_claude, monkeypatch)
     assert len(notices) == 1
 
 
-ROOM_THROTTLE = "https://github.com/Richard-Lynch/agent-sessions/issues/156"
+ROOM_THROTTLE = "https://github.com/code-is-magic/agent-sessions/issues/156"
 
 
 def _limited(ctx, limit):

@@ -4,7 +4,7 @@
 look at claude's session list showed, whether this is a resume, whether an earlier attempt is
 recorded) and show the answer; none of them reaches a verdict of its own. A start that cannot be
 confirmed is `UNKNOWN`, never `FAILED`: a caller told it failed starts the session a second time
-(https://github.com/Richard-Lynch/agent-sessions/issues/204).
+(https://github.com/code-is-magic/agent-sessions/issues/204).
 """
 
 from collections.abc import Sequence

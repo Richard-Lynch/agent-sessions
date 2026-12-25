@@ -355,7 +355,7 @@ def _wait_times(
     times: dict[str, datetime] = {}
     events = [json.loads(line) for line in data.splitlines()]
     # A send refused because the recipient is stopped never reached it, so it is not a send to
-    # wait after: https://github.com/Richard-Lynch/agent-sessions/issues/112
+    # wait after: https://github.com/code-is-magic/agent-sessions/issues/112
     refused = {
         event.get("id")
         for event in events
