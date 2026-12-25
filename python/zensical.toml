@@ -1,7 +1,7 @@
 # managed by template-core
 [project]
 site_name = "agent-sessions"
-repo_url = "https://github.com/Richard-Lynch/agent-sessions"
+repo_url = "https://github.com/code-is-magic/agent-sessions"
 strict = true # broken links and anchors fail the build (`make docs-build`, part of the gate)
 
 [project.markdown_extensions.pymdownx.superfences]

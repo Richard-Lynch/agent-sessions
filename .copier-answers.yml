@@ -1,11 +1,13 @@
 # Changes here will be overwritten by Copier; NEVER EDIT MANUALLY
-_commit: v2.1.0
+_commit: v2.2.0
 _src_path: gh:Richard-Lynch/template-core
+codeowners: '@code-is-magic/maintainers'
 description: Run, list, attach to and supervise Claude Code sessions
 features: []
 has_docs: true
 kind: library
 package_name: agent_sessions
 project_name: agent-sessions
+repo_owner: code-is-magic
 stacks:
 - python
