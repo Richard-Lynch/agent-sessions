@@ -19,6 +19,8 @@ import time
 from collections.abc import Generator
 from types import FrameType
 
+from agent_sessions import start_guard
+
 SUSPENDED = -signal.SIGTSTP
 """The status of a client that suspended itself and was ended by ccs (as a signal death)."""
 
@@ -136,18 +138,31 @@ def run(argv: list[str], env: dict[str, str] | None) -> int:
     sys.stdout.flush()
     sys.stderr.flush()
     fd = _foreground_tty()
-    if fd is None:
-        child = subprocess.Popen(argv, env=env)
-        with _ignoring(_IGNORED):
-            return child.wait()
+    # A start being cancelled before the client runs (issue 316) is undone; a signal that comes
+    # while the client is started waits, and is sent again to the handlers set below.
     modes = None
-    with contextlib.suppress(termios.error):
-        modes = termios.tcgetattr(fd)
-    child = subprocess.Popen(argv, env=env, process_group=0)
+    if fd is not None:
+        with contextlib.suppress(termios.error):
+            modes = termios.tcgetattr(fd)
+    handing = start_guard.begin_handover()
+    try:
+        if fd is None:
+            child = subprocess.Popen(argv, env=env)
+        else:
+            child = subprocess.Popen(argv, env=env, process_group=0)
+    except BaseException:
+        if handing:
+            start_guard.abort_handover()
+        raise
+    if fd is None:
+        with _ignoring(_IGNORED):
+            start_guard.finish_handover()
+            return child.wait()
     _give_terminal(fd, child.pid)
     # SIGTTOU: taking the terminal back, and setting its modes from the background.
     with _ignoring((*_IGNORED, signal.SIGTTOU)), _exiting(_FATAL):
         try:
+            start_guard.finish_handover()  # a signal that waited arrives here, as it would later
             status = _wait_foreground(child.pid, fd)
             child.returncode = status
             _give_terminal(fd, os.getpgrp())

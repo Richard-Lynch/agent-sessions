@@ -198,6 +198,32 @@ The wait for Remote Control takes `[new] rc_wait` seconds plus, at most, one `cl
 listing's own timeout (no listing starts after the deadline); a listing that fails is retried
 until then. The finish then lists once more to settle a session that has no process yet.
 
+### Cancelling a start
+
+`ccs new`, `ccs resume` and bare `ccs` (not `-d`'s detached sessions after they return, and not
+`restart`, `move`, `adopt`, the MCP server, crew, the supervisor or keepalive) undo a start you
+cancel before you are attached: Ctrl+C, or closing the terminal (SIGHUP, SIGTERM). One line says
+what was undone; the exit status is 130 for Ctrl+C (129 and 143 for the others).
+
+- The session this command started is stopped, and the process is waited for. Only what this
+  command made is touched: the conversation id it minted, the pane it started (by its tag), the
+  background job whose id claude printed (or, when the interrupt came first, the one job that has
+  its name, folder and a start time after the command began; two fits stop nothing).
+- Its record, launch files and debug file are removed. A resumed conversation goes back to stopped
+  with its record as it was; nothing of it is deleted.
+- A worktree and branch this command made (neither existed before) are removed with plain
+  `git worktree remove`, only if they hold no change (tracked, untracked or ignored files), no
+  commit and no other session's record or process. Otherwise they stay and the line says where.
+- Anything that cannot be shown to be this command's is kept, with the command that stops it
+  (`ccs stop UUID`). The undo takes a few seconds at most; a second Ctrl+C ends ccs at once and
+  prints that command.
+- Once the attach client runs nothing changes: Ctrl+C or closing the window leaves the session
+  running. A slow phone link is never a cancel.
+
+If ccs is killed outright (`kill -9`), the record keeps a mark that the start is waiting for you;
+`ccs doctor` lists such a session (running, nobody attached, no message) with the command that
+stops it. It stops nothing itself. The agents view's own starts are not covered yet.
+
 ### A git worktree per session
 
 In a git repository, `new` starts each session **in its own git worktree**, so parallel sessions

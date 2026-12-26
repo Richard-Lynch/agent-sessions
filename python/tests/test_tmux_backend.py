@@ -44,6 +44,13 @@ def agents(
     fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> Iterator[Path]:
     """The agents server's socket directory (0700), a fixed uuid, a claude that connects RC."""
+    yield from agents_server(fake_claude, monkeypatch, tmp_path)
+
+
+def agents_server(
+    fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Iterator[Path]:
+    """The body of the `agents` fixture, for another test module's own fixture."""
     monkeypatch.setenv("CCS_FAKE_PS_REAL", "1")
     monkeypatch.setattr(tmux, "TIMEOUT", 20.0)  # the fake tmux is a python script: slow under load
     fake_claude.tools.tmux_dir.mkdir(parents=True, exist_ok=True)

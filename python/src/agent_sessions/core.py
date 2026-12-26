@@ -38,6 +38,7 @@ from agent_sessions import (
     registry,
     sessions,
     shared_box,
+    start_guard,
     tab,
     usage,
     worktrees,
@@ -3175,13 +3176,18 @@ def _launch(
             args, pending = ("--resume", launch.uuid), None
     if launch.account is not None and not launch.checked:
         accounts.check_launch(_gate(ctx, launch.account), launch.account, launch.work_dir)
+    _note_launch(launch, seen, resuming=resuming)
     if launch.backend == sessions.TMUX:
         return _launch_tmux(ctx, launch, notes, pacing, seen)
     claude = ctx.claude_for(launch.account)
     since = time.time()
+    start_guard.note_bg_asked()
     output = claude.start_background(args, launch.work_dir)
+    printed = BACKGROUNDED_RE.search(output.stdout)
+    start_guard.note_job(printed["id"] if printed else "")
     running = _Running(launch, output, since, seen.job if seen else None, pending is None)
     session = _await_start(ctx, running, notes, pacing)
+    start_guard.note_job(session.id, session)
     copied = "started a copy" in output.stdout + output.stderr
     if resuming and (copied or session.session_id != launch.uuid):
         # Issue #13 §4 step 4: never a second writer. The copy is stopped by its own id, both
@@ -3203,6 +3209,53 @@ def _launch(
         raise CcError(msg)
     debug_log = _settled(ctx, launch, session, (pending, since), notes)
     return Started(launch, session, debug_log, since, tuple(notes))
+
+
+def _note_launch(launch: Launch, seen: Observed | None, *, resuming: bool) -> None:
+    """Tell a cancellable start (`start_guard`) what this launch is, before anything is made."""
+    made = None
+    if launch.worktree and not resuming and not launch.fork:
+        made = _worktree_made(launch.work_dir, launch.worktree)
+    start_guard.note_launch(
+        start_guard.Launched(
+            backend=launch.backend,
+            account=launch.account.name if launch.account else "",
+            name=launch.name,
+            work_dir=launch.work_dir,
+            uuid=launch.uuid if resuming else "",
+            worktree=made,
+            jobs_before=frozenset({seen.job.id}) if seen is not None and seen.job else frozenset(),
+            resuming=resuming,
+        )
+    )
+    if launch.pending is not None:
+        start_guard.note_file(launch.pending)
+
+
+def _worktree_made(work_dir: Path, name: str) -> start_guard.Made | None:
+    """The worktree and branch `--worktree NAME` will make, when neither exists yet; else None."""
+    if start_guard.current() is None:
+        return None
+    root = worktrees.checkout_root(work_dir)
+    if root is None:
+        return None
+    path = root.joinpath(*worktrees.WORKTREES, name)
+    branch = f"{worktrees.BRANCH_PREFIX}{name}"
+    exists = worktrees.git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
+    if path.exists() or path.is_symlink() or exists is not None:
+        return None  # it was there before: never this start's to remove
+    return start_guard.Made(root, path, branch)
+
+
+def _note_record(ctx: Context, uuid: str) -> None:
+    """Tell a cancellable start the record of `uuid` is about to be written, and what it was."""
+    if start_guard.current() is None:
+        return
+    try:
+        prior, known = sessions.get(ctx.paths, uuid), True
+    except (CcError, OSError):
+        prior, known = None, False
+    start_guard.note_record(prior, known=known)
 
 
 def _settled(
@@ -3377,6 +3430,7 @@ def _record_launch(
     `starting` is when it was launched and whether claude printed an id that cc never saw listed
     (a retry inside the grace is then "cannot tell"), if it has no process yet.
     """
+    _note_record(ctx, uuid)
     noted, unconfirmed = "", False
     if starting is not None:
         began, unconfirmed = starting
@@ -3391,6 +3445,7 @@ def _record_launch(
         crew=launch.crew,
         starting_since=noted,
         unconfirmed=noted if unconfirmed else "",
+        unattached=start_guard.mark(),
     )
     sessions.commit(ctx.paths, uuid, record, keep_argv=keep_argv)
 
@@ -3410,6 +3465,7 @@ def _launch_tmux(
         raise CcError(msg)
     resuming = bool(launch.uuid)
     uuid = launch.uuid or mint_uuid()
+    start_guard.note_conversation(uuid, minted=not resuming)
     if not resuming and _has_transcript(ctx, uuid, launch.account):
         msg = f"conversation {uuid} already has a transcript; cc will not reuse its id"
         raise CcError(msg)
@@ -3418,6 +3474,8 @@ def _launch_tmux(
     account = launch.account
     _pin_trust(ctx, launch.work_dir, account)
     debug_log = _tmux_debug_file(ctx, uuid, seen.job if seen else None, account)
+    if not resuming:
+        start_guard.note_file(debug_log)
     options = launch.options
     if resuming and not options and seen is not None and seen.job is not None:
         job = _jobs_of(ctx, account).jobs.get(seen.job.id)
@@ -3461,8 +3519,11 @@ def _launch_tmux(
         account=account.name if account else "",
         chosen_by=launch.chosen_by,
         crew=launch.crew,
+        unattached=start_guard.mark(),
     )
+    _note_record(ctx, uuid)
     sessions.commit(ctx.paths, uuid, seen_record, keep_argv=resuming, preserve_stop=True)
+    start_guard.note_pane(frozenset(p.id for p in server.session_panes(name)))
     try:
         pane = server.start(
             name, launch.work_dir, wrapper, uuid=uuid, account=account.name if account else ""
@@ -3489,6 +3550,7 @@ def _launch_tmux(
         account=account.name if account else "",
         chosen_by=launch.chosen_by,
         crew=launch.crew,
+        unattached=start_guard.mark(),
     )
     # The background job it was moved from stays stopped: see `effective_state`.
     _refresh_record(ctx, uuid, record, pane, notes)
@@ -3563,6 +3625,7 @@ def _launch_env_file(ctx: Context, uuid: str, account: Account | None) -> Path:
     folder = ctx.paths.state_dir / "launch"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = folder / f"{uuid}.env.json"
+    start_guard.note_file(path)
     path.unlink(missing_ok=True)
     with path.open("x", encoding="utf-8") as out:
         path.chmod(0o600)
@@ -4844,6 +4907,7 @@ def doctor(ctx: Context) -> Report:
     findings = (
         *_keepalive_lines(ctx, reg, read),
         *_sessions_lines(ctx, reg),
+        *_unattached_lines(ctx, reg),
         *_phone_link_lines(ctx, reg),
         *_tmux_lines(ctx, reg),
         *_version_lines(ctx, reg),
@@ -4868,6 +4932,44 @@ def doctor(ctx: Context) -> Report:
     ):
         add(line, problem=bad)
     return Report(lines=tuple(lines), problems=tuple(problems))
+
+
+def _unattached_lines(ctx: Context, reg: registry.Registry) -> list[tuple[str, bool]]:
+    """Starts that were killed outright (issue 316): made to be attached to, never were.
+
+    Only a record carrying the mark a start leaves (and removes when the person attaches, or when
+    it was started detached), a session that runs, that nobody is attached to and that has no
+    message from anyone. Nothing is stopped: each line says the command that does.
+    """
+    try:
+        records = sessions.read(ctx.paths)
+    except SourceUnreadableError:
+        return []  # `_sessions_lines` says so
+    home = _home_name(ctx)
+    out: list[tuple[str, bool]] = []
+    for uuid, record in sorted(records.items()):
+        if not record.unattached or record.conflict:
+            continue
+        found = [
+            s
+            for s in reg.sessions
+            if s.session_id == uuid and s.live and s.account == record.owner(home)
+        ]
+        if not found:
+            continue
+        session = found[0]
+        if _attached_of(reg, session) != () or reg.messages.get(session.ref, ("", ""))[1]:
+            continue  # attached, or unreadable, or someone has written to it
+        out.append(
+            (
+                (
+                    f"started to be attached to, never was: {session.name or uuid} ({uuid}), "
+                    f"started {record.unattached}, no message: `ccs stop {uuid}` stops it"
+                ),
+                False,
+            )
+        )
+    return out
 
 
 PHONE_LINK_GRACE = (
