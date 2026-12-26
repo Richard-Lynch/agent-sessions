@@ -12,6 +12,9 @@ managed by template-core.
     python3 tools/dev.py dk <args...>      devkit-core's `dk` on the host, at the dev image's pin
     python3 tools/dev.py bootstrap [--local] [--public]
                                            a fresh copy to a green repo on GitHub (L1, resumable)
+    python3 tools/dev.py --with-args <any of these>
+                                           with the words of $ARGS after it, split as a shell splits
+                                           them, run by none: a make target's ARGS
 
 On the host, `make <target>` is `dev.py run make <target>` (make/bridge.mk), so a person, Claude
 Code or a git hook runs exactly what CI runs. Inside the devcontainer (IN_DEVCONTAINER=1) `run`
@@ -31,6 +34,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -71,7 +75,7 @@ DEVKIT_VERIFIED = Path(".cache", "template-core", "devkit-verified")
 DEVKIT_TIMEOUT_S = 20
 # `dk repo apply` deletes every ruleset that no file declares. These alone it may delete without
 # being told: the template's own, of a stack that was removed.
-OWN_RULESETS = {"ci-ansible", "ci-python", "ci-web"}
+OWN_RULESETS = {"ci-ansible", "ci-deploy", "ci-python", "ci-web"}
 DELETE_RULESET = "--delete-ruleset"
 # Git may ask nobody for a login: no terminal, no askpass program (an editor sets one), no ssh one.
 GIT_NO_PROMPT = {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "SSH_ASKPASS_REQUIRE": "never"}
@@ -560,8 +564,20 @@ def bootstrap(args: list[str]) -> None:
     print("bootstrap: done: CI is green", file=sys.stderr)
 
 
+def with_args(argv: list[str]) -> list[str]:
+    """``argv``, and after `--with-args` the words of $ARGS: nothing in them is expanded or run."""
+    if argv[:1] != ["--with-args"]:
+        return argv
+    value = os.environ.get("ARGS", "")
+    try:
+        return [*argv[1:], *shlex.split(value)]
+    except ValueError as error:
+        msg = f"ARGS: {error}: {value!r}"
+        raise DevError(msg) from None
+
+
 def main(argv: list[str]) -> int:
-    match argv:
+    match with_args(argv):
         case ["env"]:
             devkit_ref()  # the devcontainer CLI, the editor and CI build the image next
             env()

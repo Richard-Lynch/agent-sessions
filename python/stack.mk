@@ -4,7 +4,7 @@
 HOST_TARGETS += release-pr
 
 release-pr: ## host: open or update the one release PR (release/next, rebuilt from origin/main) from python/changelog.d/: [ARGS=--dry-run]
-	@python3 tools/dev.py dk release pr --lock "uv lock --directory python" $(ARGS)
+	@python3 tools/dev.py --with-args dk release pr --lock "uv lock --directory python"
 
 ifeq ($(IN_DEVCONTAINER),1)
 UV := uv --directory python
