@@ -706,6 +706,10 @@ waiting_repeat = [5, 30, 60]  # minutes between repeats of an unanswered alert; 
 [heavy]
 slots = 1                     # how many `ccs heavy` commands run at once on this Mac (see "Heavy jobs")
 
+# [[webhook]]                 # one table per HTTP target the supervisor posts the session listing
+# name = "board"              # to (see "Webhooks"); none by default, and then nothing is sent
+# url = "http://127.0.0.1:8787/hooks/sessions"
+
 # One table per always-on session (see "Keepalive sessions"). `key` and `permission` are required.
 [aliases]                     # commands of your own: ccs with arguments in front (see Aliases)
 agents = []                   # `agents ARGS` is `ccs ARGS`
@@ -826,6 +830,537 @@ NAME on` hands it back to the supervisor.
 **After upgrading `ccs`**, a supervisor or MCP server that is already running keeps the old code
 until it restarts: restart the LaunchAgent (`launchctl kickstart -k gui/$(id -u)/<label>`) and any
 keepalive session whose MCP server you want on the new version (`ccs restart SESSION`).
+
+## Webhooks: push the session listing to other tools
+
+The supervisor can POST the session listing to any HTTP target you configure: a dashboard, a
+notifier, an automation of your own. The target needs no collector of its own and no knowledge of
+how the supervisor works; it receives one documented JSON document. **Off by default**: without a
+`[[webhook]]` entry nothing is collected for it and no connection is ever opened.
+
+One `[[webhook]]` table per target, as many as you like:
+
+<!-- webhook-config -->
+
+```toml
+[[webhook]]
+name = "board"                              # the target's identity: unique, used in logs and commands
+url = "http://127.0.0.1:8787/hooks/sessions"
+events = ["listing", "changes"]             # default ["listing"]
+interval = 60                               # seconds between listings (default 60; 5 to 86400)
+timeout = 5                                 # seconds an attempt may take (default 5; 1 to 30)
+auth_env = "BOARD_HOOK_TOKEN"               # optional: the NAME of an environment variable
+
+[[webhook]]
+name = "notifier"
+url = "https://hooks.example.test/in/sessions"
+events = ["changes"]
+include_names = false                       # no session names, folders, repos, accounts or places
+auth_command = ["print-secret", "notifier-hook"]   # a command that prints the secret
+allow_remote = true                         # required for a target that is not this machine
+```
+
+| Key             | Default       | What                                                                                                                                                             |
+| --------------- | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`          | required      | Lowercase letters, digits, `-` and `_`. Unique.                                                                                                                  |
+| `url`           | required      | `http://` or `https://`. No user name or password in it, and no `#fragment`. Logs and command output show only its scheme, host and port.                        |
+| `events`        | `["listing"]` | `listing`: the listing every `interval` seconds, the first one when the supervisor starts. `changes`: the listing again, early, when a session's STATE changes.  |
+| `interval`      | `60`          | Seconds between listings.                                                                                                                                        |
+| `timeout`       | `5`           | Seconds to connect, and the same again to be answered.                                                                                                           |
+| `include_names` | `true`        | `false` leaves out every field that names something of yours (see the table below).                                                                              |
+| `auth_env`      | none          | The name of an environment variable holding the secret.                                                                                                          |
+| `auth_command`  | none          | A command and its arguments (no shell) that prints the secret. One of the two at most.                                                                           |
+| `allow_remote`  | `false`       | `true` allows a target that is not a loopback address.                                                                                                           |
+
+A key ccs does not know is a config error, so there is no way to write a secret into the file: no
+`token`, `secret` or `headers` key exists. The supervisor reads the config when it starts: restart
+it after changing a `[[webhook]]` entry (see "After upgrading" above for the command).
+
+**Safe by default.** A target on this machine needs nothing more: `localhost`, `127.0.0.1` (any
+address in `127.0.0.0/8`) or `[::1]`, decided by how the URL is written, and `localhost` is checked
+again when it is resolved. Any other host is refused when the config is read unless the entry has
+all three of `allow_remote = true`, an `https://` URL and `auth_env` or `auth_command`. Plain
+`http://` to another machine is always refused. A redirect is never followed and a proxy from the
+environment is never used, so a document goes to the URL in the config or nowhere. An `https://`
+target's certificate is always verified.
+
+**Authentication.** With `auth_env` or `auth_command` every request carries `Authorization: Bearer
+<secret>`. The secret is read when a delivery is made, kept in memory only, and read again after
+the target answers 401 or 403. Under launchd, `auth_env` means an `EnvironmentVariables` entry in
+the supervisor's LaunchAgent; `auth_command` runs each time the secret is needed, with ten seconds
+to answer, so it can read a keychain or a secret manager. If the secret cannot be read (the variable
+is unset, the command fails) nothing is sent: a target that asks for a secret never gets a request
+without one. The secret, the command's output and its error text never reach a log, an error
+message or the document.
+
+### What a target receives
+
+One `POST` with `Content-Type: application/json`, a `User-Agent` of `agent-sessions-webhook/<version>`,
+and two headers that repeat fields of the body: `X-Agent-Sessions-Event` and
+`X-Agent-Sessions-Delivery`. The body is the same listing `ccs list --json` prints, cut down to the
+fields below. **This table is the whole of what leaves the machine**: a field ccs adds to its
+listing later is not sent until it is added here.
+
+| Field          | What                                                                                                                                   |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `schema`       | Always `agent-sessions.webhook`.                                                                                                       |
+| `version`      | `1`. It goes up when a field is removed or changes meaning; fields may be added within a version, so ignore the ones you do not know.  |
+| `event`        | `listing` (the interval's), `change` (sent early because a STATE changed) or `test` (`ccs webhook test`). All three carry the listing. |
+| `delivery`     | An id for this document. A retry repeats it, so a receiver can drop a duplicate.                                                       |
+| `target`       | The entry's `name`.                                                                                                                    |
+| `generated_at` | When the listing was read, UTC.                                                                                                        |
+| `tool_version` | The ccs version that sent it.                                                                                                          |
+| `complete`     | `false` when a source could not be read: `sessions` is then what could be read, often nothing. Never treat that as "all stopped".      |
+| `names`        | The entry's `include_names`.                                                                                                           |
+| `changes`      | For a target that takes `changes`: each session whose STATE differs from the last listing, as `session_id`, `ref`, `from`, `to`. `from` is null for a session newly listed, `to` is null for one no longer listed. Empty otherwise. |
+| `sessions`     | One object per session, with the fields of the next table.                                                                             |
+| `sources`      | Each source ccs read and how it went (`ok`, or why not). Left out with `include_names = false`: a source's name carries its account.   |
+
+Each session:
+
+<!-- webhook-fields -->
+
+| Field           | With `include_names = false` | What                                                                                           |
+| --------------- | ---------------------------- | ---------------------------------------------------------------------------------------------- |
+| `kind`          | yes                          | `background`, `interactive`, or a stopped one's kind.                                          |
+| `id`            | yes                          | The short id.                                                                                  |
+| `session_id`    | yes                          | The conversation's id (a UUID).                                                                |
+| `ref`           | yes                          | What you type to mean this session: the short id, else the conversation id.                    |
+| `pid`           | yes                          | Its process id, null when none runs.                                                           |
+| `state`         | yes                          | ccs's STATE: `waiting`, `busy`, `idle`, `shell`, `starting`, `failed`, `dead`, `stopped`, `unknown`. |
+| `agents`        | yes                          | Background subagents running now.                                                              |
+| `rc`            | yes                          | The Remote Control column.                                                                     |
+| `backend`       | yes                          | Where it runs (`bg`, `tmux`, `ext`), or null.                                                                |
+| `managed`       | yes                          | Whether ccs has a record of it.                                                                |
+| `bg_id`         | yes                          | Its background job's short id, or null.                                                        |
+| `worktree`      | yes                          | Whether it runs in a Claude worktree (a boolean, not the path).                                |
+| `started_at_ms` | yes                          | When it started, epoch milliseconds, or null.                                                  |
+| `started_at`    | yes                          | The same as ISO 8601, or null.                                                                 |
+| `age_s`         | yes                          | Seconds since it started.                                                                      |
+| `last_agent_at` | yes                          | When the agent last replied (a time, never the reply), or null.                                |
+| `last_agent_s`  | yes                          | Seconds since then.                                                                            |
+| `last_user_at`  | yes                          | When a person last sent it a message (a time, never the message), or null.                     |
+| `last_user_s`   | yes                          | Seconds since then.                                                                            |
+| `updated_at`    | yes                          | The newest of the three times above.                                                           |
+| `updated_s`     | yes                          | Seconds since then.                                                                            |
+| `crew`          | yes, without `parent_name`   | For a crew worker: `parent` (a conversation id), `parent_name`, `depth`, `independent`, `children` (a count). |
+| `attached`      | yes, without `where`         | The terminals attached to it: each `pid` and `where` (`iTerm`, `tmux:main`); null when unknown. |
+| `name`          | no                           | The session's name.                                                                            |
+| `cwd`           | no                           | Its folder: a full path, which usually shows the repo and, for a worktree, its branch's name.  |
+| `repo`          | no                           | The repo's name.                                                                               |
+| `account`       | no                           | Its account's name (only with `[accounts]`).                                                   |
+| `chosen_by`     | no                           | Why that account was chosen (only with `[accounts]`); it can name a pool.                      |
+| `where`         | no                           | Where it runs: a terminal's or a tmux session's name.                                          |
+
+<!-- /webhook-fields -->
+
+**Never sent**, whatever the options: anything a session said or was asked (the listing's `last`
+column, a transcript's first message, and a waiting prompt's text are both left out; the times of
+the last messages are sent, never the messages), transcripts, the environment, tokens and
+credentials, the config file, Claude's own `status` and `state` words, the default override and
+the account notices. `ccs webhook test NAME --print` prints the exact document a target would get
+and sends nothing.
+
+An example, with invented values:
+
+<!-- webhook-example -->
+
+```json
+{
+  "schema": "agent-sessions.webhook",
+  "version": 1,
+  "event": "change",
+  "delivery": "3f6c1d0e9a4b4c2f8e7d6a5b4c3d2e1f",
+  "target": "board",
+  "generated_at": "2026-03-02T09:15:30Z",
+  "tool_version": "1.2.3",
+  "complete": true,
+  "names": true,
+  "changes": [
+    {
+      "session_id": "11111111-2222-4333-8444-555555555555",
+      "ref": "1a2b3c4d",
+      "from": "busy",
+      "to": "waiting"
+    }
+  ],
+  "sessions": [
+    {
+      "kind": "background",
+      "id": "1a2b3c4d",
+      "session_id": "11111111-2222-4333-8444-555555555555",
+      "ref": "1a2b3c4d",
+      "pid": 4321,
+      "state": "waiting",
+      "agents": 0,
+      "rc": "connected",
+      "backend": "tmux",
+      "managed": true,
+      "bg_id": "1a2b3c4d",
+      "worktree": true,
+      "started_at_ms": 1772442000000,
+      "started_at": "2026-03-02T09:00:00.000Z",
+      "age_s": 930,
+      "last_agent_at": "2026-03-02T09:15:20.000Z",
+      "last_agent_s": 10,
+      "last_user_at": "2026-03-02T09:05:00.000Z",
+      "last_user_s": 630,
+      "updated_at": "2026-03-02T09:15:20.000Z",
+      "updated_s": 10,
+      "name": "tidy-imports",
+      "cwd": "/home/sam/code/example-app/.claude/worktrees/tidy-imports",
+      "repo": "example-app",
+      "where": "tmux:agents",
+      "attached": []
+    }
+  ],
+  "sources": {
+    "claude agents --json": "ok",
+    "process table": "ok",
+    "sessions.json": "ok"
+  }
+}
+```
+
+### What a receiver may rely on
+
+- **The newest state, at least once.** While the target answers, the newest listing reaches it. A
+  delivery that fails is retried three times, 1, 4 and 15 seconds apart, on a network error, a
+  timeout, or a 408, 425, 429 or 5xx answer; any other answer is not retried. Then that document
+  is dropped, and the next listing (at most `interval` seconds later) is tried afresh.
+- **Latest wins.** Each target has one slot. A document made while an older one is still
+  undelivered replaces it, and their `changes` are folded into one (each session from its first
+  state to its last; one that came back to where it started is left out). So a slow or dead target
+  holds one document, never a queue, and a receiver may miss intermediate states: every document
+  is the whole listing, so the newest one is always enough.
+- **In order, with duplicates possible.** One target's documents are sent one at a time, in the
+  order they were made. A retry whose first attempt did arrive is a duplicate with the same
+  `delivery`.
+- **Changes are seen once per supervisor pass** (`[supervise] tick`, 15 seconds by default), so a
+  state that comes and goes between two passes is not reported.
+- **Only the status of your answer is read.** Any 2xx is success. The body and the headers are
+  ignored, and nothing a target answers changes what the supervisor does.
+- **Silence is not "no sessions".** While the supervisor cannot read the sessions at all (or is
+  not running), nothing is sent: treat a listing several intervals old as stale.
+- **Nothing after the supervisor stops.** Documents are not kept on disk: a supervisor that
+  restarts sends a fresh listing and starts `changes` from there.
+
+**A target never holds the supervisor up.** Deliveries run on one thread per target, off the
+supervisor's own loop; a slow, failing or refusing target delays neither the keepalive checks nor
+the other targets. The supervisor's pass only reads the listing (the work of one `ccs list`) when
+a listing is due or a state changed. A target that starts failing gets one line in `supervise.log`
+(`webhook board (http://127.0.0.1:8787): not delivered: connection refused (1 in a row)`), another
+when the reason changes, and one when it is `delivering again`: never the document, the secret, or
+the URL beyond its host and port.
+
+### Check a target
+
+```bash
+ccs webhook test board            # send one `test` document now and say how it went (exit 1 if not)
+ccs webhook test board --print    # print the document it would send; send nothing
+ccs webhook status                # each target's last success and last failure (--json)
+ccs webhook schema                # the document's JSON Schema
+```
+
+`test` sends once, with no retry, from the command itself, so it works without a supervisor.
+`status` shows what the running supervisor recorded in `~/.local/state/cc/webhooks.json`: the
+times of the last success and the last failure, why it failed, how many attempts have failed in a
+row and how many documents were delivered.
+
+### A worked example
+
+A receiver on this machine, in a file of its own, that keeps the newest listing and prints each
+change:
+
+```python
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+TOKEN = open("/home/sam/.config/board/hook-token").read().strip()
+latest = {}
+
+
+class Hook(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.headers.get("Authorization") != f"Bearer {TOKEN}":
+            self.send_response(401)
+        else:
+            document = json.loads(body)
+            if document["schema"] == "agent-sessions.webhook" and document["complete"]:
+                latest.update(document)
+                for change in document["changes"]:
+                    print(change["ref"], change["from"], "->", change["to"])
+            self.send_response(204)
+        self.end_headers()
+
+
+HTTPServer(("127.0.0.1", 8787), Hook).serve_forever()
+```
+
+Its entry is the first one above. The supervisor's LaunchAgent gets the same secret as
+`BOARD_HOOK_TOKEN` in its `EnvironmentVariables` (or use `auth_command` to read it from where you
+keep it). Then restart the supervisor and run `ccs webhook test board`: it prints `board
+(http://127.0.0.1:8787): delivered (HTTP 204) in 0.01s`, and from then on the receiver has the
+listing within a minute of any change and within 15 seconds of a STATE changing.
+
+### The document's JSON Schema
+
+`ccs webhook schema` prints this:
+
+<!-- webhook-schema -->
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "agent-sessions webhook document",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "event",
+    "delivery",
+    "target",
+    "generated_at",
+    "tool_version",
+    "complete",
+    "names",
+    "changes",
+    "sessions"
+  ],
+  "properties": {
+    "schema": {"const": "agent-sessions.webhook"},
+    "version": {"const": 1},
+    "event": {"enum": ["listing", "change", "test"]},
+    "delivery": {"type": "string", "minLength": 1},
+    "target": {"type": "string"},
+    "generated_at": {"type": "string", "format": "date-time"},
+    "tool_version": {"type": "string"},
+    "complete": {"type": "boolean"},
+    "names": {"type": "boolean"},
+    "changes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["session_id", "ref", "from", "to"],
+        "properties": {
+          "session_id": {"type": "string"},
+          "ref": {"type": "string"},
+          "from": {
+            "enum": [
+              "waiting",
+              "busy",
+              "idle",
+              "shell",
+              "starting",
+              "failed",
+              "dead",
+              "stopped",
+              "unknown",
+              null
+            ]
+          },
+          "to": {
+            "enum": [
+              "waiting",
+              "busy",
+              "idle",
+              "shell",
+              "starting",
+              "failed",
+              "dead",
+              "stopped",
+              "unknown",
+              null
+            ]
+          }
+        }
+      }
+    },
+    "sessions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "kind",
+          "id",
+          "session_id",
+          "ref",
+          "pid",
+          "state",
+          "agents",
+          "rc",
+          "backend",
+          "managed",
+          "bg_id",
+          "worktree",
+          "started_at_ms",
+          "started_at",
+          "age_s",
+          "last_agent_at",
+          "last_agent_s",
+          "last_user_at",
+          "last_user_s",
+          "updated_at",
+          "updated_s"
+        ],
+        "properties": {
+          "kind": {"type": "string"},
+          "id": {"type": "string"},
+          "session_id": {"type": "string"},
+          "ref": {"type": "string"},
+          "pid": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state": {"type": "string"},
+          "agents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "rc": {"type": "string"},
+          "backend": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "managed": {"type": "boolean"},
+          "bg_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worktree": {"type": "boolean"},
+          "started_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "age_s": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "last_agent_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_agent_s": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "last_user_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_user_s": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_s": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "name": {"type": "string"},
+          "cwd": {"type": "string"},
+          "repo": {"type": "string"},
+          "account": {"type": "string"},
+          "chosen_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "where": {"type": "string"},
+          "crew": {
+            "type": "object",
+            "required": [
+              "parent",
+              "depth",
+              "independent",
+              "children"
+            ],
+            "properties": {
+              "parent": {
+                "type": "string"
+              },
+              "parent_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "depth": {
+                "type": "integer"
+              },
+              "independent": {
+                "type": "boolean"
+              },
+              "children": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "attached": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object",
+              "required": [
+                "pid"
+              ],
+              "properties": {
+                "pid": {
+                  "type": "integer"
+                },
+                "where": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "sources": {"type": "object", "additionalProperties": {"type": "string"}}
+  }
+}
+```
 
 ## Heavy jobs: `ccs heavy`
 
@@ -1578,6 +2113,7 @@ command does exactly one of three things with it:
 | `~/.local/state/cc/keepalive.json`             | Keepalive bindings (key to session id).                                                                                                                                                                                 |
 | `~/.local/state/cc/sessions.json`              | One record per conversation cc manages: where `resume` starts it, its folder, name, launch options and account. Never anything about a process. 0.8's `started.json` is folded into it on first use and then only read. |
 | `~/.local/state/cc/running.json`               | What was running at the last look, and the sessions lost since and not yet back (`ccs restore`). |
+| `~/.local/state/cc/webhooks.json`              | Each `[[webhook]]` target's last success, last failure and why, written by the supervisor (`ccs webhook status`). Never a document or a secret. |
 | `~/.local/state/cc/paused/<key>`               | A keepalive entry's pause flag.                                                                                                                                                                                         |
 | `~/.local/state/cc/heavy/`                     | `ccs heavy`: one record per slot, one ticket per waiting job, and `queue.lock`. Deleting them frees the slots at once: running jobs no longer count (see "Heavy jobs"). |
 | `~/.local/state/cc/locks/`                     | One lifecycle lock per conversation (`<uuid>.lock`), so a stop, restart or resume never races another.                                                                                                                  |

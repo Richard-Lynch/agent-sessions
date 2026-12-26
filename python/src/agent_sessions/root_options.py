@@ -90,6 +90,9 @@ USES: dict[str, Use] = {
     "usage mark": Use.REFUSED,
     "usage clear": Use.REFUSED,
     "usage ingest": Use.REFUSED,
+    "webhook test": Use.REFUSED,
+    "webhook status": Use.REFUSED,
+    "webhook schema": Use.REFUSED,
     # About a request, a room or the whole log, none of which belongs to an account.
     "crew pending": Use.REFUSED,
     "crew log": Use.REFUSED,

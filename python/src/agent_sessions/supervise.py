@@ -21,6 +21,10 @@ pid and start, and which sessions were lost, even with no keepalive entry affect
 Every tick it also watches the OTHER sessions (#72): one that has sat at a prompt (`waiting`) for
 longer than `[supervise] waiting_alert` minutes gets a macOS notification, repeated on a backoff
 (`waiting_repeat`) while it stays unanswered.
+
+Last in a tick, when the config has a `[[webhook]]` entry, it hands the session listing to
+`agent_sessions.webhooks` (https://github.com/Richard-Lynch/agent-sessions/issues/278): the
+deliveries run on that module's threads, never on this loop.
 """
 
 import json
@@ -33,7 +37,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from agent_sessions import core, keepalive, recovery
+from agent_sessions import core, keepalive, recovery, webhooks
 from agent_sessions import sessions as session_records
 from agent_sessions.claude import tmux
 from agent_sessions.claude.debug_log import (
@@ -62,6 +66,7 @@ ONLINE_HOST = ("api.anthropic.com", 443)
 
 TMUX_KEY = "\0tmux"  # `_last_line`'s key for the server watch: no keepalive key holds a NUL
 LOST_KEY = "\0lost"  # the same for the lost-sessions watch
+HOOKS_KEY = "\0webhooks"  # the same for the webhook pass
 OK = "ok"
 WAIT = "wait"
 RESPAWN = "respawn"
@@ -359,6 +364,7 @@ class Supervisor:
     tmux_seen: TmuxSeen | None = None  # the agents server at the last tick
     tmux_info: Callable[[], tmux.ServerInfo | None] | None = None  # None: ask the real server
     notifier: Notifier | None = None  # None: `notify_macos`, looked up when a stall is told
+    hooks: webhooks.Hub | None = None  # None: no `[[webhook]]` entry, so nothing is ever sent
     _last_line: dict[str, str] = field(default_factory=dict)
     _lost_retry: float = 0.0  # when to try the lost-sessions notification again; 0: it never failed
     _wall: float = field(default_factory=time.time)
@@ -666,7 +672,22 @@ class Supervisor:
             decisions[entry.key] = self._tick_entry(entry, sessions, now)
         self._other_passes(sessions, now, unreadable)
         self.write_state(now, decisions)
+        self.push(sessions, now)
         return decisions
+
+    def push(self, sessions: list[Session], now: float) -> None:
+        """Hand the listing to the webhook targets that are due one; never ends the tick."""
+        if self.hooks is None:
+            return
+        try:
+            self.hooks.tick(sessions, now)
+        except webhooks.SURVIVED as error:
+            line = f"webhooks: {error if isinstance(error, CcError) else type(error).__name__}"
+            if self._last_line.get(HOOKS_KEY) != line:
+                self.log(line)
+            self._last_line[HOOKS_KEY] = line
+        else:
+            self._last_line.pop(HOOKS_KEY, None)
 
     def watch_tmux(self, sessions: list[Session]) -> None:
         """Log the agents server gone, or replaced by another process, and the sessions lost (https://github.com/code-is-magic/agent-sessions/issues/214).
@@ -922,13 +943,22 @@ def run(
     # A restarted supervisor keeps the stalls it already told, so none is told twice.
     supervisor.stalls = read_stalls(ctx.paths.log_dir / "supervise-state.json")
     supervisor.tmux_seen = read_tmux_seen(ctx.paths.log_dir / "supervise-state.json")
+    if ctx.config.webhooks:
+        supervisor.hooks = webhooks.Hub(ctx, supervisor.log)
     try:
         supervisor.log(f"supervising {len(ctx.config.keepalive)} keepalive entries every {tick:g}s")
+        if supervisor.hooks:
+            targets = ", ".join(f"{t.name} ({t.origin})" for t in ctx.config.webhooks)
+            supervisor.log(f"webhooks: posting the session listing to {targets}")
         core.refresh_names(ctx)
         while True:
             supervisor.tick()
             if once:
+                if supervisor.hooks:  # one pass is the whole run: let its deliveries finish
+                    supervisor.hooks.wait_idle(webhooks.ONCE_GRACE)
                 return 0
             sleep(tick)
     finally:
+        if supervisor.hooks:
+            supervisor.hooks.close()
         lock.release()
