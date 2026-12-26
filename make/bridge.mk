@@ -12,10 +12,17 @@ SHELL := /bin/bash
 MAKEFLAGS += --no-builtin-rules --no-print-directory
 .DEFAULT_GOAL := help
 HOST_TARGETS += bootstrap up down clean urls repo-check repo-apply friction
+# What a host recipe takes from the command line. It reads them from the environment, never as $(ARGS):
+# nothing in a value is run, by make ($(value)) or by the recipe's shell. A stack adds its own.
+HOST_VARS += ARGS FILE
+ifneq ($(IN_DEVCONTAINER),1)
+$(foreach v,$(HOST_VARS),$(eval override $(v) := $$(value $(v))))
+export $(HOST_VARS)
+endif
 
 .PHONY: $(HOST_TARGETS)
 bootstrap: ## host: a fresh copy to a GitHub repo with green CI (resumable): [ARGS=--local|--public]
-	@python3 tools/dev.py bootstrap $(ARGS)
+	@python3 tools/dev.py --with-args bootstrap
 up: ## host: build/start this checkout's devcontainer
 	@python3 tools/dev.py up
 down: ## host: stop this checkout's containers (volumes are kept)
@@ -27,10 +34,10 @@ urls: ## host: where the dev servers' Docker-assigned ports are
 repo-check: ## host: compare GitHub settings with .github/ (needs admin gh)
 	@python3 tools/dev.py dk repo check
 repo-apply: ## host: apply .github/ rulesets, settings, environments, Pages; it stops at a ruleset no file declares (ARGS="--delete-ruleset <name>" deletes it) (needs admin gh)
-	@python3 tools/dev.py dk repo apply $(ARGS)
+	@python3 tools/dev.py --with-args dk repo apply
 friction: ## host: report a template problem on template-core from a draft (deduped): FILE=logs/friction-x.md [ARGS=--dry-run]
 	$(if $(FILE),,$(error FILE is required: a draft, e.g. make friction FILE=logs/friction-x.md))
-	@python3 tools/dev.py dk friction $(FILE) $(ARGS)
+	@python3 tools/dev.py --with-args dk friction "$$FILE"
 
 ifneq ($(IN_DEVCONTAINER),1)
 # On the host: anything else (and `make` alone) runs in the devcontainer, variables passed along
